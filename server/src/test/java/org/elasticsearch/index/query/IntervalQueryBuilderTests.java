@@ -118,13 +118,15 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         return switch (randomInt(20)) {
             case 0, 1 -> createRandomDisjunction(depth, useScripts);
             case 2, 3 -> createRandomCombine(depth, useScripts);
-            case 4 -> createRandomFirst(depth, useScripts);
+            case 4 -> createRandomBetween(depth, useScripts);
             default -> createRandomMatch(depth + 1, useScripts);
         };
     }
 
-    static IntervalsSourceProvider.First createRandomFirst(int depth, boolean useScripts) {
-        return new IntervalsSourceProvider.First(createRandomSource(depth + 1, useScripts), randomIntBetween(0, 100));
+    static IntervalsSourceProvider.Between createRandomBetween(int depth, boolean useScripts) {
+        Integer start = randomBoolean() ? randomIntBetween(0, 50) : null;
+        Integer end = start == null || randomBoolean() ? randomIntBetween(start == null ? 0 : start, 100) : null;
+        return new IntervalsSourceProvider.Between(createRandomSource(depth + 1, useScripts), start, end);
     }
 
     static IntervalsSourceProvider.Disjunction createRandomDisjunction(int depth, boolean useScripts) {
@@ -531,13 +533,13 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
     }
 
-    public void testFirstInterval() throws IOException {
+    public void testBetweenInterval() throws IOException {
         String json = Strings.format("""
             {
               "intervals": {
                 "%s": {
-                  "first": {
-                    "end": 3,
+                  "between": {
+                    "end_position": 3,
                     "intervals": {
                       "match": {
                         "query": "Hello world",
@@ -551,11 +553,11 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
         Query expected = expectedQuery(
             TEXT_FIELD_NAME,
-            new IntervalsSourceProvider.FirstIntervalsSource(Intervals.ordered(Intervals.term("hello"), Intervals.term("world")), 3)
+            new IntervalsSourceProvider.BetweenIntervalsSource(Intervals.ordered(Intervals.term("hello"), Intervals.term("world")), 0, 3)
         );
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
 
-        // any rule can be anchored, and an anchored rule can be combined with others
+        // any rule can be restricted, and a restricted rule can be combined with others
         json = Strings.format("""
             {
               "intervals": {
@@ -563,7 +565,7 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                   "all_of": {
                     "ordered": true,
                     "intervals": [
-                      { "first": { "end": 1, "intervals": { "prefix": { "prefix": "hel" } } } },
+                      { "between": { "start_position": 2, "intervals": { "prefix": { "prefix": "hel" } } } },
                       { "match": { "query": "world" } }
                     ]
                   }
@@ -574,16 +576,17 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         expected = expectedQuery(
             TEXT_FIELD_NAME,
             Intervals.ordered(
-                new IntervalsSourceProvider.FirstIntervalsSource(
+                new IntervalsSourceProvider.BetweenIntervalsSource(
                     Intervals.prefix(new BytesRef("hel"), IndexSearcher.getMaxClauseCount()),
-                    1
+                    2,
+                    Integer.MAX_VALUE
                 ),
                 Intervals.term("world")
             )
         );
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
 
-        // a rule with a filter can be anchored, and an anchored rule can be a filter
+        // a restricted rule can be a filter
         json = Strings.format("""
             {
               "intervals": {
@@ -592,8 +595,9 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
                     "query": "world",
                     "filter": {
                       "contained_by": {
-                        "first": {
-                          "end": 5,
+                        "between": {
+                          "start_position": 1,
+                          "end_position": 5,
                           "intervals": { "match": { "query": "hello world", "max_gaps": 2 } }
                         }
                       }
@@ -607,8 +611,9 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             TEXT_FIELD_NAME,
             Intervals.containedBy(
                 Intervals.term("world"),
-                new IntervalsSourceProvider.FirstIntervalsSource(
+                new IntervalsSourceProvider.BetweenIntervalsSource(
                     Intervals.maxgaps(2, Intervals.unordered(Intervals.term("hello"), Intervals.term("world"))),
+                    1,
                     5
                 )
             )
@@ -616,26 +621,36 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
     }
 
-    public void testFirstIntervalParsing() {
-        String noEnd = Strings.format("""
-            { "intervals": { "%s": { "first": { "intervals": { "match": { "query": "hello" } } } } } }""", TEXT_FIELD_NAME);
-        Exception e = expectThrows(Exception.class, () -> parseQuery(noEnd));
-        assertThat(ExceptionsHelper.unwrapCause(e).getMessage() + " " + e.getMessage(), containsString("[end]"));
+    public void testBetweenIntervalParsing() {
+        assertBetweenParseError(
+            "{ \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[between] requires at least one of [start_position] and [end_position]"
+        );
+        assertBetweenParseError("{ \"end_position\": 2 }", "[intervals]");
+        int negative = randomIntBetween(-10, -1);
+        assertBetweenParseError(
+            "{ \"start_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[start_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"end_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"start_position\": 3, \"end_position\": 2, \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= [start_position], got [2] and [3]"
+        );
+    }
 
-        String noIntervals = Strings.format("""
-            { "intervals": { "%s": { "first": { "end": 2 } } } }""", TEXT_FIELD_NAME);
-        e = expectThrows(Exception.class, () -> parseQuery(noIntervals));
-        assertThat(ExceptionsHelper.unwrapCause(e).getMessage() + " " + e.getMessage(), containsString("[intervals]"));
-
-        int end = randomIntBetween(-10, -1);
-        String badEnd = Strings.format("""
-            { "intervals": { "%s": { "first": { "end": %d, "intervals": { "match": { "query": "hello" } } } } } }""", TEXT_FIELD_NAME, end);
-        e = expectThrows(Exception.class, () -> parseQuery(badEnd));
-        Throwable cause = e;
-        while (cause.getCause() != null) {
-            cause = cause.getCause();
+    private void assertBetweenParseError(String between, String expectedMessage) {
+        String json = Strings.format("""
+            { "intervals": { "%s": { "between": %s } } }""", TEXT_FIELD_NAME, between);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(json));
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            messages.append(t.getMessage()).append('\n');
         }
-        assertThat(cause.getMessage(), equalTo("[end] of the [first] rule must be >= 0, got [" + end + "]"));
+        assertThat(messages.toString(), containsString(expectedMessage));
     }
 
     public void testNonIndexedFields() throws IOException {

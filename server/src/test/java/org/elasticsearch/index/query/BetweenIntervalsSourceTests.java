@@ -25,9 +25,9 @@ import org.apache.lucene.queries.intervals.IntervalMatchesIterator;
 import org.apache.lucene.queries.intervals.IntervalQuery;
 import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
-import org.apache.lucene.queries.spans.SpanFirstQuery;
 import org.apache.lucene.queries.spans.SpanNearQuery;
 import org.apache.lucene.queries.spans.SpanOrQuery;
+import org.apache.lucene.queries.spans.SpanPositionRangeQuery;
 import org.apache.lucene.queries.spans.SpanQuery;
 import org.apache.lucene.queries.spans.SpanTermQuery;
 import org.apache.lucene.search.IndexSearcher;
@@ -39,7 +39,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.analysis.MockTokenizer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
-import org.elasticsearch.index.query.IntervalsSourceProvider.FirstIntervalsSource;
+import org.elasticsearch.index.query.IntervalsSourceProvider.BetweenIntervalsSource;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -53,9 +53,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
- * Checks which documents {@link FirstIntervalsSource} matches on a real index.
+ * Checks which documents {@link BetweenIntervalsSource} matches on a real index.
  */
-public class FirstIntervalsSourceTests extends ESTestCase {
+public class BetweenIntervalsSourceTests extends ESTestCase {
 
     private static final String FIELD = "field";
     private static final FieldType WITH_OFFSETS = new FieldType(TextField.TYPE_NOT_STORED);
@@ -70,14 +70,34 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = newSearcher(reader);
                 IntervalsSource cd = Intervals.phrase("c", "d");
-                assertThat(docs(searcher, first(cd, 4)), equalTo(Set.of(0, 1)));
-                assertThat(docs(searcher, first(cd, 3)), equalTo(Set.of(1)));
-                assertThat(docs(searcher, first(cd, 2)), equalTo(Set.of(1)));
-                assertThat(docs(searcher, first(cd, 1)), equalTo(Set.of()));
-                assertThat(docs(searcher, first(Intervals.term("a"), 0)), equalTo(Set.of()));
-                assertThat(docs(searcher, first(Intervals.term("a"), 1)), equalTo(Set.of(0)));
-                assertThat(docs(searcher, first(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 4)), equalTo(Set.of(0, 1, 2)));
-                assertThat(docs(searcher, first(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 3)), equalTo(Set.of(1)));
+                assertThat(docs(searcher, beforeQuery(cd, 4)), equalTo(Set.of(0, 1)));
+                assertThat(docs(searcher, beforeQuery(cd, 3)), equalTo(Set.of(1)));
+                assertThat(docs(searcher, beforeQuery(cd, 2)), equalTo(Set.of(1)));
+                assertThat(docs(searcher, beforeQuery(cd, 1)), equalTo(Set.of()));
+                assertThat(docs(searcher, beforeQuery(Intervals.term("a"), 0)), equalTo(Set.of()));
+                assertThat(docs(searcher, beforeQuery(Intervals.term("a"), 1)), equalTo(Set.of(0)));
+                assertThat(
+                    docs(searcher, beforeQuery(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 4)),
+                    equalTo(Set.of(0, 1, 2))
+                );
+                assertThat(docs(searcher, beforeQuery(Intervals.ordered(Intervals.term("c"), Intervals.term("d")), 3)), equalTo(Set.of(1)));
+            }
+        }
+    }
+
+    public void testMatchesMustStartAtOrAfterStart() throws IOException {
+        try (Directory dir = newDirectory()) {
+            index(dir, List.of(List.of("a b c d"), List.of("c d a b")), 0);
+            try (IndexReader reader = DirectoryReader.open(dir)) {
+                IndexSearcher searcher = newSearcher(reader);
+                IntervalsSource bc = Intervals.phrase("b", "c");
+                assertThat(docs(searcher, betweenQuery(bc, 1, 3)), equalTo(Set.of(0)));
+                assertThat(docs(searcher, betweenQuery(bc, 2, 4)), equalTo(Set.of()));
+                assertThat(docs(searcher, betweenQuery(bc, 1, 2)), equalTo(Set.of()));
+                IntervalsSource c = Intervals.term("c");
+                assertThat(docs(searcher, betweenQuery(c, 2, Integer.MAX_VALUE)), equalTo(Set.of(0)));
+                assertThat(docs(searcher, betweenQuery(c, 0, Integer.MAX_VALUE)), equalTo(Set.of(0, 1)));
+                assertThat(docs(searcher, betweenQuery(c, 2, 2)), equalTo(Set.of()));
             }
         }
     }
@@ -93,9 +113,12 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = newSearcher(reader);
                 IntervalsSource aOrAB = Intervals.or(Intervals.term("a"), Intervals.phrase("a", "b"));
-                IntervalsSource source = Intervals.maxgaps(0, Intervals.ordered(new FirstIntervalsSource(aOrAB, 2), Intervals.term("c")));
+                IntervalsSource source = Intervals.maxgaps(
+                    0,
+                    Intervals.ordered(new BetweenIntervalsSource(aOrAB, 0, 2), Intervals.term("c"))
+                );
                 assertThat(docs(searcher, new IntervalQuery(FIELD, source)), equalTo(Set.of(0)));
-                source = Intervals.maxgaps(0, Intervals.ordered(new FirstIntervalsSource(aOrAB, 1), Intervals.term("c")));
+                source = Intervals.maxgaps(0, Intervals.ordered(new BetweenIntervalsSource(aOrAB, 0, 1), Intervals.term("c")));
                 assertThat(docs(searcher, new IntervalQuery(FIELD, source)), equalTo(Set.of()));
             }
         }
@@ -110,14 +133,14 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             index(dir, List.of(List.of("x a a a a a a a a a")), 0);
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 CountingSource counting = new CountingSource(Intervals.term("a"));
-                IntervalIterator it = new FirstIntervalsSource(counting, 1).intervals(FIELD, reader.leaves().get(0));
+                IntervalIterator it = new BetweenIntervalsSource(counting, 0, 1).intervals(FIELD, reader.leaves().get(0));
                 assertThat(it.nextDoc(), equalTo(0));
                 assertThat(it.nextInterval(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
                 assertThat(it.start(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
                 assertThat(it.end(), equalTo(IntervalIterator.NO_MORE_INTERVALS));
                 assertThat(counting.count, equalTo(1));
 
-                it = new FirstIntervalsSource(Intervals.term("a"), 3).intervals(FIELD, reader.leaves().get(0));
+                it = new BetweenIntervalsSource(Intervals.term("a"), 0, 3).intervals(FIELD, reader.leaves().get(0));
                 assertThat(it.nextDoc(), equalTo(0));
                 assertThat(it.nextInterval(), equalTo(1));
                 assertThat(it.nextInterval(), equalTo(2));
@@ -137,13 +160,19 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = newSearcher(reader);
                 IntervalsSource twoA = Intervals.ordered(Intervals.term("a"), Intervals.term("a"));
-                IntervalsSource withoutFirst = Intervals.maxgaps(1, Intervals.ordered(twoA, Intervals.term("b")));
-                IntervalsSource withFirst = Intervals.maxgaps(1, Intervals.ordered(new FirstIntervalsSource(twoA, 4), Intervals.term("b")));
-                assertThat(docs(searcher, new IntervalQuery(FIELD, withoutFirst)), equalTo(Set.of()));
-                assertThat(docs(searcher, new IntervalQuery(FIELD, withFirst)), equalTo(Set.of()));
-                assertNull(withFirst.matches(FIELD, reader.leaves().get(0), 0));
+                IntervalsSource withoutBetween = Intervals.maxgaps(1, Intervals.ordered(twoA, Intervals.term("b")));
+                IntervalsSource withBetween = Intervals.maxgaps(
+                    1,
+                    Intervals.ordered(new BetweenIntervalsSource(twoA, 0, 4), Intervals.term("b"))
+                );
+                assertThat(docs(searcher, new IntervalQuery(FIELD, withoutBetween)), equalTo(Set.of()));
+                assertThat(docs(searcher, new IntervalQuery(FIELD, withBetween)), equalTo(Set.of()));
+                assertNull(withBetween.matches(FIELD, reader.leaves().get(0), 0));
 
-                IntervalsSource twoGaps = Intervals.maxgaps(2, Intervals.ordered(new FirstIntervalsSource(twoA, 4), Intervals.term("b")));
+                IntervalsSource twoGaps = Intervals.maxgaps(
+                    2,
+                    Intervals.ordered(new BetweenIntervalsSource(twoA, 0, 4), Intervals.term("b"))
+                );
                 assertThat(docs(searcher, new IntervalQuery(FIELD, twoGaps)), equalTo(Set.of(0)));
                 assertNotNull(twoGaps.matches(FIELD, reader.leaves().get(0), 0));
             }
@@ -160,10 +189,10 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 LeafReaderContext leaf = reader.leaves().get(0);
                 CountingSource counting = new CountingSource(Intervals.term("a"));
-                assertNull(new FirstIntervalsSource(counting, 1).matches(FIELD, leaf, 0));
+                assertNull(new BetweenIntervalsSource(counting, 0, 1).matches(FIELD, leaf, 0));
                 assertThat(counting.count, lessThanOrEqualTo(2));
 
-                IntervalMatchesIterator it = new FirstIntervalsSource(Intervals.term("a"), 3).matches(FIELD, leaf, 0);
+                IntervalMatchesIterator it = new BetweenIntervalsSource(Intervals.term("a"), 0, 3).matches(FIELD, leaf, 0);
                 assertNotNull(it);
                 assertTrue(it.next());
                 assertThat(it.startPosition(), equalTo(1));
@@ -218,7 +247,8 @@ public class FirstIntervalsSourceTests extends ESTestCase {
             try (IndexReader reader = DirectoryReader.open(dir)) {
                 IndexSearcher searcher = newSearcher(reader);
                 for (int iter = 0; iter < 50; iter++) {
-                    int end = randomIntBetween(0, 10);
+                    int start = randomIntBetween(0, 5);
+                    int end = randomBoolean() ? Integer.MAX_VALUE : randomIntBetween(start, 12);
                     String[] terms = randomArray(1, 3, String[]::new, () -> randomFrom(vocabulary));
                     IntervalsSource source;
                     SpanQuery expected;
@@ -237,17 +267,21 @@ public class FirstIntervalsSourceTests extends ESTestCase {
                         }
                         default -> throw new AssertionError();
                     }
-                    Set<Integer> hits = docs(searcher, first(source, end));
-                    String message = "end=" + end + " terms=" + Arrays.toString(terms) + " source=" + source;
-                    assertThat(message, hits, equalTo(docs(searcher, new SpanFirstQuery(expected, end))));
-                    assertThat(message, docsWithMatches(searcher, first(source, end)), equalTo(hits));
+                    Set<Integer> hits = docs(searcher, betweenQuery(source, start, end));
+                    String message = "start=" + start + " end=" + end + " terms=" + Arrays.toString(terms) + " source=" + source;
+                    assertThat(message, hits, equalTo(docs(searcher, new SpanPositionRangeQuery(expected, start, end))));
+                    assertThat(message, docsWithMatches(searcher, betweenQuery(source, start, end)), equalTo(hits));
                 }
             }
         }
     }
 
-    private static Query first(IntervalsSource source, int end) {
-        return new IntervalQuery(FIELD, new FirstIntervalsSource(source, end));
+    private static Query beforeQuery(IntervalsSource source, int end) {
+        return betweenQuery(source, 0, end);
+    }
+
+    private static Query betweenQuery(IntervalsSource source, int start, int end) {
+        return new IntervalQuery(FIELD, new BetweenIntervalsSource(source, start, end));
     }
 
     private static SpanTermQuery spanTerm(String term) {
@@ -255,7 +289,7 @@ public class FirstIntervalsSourceTests extends ESTestCase {
     }
 
     private static SpanQuery[] spanTerms(String[] terms) {
-        return Arrays.stream(terms).map(FirstIntervalsSourceTests::spanTerm).toArray(SpanQuery[]::new);
+        return Arrays.stream(terms).map(BetweenIntervalsSourceTests::spanTerm).toArray(SpanQuery[]::new);
     }
 
     private static void index(Directory dir, List<List<String>> docs, int positionIncrementGap) throws IOException {

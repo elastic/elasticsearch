@@ -77,7 +77,7 @@ Valid rules include:
 * [`range`](#intervals-range)
 * [`all_of`](#intervals-all_of)
 * [`any_of`](#intervals-any_of)
-* [`first`](#intervals-first)
+* [`between`](#intervals-between)
 
 
 
@@ -264,21 +264,26 @@ The `any_of` rule returns intervals produced by any of its sub-rules.
 :   (Optional, [interval filter](#interval_filter) rule object) Rule used to filter returned intervals.
 
 
-## `first` rule parameters [intervals-first]
+## `between` rule parameters [intervals-between]
 ```{applies_to}
 stack: ga 9.7
 serverless: ga
 ```
 
-The `first` rule returns the intervals of another rule that end within the first positions of the field. Use it to find terms or phrases near the start of a field, for example among the first words of a title. See [First example](#interval-first-rule-ex).
+The `between` rule returns intervals from a sub-rule that start at or after `start_position` and end before `end_position`. Use it to find terms or phrases at a given place in a field, such as the first words of a title. See [Between example](#interval-between-rule-ex).
 
-`end`
-:   (Required, integer) Number of positions, counted from the start of the field, that a match must end within. A match ends within `end` positions if its last term is at a position lower than `end`; the first term of a field is at position `0`. Must not be negative; an `end` of `0` matches nothing.
+`start_position`
+:   (Optional, integer) Position at or after which a match must start. Term positions are zero-based (the first term is at position `0`), so the match's first term must be at a position greater than or equal to `start_position`. Defaults to `0`. Must be `0` or greater.
+
+`end_position`
+:   (Optional, integer) Position before which a match must end. The match's last term must be at a position less than `end_position` (for example, `end_position: 3` covers positions `0`, `1`, and `2`). Defaults to no limit. Must be `0` or greater, and greater than or equal to `start_position`. If `end_position` equals `start_position`, the rule matches nothing.
 
 `intervals`
-:   (Required, rule object) Rule whose intervals to return.
+:   (Required, rule object) Sub-rule that produces the intervals to filter.
 
-Positions are counted from the start of the field. If the field has several values, positions keep counting across values, with a gap of [`position_increment_gap`](/reference/elasticsearch/mapping-reference/position-increment-gap.md) positions between two values, so only matches at the start of the first value are at the start of the field. Positions of terms that the analyzer removes, such as stop words, still count.
+You must specify at least one of `start_position` and `end_position`.
+
+For a field with multiple values, positions do not reset for each value. They continue across values with a gap of [`position_increment_gap`](/reference/elasticsearch/mapping-reference/position-increment-gap.md) positions between consecutive values, so `between` counts from the start of the first value rather than each value individually. Terms removed by the analyzer, such as stop words, still occupy positions and count toward `start_position` and `end_position`.
 
 
 ## `filter` rule parameters [interval_filter]
@@ -315,13 +320,13 @@ The `filter` rule returns intervals based on a query. See [Filter example](#inte
 
 ## Notes [intervals-query-note]
 
-### First example [interval-first-rule-ex]
+### Between example [interval-between-rule-ex]
 ```{applies_to}
 stack: ga 9.7
 serverless: ga
 ```
 
-The following search returns documents whose `my_text` field starts with the words `hot porridge` within its first three positions, for example `hot porridge` or `very hot porridge`, but not `the porridge is hot` or `it was very hot porridge`.
+The following search returns documents where `my_text` contains the phrase `hot porridge` within its first three positions (positions `0` through `2`). It matches `hot porridge` and `very hot porridge`, but not `some very hot porridge` or `it was very hot porridge`.
 
 ```console
 POST _search
@@ -329,8 +334,8 @@ POST _search
   "query": {
     "intervals" : {
       "my_text" : {
-        "first" : {
-          "end" : 3,
+        "between" : {
+          "end_position" : 3,
           "intervals" : {
             "match" : {
               "query" : "hot porridge",
@@ -345,7 +350,28 @@ POST _search
 }
 ```
 
-A `first` rule can be combined with other rules. The following search returns documents whose `my_text` field starts with a term beginning with `hot`, followed later by `porridge`.
+The following search returns documents where `porridge` is the third or fourth term of `my_text` (positions `2` and `3`):
+
+```console
+POST _search
+{
+  "query": {
+    "intervals" : {
+      "my_text" : {
+        "between" : {
+          "start_position" : 2,
+          "end_position" : 4,
+          "intervals" : {
+            "match" : { "query" : "porridge" }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+You can combine a `between` rule with other rules. The following search returns documents where the first term in `my_text` starts with `hot` and is followed by `porridge`:
 
 ```console
 POST _search
@@ -357,8 +383,8 @@ POST _search
           "ordered" : true,
           "intervals" : [
             {
-              "first" : {
-                "end" : 1,
+              "between" : {
+                "end_position" : 1,
                 "intervals" : {
                   "prefix" : { "prefix" : "hot" }
                 }

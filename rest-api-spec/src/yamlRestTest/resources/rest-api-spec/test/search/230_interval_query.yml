@@ -587,14 +587,14 @@ setup:
   - match: { hits.hits.0._id: "1" }
 
 ---
-"Test first":
+"Test between":
   - requires:
       capabilities:
         - method: POST
           path: /_search
-          capabilities: [ intervals_first_rule ]
+          capabilities: [ intervals_between_rule ]
       test_runner_features: capabilities
-      reason: "Support for the first intervals rule required"
+      reason: "Support for the between intervals rule required"
   - do:
       search:
         index: test
@@ -602,8 +602,8 @@ setup:
           query:
             intervals:
               text:
-                first:
-                  end: 2
+                between:
+                  end_position: 2
                   intervals:
                     match:
                       query: cold
@@ -617,8 +617,9 @@ setup:
           query:
             intervals:
               text:
-                first:
-                  end: 3
+                between:
+                  start_position: 2
+                  end_position: 4
                   intervals:
                     match:
                       query: cold
@@ -634,8 +635,8 @@ setup:
                 all_of:
                   ordered: true
                   intervals:
-                    - first:
-                        end: 1
+                    - between:
+                        end_position: 1
                         intervals:
                           prefix:
                             prefix: out
@@ -645,14 +646,14 @@ setup:
   - match: { hits.hits.0._id: "4" }
 
 ---
-"Test first on a field with several values":
+"Test between on a field with multiple values":
   - requires:
       capabilities:
         - method: POST
           path: /_search
-          capabilities: [ intervals_first_rule ]
+          capabilities: [ intervals_between_rule ]
       test_runner_features: capabilities
-      reason: "Support for the first intervals rule required"
+      reason: "Support for the between intervals rule required"
   - do:
       index:
         index: test
@@ -668,15 +669,15 @@ setup:
           query:
             intervals:
               text:
-                first:
-                  end: 1
+                between:
+                  end_position: 1
                   intervals:
                     match:
                       query: red
   - match: { hits.total.value: 1 }
   - match: { hits.hits.0._id: "7" }
 
-  # positions keep counting across values, so the second value is not at the start of the field
+  # positions keep counting across values, so the second value does not start at position 0
   - do:
       search:
         index: test
@@ -684,9 +685,26 @@ setup:
           query:
             intervals:
               text:
-                first:
-                  end: 3
+                between:
+                  end_position: 3
                   intervals:
                     match:
                       query: quick
   - match: { hits.total.value: 0 }
+
+  # the second value starts after "red fox" (positions 0 and 1) and the default position_increment_gap of 100
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            intervals:
+              text:
+                between:
+                  start_position: 102
+                  end_position: 103
+                  intervals:
+                    match:
+                      query: quick
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0._id: "7" }

@@ -213,14 +213,14 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return Regexp.fromXContent(parser);
             case "range":
                 return Range.fromXContent(parser);
-            case "first":
-                return First.fromXContent(parser);
+            case "between":
+                return Between.fromXContent(parser);
         }
         throw new ParsingException(
             parser.getTokenLocation(),
             "Unknown interval type ["
                 + parser.currentName()
-                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range, first]"
+                + "], expecting one of [match, any_of, all_of, prefix, wildcard, regexp, range, between]"
         );
     }
 
@@ -1563,43 +1563,86 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
     }
 
     /**
-     * Keeps the matches of a rule that end within the first {@code end} positions of the field, to find terms or phrases
-     * near the start of a field, such as the first words of a title.
+     * Keeps the matches of a sub-rule that lie between two positions of the field, for example to find terms or phrases near
+     * the start of a field, such as the first words of a title.
      * <p>
-     * Positions are counted from the start of the field: for a field with several values, they keep counting across values,
-     * so only matches at the start of the first value are at the start of the field.
+     * A match is kept if it starts at or after {@code start_position} and ends before {@code end_position}. Positions are
+     * counted from the start of the field: for a field with multiple values, they keep counting across values.
      */
-    public static class First extends IntervalsSourceProvider implements VersionedNamedWriteable {
+    public static class Between extends IntervalsSourceProvider implements VersionedNamedWriteable {
 
-        public static final String NAME = "first";
+        public static final String NAME = "between";
 
-        static final TransportVersion INTERVALS_FIRST_RULE = TransportVersion.fromName("intervals_first_rule");
+        static final TransportVersion INTERVALS_BETWEEN_RULE = TransportVersion.fromName("intervals_between_rule");
 
-        private static final ParseField END_FIELD = new ParseField("end");
+        private static final ParseField START_POSITION_FIELD = new ParseField("start_position");
+        private static final ParseField END_POSITION_FIELD = new ParseField("end_position");
         private static final ParseField INTERVALS_FIELD = new ParseField("intervals");
 
         private final IntervalsSourceProvider source;
-        private final int end;
+        private final Integer startPosition;
+        private final Integer endPosition;
 
-        public First(IntervalsSourceProvider source, int end) {
+        /**
+         * @param startPosition the first position a match may start at, or {@code null} for the start of the field
+         * @param endPosition the position a match must end before, or {@code null} for no limit
+         */
+        public Between(IntervalsSourceProvider source, @Nullable Integer startPosition, @Nullable Integer endPosition) {
             this.source = Objects.requireNonNull(source, "[" + NAME + "] requires [" + INTERVALS_FIELD.getPreferredName() + "]");
-            if (end < 0) {
+            if (startPosition == null && endPosition == null) {
                 throw new IllegalArgumentException(
-                    "[" + END_FIELD.getPreferredName() + "] of the [" + NAME + "] rule must be >= 0, got [" + end + "]"
+                    "["
+                        + NAME
+                        + "] requires at least one of ["
+                        + START_POSITION_FIELD.getPreferredName()
+                        + "] and ["
+                        + END_POSITION_FIELD.getPreferredName()
+                        + "]"
                 );
             }
-            this.end = end;
+            checkNotNegative(START_POSITION_FIELD, startPosition);
+            checkNotNegative(END_POSITION_FIELD, endPosition);
+            if (startPosition != null && endPosition != null && endPosition < startPosition) {
+                throw new IllegalArgumentException(
+                    "["
+                        + END_POSITION_FIELD.getPreferredName()
+                        + "] of the ["
+                        + NAME
+                        + "] rule must be >= ["
+                        + START_POSITION_FIELD.getPreferredName()
+                        + "], got ["
+                        + endPosition
+                        + "] and ["
+                        + startPosition
+                        + "]"
+                );
+            }
+            this.startPosition = startPosition;
+            this.endPosition = endPosition;
         }
 
-        public First(StreamInput in) throws IOException {
+        private static void checkNotNegative(ParseField field, Integer value) {
+            if (value != null && value < 0) {
+                throw new IllegalArgumentException(
+                    "[" + field.getPreferredName() + "] of the [" + NAME + "] rule must be >= 0, got [" + value + "]"
+                );
+            }
+        }
+
+        public Between(StreamInput in) throws IOException {
             this.source = in.readNamedWriteable(IntervalsSourceProvider.class);
-            this.end = in.readVInt();
+            this.startPosition = in.readOptionalVInt();
+            this.endPosition = in.readOptionalVInt();
         }
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
             // the filter needs all intervals of its source, so it does not group alternatives, see getSizedSource
-            return new FirstIntervalsSource(source.getUngroupedSource(context, fieldType), end);
+            return new BetweenIntervalsSource(
+                source.getUngroupedSource(context, fieldType),
+                startPosition == null ? 0 : startPosition,
+                endPosition == null ? Integer.MAX_VALUE : endPosition
+            );
         }
 
         @Override
@@ -1611,13 +1654,15 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         public boolean equals(Object o) {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
-            First that = (First) o;
-            return end == that.end && Objects.equals(source, that.source);
+            Between that = (Between) o;
+            return Objects.equals(startPosition, that.startPosition)
+                && Objects.equals(endPosition, that.endPosition)
+                && Objects.equals(source, that.source);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(source, end);
+            return Objects.hash(source, startPosition, endPosition);
         }
 
         @Override
@@ -1627,40 +1672,47 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public TransportVersion getMinimalSupportedVersion() {
-            return INTERVALS_FIRST_RULE;
+            return INTERVALS_BETWEEN_RULE;
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            if (out.getTransportVersion().supports(INTERVALS_FIRST_RULE) == false) {
+            if (out.getTransportVersion().supports(INTERVALS_BETWEEN_RULE) == false) {
                 throw new IllegalArgumentException(
                     "the [" + NAME + "] intervals rule is not supported by all nodes of the cluster, upgrade them to use it"
                 );
             }
             out.writeNamedWriteable(source);
-            out.writeVInt(end);
+            out.writeOptionalVInt(startPosition);
+            out.writeOptionalVInt(endPosition);
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject(NAME);
-            builder.field(END_FIELD.getPreferredName(), end);
+            if (startPosition != null) {
+                builder.field(START_POSITION_FIELD.getPreferredName(), startPosition);
+            }
+            if (endPosition != null) {
+                builder.field(END_POSITION_FIELD.getPreferredName(), endPosition);
+            }
             builder.startObject(INTERVALS_FIELD.getPreferredName());
             source.toXContent(builder, params);
             builder.endObject();
             return builder.endObject();
         }
 
-        private static final ConstructingObjectParser<First, Void> PARSER = new ConstructingObjectParser<>(
+        private static final ConstructingObjectParser<Between, Void> PARSER = new ConstructingObjectParser<>(
             NAME,
-            args -> new First((IntervalsSourceProvider) args[0], (Integer) args[1])
+            args -> new Between((IntervalsSourceProvider) args[0], (Integer) args[1], (Integer) args[2])
         );
         static {
             PARSER.declareObject(constructorArg(), (p, c) -> IntervalsSourceProvider.parseInnerIntervals(p), INTERVALS_FIELD);
-            PARSER.declareInt(constructorArg(), END_FIELD);
+            PARSER.declareInt(optionalConstructorArg(), START_POSITION_FIELD);
+            PARSER.declareInt(optionalConstructorArg(), END_POSITION_FIELD);
         }
 
-        public static First fromXContent(XContentParser parser) throws IOException {
+        public static Between fromXContent(XContentParser parser) throws IOException {
             return PARSER.parse(parser, null);
         }
 
@@ -1668,32 +1720,38 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             return source;
         }
 
-        int getEnd() {
-            return end;
+        Integer getStartPosition() {
+            return startPosition;
+        }
+
+        Integer getEndPosition() {
+            return endPosition;
         }
     }
 
     /**
-     * Keeps the intervals of a source that end before position {@code end}, see {@link First}.
+     * Keeps the intervals of a source that start at or after {@code start} and end before {@code end}, see {@link Between}.
      */
-    static class FirstIntervalsSource extends FilteredIntervalsSource {
+    static class BetweenIntervalsSource extends FilteredIntervalsSource {
 
+        private final int start;
         private final int end;
 
-        FirstIntervalsSource(IntervalsSource in, int end) {
-            super("FIRST/" + end, in);
+        BetweenIntervalsSource(IntervalsSource in, int start, int end) {
+            super("BETWEEN/" + start + "/" + end, in);
+            this.start = start;
             this.end = end;
         }
 
         @Override
         protected boolean accept(IntervalIterator it) {
-            return it.end() < end;
+            return it.start() >= start && it.end() < end;
         }
 
         @Override
         public IntervalIterator intervals(String field, LeafReaderContext ctx) throws IOException {
             IntervalIterator it = in.intervals(field, ctx);
-            return it == null ? null : new FirstIntervalIterator(it, end);
+            return it == null ? null : new BetweenIntervalIterator(it, start, end);
         }
 
         @Override
@@ -1702,9 +1760,9 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             if (mi == null) {
                 return null;
             }
-            FirstIntervalMatchesIterator first = new FirstIntervalMatchesIterator(mi, end);
+            BetweenIntervalMatchesIterator between = new BetweenIntervalMatchesIterator(mi, start, end);
             // a source returns null for a document without matches
-            return first.advanceToNextMatch() ? first : null;
+            return between.advanceToNextMatch() ? between : null;
         }
 
         /**
@@ -1721,25 +1779,27 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             }
             List<IntervalsSource> pulledUp = new ArrayList<>(inner.size());
             for (IntervalsSource source : inner) {
-                pulledUp.add(new FirstIntervalsSource(source, end));
+                pulledUp.add(new BetweenIntervalsSource(source, start, end));
             }
             return pulledUp;
         }
     }
 
     /**
-     * Returns the intervals of an iterator that end before {@code end}. Intervals come in order of their start, so it moves
-     * on to the next document as soon as an interval starts at or after {@code end}, rather than reading all the intervals of
-     * the document.
+     * Returns the intervals of an iterator that start at or after {@code start} and end before {@code end}. Intervals come in
+     * order of their start, so it moves on to the next document as soon as an interval starts at or after {@code end}, rather
+     * than reading all the intervals of the document.
      */
-    private static class FirstIntervalIterator extends IntervalIterator {
+    private static class BetweenIntervalIterator extends IntervalIterator {
 
         private final IntervalIterator in;
+        private final int start;
         private final int end;
         private boolean exhausted;
 
-        FirstIntervalIterator(IntervalIterator in, int end) {
+        BetweenIntervalIterator(IntervalIterator in, int start, int end) {
             this.in = in;
+            this.start = start;
             this.end = end;
         }
 
@@ -1769,10 +1829,10 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
             if (exhausted) {
                 return NO_MORE_INTERVALS;
             }
-            int start;
-            while ((start = in.nextInterval()) != NO_MORE_INTERVALS && start < end) {
-                if (in.end() < end) {
-                    return start;
+            int intervalStart;
+            while ((intervalStart = in.nextInterval()) != NO_MORE_INTERVALS && intervalStart < end) {
+                if (intervalStart >= start && in.end() < end) {
+                    return intervalStart;
                 }
             }
             exhausted = true;
@@ -1808,24 +1868,26 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
     }
 
     /**
-     * Returns the matches of a matches iterator that end before {@code end}. Like {@link FirstIntervalIterator}, it stops at the
-     * first match that starts at or after {@code end}.
+     * Returns the matches of a matches iterator that start at or after {@code start} and end before {@code end}. Like
+     * {@link BetweenIntervalIterator}, it stops at the first match that starts at or after {@code end}.
      */
-    private static class FirstIntervalMatchesIterator implements IntervalMatchesIterator {
+    private static class BetweenIntervalMatchesIterator implements IntervalMatchesIterator {
 
         private final IntervalMatchesIterator in;
+        private final int start;
         private final int end;
         private boolean exhausted;
         // whether the iterator is already on the match that the next call to next() returns
         private boolean positioned;
 
-        FirstIntervalMatchesIterator(IntervalMatchesIterator in, int end) {
+        BetweenIntervalMatchesIterator(IntervalMatchesIterator in, int start, int end) {
             this.in = in;
+            this.start = start;
             this.end = end;
         }
 
         /**
-         * Moves to the next match that ends before {@code end}, and returns whether there is one. The next call to
+         * Moves to the next match between {@code start} and {@code end}, and returns whether there is one. The next call to
          * {@link #next()} returns this match.
          */
         boolean advanceToNextMatch() throws IOException {
@@ -1838,7 +1900,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 return false;
             }
             while (in.next() && in.startPosition() < end) {
-                if (in.endPosition() < end) {
+                if (in.startPosition() >= start && in.endPosition() < end) {
                     return true;
                 }
             }

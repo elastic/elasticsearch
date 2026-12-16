@@ -35,7 +35,7 @@ public class InboundDecoder implements Releasable {
      * Emitted when a header exceeds {@code maxHeaderSize} but not {@code maxAuthorizedHeaderSize} and its first request header is the
      * leading request header. The decoder consumes nothing more until {@link #authorizeOversizedHeader()} is called.
      */
-    public record OversizedHeaderCredentials(String value) {}
+    public record OversizedHeaderAuthorizationRequired(String credentials) {}
 
     private enum OversizedHeaderState {
         NONE,
@@ -87,7 +87,7 @@ public class InboundDecoder implements Releasable {
     }
 
     /**
-     * Lets decoding continue past the oversized header announced by the last {@link OversizedHeaderCredentials} fragment.
+     * Lets decoding continue past the oversized header announced by the last {@link OversizedHeaderAuthorizationRequired} fragment.
      */
     public void authorizeOversizedHeader() {
         assert oversizedHeaderState == OversizedHeaderState.AWAITING_AUTHORIZATION : oversizedHeaderState;
@@ -252,7 +252,7 @@ public class InboundDecoder implements Releasable {
                     yield false;
                 }
                 oversizedHeaderState = OversizedHeaderState.AWAITING_AUTHORIZATION;
-                fragmentConsumer.accept(new OversizedHeaderCredentials(credentials));
+                fragmentConsumer.accept(new OversizedHeaderAuthorizationRequired(credentials));
                 yield false;
             }
         };

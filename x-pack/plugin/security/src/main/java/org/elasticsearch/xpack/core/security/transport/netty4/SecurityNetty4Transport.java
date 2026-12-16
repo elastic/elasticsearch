@@ -218,7 +218,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 }
 
                 @Override
-                protected void oversizedHeaderCredentialsReceived(String credentials) {
+                protected void oversizedHeaderAuthorizationRequired(String credentials) {
                     // only the credentials have been buffered beyond the fixed header; read nothing more until they authenticate
                     channel.config().setAutoRead(false);
                     try (ThreadContext.StoredContext ignore = threadPool.getThreadContext().newStoredContext()) {

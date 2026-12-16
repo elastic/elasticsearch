@@ -125,9 +125,9 @@ public class InboundPipeline implements Releasable {
     private void forwardFragment(TcpChannel channel, Object fragment) throws IOException {
         if (fragment instanceof Header) {
             headerReceived((Header) fragment);
-        } else if (fragment instanceof InboundDecoder.OversizedHeaderCredentials credentials) {
+        } else if (fragment instanceof InboundDecoder.OversizedHeaderAuthorizationRequired(String credentials)) {
             assert aggregator.isAggregating() == false;
-            oversizedHeaderCredentialsReceived(credentials.value());
+            oversizedHeaderAuthorizationRequired(credentials);
         } else if (fragment instanceof Compression.Scheme) {
             assert aggregator.isAggregating();
             aggregator.updateCompressionScheme((Compression.Scheme) fragment);
@@ -154,7 +154,7 @@ public class InboundPipeline implements Releasable {
      * Called when the decoder pauses on an oversized header to have the credentials at its start authorized. Implementations must
      * eventually either call {@link InboundDecoder#authorizeOversizedHeader()} followed by {@link #resumeDecoding()}, or close the channel.
      */
-    protected void oversizedHeaderCredentialsReceived(String credentials) {
+    protected void oversizedHeaderAuthorizationRequired(String credentials) {
         throw new IllegalStateException("this pipeline does not authorize oversized headers");
     }
 

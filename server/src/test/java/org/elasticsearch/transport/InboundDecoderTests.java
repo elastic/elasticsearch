@@ -418,7 +418,7 @@ public class InboundDecoderTests extends ESTestCase {
                 final ArrayList<Object> fragments = new ArrayList<>();
                 try (ReleasableBytesReference releasable = wrapAsReleasable(bytes)) {
                     assertEquals(0, decoder.decode(releasable, fragments::add));
-                    assertThat(fragments, contains(new InboundDecoder.OversizedHeaderCredentials(credentials)));
+                    assertThat(fragments, contains(new InboundDecoder.OversizedHeaderAuthorizationRequired(credentials)));
 
                     fragments.clear();
                     assertEquals(0, decoder.decode(releasable, fragments::add));
@@ -449,7 +449,7 @@ public class InboundDecoderTests extends ESTestCase {
                 }
                 try (ReleasableBytesReference releasable = wrapAsReleasable(bytes.slice(0, 512))) {
                     assertEquals(0, decoder.decode(releasable, fragments::add));
-                    assertThat(fragments, contains(new InboundDecoder.OversizedHeaderCredentials(credentials)));
+                    assertThat(fragments, contains(new InboundDecoder.OversizedHeaderAuthorizationRequired(credentials)));
                 }
             }
         }
@@ -466,7 +466,7 @@ public class InboundDecoderTests extends ESTestCase {
         ) {
             final ArrayList<Object> fragments = new ArrayList<>();
             assertEquals(0, decoder.decode(releasable, fragments::add));
-            assertThat(fragments, contains(new InboundDecoder.OversizedHeaderCredentials(credentials)));
+            assertThat(fragments, contains(new InboundDecoder.OversizedHeaderAuthorizationRequired(credentials)));
         }
     }
 

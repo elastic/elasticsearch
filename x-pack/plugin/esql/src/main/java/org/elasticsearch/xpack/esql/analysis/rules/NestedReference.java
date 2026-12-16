@@ -53,7 +53,9 @@ public final class NestedReference {
      * are looked at.
      */
     public static CollectionColumns collections(LogicalPlan plan) {
-        if (plan.anyMatch(p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(a -> path(a) != null)) == false) {
+        if (plan.anyMatch(
+            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(a -> nestedPath(a) != null)
+        ) == false) {
             return CollectionColumns.NONE;
         }
         Map<NameId, FieldAttribute> origins = new HashMap<>();
@@ -61,7 +63,7 @@ public final class NestedReference {
         plan.forEachUp(p -> {
             if (p.resolved()) {
                 for (Attribute attribute : p.output()) {
-                    if (path(attribute) != null) {
+                    if (nestedPath(attribute) != null) {
                         origins.put(attribute.id(), (FieldAttribute) attribute);
                         ids.add(attribute.id());
                     }
@@ -98,29 +100,29 @@ public final class NestedReference {
     }
 
     /** The nested path each collection column in the rows {@code plan} produces stands for, by attribute id. */
-    public static Map<NameId, String> references(LogicalPlan plan) {
-        Map<NameId, String> references = new HashMap<>();
-        origins(plan).forEach((id, origin) -> references.put(id, origin.name()));
-        return references;
+    public static Map<NameId, String> collectionPaths(LogicalPlan plan) {
+        Map<NameId, String> paths = new HashMap<>();
+        origins(plan).forEach((id, origin) -> paths.put(id, origin.name()));
+        return paths;
     }
 
     /**
-     * The message for reading a collection column as a value. {@code expanded} is whether a {@code NESTED_EXPAND} already made
+     * The message for reading a collection column as a value. {@code alreadyExpanded} is whether a {@code NESTED_EXPAND} already made
      * columns of the collection's fields under that name.
      */
-    public static String notAValue(String column, String path, boolean expanded) {
-        String advice = expanded
+    public static String notAValueMessage(String column, String path, boolean alreadyExpanded) {
+        String advice = alreadyExpanded
             ? " that NESTED_EXPAND already expanded; read its fields, such as [" + column + ".<field>]"
             : "; read it with NESTED_EXPAND or NESTED_ANY";
         return "[" + column + "] is a nested collection [" + path + "]" + advice;
     }
 
     /**
-     * Whether the expression is the column of a nested collection: the mapped parent, as {@link #path} says, or a copy of a collection
-     * column, such as an alias or a column of a merge, which has the nested type too.
+     * Whether the expression is the column of a nested collection: the mapped parent, as {@link #nestedPath} says, or a copy of a
+     * collection column, such as an alias or a column of a merge, which has the nested type too.
      */
     public static boolean isCollectionColumn(Expression expression) {
-        return path(expression) != null || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
+        return nestedPath(expression) != null || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
     }
 
     /**
@@ -129,7 +131,7 @@ public final class NestedReference {
      * column for the commands that read the collection.
      */
     @Nullable
-    public static String path(Expression expression) {
+    public static String nestedPath(Expression expression) {
         if (expression instanceof UnsupportedAttribute unsupported) {
             return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType())
                 ? unsupported.name()

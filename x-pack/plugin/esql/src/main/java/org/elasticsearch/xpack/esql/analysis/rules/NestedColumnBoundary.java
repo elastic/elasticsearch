@@ -51,7 +51,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
                 expanded.add(a.name().substring(0, dot));
             }
         }));
-        plan.forEachDown(p -> checkNotRead(p, origins, collections, expanded));
+        plan.forEachDown(p -> checkNoCollectionRead(p, origins, collections, expanded));
         LogicalPlan written = plan.transformDown(Into.class, into -> {
             LogicalPlan rows = withoutCollections(into.child(), collections);
             return rows == into.child() ? into : into.replaceChild(rows);
@@ -65,22 +65,28 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         return visible.size() == plan.output().size() ? plan : new Project(plan.source(), plan, visible);
     }
 
-    private static void checkNotRead(LogicalPlan plan, Map<NameId, FieldAttribute> origins, Set<NameId> collections, Set<String> expanded) {
+    private static void checkNoCollectionRead(
+        LogicalPlan plan,
+        Map<NameId, FieldAttribute> origins,
+        Set<NameId> collections,
+        Set<String> expanded
+    ) {
         if (plan instanceof EsRelation || plan instanceof MergePlan || plan instanceof Project || plan instanceof NestedExpand) {
             return;
         }
         if (plan instanceof Eval eval) {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {
-                    field.child().forEachDown(Attribute.class, attribute -> checkNotAValue(attribute, origins, collections, expanded));
+                    field.child()
+                        .forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, origins, collections, expanded));
                 }
             });
             return;
         }
-        plan.forEachExpression(Attribute.class, attribute -> checkNotAValue(attribute, origins, collections, expanded));
+        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, origins, collections, expanded));
     }
 
-    private static void checkNotAValue(
+    private static void failIfCollectionColumn(
         Attribute attribute,
         Map<NameId, FieldAttribute> origins,
         Set<NameId> collections,
@@ -90,7 +96,9 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
             FieldAttribute origin = origins.get(attribute.id());
             String path = origin == null ? attribute.name() : origin.name();
             throw new VerificationException(
-                List.of(Failure.fail(attribute, NestedReference.notAValue(attribute.name(), path, expanded.contains(attribute.name()))))
+                List.of(
+                    Failure.fail(attribute, NestedReference.notAValueMessage(attribute.name(), path, expanded.contains(attribute.name())))
+                )
             );
         }
     }

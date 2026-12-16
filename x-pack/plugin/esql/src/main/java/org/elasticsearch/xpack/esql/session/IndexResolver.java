@@ -678,7 +678,7 @@ public class IndexResolver {
                     fields.put(parent, obj);
                 } else if (firstUnsupportedParent == null
                     && obj instanceof UnsupportedEsField unsupportedParent
-                    && makesFieldsUnderItUnsupported(unsupportedParent)) {
+                    && isUnsupportedNestedParent(unsupportedParent) == false) {
                         firstUnsupportedParent = unsupportedParent;
                     }
                 fields = obj.getProperties();
@@ -1196,12 +1196,12 @@ public class IndexResolver {
     }
 
     /**
-     * Whether the fields under an unsupported field are unsupported too. Under a nested parent that the nodes cannot use yet they are
-     * not: the fields there are fields of the parent documents, such as runtime fields, as the fields of the nested documents are only
-     * in the private nested schema.
+     * Whether the unsupported field is a nested parent that the nodes cannot use yet. Unlike under other unsupported fields, the fields
+     * under it keep their own type: they are fields of the parent documents, such as runtime fields, as the fields of the nested
+     * documents are only in the private nested schema.
      */
-    private static boolean makesFieldsUnderItUnsupported(UnsupportedEsField parent) {
-        return parent.getOriginalTypes().contains(NESTED.esType()) == false;
+    private static boolean isUnsupportedNestedParent(UnsupportedEsField parent) {
+        return parent.getOriginalTypes().contains(NESTED.esType());
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

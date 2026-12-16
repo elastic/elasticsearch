@@ -101,13 +101,13 @@ public class FieldNameUtils {
     public static Set<String> namedFields(LogicalPlan parsed) {
         Set<String> names = new HashSet<>();
         parsed.forEachExpressionDown(UnresolvedAttribute.class, ua -> names.add(ua.name()));
-        if (readsNestedObjects(parsed)) {
+        if (hasNestedCommand(parsed)) {
             addNamesBehindAliases(parsed, names);
         }
         return names;
     }
 
-    private static boolean readsNestedObjects(LogicalPlan parsed) {
+    private static boolean hasNestedCommand(LogicalPlan parsed) {
         if (parsed.anyMatch(NestedExpand.class::isInstance)) {
             return true;
         }

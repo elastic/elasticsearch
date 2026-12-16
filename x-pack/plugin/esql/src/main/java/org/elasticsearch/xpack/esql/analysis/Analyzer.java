@@ -1073,7 +1073,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(NestedExpand.class::isInstance) == false
                 && plan.anyMatch(NestedPredicate::usedBy) == false
-                && NestedReference.references(plan).isEmpty()) {
+                && NestedReference.collectionPaths(plan).isEmpty()) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2084,7 +2084,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedReference.path(a) == null)) {
+            if (childrenOutput.stream()
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedReference.nestedPath(a) == null)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {

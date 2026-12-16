@@ -2,4 +2,6 @@ toc:
   - file: index.md
   - file: known-issues.md
   - file: breaking-changes.md
+    children:
+      - file: breaking-changes/redact-watchdog.md
   - file: deprecations.md

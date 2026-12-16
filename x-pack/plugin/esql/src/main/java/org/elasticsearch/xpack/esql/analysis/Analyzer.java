@@ -180,6 +180,7 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
@@ -2204,7 +2205,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new NestedExpand(expand.source(), expand.child(), null, name, expanded, List.copyOf(leaves.keySet()), column);
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
         }
 
         /** Adds the fields below {@code struct} by dotted path, walking into structs but not into lists and maps. */
@@ -5070,9 +5071,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         paths.add(expand.paths().get(index));
                     }
                 }
-                return expanded.size() == expand.expanded().size()
-                    ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths, expand.column());
+                return expanded.size() == expand.expanded().size() ? expand : expand.with(expanded, paths);
             });
         }
 

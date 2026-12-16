@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -203,7 +204,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     public void testDatasetKeepsTheListColumn() {
         for (String tail : List.of("KEEP items.sku", "STATS c = COUNT(*) BY items.sku")) {
             LogicalPlan plan = datasetPlan("FROM ds | NESTED_EXPAND items | " + tail);
-            NestedExpand expand = expand(plan);
+            DatasetNestedExpand expand = as(expand(plan), DatasetNestedExpand.class);
             assertThat(tail, names(expand.expanded()), contains("items.sku"));
             assertThat(tail, expand.paths(), contains("sku"));
             assertThat(tail, names(relation(plan).output()), contains("items"));
@@ -228,7 +229,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
      * {@snippet lang="text" :
      * Project[[i.sku]]
      * \_Limit[1000[INTEGER],true,false]
-     *   \_NestedExpand[i]
+     *   \_DatasetNestedExpand[i]
      *     \_Project[[items AS i]]
      *       \_Limit[1000[INTEGER],false,true]
      *         \_ExternalRelation[ds]
@@ -236,7 +237,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
      */
     public void testDatasetKeepsARenamedListColumn() {
         LogicalPlan plan = datasetPlan("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP i.sku");
-        NestedExpand expand = expand(plan);
+        DatasetNestedExpand expand = as(expand(plan), DatasetNestedExpand.class);
         assertThat(names(expand.expanded()), contains("i.sku"));
         assertThat(names(as(expand.child(), Project.class).output()), contains("i"));
         assertThat(names(relation(plan).output()), contains("items"));
@@ -248,7 +249,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
      * Project[[id, items.sku]]
      * \_Limit[5[INTEGER],false,false]
      *   \_Filter[items.qty{r}#1 > 1[INTEGER]]
-     *     \_NestedExpand[items]
+     *     \_DatasetNestedExpand[items]
      *       \_Filter[id{r}#2 == "1"[KEYWORD]]
      *         \_ExternalRelation[ds]
      * }
@@ -260,7 +261,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         var limit = asLimit(as(plan, Project.class).child(), 5, false);
         var above = as(limit.child(), Filter.class);
         assertThat(Expressions.name(as(above.condition(), GreaterThan.class).left()), equalTo("items.qty"));
-        var expand = as(above.child(), NestedExpand.class);
+        var expand = as(above.child(), DatasetNestedExpand.class);
         assertThat(names(expand.expanded()), contains("items.qty", "items.sku"));
         assertThat(expand.paths(), contains("qty", "sku"));
         var below = as(expand.child(), Filter.class);
@@ -271,7 +272,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
     public void testDatasetLimitCopiedBelowAsLocal() {
         LogicalPlan plan = datasetPlan("FROM ds | NESTED_EXPAND items | LIMIT 5 | KEEP items.sku");
         var limit = asLimit(as(plan, Project.class).child(), 5, true, false);
-        var expand = as(limit.child(), NestedExpand.class);
+        var expand = as(limit.child(), DatasetNestedExpand.class);
         assertThat(expand.column().name(), equalTo("items"));
         var local = asLimit(expand.child(), 5, false, true);
         assertThat(names(as(local.child(), ExternalRelation.class).output()), contains("items"));

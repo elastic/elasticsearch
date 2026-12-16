@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -124,7 +125,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** One column per value, list and map below the element, in name order as for an index; a struct is walked into. */
     public void testBindsElementColumns() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
-        NestedExpand expand = expand(plan);
+        DatasetNestedExpand expand = expand(plan);
         assertThat(expand.path(), equalTo("items"));
         assertThat(names(expand.expanded()), contains("items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
@@ -138,14 +139,14 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     /** A row whose list has no elements is kept, so a field that every element has is still null there. */
     public void testElementColumnsAreNullable() {
-        NestedExpand expand = expand(analyze("FROM ds | NESTED_EXPAND items"));
+        DatasetNestedExpand expand = expand(analyze("FROM ds | NESTED_EXPAND items"));
         assertThat(expand.expanded().stream().map(Attribute::nullable).toList(), everyItem(equalTo(Nullability.TRUE)));
     }
 
     /** The command reads the relation's own list column, which like an index's nested field is no column afterwards. */
     public void testReadsTheListColumnAndDropsIt() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
-        NestedExpand expand = expand(plan);
+        DatasetNestedExpand expand = expand(plan);
         Attribute items = relation(plan).output().get(1);
         assertThat(expand.column(), sameInstance(items));
         assertThat(expand.column().field(), sameInstance(ITEMS));
@@ -203,7 +204,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** The list is a column, so unlike an index's nested field it can be renamed, and its elements go by the new name. */
     public void testRenamedList() {
         LogicalPlan plan = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku, i.dims.w");
-        NestedExpand expand = expand(plan);
+        DatasetNestedExpand expand = expand(plan);
         assertThat(expand.path(), equalTo("i"));
         assertThat(expand.paths(), contains("dims.w", "parts", "qty", "sku", "tags"));
         assertThat(expand.column().name(), equalTo("i"));
@@ -270,7 +271,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     public void testTwoLists() {
         LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items | NESTED_EXPAND events");
-        NestedExpand events = expand(plan);
+        DatasetNestedExpand events = expand(plan);
         assertThat(events.column().name(), equalTo("events"));
         assertThat(names(events.expanded()), contains("events.start"));
         assertThat(expand(events.child()).column().name(), equalTo("items"));
@@ -428,9 +429,9 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         return DatasetField.struct("e", true, byName);
     }
 
-    /** The topmost {@link NestedExpand} of {@code plan}. */
-    private static NestedExpand expand(LogicalPlan plan) {
-        return plan.collect(NestedExpand.class).getFirst();
+    /** The topmost {@link DatasetNestedExpand} of {@code plan}. */
+    private static DatasetNestedExpand expand(LogicalPlan plan) {
+        return plan.collect(DatasetNestedExpand.class).getFirst();
     }
 
     private static ExternalRelation relation(LogicalPlan plan) {

@@ -316,6 +316,13 @@ public class ExpansionPlanTests extends ESTestCase {
             "Cannot expand [items] in [" + FILE + "]: the file has two columns with the path [items.list.element.a.b]",
             e.getMessage()
         );
+
+        String twice = collection("standard", "optional group twice { optional int64 x; optional int64 x; }", false);
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ExpansionPlan.resolve(MessageTypeParser.parseMessageType(twice), request("items"), FILE)
+        );
+        assertThat(e.getMessage(), containsString("two columns with the path [items.list.element.twice.x]"));
     }
 
     public void testElementWithoutFieldsIsRefused() {

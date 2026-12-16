@@ -30,6 +30,8 @@ final class DefinitionLevelDecoder {
 
     private boolean nonNullable;
     private int threshold;
+    /** A level above this one fails the read. */
+    private int largestLevel;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -48,16 +50,20 @@ final class DefinitionLevelDecoder {
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
         init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
+        // Any level from the maximum on is a value here.
+        this.largestLevel = Integer.MAX_VALUE;
     }
 
     /**
      * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
      * Repetition levels have the same encoding: below 1 are the values that start a row.
+     * {@link #readBatch} refuses a level above the maximum.
      *
      * @param threshold from 1 to {@code maxDefLevel}
      */
     void init(ByteBuffer defLevelBytes, int maxDefLevel, int threshold, boolean hasLengthPrefix) {
         this.threshold = threshold;
+        this.largestLevel = maxDefLevel;
         if (maxDefLevel <= 0) {
             this.nonNullable = true;
             this.in = null;
@@ -248,6 +254,11 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
+            if (largestLevel != Integer.MAX_VALUE) {
+                for (int i = 0; i < inGroup; i++) {
+                    checkLevel(groupValues[groupNext + i]);
+                }
+            }
             for (int i = 0; i < inGroup; i++) {
                 if (groupValues[groupNext + i] < threshold) {
                     mask.set(outOffset + i);
@@ -331,6 +342,7 @@ final class DefinitionLevelDecoder {
             rleMode = true;
             rleLeft = header >>> 1;
             rleValue = readIntLittleEndianPadded();
+            checkLevel(rleValue);
             packedRemaining = 0;
             groupNext = 8;
         } else {
@@ -348,6 +360,12 @@ final class DefinitionLevelDecoder {
             packedByteOffset = 0;
             groupNext = 8;
             rleLeft = 0;
+        }
+    }
+
+    private void checkLevel(int level) {
+        if (level > largestLevel) {
+            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + largestLevel + "]");
         }
     }
 

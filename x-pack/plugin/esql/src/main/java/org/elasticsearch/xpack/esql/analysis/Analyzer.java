@@ -2158,7 +2158,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
-        /** A dataset's column that is not a list, or has lost its field, fails here. A name that is no column stays unresolved. */
+        /** A column that is not a list of structs, or has lost its field, fails here. A name that is no column stays unresolved. */
         private LogicalPlan resolveNotAListOfStructs(NestedExpand expand, List<Attribute> childrenOutput) {
             String name = expand.target().name();
             for (Attribute attribute : childrenOutput) {

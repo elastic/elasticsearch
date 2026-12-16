@@ -184,12 +184,16 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError("FROM ds | NESTED_EXPAND codes", equalTo("1:25: NESTED_EXPAND cannot read [codes]: it is not a list of structs"));
         assertError("FROM ds | NESTED_EXPAND grid", equalTo("1:25: NESTED_EXPAND cannot read [grid]: it is not a list of structs"));
         assertError("FROM ds | NESTED_EXPAND attrs", equalTo("1:25: NESTED_EXPAND cannot read [attrs]: it is not a list of structs"));
-        assertError("FROM ds | NESTED_EXPAND odd", equalTo("1:25: NESTED_EXPAND cannot read [odd]: " + LOST));
+        assertError("FROM ds | NESTED_EXPAND odd", equalTo("1:25: NESTED_EXPAND cannot read [odd]: it is not a list of structs"));
         assertError("FROM ds | NESTED_EXPAND id", equalTo("1:25: NESTED_EXPAND cannot read [id]: it is not a list of structs"));
         // A struct is no column itself, but those below it are
         assertError(
             "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.dims",
             equalTo("1:47: NESTED_EXPAND cannot read [items.dims]: it is not a list of structs")
+        );
+        assertError(
+            "FROM ds | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:47: NESTED_EXPAND cannot read [items]: it is not a list of structs")
         );
     }
 

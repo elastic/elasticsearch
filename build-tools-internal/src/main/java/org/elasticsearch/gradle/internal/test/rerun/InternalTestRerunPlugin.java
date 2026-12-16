@@ -156,8 +156,10 @@ public abstract class InternalTestRerunPlugin implements Plugin<Project> {
                 test.getProject().getLayout().getBuildDirectory().get().getAsFile(),
                 "smart-retry/" + test.getName() + "-excluded-tests.txt"
             );
-            // The path of the file is not an input, so that the build cache does not depend on where the checkout is; what it holds is
-            test.getInputs().property("smartRetryExcludedTests", excludedTests);
+            // The list is a task input but the file's path is not, so that the build cache does not depend on where the checkout is.
+            // getInputs() is called through Task: on Test it is AbstractTask's override returning Gradle's internal TaskInputsInternal.
+            Task task = test;
+            task.getInputs().property("smartRetryExcludedTests", excludedTests);
             test.doFirst(new WriteExcludedTests(file, excludedTests));
             test.getJvmArgumentProviders().add(new ExcludedTestsArgument(file));
         }

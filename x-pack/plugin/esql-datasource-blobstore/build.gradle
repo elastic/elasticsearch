@@ -6,6 +6,7 @@
  */
 
 apply plugin: 'elasticsearch.internal-es-plugin'
+apply plugin: 'elasticsearch.internal-java-rest-test'
 
 esplugin {
   name = 'esql-datasource-blobstore'
@@ -32,4 +33,25 @@ dependencies {
   testImplementation project(xpackModule('esql:compute'))
   testImplementation project(':libs:arrow')
   testImplementation(testArtifact(project(xpackModule('core'))))
+
+  javaRestTestImplementation project(xpackModule('esql:qa:testFixtures'))
+  javaRestTestImplementation project(xpackModule('esql:qa:server'))
+  javaRestTestImplementation project(xpackModule('esql'))
+  javaRestTestImplementation project(':test:fixtures:s3-fixture')
+  javaRestTestImplementation project(':test:fixtures:aws-fixture-utils')
+}
+
+tasks.named('javaRestTestTestingConventions').configure {
+  baseClass 'org.elasticsearch.test.rest.ESRestTestCase'
+}
+
+tasks.named('javaRestTest') {
+  // The test reads through repository-s3 and ES|QL data sources, both bundled only in the default distribution.
+  usesDefaultDistribution('esql-datasource-blobstore reads through repository-s3, bundled only in the default distribution')
+  maxParallelForks = 1
+  enabled = buildParams.snapshotBuild
+  testLogging {
+    events = ["passed", "skipped", "failed"]
+    exceptionFormat = "full"
+  }
 }

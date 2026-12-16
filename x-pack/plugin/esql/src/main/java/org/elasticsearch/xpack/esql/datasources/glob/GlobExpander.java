@@ -1642,9 +1642,9 @@ public final class GlobExpander {
      * cannot list.
      */
     // Keep in step with the storage providers that list: S3StorageProvider (s3, s3a, s3n), GcsStorageProvider (gs),
-    // AzureStorageProvider (wasb, wasbs), LocalStorageProvider (file). A new listing scheme must be added here, or a
-    // folder resource on it is read as one object.
-    private static final Set<String> FOLDER_SCHEMES = Set.of("s3", "s3a", "s3n", "gs", "wasb", "wasbs", "file");
+    // AzureStorageProvider (wasb, wasbs), LocalStorageProvider (file), BlobStoreStorageProvider (s3x). A new listing
+    // scheme must be added here, or a folder resource on it is read as one object.
+    private static final Set<String> FOLDER_SCHEMES = Set.of("s3", "s3a", "s3n", "s3x", "gs", "wasb", "wasbs", "file");
 
     /**
      * Whether {@code resource} names a folder: a single resource with no glob characters that ends in {@code /}, on a

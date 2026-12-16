@@ -128,6 +128,7 @@ public final class ExternalFailures {
         "s3://",
         "s3a://",
         "s3n://",
+        "s3x://",
         "gs://",
         "wasb://",
         "wasbs://",

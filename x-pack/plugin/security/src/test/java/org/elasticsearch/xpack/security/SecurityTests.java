@@ -430,6 +430,7 @@ public class SecurityTests extends ESTestCase {
             null,
             null,
             null,
+            null,
             AuthenticationTestHelper.builder().build(),
             WriteRequest.RefreshPolicy.WAIT_UNTIL,
             future

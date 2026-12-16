@@ -52,6 +52,7 @@ public class ServiceAccountBoolQueryBuilderTests extends ESTestCase {
         "description",
         "full_name",
         "initials",
+        "color",
         "updated_by.realm",
         "updated_by.realm_type",
         "updated_by.api_key.id",
@@ -146,6 +147,18 @@ public class ServiceAccountBoolQueryBuilderTests extends ESTestCase {
             null
         );
         assertThat(searchSource.sorts(), contains(new FieldSortBuilder("initials").order(SortOrder.DESC)));
+    }
+
+    /**
+     * The color is a {@code keyword}, so it can be both queried and sorted on.
+     */
+    public void testTheColorCanBeQueriedAndSortedOn() {
+        final QueryBuilder colorQuery = QueryBuilders.termQuery("color", "#E7664C");
+        assertThat(ServiceAccountBoolQueryBuilder.build(colorQuery).must(), contains(colorQuery));
+
+        final SearchSourceBuilder searchSource = SearchSourceBuilder.searchSource();
+        SERVICE_ACCOUNT_FIELD_NAME_TRANSLATORS.translateFieldSortBuilders(List.of(new FieldSortBuilder("color")), searchSource, null);
+        assertThat(searchSource.sorts(), contains(new FieldSortBuilder("color")));
     }
 
     public void testABoolQueryIsTranslatedClauseByClause() {

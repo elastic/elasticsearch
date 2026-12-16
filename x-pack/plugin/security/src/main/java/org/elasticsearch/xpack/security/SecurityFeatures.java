@@ -44,6 +44,13 @@ public class SecurityFeatures implements FeatureSpecification {
      */
     public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_INITIALS = new NodeFeature("user_managed_service_account_initials");
 
+    /**
+     * Gates storing the color of a user-managed service account, for the same reasons as the initials: the strict
+     * security index mapping gains the field only once every node declares it, and the color comes from the caller, so
+     * a write that sets it is refused until then rather than stored without it.
+     */
+    public static final NodeFeature USER_MANAGED_SERVICE_ACCOUNT_COLOR = new NodeFeature("user_managed_service_account_color");
+
     @Override
     public Set<NodeFeature> getFeatures() {
         return Set.of(
@@ -52,7 +59,8 @@ public class SecurityFeatures implements FeatureSpecification {
             SECURITY_STATS_ENDPOINT,
             USER_MANAGED_SERVICE_ACCOUNTS,
             USER_MANAGED_SERVICE_ACCOUNT_ATTRIBUTION,
-            USER_MANAGED_SERVICE_ACCOUNT_INITIALS
+            USER_MANAGED_SERVICE_ACCOUNT_INITIALS,
+            USER_MANAGED_SERVICE_ACCOUNT_COLOR
         );
     }
 }

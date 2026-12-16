@@ -36,6 +36,8 @@ def _uuid(call, index):
 
 def _transient(error):
     return isinstance(error, TimeoutError) or (
+        isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
+    ) or (
         isinstance(error, urllib.error.HTTPError) and error.code in (408, 429, 502, 503, 504)
     )
 
@@ -74,7 +76,7 @@ def validate_dependencies(call, dependencies, *, max_batch=500, max_chunk=100):
     for index, group in grouped.items():
         try:
             before = _uuid(call, index)
-        except (TimeoutError, urllib.error.HTTPError) as error:
+        except (TimeoutError, urllib.error.URLError) as error:
             if not _transient(error):
                 raise
             for position, _ in group:
@@ -105,7 +107,7 @@ def validate_dependencies(call, dependencies, *, max_batch=500, max_chunk=100):
             batch_pairs = pairs[offset:offset + max_chunk]
             try:
                 response = call("POST", "/_mget?realtime=true", {"docs": batch_docs})
-            except (TimeoutError, urllib.error.HTTPError) as error:
+            except (TimeoutError, urllib.error.URLError) as error:
                 if not _transient(error):
                     raise
                 for _, refs in batch_pairs:
@@ -117,7 +119,7 @@ def validate_dependencies(call, dependencies, *, max_batch=500, max_chunk=100):
                 raise RuntimeError("multi-get response length mismatch")
             try:
                 after = _uuid(call, index)
-            except (TimeoutError, urllib.error.HTTPError) as error:
+            except (TimeoutError, urllib.error.URLError) as error:
                 if not _transient(error):
                     raise
                 after = None

@@ -224,6 +224,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items.sku",
             equalTo("1:59: NESTED_EXPAND requires a mapped nested field, not [items.sku]")
         );
+        assertError(
+            "FROM ne | WHERE id IN (FROM ds | KEEP id) | NESTED_EXPAND items | NESTED_EXPAND items",
+            equalTo("1:81: NESTED_EXPAND requires a mapped nested field, not [items]")
+        );
         // A column that is not a field of the index is not the dataset's either
         assertError(
             "FROM ne | WHERE id IN (FROM ds | KEEP id) | EVAL x = 1 | NESTED_EXPAND x",
@@ -369,6 +373,11 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertError(
             "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS i | NESTED_EXPAND i",
             equalTo("1:88: NESTED_EXPAND cannot read [i]: " + LOST)
+        );
+        // Never a list, so it cannot be expanded in the branch either
+        assertError(
+            "FROM ds | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND odd",
+            equalTo("1:68: NESTED_EXPAND cannot read [odd]: it is not a list of structs")
         );
     }
 

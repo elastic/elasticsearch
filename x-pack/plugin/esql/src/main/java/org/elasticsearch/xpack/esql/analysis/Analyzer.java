@@ -2190,15 +2190,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /** Whether a list or map of that name went through a plan whose output does not keep its field. */
         private static boolean lostItsField(LogicalPlan plan, String name) {
             boolean unsupported = plan.output().stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED);
-            return plan.anyMatch(
-                p -> (p instanceof SubqueryJoin || p instanceof MergePlan && p.children().size() > 1)
-                    // A name that was changed since is only known by its type
-                    && (unsupported
-                        || p.children()
-                            .stream()
-                            .flatMap(branch -> branch.output().stream())
-                            .anyMatch(a -> a instanceof DatasetFieldAttribute && a.name().equals(name)))
-            );
+            return plan.anyMatch(p -> {
+                if (p instanceof SubqueryJoin == false && (p instanceof MergePlan == false || p.children().size() == 1)) {
+                    return false;
+                }
+                List<Attribute> inBranches = p.children()
+                    .stream()
+                    .flatMap(branch -> branch.output().stream())
+                    .filter(a -> a.name().equals(name))
+                    .toList();
+                // A column renamed since is only known by its type
+                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetFieldAttribute.class::isInstance);
+            });
         }
 
         private static VerificationException notAListOfStructs(NestedExpand expand, String hint) {

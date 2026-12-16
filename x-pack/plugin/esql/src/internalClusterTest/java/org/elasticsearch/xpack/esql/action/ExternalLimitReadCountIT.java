@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -102,6 +103,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     @Before
+    @After
     public void resetCountingStorageProvider() {
         CountingStorageProvider.reset();
     }
@@ -831,7 +833,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(warm).get(0).get(0), equalTo(600L));
         }
         var breaker = internalCluster().getInstance(CircuitBreakerService.class, coordinator).getBreaker(CircuitBreaker.REQUEST);
-        long before = breaker.getUsed();
         for (int pass = 0; pass < 2; pass++) {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(2);
@@ -849,7 +850,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 equalTo(0L)
             );
         }
-        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
     }
 
     public void testWarmLimitSucceedsAfterLoweringMaxDiscoveredFilesWhenLivePageOneFits() throws Exception {

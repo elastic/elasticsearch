@@ -45,10 +45,12 @@ final class CsvRecordSplitter implements RecordSplitter {
     }
 
     /**
-     * Override the default for the QuotedFieldsOnly path so the streaming segmentator gets a
-     * single-pass answer instead of dispatching the per-record scanner once per record. Bracket MVC
-     * stays on the forward scanner because the bracket-region state machine (depth,
-     * leading-whitespace gating, mark limit) is non-trivial to fold into a single pass.
+     * Override the default for the QuotedFieldsOnly path so the streaming segmentator avoids
+     * scanning whole chunks when a proven record start can be found in the tail, falling back to the
+     * single-pass forward scan when the probed tail is ambiguous, or the chunk is at most the probe
+     * window or longer than {@link #maxRecordBytes()} (where an earlier oversized record must still be
+     * caught). Bracket MVC stays on the forward scanner because the bracket-region state machine
+     * (depth, leading-whitespace gating, mark limit) is non-trivial to fold into a single pass.
      */
     @Override
     public int findLastRecordBoundary(byte[] buf, int offset, int length) throws IOException {
@@ -57,9 +59,29 @@ final class CsvRecordSplitter implements RecordSplitter {
         }
         Objects.checkFromIndexSize(offset, length, buf.length);
         if (options.multiValueSyntax() != CsvFormatOptions.MultiValueSyntax.BRACKETS) {
+            if (length <= maxRecordBytes && length > TAIL_PROBE_WINDOW_BYTES) {
+                int end = offset + length;
+                int provenRecordStart = tailProbe(buf, end);
+                if (provenRecordStart >= 0) {
+                    int tailBoundary = findLastRecordBoundaryQuotedFieldsOnly(buf, provenRecordStart, end - provenRecordStart);
+                    return tailBoundary >= 0 ? tailBoundary : provenRecordStart - 1;
+                }
+            }
             return findLastRecordBoundaryQuotedFieldsOnly(buf, offset, length);
         }
         return findLastRecordBoundaryByForwardScan(buf, offset, length);
+    }
+
+    /**
+     * Probes the last {@link #TAIL_PROBE_WINDOW_BYTES} ending at {@code end} for a proven record start,
+     * returning its buffer index in {@code [end - TAIL_PROBE_WINDOW_BYTES + 1, end]} or
+     * {@code (int)} {@link #AMBIGUOUS}.
+     */
+    int tailProbe(byte[] buf, int end) throws IOException {
+        int probeStart = end - TAIL_PROBE_WINDOW_BYTES;
+        assert probeStart >= 0;
+        long probed = findProvenRecordBoundary(new BlockCursor(buf, probeStart, TAIL_PROBE_WINDOW_BYTES), TAIL_PROBE_WINDOW_BYTES);
+        return probed >= 0 ? probeStart + Math.toIntExact(probed) : (int) AMBIGUOUS;
     }
 
     @Override
@@ -118,6 +140,13 @@ final class CsvRecordSplitter implements RecordSplitter {
 
     /** Poll the cancellation supplier this often (in bytes) during the exact walk. */
     private static final long CANCEL_CHECK_INTERVAL_BYTES = 64 * 1024;
+
+    /**
+     * Tail window probed by {@link #tailProbe(byte[], int)} when {@link #findLastRecordBoundary}
+     * handles a chunk in {@code (TAIL_PROBE_WINDOW_BYTES, maxRecordBytes]}. Package-private so tests can
+     * target exact window-size seams without duplicating the constant.
+     */
+    static final int TAIL_PROBE_WINDOW_BYTES = 64 * 1024; // 64 KiB
 
     /**
      * Bytes a whole-span scanner pulls per refill. Package-private because the block seam is something tests have
@@ -291,13 +320,15 @@ final class CsvRecordSplitter implements RecordSplitter {
         if (supportsProvenProbing() == false) {
             throw new UnsupportedOperationException("bracket multi-value CSV does not support proven probing");
         }
-        BlockCursor cursor = new BlockCursor(stream);
+        return findProvenRecordBoundary(new BlockCursor(stream), convergenceWindow());
+    }
+
+    private long findProvenRecordBoundary(BlockCursor cursor, long window) throws IOException {
         boolean quoteAware = options.quoting();
         boolean escapeAware = options.escaping();
         int quoteChar = options.quoteChar();
         int escapeChar = options.escapeChar();
         int delimiter = options.delimiter();
-        long window = convergenceWindow();
         long consumed = 0;
 
         // Phase 1: advance grammar-blind to a clean symbol q. q's interpretation is entry-state-independent, so
@@ -787,14 +818,15 @@ final class CsvRecordSplitter implements RecordSplitter {
     }
 
     /**
-     * Byte source for the two scanners driven over a whole span rather than to the end of one record:
-     * {@link #findProvenRecordBoundary(InputStream)} and
+     * Byte source for the whole-span scanners:
+     * {@link #findProvenRecordBoundary(InputStream)} (both stream-backed and zero-copy byte-array-backed
+     * via {@link #tailProbe(byte[], int)}) and
      * {@link #findRecordStartAtOrAfter(InputStream, long, BooleanSupplier)}.
      * <p>
-     * Both step a byte at a time, and {@link BufferedInputStream#read()} is {@code synchronized}, so taking the
-     * bytes from one costs a monitor enter and exit per byte of the span - on a stream the scanner is the only
-     * reader of, so the lock guards nothing. The block is 8kb, the size {@link BufferedInputStream} defaults to,
-     * so a scan holds at most that much read-ahead.
+     * Stream mode pulls {@link #BLOCK_BYTES} (8 KiB, matching {@link BufferedInputStream}'s default) into a
+     * local buffer instead of calling {@link BufferedInputStream#read()} per byte, which would enter and exit a
+     * monitor on every byte of a span the scanner owns exclusively. The byte-array constructor wraps the
+     * caller's slice directly with {@link InputStream#nullInputStream()} so {@link #fill()} hits EOF with no copy.
      * <p>
      * Read-ahead is bounded by one block, and {@code RecordBoundaryProbe.provenBoundaries} aborts both streams
      * whatever they read, so the position a scan leaves the stream in is not observable.
@@ -807,12 +839,20 @@ final class CsvRecordSplitter implements RecordSplitter {
     private static final class BlockCursor {
 
         private final InputStream in;
-        private final byte[] block = new byte[BLOCK_BYTES];
+        private final byte[] block;
         private int pos;
         private int limit;
 
         BlockCursor(InputStream in) {
             this.in = in;
+            this.block = new byte[BLOCK_BYTES];
+        }
+
+        BlockCursor(byte[] buf, int offset, int length) {
+            this.in = InputStream.nullInputStream();
+            this.block = buf;
+            this.pos = offset;
+            this.limit = offset + length;
         }
 
         /** The next byte as an unsigned {@code 0..255}, consuming it, or {@code -1} at end of stream. */

@@ -11,8 +11,12 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -114,6 +118,28 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Nullable
     public DatasetField value() {
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
+    }
+
+    /**
+     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
+     * value inside the struct {@code price}. A path has more than one of them when a field has a dot in its name, as
+     * {@code a.b} next to {@code b} inside {@code a}.
+     */
+    public SortedMap<String, List<DatasetField>> leaves() {
+        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
+        collectLeaves("", leaves);
+        return leaves;
+    }
+
+    private void collectLeaves(String prefix, SortedMap<String, List<DatasetField>> leaves) {
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                child.collectLeaves(path + ".", leaves);
+            } else {
+                leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
+            }
+        }
     }
 
     /** This field under another name, with the same type, nullability and children. */

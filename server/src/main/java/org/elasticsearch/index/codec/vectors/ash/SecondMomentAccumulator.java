@@ -51,16 +51,16 @@ import java.util.function.Consumer;
  * <p>
  * The memory used, all counted in {@link #ramBytesUsed}, from the first deposit until the sum is handed off or the
  * accumulator discarded: the sum, one {@code dims x dims} float matrix (37.7 MB at 3072 dimensions, 2.4 MB at 768), from
- * the first batch taken or matrix added; the buffer, which grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims}
- * floats (12.6 MB at 3072 dimensions); and while a batch builds, its rows, their transpose and their {@code dims x dims}
- * matrix. All of it is reserved on the breaker before it is allocated, and released as it is dropped; a completed sum
- * keeps its matrix's reservation until it is closed. The sum is reserved and allocated when the first batch is taken or
- * matrix added, before it is built, so that a refusal comes before any work. The accumulator reserves nothing that would
- * take the breaker's used bytes beyond {@link #MAX_BREAKER_SHARE} of its limit, as the sum is optional while the training
- * of flushes and merges, which shares the breaker, is not: it keeps at least half the breaker. If the breaker refuses, or
- * the reservation would go beyond that share, the accumulator discards itself, and the flush trains as without it. A field whose flushes never complete the sample, as in a small shard, holds its sum and
- * buffer until the shard goes inactive or closes, which discards the accumulator. A matrix a flush adds is the flush's
- * own, as in training.
+ * the first batch taken or matrix added, before any is built, so that a refusal comes before any work; the buffer, which
+ * grows with the rows deposited, at least twofold, up to {@code BUFFER_ROWS x dims} floats (12.6 MB at 3072 dimensions);
+ * and while a batch builds, its rows, their transpose and their {@code dims x dims} matrix. All of it is reserved on the
+ * breaker before it is allocated, and released as it is dropped; a completed sum keeps its matrix's reservation until it
+ * is closed. The accumulator reserves nothing that would take the breaker's used bytes beyond {@link #MAX_BREAKER_SHARE}
+ * of its limit: the sum is optional, while the training of flushes and merges, which shares the breaker, is not, so it
+ * keeps at least half the breaker. If the breaker refuses, or the reservation would go beyond that share, the accumulator
+ * discards itself, and the flush trains as without it. A field whose flushes never complete the sample, as in a small
+ * shard, holds its sum and buffer until the shard goes inactive or closes, which discards the accumulator. A matrix a
+ * flush adds is the flush's own, as in training.
  */
 public final class SecondMomentAccumulator implements Accountable {
 
@@ -101,8 +101,8 @@ public final class SecondMomentAccumulator implements Accountable {
      * @param requiredSampleSize the rows to sum before the sum is handed off
      * @param onComplete         called once, by the flush that completed it, with the completed sum, which it must close
      * @param breaker            the breaker the sum, the buffer and a batch building are reserved on before they are
-     *                           allocated; if it refuses, or would be over half used, the accumulator discards itself and the call adding to it throws
-     *                           {@link CircuitBreakingException}
+     *                           allocated; if it refuses, or would be over half used, the accumulator discards itself
+     *                           and the call adding to it throws {@link CircuitBreakingException}
      */
     public SecondMomentAccumulator(
         String field,

@@ -45,6 +45,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.junit.After;
 
 import java.io.ByteArrayOutputStream;
@@ -297,12 +298,12 @@ public abstract class ListReadTestCase extends ESTestCase {
     }
 
     /** The {@code items} list pruned to the given children, each named by its path below the element. */
-    static DatasetField request(DatasetField... children) {
+    static ExpansionRequest request(DatasetField... children) {
         Map<String, DatasetField> byName = new HashMap<>();
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return DatasetField.list("items", true, DatasetField.struct("element", true, byName));
+        return ExpansionRequest.of(DatasetField.list("items", true, DatasetField.struct("element", true, byName)));
     }
 
     static DatasetField value(String name, DataType type) {

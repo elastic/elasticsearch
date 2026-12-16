@@ -19,7 +19,9 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -51,35 +53,19 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** One leaf of the element in this row group: its pages with the levels taken out, and the decoder that reads them. */
-    private final class Child implements Releasable {
-        private final String name;
-        private final ChildPageReader pages;
-        /** {@code null} when only the levels are read. */
-        @Nullable
-        private final PageColumnReader values;
+    /** One leaf of the element in this row group, of which only the levels are read. */
+    private class Leaf implements Releasable {
+        final String name;
+        final ChildPageReader pages;
 
-        /** A child whose values are read. */
-        Child(
-            Field field,
-            PageReader leafPages,
-            boolean isReference,
-            CircuitBreaker breaker,
-            SkipWarnings coercion,
-            Consumer<String> sink
-        ) {
-            ColumnInfo info = field.info();
-            this.name = plan.column() + "." + field.name();
-            this.pages = new ChildPageReader(leafPages, info.descriptor(), name, fileLocation, breaker, isReference ? plan : null);
-            // No row ranges: they are file rows, and the positions of a child are entries.
-            this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
+        Leaf(String name, ChildPageReader pages) {
+            this.name = name;
+            this.pages = pages;
         }
 
-        /** The reference when no child is read. */
-        Child(PageReader leafPages, CircuitBreaker breaker) {
-            this.name = plan.column();
-            this.pages = new ChildPageReader(leafPages, plan.reference().descriptor(), name, fileLocation, breaker, plan);
-            this.values = null;
+        /** Takes the levels out of the next page; {@code false} after the last. */
+        boolean readPage() {
+            return pages.readPage() != null;
         }
 
         /** How many entries there are before the next page is needed; 0 after the last. Reads on over pages without any. */
@@ -87,8 +73,7 @@ final class ListExpander implements Releasable {
             EntryBits starts = pages.rowStarts();
             try {
                 while (starts.size() == 0) {
-                    boolean more = values == null ? pages.readPage() != null : values.positionsLeftInPage() > 0;
-                    if (more == false) {
+                    if (readPage() == false) {
                         return 0;
                     }
                 }
@@ -98,16 +83,38 @@ final class ListExpander implements Releasable {
             return starts.size();
         }
 
+        RuntimeException readFailure(RuntimeException e) {
+            return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+        }
+
+        @Override
+        public void close() {
+            pages.close();
+        }
+    }
+
+    /** A leaf whose values are read too. */
+    private final class Child extends Leaf {
+        private final PageColumnReader values;
+
+        Child(String name, ChildPageReader pages, ColumnInfo info, @Nullable SkipWarnings coercion, @Nullable Consumer<String> sink) {
+            super(name, pages);
+            // No row ranges: they are file rows, and the positions of a child are entries.
+            this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
+        }
+
+        /** The decoder holds the page, so it asks for the next one. */
+        @Override
+        boolean readPage() {
+            return values.positionsLeftInPage() > 0;
+        }
+
         Block read(BlockFactory blockFactory) {
             try {
                 return values.readBatch(entries, blockFactory);
             } catch (RuntimeException e) {
                 throw readFailure(e);
             }
-        }
-
-        private RuntimeException readFailure(RuntimeException e) {
-            return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
         }
 
         @Override
@@ -122,10 +129,13 @@ final class ListExpander implements Releasable {
     private final long rowsBeforeGroup;
     private final SkipWarnings nullElementWarnings;
 
-    /** One per field of the plan, {@code null} for a field that is not read. */
+    /** Every leaf that is read. */
+    private final List<Leaf> leaves = new ArrayList<>();
+    /** The leaves whose values are read: one per field of the plan, {@code null} for a field that is null in every element. */
     private final Child[] children;
-    /** The child that drives the batches: one of {@link #children}, or a leaf that is only read for its levels. */
-    private final Child reference;
+    /** The leaf that drives the batches. */
+    private final Leaf reference;
+    private final MissingElements missingElements;
 
     private long rowsRead;
 
@@ -160,27 +170,42 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.nullElementWarnings = nullElementWarnings;
         this.children = new Child[plan.fields().size()];
-        Child reference = null;
+        this.missingElements = new MissingElements(plan, breaker);
+        Leaf reference = null;
         for (int slot = 0; slot < children.length; slot++) {
             Field field = plan.fields().get(slot);
             ColumnInfo info = field.info();
             if (info != null) {
                 boolean isReference = info == plan.reference();
-                PageReader leafPages = pages.apply(info.descriptor());
-                children[slot] = new Child(field, leafPages, isReference, breaker, coercionWarnings, informationalWarningSink);
+                ChildPageReader leafPages = new ChildPageReader(
+                    pages.apply(info.descriptor()),
+                    info.descriptor(),
+                    field.name(),
+                    fileLocation,
+                    breaker,
+                    isReference ? missingElements : null
+                );
+                children[slot] = new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
+                leaves.add(children[slot]);
                 reference = isReference ? children[slot] : reference;
             }
         }
-        this.reference = reference != null ? reference : new Child(pages.apply(plan.reference().descriptor()), breaker);
-        long expected = this.reference.pages.getTotalValueCount();
-        for (Child child : children) {
-            if (child != null && child.pages.getTotalValueCount() != expected) {
+        if (reference == null) {
+            ColumnDescriptor leaf = plan.reference().descriptor();
+            String name = plan.column();
+            reference = new Leaf(name, new ChildPageReader(pages.apply(leaf), leaf, name, fileLocation, breaker, missingElements));
+            leaves.add(reference);
+        }
+        this.reference = reference;
+        long expected = reference.pages.getTotalValueCount();
+        for (Leaf child : leaves) {
+            if (child.pages.getTotalValueCount() != expected) {
                 throw malformed(
                     "[%s] has [%d] entries in the row group after row [%d] where [%s] has [%d]",
                     child.name,
                     child.pages.getTotalValueCount(),
                     rowsBeforeGroup,
-                    this.reference.name,
+                    reference.name,
                     expected
                 );
             }
@@ -289,12 +314,8 @@ final class ListExpander implements Releasable {
                 }
             }
             rowsRead += rows;
-            for (Child child : children) {
-                if (child != null && child != reference) {
-                    child.pages.drop(entries);
-                }
-            }
-            reference.pages.drop(entries);
+            leaves.forEach(leaf -> leaf.pages.drop(entries));
+            missingElements.drop(entries);
             success = true;
             return new Expanded(blocks, length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length), rowMayContinue);
         } finally {
@@ -347,8 +368,7 @@ final class ListExpander implements Releasable {
      */
     private int dropNullElements(Block[] blocks, int[] rowOf, BlockFactory blockFactory) {
         checkNoValues(blocks);
-        EntryBits nullElement = reference.pages.nullElement();
-        if (nullElement == null || nullElement.nextSet(0, entries) == entries) {
+        if (missingElements.hasNullElement(entries) == false) {
             lastRowGiven = true;
             return entries;
         }
@@ -362,7 +382,7 @@ final class ListExpander implements Releasable {
                 }
                 given = false;
             }
-            if (nullElement.get(entry) == false) {
+            if (missingElements.isNullElement(entry) == false) {
                 output[length++] = entry;
                 given = true;
             }
@@ -390,8 +410,10 @@ final class ListExpander implements Releasable {
     }
 
     private void checkNoValues(Block[] blocks) {
-        EntryBits noElement = reference.pages.noElement();
-        for (int entry = noElement.nextSet(0, entries); entry < entries; entry = noElement.nextSet(entry + 1, entries)) {
+        for (int entry = missingElements.nextMissing(0, entries); entry < entries; entry = missingElements.nextMissing(
+            entry + 1,
+            entries
+        )) {
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] != null && blocks[slot].isNull(entry) == false) {
                     throw malformed(
@@ -417,9 +439,6 @@ final class ListExpander implements Releasable {
 
     @Override
     public void close() {
-        Releasables.close(children);
-        if (reference.values == null) {
-            reference.close();
-        }
+        Releasables.close(Releasables.wrap(leaves), missingElements);
     }
 }

@@ -275,6 +275,7 @@ public class RangeFieldTypeTests extends FieldTypeTestCase {
             false,
             formatter,
             false,
+            false,
             Collections.emptyMap()
         );
         String lowerAsString = formatter.formatMillis(lower);

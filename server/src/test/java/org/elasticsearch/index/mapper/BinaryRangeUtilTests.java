@@ -8,11 +8,15 @@
  */
 package org.elasticsearch.index.mapper;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 
 import static java.util.Collections.singleton;
@@ -224,6 +228,70 @@ public class BinaryRangeUtilTests extends ESTestCase {
     private static void assertKeepsOrder(RangeType type, List<?> a, List<?> b, List<?> c) throws IOException {
         List<RangeFieldMapper.Range> ranges = List.of(range(type, a), range(type, b), range(type, c), range(type, a));
         assertEquals(ranges, type.decodeRanges(type.encodeRangesInOrder(ranges)));
+    }
+
+    /**
+     * Ranges written in source order, shuffled and duplicated, come back from {@link BinaryRangeUtil#sortAndDedupEncodedRanges} as the
+     * exact bytes {@link RangeType#encodeRanges} writes for a numeric range type.
+     */
+    public void testSortAndDedupEncodedRangesMatchesSortedEncoding() throws IOException {
+        for (RangeType type : List.of(RangeType.LONG, RangeType.DATE, RangeType.INTEGER, RangeType.DOUBLE, RangeType.FLOAT)) {
+            List<RangeFieldMapper.Range> ranges = randomRangesWithDuplicates(type);
+            BytesRef sorted = BinaryRangeUtil.sortAndDedupEncodedRanges(type.encodeRangesInOrder(ranges), type.lengthType);
+            assertEquals(type.name, type.encodeRanges(new HashSet<>(ranges)), sorted);
+        }
+    }
+
+    /** {@code ip_range} ranges, which {@link RangeType#encodeRanges} leaves unsorted, come back sorted and without duplicates. */
+    public void testSortAndDedupEncodedIpRanges() throws IOException {
+        List<RangeFieldMapper.Range> ranges = randomRangesWithDuplicates(RangeType.IP);
+        BytesRef sorted = BinaryRangeUtil.sortAndDedupEncodedRanges(RangeType.IP.encodeRangesInOrder(ranges), RangeType.IP.lengthType);
+        List<RangeFieldMapper.Range> decoded = RangeType.IP.decodeRanges(sorted);
+        assertEquals(new HashSet<>(ranges), new HashSet<>(decoded));
+        assertEquals(decoded.size(), new HashSet<>(decoded).size());
+        assertSame(sorted, BinaryRangeUtil.sortAndDedupEncodedRanges(sorted, RangeType.IP.lengthType));
+    }
+
+    /** Ranges that are already sorted without duplicates, or that hold a single range, are returned as they are. */
+    public void testSortAndDedupEncodedRangesKeepsSortedRanges() throws IOException {
+        RangeType type = RangeType.LONG;
+        BytesRef single = type.encodeRangesInOrder(List.of(range(type, List.of(5L, 9L))));
+        assertSame(single, BinaryRangeUtil.sortAndDedupEncodedRanges(single, type.lengthType));
+        BytesRef sorted = type.encodeRanges(new HashSet<>(randomRangesWithDuplicates(type)));
+        assertSame(sorted, BinaryRangeUtil.sortAndDedupEncodedRanges(sorted, type.lengthType));
+    }
+
+    /** Ranges picked from a small pool, so some repeat, in random order. */
+    private static List<RangeFieldMapper.Range> randomRangesWithDuplicates(RangeType type) {
+        List<RangeFieldMapper.Range> pool = randomList(1, 6, () -> randomRange(type));
+        return randomList(1, 12, () -> randomFrom(pool));
+    }
+
+    private static RangeFieldMapper.Range randomRange(RangeType type) {
+        return switch (type) {
+            case LONG, DATE -> {
+                long from = randomLong();
+                yield range(type, List.of(from, randomLongBetween(from, Long.MAX_VALUE)));
+            }
+            case INTEGER -> {
+                int from = randomInt();
+                yield range(type, List.of(from, randomIntBetween(from, Integer.MAX_VALUE)));
+            }
+            case DOUBLE -> {
+                double from = randomDoubleBetween(-1e9, 1e9, true);
+                yield range(type, List.of(from, randomDoubleBetween(from, 2e9, true)));
+            }
+            case FLOAT -> {
+                float from = randomFloatBetween(-1e9f, 1e9f, true);
+                yield range(type, List.of(from, randomFloatBetween(from, 2e9f, true)));
+            }
+            case IP -> {
+                InetAddress a = randomIp(randomBoolean());
+                InetAddress b = randomIp(randomBoolean());
+                boolean aFirst = Arrays.compareUnsigned(InetAddressPoint.encode(a), InetAddressPoint.encode(b)) <= 0;
+                yield range(type, aFirst ? List.of(a, b) : List.of(b, a));
+            }
+        };
     }
 
     private static RangeFieldMapper.Range range(RangeType type, List<?> bounds) {

@@ -542,7 +542,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // metadata.config() may carry SecureString (dataset path) or plaintext String (inline
         // EXTERNAL path) secrets. Keep them out of EXPLAIN / debug-log
         // output. fileList and schemaMap are coordinator-only state, also omitted here.
-        return List.of(sourcePath, output);
+        // Within one query, the dataset name identifies the read settings even when two datasets share a path and schema.
+        return datasetName == null ? List.of(sourcePath, output) : List.of(sourcePath, output, datasetName);
     }
 
     @Override

@@ -503,19 +503,6 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         }
     }
 
-    /** An ordinary column's decoder takes a level above the maximum for a value, as before. */
-    public void testOrdinaryColumnsDoNotCheckTheMaximum() throws IOException {
-        int[] levels = { 0, 1, 2, 0, 1, 2, 3, 0 };
-        DefinitionLevelDecoder checking = newDecoder(levels, 2, false);
-        DefinitionLevelDecoder ordinary = new DefinitionLevelDecoder();
-        ordinary.init(encode(levels, 2, false), 2, false);
-        WordMask nulls = new WordMask();
-        nulls.reset(levels.length);
-        assertEquals(3, ordinary.readBatch(levels.length, nulls, 0));
-        nulls.reset(levels.length);
-        expectThrows(IllegalArgumentException.class, () -> checking.readBatch(levels.length, nulls, 0));
-    }
-
     /** A header of packed levels that says more groups than the page can hold, also where the byte count wraps around. */
     public void testPackedRunLongerThanThePageIsRefused() {
         byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };

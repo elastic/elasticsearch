@@ -42,7 +42,6 @@ import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
 
 /** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
@@ -384,11 +383,13 @@ public class ChildPageReaderTests extends ListReadTestCase {
         try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, DefinitionLevels.IGNORED)) {
             assertNotNull(reader.readPage());
             assertEquals(first.getRepetitionLevels().size(), charged[0]);
+            long base = counting.getUsed() - first.getRepetitionLevels().size();
             assertNotNull(reader.readPage());
             assertEquals(most, charged[0]);
             assertNotNull(reader.readPage());
             assertEquals(most, charged[0]);
-            assertThat(counting.getUsed(), greaterThanOrEqualTo(most));
+            // The copy only grows, so a shorter page gives nothing back.
+            assertEquals(base + most, counting.getUsed());
         }
         assertEquals(0, counting.getUsed());
     }

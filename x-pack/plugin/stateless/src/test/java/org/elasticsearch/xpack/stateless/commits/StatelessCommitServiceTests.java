@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.commits;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
@@ -61,6 +62,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.RecoveryCommitTooNewException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -444,7 +446,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             StatelessCommitRef commit2 = commitRefs.get(1);
             testHarness.bccWrittenRef.set(blobNameFromGeneration(commit2.getGeneration()));
             // Block commit1's copy. Commit2's copy cannot start until commit1's finishes (single-slot
-            // splitTargetCopyExecutor), so commit2 also stays blocked without needing an explicit guard.
+            // splitTargetCopyRunner), so commit2 also stays blocked without needing an explicit guard.
             testHarness.copyBlockedNameRef.set(blobNameFromGeneration(commit1.getGeneration()));
 
             ShardId targetShardId = new ShardId(testHarness.shardId.getIndex(), 1);
@@ -603,6 +605,44 @@ public class StatelessCommitServiceTests extends ESTestCase {
             }
 
             safeGet(fullyUploaded);
+            assertEquals(
+                commit.getGeneration(),
+                testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).lastCompoundCommit().generation()
+            );
+        }
+    }
+
+    /**
+     * The copy to a split target can only fail to be queued when the shard write pool is shut down. The upload
+     * must then log the failure and release what it holds, the copy permit in particular: closing the node
+     * waits for every copy permit, so a leaked permit would make the close at the end of this test hang.
+     */
+    public void testCopyToSplitTargetRejectedOnShutdownReleasesResources() throws Exception {
+        try (var testHarness = new SplitCopyObservingNode(); var mockLog = MockLog.capture(StatelessCommitService.class)) {
+            StatelessCommitRef commit = testHarness.generateIndexCommits(1).get(0);
+            ShardId targetShardId = new ShardId(testHarness.shardId.getIndex(), 1);
+            testHarness.commitService.markSplitting(testHarness.shardId, targetShardId);
+
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "rejected copy",
+                    StatelessCommitService.class.getCanonicalName(),
+                    Level.WARN,
+                    "* failed to enqueue copy of BCC *"
+                )
+            );
+            // Upload consumers run on the upload thread just before the commit is published. Shutting the pool
+            // down there lets the upload itself finish and makes the pool reject the copy that follows.
+            testHarness.commitService.addConsumerForNewUploadedBcc(
+                testHarness.shardId,
+                ignored -> testHarness.threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL).shutdown()
+            );
+
+            testHarness.commitService.onCommitCreation(commit);
+            testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit.getGeneration());
+
+            mockLog.awaitAllExpectationsMatched();
+            assertNull("no copy must start once the pool rejected it", testHarness.firstCopyStartedNameRef.get());
             assertEquals(
                 commit.getGeneration(),
                 testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).lastCompoundCommit().generation()

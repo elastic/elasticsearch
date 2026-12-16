@@ -1050,8 +1050,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         enqueueCopyToSplitTargets(commitState, blobReference, uploadedBcc, ccGeneration, splitTargets);
                     }
                 } finally {
-                    // Release even when the copy could not be queued: the commit is already published, and
-                    // leaving the release generation behind would stall every later upload on this shard.
+                    // Release unconditionally: the commit is already published, and leaving the release generation
+                    // behind would stall every later upload on this shard. The copy can only fail to be queued
+                    // when the node is shutting down, which enqueueCopyToSplitTargets asserts.
                     commitState.releaseNextUpload(ccGeneration);
                 }
                 if (hasSplitTargets == false) {
@@ -1065,6 +1066,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
              * Queues the copy of this BCC to the split targets on the shard's single-slot FIFO copy runner. The copy
              * task calls {@link #afterCopies} once every target has the blob. The caller releases the next upload only
              * after this method returns, so copies are queued, and therefore run and complete, in generation order.
+             * The runner rejects the copy only when the shard write pool is shut down, in which case the copy is
+             * abandoned and the resources of this upload are released.
              */
             private void enqueueCopyToSplitTargets(
                 ShardCommitState commitState,
@@ -1093,9 +1096,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     ccGeneration,
                     splitTargets
                 );
-                try {
-                    commitState.splitTargetCopyExecutor.execute(() -> {
-                        try {
+                commitState.splitTargetCopyRunner.enqueueTask(new ActionListener<>() {
+                    @Override
+                    public void onResponse(Releasable slot) {
+                        try (slot) {
                             for (ShardId targetShardId : splitTargets) {
                                 long retryDelayMs = 10L;
                                 while (commitState.isClosed() == false) {
@@ -1138,27 +1142,32 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                                     return;
                                 }
                             }
-                            // This runs in generation order: copy tasks are submitted to splitTargetCopyExecutor in
+                            // This runs in generation order: copy tasks are submitted to splitTargetCopyRunner in
                             // generation order, because the next upload is released only after this generation's
                             // copy has been queued, and the single-slot runner executes them one at a time.
                             afterCopies(commitState, blobReference, uploadedBcc, ccGeneration);
                         } finally {
                             copyPermit.close();
                         }
-                    });
-                } catch (Exception e) {
-                    copyPermit.close();
-                    logger.warn(
-                        () -> format(
-                            "%s failed to enqueue copy of BCC [%s] to split targets %s",
-                            virtualBcc.getShardId(),
-                            virtualBcc.getPrimaryTermAndGeneration().generation(),
-                            splitTargets
-                        ),
-                        e
-                    );
-                    cleanup(true);
-                }
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        // The shard write pool is a scaling pool, so it rejects a task only once it is shut down.
+                        assert e instanceof EsRejectedExecutionException rejected && rejected.isExecutorShutdown() : e;
+                        logger.warn(
+                            () -> format(
+                                "%s failed to enqueue copy of BCC [%s] to split targets %s",
+                                virtualBcc.getShardId(),
+                                virtualBcc.getPrimaryTermAndGeneration().generation(),
+                                splitTargets
+                            ),
+                            e
+                        );
+                        copyPermit.close();
+                        cleanup(true);
+                    }
+                });
             }
 
             private void afterCopies(
@@ -1743,7 +1752,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
          * Serialises copies to split targets (one at a time, in submission order) so that
          * {@link #fireUploadedGenerationListeners} is always called in generation order.
          */
-        private final Executor splitTargetCopyExecutor;
+        private final ThrottledTaskRunner splitTargetCopyRunner;
 
         // Visible for testing
         ShardCommitState(
@@ -1755,11 +1764,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             Runnable triggerTranslogReplicator
         ) {
             this.shardId = shardId;
-            this.splitTargetCopyExecutor = new ThrottledTaskRunner(
+            this.splitTargetCopyRunner = new ThrottledTaskRunner(
                 "copy-to-split-targets[" + shardId + "]",
                 1,
                 threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL)
-            ).asExecutor();
+            );
             this.allocationPrimaryTerm = allocationPrimaryTerm;
             this.inititalizingNoSearchSupplier = inititalizingNoSearchSupplier;
             this.mappingLookupSupplier = mappingLookupSupplier;

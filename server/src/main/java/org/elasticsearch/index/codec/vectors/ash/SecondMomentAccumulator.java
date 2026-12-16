@@ -153,10 +153,11 @@ public final class SecondMomentAccumulator implements Accountable {
             try {
                 int rows = Math.min(sampleRows, BUFFER_ROWS - buffered);
                 if (rows > 0) {
-                    float[] dest = withCapacity(buffered + rows);
-                    if (dest == null) {
+                    Optional<float[]> capacity = withCapacity(buffered + rows);
+                    if (capacity.isEmpty()) {
                         return Optional.empty();
                     }
+                    float[] dest = capacity.get();
                     quantizer.sampleTrainingRows(vectors, count, centroids, originalDim, rows, dest, buffered);
                     buffer = dest;
                     buffered += rows;
@@ -170,20 +171,20 @@ public final class SecondMomentAccumulator implements Accountable {
 
     /**
      * Returns the buffer, or a copy of it, with room for {@code rows} rows: grown at least twofold, to at most
-     * {@link #BUFFER_ROWS} rows; or {@code null} if refused. Not assigned to the buffer, so that a failed deposit leaves it
+     * {@link #BUFFER_ROWS} rows; or empty if refused. Not assigned to the buffer, so that a failed deposit leaves it
      * as it was.
      */
-    private float[] withCapacity(int rows) {
+    private Optional<float[]> withCapacity(int rows) {
         int capacity = buffer == null ? 0 : buffer.length / originalDim;
         if (rows <= capacity) {
-            return buffer;
+            return Optional.of(buffer);
         }
         int grown = Math.min(BUFFER_ROWS, Math.max(rows, 2 * capacity));
         // the old buffer is held while it is copied, and released once replaced
         if (reserve(floatArrayBytes((long) grown * originalDim)) == false) {
-            return null;
+            return Optional.empty();
         }
-        return buffer == null ? new float[grown * originalDim] : Arrays.copyOf(buffer, grown * originalDim);
+        return Optional.of(buffer == null ? new float[grown * originalDim] : Arrays.copyOf(buffer, grown * originalDim));
     }
 
     /** Takes the buffered rows as a batch if they make one and none is building. */

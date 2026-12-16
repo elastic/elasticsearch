@@ -150,7 +150,8 @@ final class AshProjectionRegistry implements ShardCodecState {
      */
     void completed(String field, SecondMomentAccumulator accumulator, PendingSum pending) {
         // checking the accumulator and handing its sum off is atomic with accumulator(); the sum is pending before the
-        // accumulator is removed, so no flush starts another
+        // accumulator is removed, so no flush starts another. Putting it and closing a sum not handed off stay in here, as
+        // whether this call handed it off is only known here; neither calls back into accumulators.
         accumulators.compute(field, (f, current) -> {
             if (current == accumulator) {
                 Pending previous = pendingSums.put(f, pending);

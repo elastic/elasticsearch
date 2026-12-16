@@ -39,6 +39,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /** Summing the training samples flushes deposit, see {@link SecondMomentAccumulator}. */
@@ -231,6 +232,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             : matrices ? first.size() + second.size()
             : randomIntBetween(BATCH_ROWS + MAX_FLUSH_ROWS, BATCH_ROWS + BUFFER_ROWS);
         SecondMomentAccumulator accumulator = accumulator(required, completed);
+        // a failing deposit, smaller than the sample, reaches the vector read rather than being ignored
+        assertThat(MAX_FLUSH_ROWS, lessThan(required));
         // a deposit fails before the batch is taken, after zero or one deposits, or while it builds
         int failingFlush = randomIntBetween(0, 2);
         List<Flush> flushes = new ArrayList<>();
@@ -272,12 +275,14 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         }
 
         if (matrices && completes) {
+            // the added matrices complete the sample while the batch builds: handed off at once, the batch then dropped
             assertThat("handed off without waiting for the batch", completed, hasSize(1));
             assertThat(completed.getFirst().sampleSize(), equalTo(required));
             assertSecondMomentOf(List.of(first, second), quantizer, completed.getFirst());
             accumulator.sum(quantizer, batch.get());
             assertThat("the batch is dropped", completed, hasSize(1));
         } else if (randomBoolean()) {
+            // discarded while the batch builds: it is released as its build ends, and nothing is handed off
             accumulator.discard();
             assertThat("the batch building only", accumulator.ramBytesUsed(), equalTo(building - SUM_BYTES));
             accumulator.sum(quantizer, batch.get());
@@ -285,10 +290,13 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             assertThat(Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS)).depositIn(accumulator, quantizer), isEmpty());
             assertThat(completed, empty());
         } else if (completes) {
+            // the rows buffered meanwhile complete the sample: summed by the flush that sums the batch
             accumulator.sum(quantizer, batch.get());
             assertThat("the completing rows are summed too", completed, hasSize(1));
             assertThat(completed.getFirst().sampleSize(), equalTo(deposited + buffered));
         } else {
+            // the sample is not complete: the batch and the matrices, or the full buffer less the dropped rows, are summed,
+            // and later flushes complete it
             accumulator.sum(quantizer, batch.get());
             assertThat(completed, empty());
             int summed = deposited;
@@ -467,6 +475,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
      */
     public void testReservesWhatItHolds() {
         AsymmetricHashingQuantizer quantizer = quantizer();
+        // both outcomes every run, not a random one, so that a sum released at hand-off always fails
         for (boolean discard : new boolean[] { false, true }) {
             CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
             List<Completed> completed = new ArrayList<>();

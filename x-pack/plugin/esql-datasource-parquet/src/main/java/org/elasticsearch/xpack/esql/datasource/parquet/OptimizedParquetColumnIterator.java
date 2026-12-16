@@ -1920,7 +1920,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private static final int[] EMPTY_INT_ARRAY = new int[0];
 
     static boolean needsCastOrWarn(ColumnInfo info) {
-        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+        return ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
             || ParquetColumnDecoding.decodeCanFailOrWarn(info);
     }
 

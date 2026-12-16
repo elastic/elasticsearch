@@ -331,6 +331,17 @@ public class ExpansionPlanTests extends ESTestCase {
         String inElement = collection("standard", "optional int64 x; optional int64 x;", false);
         e = expectThrows(IllegalArgumentException.class, () -> resolveItems(inElement, value("x", DataType.LONG)));
         assertThat(e.getMessage(), containsString("two columns with the path [items.list.element.x]"));
+
+        // The repeated one is no value, so the other is found, and they have one path. Without a child, ok would be read.
+        for (String repeated : List.of(
+            "repeated int64 a.b; optional group a { optional int64 b; }",
+            "optional group a { optional int64 b; } repeated int64 a.b;"
+        )) {
+            String text = collection("standard", "optional boolean ok; " + repeated, false);
+            assertEquals(Set.of("items.list.element.ok"), resolve(text, "items").leafPaths());
+            e = expectThrows(IllegalArgumentException.class, () -> resolveItems(text, value("a.b", DataType.LONG)));
+            assertThat(e.getMessage(), containsString("two columns with the path [items.list.element.a.b]"));
+        }
     }
 
     public void testElementWithoutFieldsIsRefused() {
@@ -417,6 +428,16 @@ public class ExpansionPlanTests extends ESTestCase {
                 ExpansionPlan plan = resolve("message m { " + fields + " }", "s.items", value("x", DataType.LONG));
                 assertEquals(fields, Set.of("s.items.list.element.x"), plan.leafPaths());
             }
+        }
+
+        // A list in a repeated field cannot be read, whatever it holds.
+        String inRepeated = "repeated group r { optional group x.items (LIST) { repeated group list { optional group element { "
+            + "optional int64 y; } } } } ";
+        String readable = "optional group r.x { optional group items (LIST) { repeated group list { optional group element { "
+            + "optional int64 x; } } } } ";
+        for (String fields : List.of(inRepeated + readable, readable + inRepeated)) {
+            ExpansionPlan plan = resolve("message m { " + fields + "}", "r.x.items", value("x", DataType.LONG));
+            assertEquals(fields, Set.of("r.x.items.list.element.x"), plan.leafPaths());
         }
     }
 

@@ -147,7 +147,8 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
 
     /**
      * The schema path of a dotted name. A field can have dots in its own name, so each part of the name that ends at a dot is
-     * tried, the whole name first, and several fields can fit. One that is {@code wanted} is taken before any other.
+     * tried, the whole name first, and several fields can fit. One that is {@code wanted} and in no repeated field is taken
+     * before any other.
      */
     @Nullable
     static String[] find(GroupType group, String name, Predicate<Type> wanted) {

@@ -155,7 +155,7 @@ public class OrderBy extends UnaryPlan
                             )
                         )
                     );
-            } else if (p instanceof NestedExpand nestedExpand) {
+            } else if (p instanceof AbstractNestedExpand nestedExpand) {
                 nestedExpand.child()
                     .forEachUp(
                         OrderBy.class,

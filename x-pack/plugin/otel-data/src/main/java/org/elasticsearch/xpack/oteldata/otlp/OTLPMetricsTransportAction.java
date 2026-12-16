@@ -80,7 +80,8 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>When {@link BatchIndexingEnabled} and {@link XPackSettings#METRICS_BATCH_INDEXING_ENABLED} are active cluster-wide,
  * the target backing indices support batch indexing (regardless of {@code index.batch_indexing}), no default or final ingest
- * pipeline applies to the target, exemplar ingestion does not apply, and all attributes in the request are expressible as
+ * pipeline applies to the target, exemplar ingestion does not apply, the request has at most
+ * {@link #MAX_METRICS_FOR_BATCH_INDEXING} distinct metrics, and all attributes in the request are expressible as
  * ESCF columns (string/bool/int/double values and arrays thereof), metrics of every type are written directly into an
  * {@link EscfBatch} without a CBOR intermediate representation, and the coordinator derives {@code _tsid} column-major via
  * {@link org.elasticsearch.cluster.routing.ColumnarTsidCalculator}. For all other cases
@@ -94,6 +95,13 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
     public static final ActionType<OTLPActionResponse> TYPE = new ActionType<>(NAME);
 
     private static final Logger logger = LogManager.getLogger(OTLPMetricsTransportAction.class);
+
+    /**
+     * Requests with more distinct metric names than this are indexed in doc mode. Every metric is a column of the batch, and
+     * fixed-width columns reserve space in every row whether or not the row has a value, so with many metrics that rarely
+     * share a row the batch grows far larger than the documents it holds and exhausts indexing pressure.
+     */
+    static final int MAX_METRICS_FOR_BATCH_INDEXING = 100;
 
     // visible for testing
     volatile MappingHints defaultMappingHints;
@@ -220,6 +228,9 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         if (batchIndexingEnabled.isEnabled() == false || metricsBatchIndexingEnabled == false) {
             return false;
         }
+        if (hasTooManyMetrics(groups)) {
+            return false;
+        }
         // Deliberately no data-dependent scalar-value check here: tryAddEscfBatches attempts the ESCF path
         // optimistically and falls back to doc-mode for the whole request if it turns out ineligible.
         Map<String, List<DataPointGroupingContext.DataPointGroup>> groupsByTarget = new HashMap<>();
@@ -247,6 +258,18 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         for (DataPointGroupingContext.DataPointGroup group : groups) {
             for (DataPoint dataPoint : group.dataPoints()) {
                 if (dataPoint.getExemplars().isEmpty() == false) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean hasTooManyMetrics(List<DataPointGroupingContext.DataPointGroup> groups) {
+        Set<String> metricNames = new HashSet<>();
+        for (DataPointGroupingContext.DataPointGroup group : groups) {
+            for (DataPoint dataPoint : group.dataPoints()) {
+                if (metricNames.add(dataPoint.getMetricName()) && metricNames.size() > MAX_METRICS_FOR_BATCH_INDEXING) {
                     return true;
                 }
             }

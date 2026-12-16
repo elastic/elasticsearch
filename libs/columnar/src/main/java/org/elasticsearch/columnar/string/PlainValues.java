@@ -171,6 +171,7 @@ final class PlainValues {
          */
         Writer(
             ChunkCodec codec,
+            int compressionLevel,
             ChunkBounds bounds,
             int valuesPerBlock,
             int lengthBlockSize,
@@ -181,7 +182,7 @@ final class PlainValues {
         ) {
             assert valuesPerBlock <= lengthBlockSize : valuesPerBlock + " > " + lengthBlockSize;
             this.tracksOwnerChunk = tracksOwnerChunk;
-            this.chunks = new ChunkedBytesWriter(codec, bounds, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, compressionLevel, bounds, outputs.data(), outputs.navigation());
             this.constantLength = constantLength;
             if (constantLength >= 0) {
                 this.lengths = null;

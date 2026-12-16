@@ -132,6 +132,11 @@ tests:
   - :test:test-clusters:test
   method: testRereadsWhenFixedWindowShiftsWhileFilesAreOpened
   issue: https://github.com/elastic/elasticsearch/issues/169917
+- class: org.elasticsearch.datastreams.lifecycle.ExplainDataStreamLifecycleIT
+  tasks:
+  - :modules:data-streams:internalClusterTest
+  method: testExplainFailuresLifecycle
+  issue: https://github.com/elastic/elasticsearch/issues/170485
 
 # Examples:
 #

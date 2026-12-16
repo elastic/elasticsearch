@@ -153,7 +153,7 @@ public class TransportEsqlAsyncStopAction extends HandledTransportAction<AsyncSt
         // The response is partial only when STOP provably cuts live work: a stop hook did, above, or the session's exchange
         // still takes input. The mark goes before that exchange is finished: the query can then complete and store its
         // response at once. A STOP before any exchange or hook exists (parse / field_caps / split discovery) is marked
-        // partial by {@code ComputeService.completeIfStopped}.
+        // partial by {@code ComputeService.completeIfStopped}, and a skipped branch by {@code SubPlansExecutor}.
         Runnable markPartial = esqlExecutionInfo != null ? esqlExecutionInfo::markPartial : () -> {};
         exchangeService.finishSessionEarly(sessionId, markPartial, ActionListener.wrap(interrupted -> awaitAndGet.run(), e -> {
             // {@code finishSessionEarly} failing must not discard the user's buffered rows: the pre-refactor

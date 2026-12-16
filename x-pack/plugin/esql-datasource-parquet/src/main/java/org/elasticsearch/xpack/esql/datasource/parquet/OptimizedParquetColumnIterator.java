@@ -4853,7 +4853,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     if (producedRows < 0) {
                         producedRows = blocks[col].getPositionCount();
                     }
-                } catch (CircuitBreakingException e) {
+                } catch (CircuitBreakingException | Error e) {
                     // Let breaker exceptions flow through unwrapped: callers (and tests) match
                     // on the exact type to distinguish memory-pressure failures from data errors.
                     throw e;

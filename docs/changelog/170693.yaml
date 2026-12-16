@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 167719
 pr: 170693
-summary: "Fix: MATCH on `semantic_text` after inline stats adds prefilters"
+summary: "[ES|QL] Fix dense semantic MATCH dropping rows when not pushed down"
 type: bug

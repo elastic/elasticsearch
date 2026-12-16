@@ -75,9 +75,12 @@ final class DefinitionLevelDecoder {
         this.bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteBuffer source = defLevelBytes.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (hasLengthPrefix) {
+            if (source.remaining() < Integer.BYTES) {
+                throw new IllegalArgumentException("Truncated level payload");
+            }
             int payloadLen = source.getInt();
-            if (source.remaining() < payloadLen) {
-                throw new IllegalArgumentException("Truncated definition level payload");
+            if (payloadLen < 0 || source.remaining() < payloadLen) {
+                throw new IllegalArgumentException("Truncated level payload");
             }
             ByteBuffer payload = source.slice().order(ByteOrder.LITTLE_ENDIAN);
             payload.limit(payloadLen);
@@ -336,7 +339,7 @@ final class DefinitionLevelDecoder {
 
     private void startNextRun() {
         if (in.hasRemaining() == false) {
-            throw new IllegalArgumentException("Truncated definition level stream");
+            throw new IllegalArgumentException("Truncated level stream");
         }
         int header = readUnsignedVarInt();
         if ((header & 1) == 0) {
@@ -352,7 +355,7 @@ final class DefinitionLevelDecoder {
             packedRemaining = numGroups * 8;
             int byteLen = numGroups * bitWidth;
             if (in.remaining() < byteLen) {
-                throw new IllegalArgumentException("Truncated bit-packed definition level data");
+                throw new IllegalArgumentException("Truncated bit-packed level data");
             }
             if (packedBytes == null || packedBytes.length < byteLen) {
                 packedBytes = UninitializedArrays.newByteArray(byteLen);
@@ -383,7 +386,7 @@ final class DefinitionLevelDecoder {
         int result = 0;
         while (true) {
             if (in.hasRemaining() == false) {
-                throw new IllegalArgumentException("Truncated varint in definition level stream");
+                throw new IllegalArgumentException("Truncated varint in level stream");
             }
             int b = in.get() & 0xFF;
             result |= (b & 0x7F) << shift;
@@ -392,7 +395,7 @@ final class DefinitionLevelDecoder {
             }
             shift += 7;
             if (shift > 35) {
-                throw new IllegalArgumentException("Varint overflow in definition level stream");
+                throw new IllegalArgumentException("Varint overflow in level stream");
             }
         }
     }
@@ -413,7 +416,7 @@ final class DefinitionLevelDecoder {
             return 0;
         }
         if (in.remaining() < n) {
-            throw new IllegalArgumentException("Truncated padded definition level value");
+            throw new IllegalArgumentException("Truncated padded level value");
         }
         int v = 0;
         for (int i = 0; i < n; i++) {

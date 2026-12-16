@@ -49,6 +49,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -217,6 +218,7 @@ public final class ListingWalkHarness implements StorageProvider {
     volatile boolean failListObjectsRuntime;
     volatile Consumer<String> onListObjectsExit;
     volatile Consumer<String> onListObjectsPageExit;
+    volatile Function<StoragePath, InputStream> onNewStream;
     volatile boolean failListChildrenUnavailable;
     volatile boolean failListChildrenRuntime;
     /** Return {@code null} from {@link #listChildren} after this many successful calls. {@code -1} disables. */
@@ -226,6 +228,7 @@ public final class ListingWalkHarness implements StorageProvider {
     boolean childrenUnsupported;
     volatile boolean pageListingUnsupported;
     boolean listsInKeyOrder = true;
+    boolean supportsDurableContinuation = true;
     /** Page size for {@link #listObjectsPage}. Walk tests keep {@link #LIST_PAGE_SIZE}; paged-discovery tests use 2. */
     final int listPageSize;
     /** When true, a non-null token throws so a refill can exercise a clean listing failure. */
@@ -312,6 +315,11 @@ public final class ListingWalkHarness implements StorageProvider {
         this.onListObjectsPageExit = observer;
     }
 
+    /** Hook invoked when opening a stub object stream. */
+    public void setOnNewStream(Function<StoragePath, InputStream> hook) {
+        this.onNewStream = hook;
+    }
+
     /** Snapshot of enumerated file paths, in enumeration order. */
     public List<String> enumeratedFiles() {
         synchronized (enumeratedFiles) {
@@ -385,6 +393,10 @@ public final class ListingWalkHarness implements StorageProvider {
 
     public void setListsInKeyOrder(boolean listsInKeyOrder) {
         this.listsInKeyOrder = listsInKeyOrder;
+    }
+
+    public void setSupportsDurableContinuation(boolean supportsDurableContinuation) {
+        this.supportsDurableContinuation = supportsDurableContinuation;
     }
 
     /** LIST pages a recursive {@code listObjects} of {@code objects} keys costs. An empty listing is still one page. */
@@ -927,6 +939,11 @@ public final class ListingWalkHarness implements StorageProvider {
         return listsInKeyOrder;
     }
 
+    @Override
+    public boolean supportsDurableContinuation() {
+        return supportsDurableContinuation;
+    }
+
     /** Prefix listing is always recursive, like S3; {@code recursive} is ignored. */
     @Override
     public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
@@ -1194,12 +1211,12 @@ public final class ListingWalkHarness implements StorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
@@ -1221,6 +1238,10 @@ public final class ListingWalkHarness implements StorageProvider {
     @Override
     public void close() {}
 
+    public static boolean isDetachedCopyList(FileList fileList) {
+        return fileList instanceof GenericFileList g && g.files().getClass().getName().contains("SubList") == false;
+    }
+
     /** Files the reference keeps, plus the metadata expand must match. */
     public record Reference(
         List<String> paths,
@@ -1232,7 +1253,7 @@ public final class ListingWalkHarness implements StorageProvider {
         boolean inferenceAnchor
     ) {}
 
-    private static final class StubStorageObject extends AbstractTestStorageObject {
+    private final class StubStorageObject extends AbstractTestStorageObject {
         private final StoragePath path;
         private final long length;
         private final boolean exists;
@@ -1245,12 +1266,13 @@ public final class ListingWalkHarness implements StorageProvider {
 
         @Override
         public InputStream newStream() {
-            return InputStream.nullInputStream();
+            Function<StoragePath, InputStream> hook = onNewStream;
+            return hook != null ? hook.apply(path) : InputStream.nullInputStream();
         }
 
         @Override
         public InputStream newStream(long position, long length) {
-            return InputStream.nullInputStream();
+            return newStream();
         }
 
         @Override

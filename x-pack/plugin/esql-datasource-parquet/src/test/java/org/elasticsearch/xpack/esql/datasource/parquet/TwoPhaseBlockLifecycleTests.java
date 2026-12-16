@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 
@@ -163,6 +164,44 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
             0L,
             breaker.getUsed()
         );
+    }
+
+    /**
+     * Same ownership contract when the projection column is bulk-decoded: alternating survivors
+     * are dense and not one run, so phase 2 fetches every page and {@code readBatchFiltered}
+     * allocates the batch. A trip there must still surface the breaker exception and return the
+     * breaker to zero.
+     */
+    public void testBulkProjectionAllocationFailureDoesNotDoubleRelease() throws Exception {
+        byte[] parquetData = buildParquet(TWO_COL_SCHEMA, 2_000, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(TWO_COL_SCHEMA);
+            Group g = factory.newGroup();
+            g.add("id", (long) (i % 2));
+            g.add("label", repeat('x', 256) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute idAttr = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, idAttr, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        ArmedTripBreaker breaker = new ArmedTripBreaker("test-breaker", ByteSizeValue.ofGb(1));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+
+        try (
+            CloseableIterator<Page> it = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed)
+                .read(nativeAsyncStorage(parquetData), FormatReadContext.builder().batchSize(1024).build())
+        ) {
+            assertTrue("expected at least one row group to read", it.hasNext());
+            breaker.arm();
+            CircuitBreakingException thrown = expectThrows(CircuitBreakingException.class, () -> {
+                Page page = it.next();
+                page.releaseBlocks();
+            });
+            assertThat("expected the synthetic trip", thrown.getMessage(), org.hamcrest.Matchers.containsString("synthetic"));
+            assertTrue("breaker must have actually fired", breaker.tripped());
+        }
+        assertEquals("breaker must return to zero after a bulk-decode failure", 0L, breaker.getUsed());
     }
 
     /**
@@ -547,7 +586,8 @@ public class TwoPhaseBlockLifecycleTests extends ESTestCase {
         BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
         try (
             CloseableIterator<Page> it = new ParquetFormatReader(bf, true).withPushedFilter(pushed)
-                .read(nativeAsyncStorage(parquetData), FormatReadContext.builder().batchSize(1024).build())
+                // batchSize=950 ends mid-page 9 so trailing skip still decompresses instead of skipping whole page
+                .read(nativeAsyncStorage(parquetData), FormatReadContext.builder().batchSize(950).build())
         ) {
             // Phase 1 (predicate decode) + Phase 2 (projection prefetch) must succeed; arm only
             // once next() is about to run readBatchSparse's trailing skip.

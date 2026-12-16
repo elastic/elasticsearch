@@ -11,8 +11,11 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
@@ -22,15 +25,20 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -51,7 +59,7 @@ import java.util.Set;
  * The source-specific metadata is stored in the {@link SourceMetadata} interface, which
  * provides:
  * <ul>
- *   <li>ExternalSchema attributes via {@link SourceMetadata#schema()}</li>
+ *   <li>The source's columns via {@link SourceMetadata#schema()}</li>
  *   <li>Source type via {@link SourceMetadata#sourceType()}</li>
  *   <li>Configuration via {@link SourceMetadata#config()}</li>
  *   <li>Opaque source metadata via {@link SourceMetadata#sourceMetadata()}</li>
@@ -61,11 +69,12 @@ import java.util.Set;
  * carries all necessary information for the operator factory to create the appropriate
  * source operator via the SPI.
  */
-public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator, ClassifiedAs.Dataset {
+public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator, ClassifiedAs.Dataset, PrunableSource {
 
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_READ_SCHEMA = TransportVersion.fromName("esql_external_source_read_schema");
     private static final TransportVersion ESQL_EXTERNAL_DATASET_NAME = TransportVersion.fromName("esql_external_dataset_name");
     private static final TransportVersion DATASET_DECLARED_SCHEMA = TransportVersion.fromName("dataset_declared_schema");
+    private static final TransportVersion ESQL_EXTERNAL_PAGED_LISTING = TransportVersion.fromName("esql_external_paged_listing");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -105,12 +114,19 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      */
     private final DeclaredReadSpec declaredReadSpec;
     /**
-     * Coordinator-only — not serialized. Carries the seed listing context and resume token so a
-     * LIMIT query can fetch later pages after the first-page splits have been consumed. {@code null}
-     * on the eager path and on a data node.
+     * Coordinator-only — the object is omitted from {@link #writeTo} / {@link #readFrom}. Carries
+     * the seed listing context and resume token so a LIMIT or reducing query can fetch later pages
+     * after the first-page splits have been consumed. {@code null} on the eager path and after a
+     * serialized hop. {@link #pagedListing} survives that hop so the receiver can fail closed.
      */
     @Nullable
     private final ListingContinuation listingContinuation;
+    /**
+     * Serialized stand-in for {@link #listingContinuation}. True when a continuation was attached,
+     * and still true after writeTo dropped the object.
+     */
+    private final boolean pagedListing;
+    private final PruningConditions pruningConditions;
 
     public ExternalRelation(
         Source source,
@@ -146,7 +162,46 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<? extends NamedExpression> metadataFields,
         DeclaredReadSpec declaredReadSpec
     ) {
-        this(source, sourcePath, metadata, output, fileList, schemaMap, datasetName, metadataFields, declaredReadSpec, null);
+        this(
+            source,
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            PruningConditions.EMPTY
+        );
+    }
+
+    public ExternalRelation(
+        Source source,
+        String sourcePath,
+        SourceMetadata metadata,
+        List<Attribute> output,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        @Nullable String datasetName,
+        List<? extends NamedExpression> metadataFields,
+        DeclaredReadSpec declaredReadSpec,
+        PruningConditions pruningConditions
+    ) {
+        this(
+            source,
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            null,
+            false,
+            pruningConditions
+        );
     }
 
     private ExternalRelation(
@@ -159,7 +214,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         @Nullable String datasetName,
         List<? extends NamedExpression> metadataFields,
         DeclaredReadSpec declaredReadSpec,
-        @Nullable ListingContinuation listingContinuation
+        @Nullable ListingContinuation listingContinuation,
+        boolean pagedListing,
+        PruningConditions pruningConditions
     ) {
         super(source);
         if (sourcePath == null) {
@@ -180,6 +237,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         this.metadataFields = metadataFields != null ? metadataFields : List.of();
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         this.listingContinuation = listingContinuation;
+        this.pagedListing = pagedListing || listingContinuation != null;
+        this.pruningConditions = Objects.requireNonNull(pruningConditions);
     }
 
     private static ExternalRelation readFrom(StreamInput in) throws IOException {
@@ -197,15 +256,20 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // contract is "positional column layout for the source", which is the file's actual schema —
         // not the projection. Reusing {@code output} here would mis-align readSchema for any query
         // that triggers projection pushdown on the external source.
-        List<Attribute> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
-            ? in.readNamedWriteableCollectionAsList(Attribute.class)
-            : output;
+        // A sender without the schema slot falls back to {@code output}, less the virtual columns the metadata bind added.
+        List<DatasetField> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
+            ? ExternalSchema.fieldsOf(in.readNamedWriteableCollectionAsList(Attribute.class))
+            : ExternalSchema.dataAttributesOf(output).attributes();
         String datasetName = in.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME) ? in.readOptionalString() : null;
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
             : DeclaredReadSpec.NONE;
+        boolean pagedListing = in.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING) && in.readBoolean();
+        PruningConditions pruningConditions = in.getTransportVersion().supports(ESQL_SOURCE_PRUNING_CONDITIONS)
+            ? PruningConditions.readFrom(in)
+            : PruningConditions.EMPTY;
         var metadata = new SimpleSourceMetadata(sourceSchema, sourceType, sourcePath, null, null, sourceMetadata, config);
-        return new ExternalRelation(
+        ExternalRelation relation = new ExternalRelation(
             source,
             sourcePath,
             metadata,
@@ -214,8 +278,10 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             Map.of(),
             datasetName,
             List.of(),
-            declaredReadSpec
+            declaredReadSpec,
+            pruningConditions
         );
+        return pagedListing ? relation.withPagedListing(true) : relation;
     }
 
     @Override
@@ -228,7 +294,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         out.writeGenericValue(metadata.sourceMetadata());
         // See {@link #readFrom} for why the schema is serialized separately from {@code output}.
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
-            out.writeNamedWriteableCollection(metadata.schema());
+            out.writeNamedWriteableCollection(schemaAttributes());
         }
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
             out.writeOptionalString(datasetName);
@@ -242,6 +308,39 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
                 "declared dataset read-instructions are not supported on all nodes in the cluster; retry after the upgrade"
             );
         }
+        boolean paged = pagedListing || listingContinuation != null;
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_PAGED_LISTING)) {
+            out.writeBoolean(paged);
+        } else if (paged) {
+            throw new IllegalArgumentException("paged listing is not supported on all nodes in the cluster; retry after the upgrade");
+        }
+        if (out.getTransportVersion().supports(ESQL_SOURCE_PRUNING_CONDITIONS)) {
+            pruningConditions.writeTo(out);
+        }
+    }
+
+    /**
+     * {@code metadata.schema()} as the attributes the wire carries. A column the relation outputs is written as that output
+     * attribute, which the stream then writes as a reference to the one already in {@code output}; other columns get new
+     * attributes.
+     */
+    private List<Attribute> schemaAttributes() {
+        Map<String, Attribute> outputByName = new HashMap<>();
+        for (Attribute attribute : output) {
+            outputByName.putIfAbsent(attribute.name(), attribute);
+        }
+        List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
+        for (DatasetField field : metadata.schema()) {
+            Attribute same = outputByName.get(field.name());
+            if (same instanceof ReferenceAttribute
+                && same.dataType() == field.dataType()
+                && same.nullable() == Analyzer.datasetFieldNullability(field)) {
+                attributes.add(same);
+            } else {
+                attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));
+            }
+        }
+        return attributes;
     }
 
     @Override
@@ -253,7 +352,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     protected NodeInfo<ExternalRelation> info() {
         return NodeInfo.create(
             this,
-            (src, path, meta, out, files, schemas, ds, mfields, spec) -> new ExternalRelation(
+            (src, path, meta, out, files, schemas, ds, mfields, spec, pruning) -> new ExternalRelation(
                 src,
                 path,
                 meta,
@@ -262,7 +361,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
                 schemas,
                 ds,
                 mfields,
-                spec
+                spec,
+                pruning
             ).withListingContinuation(listingContinuation),
             sourcePath,
             metadata,
@@ -271,7 +371,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             schemaMap,
             datasetName,
             metadataFields,
-            declaredReadSpec
+            declaredReadSpec,
+            pruningConditions
         );
     }
 
@@ -358,7 +459,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         ).withUnifiedSchema(dataOnlyUnifiedSchema())
             .withDatasetName(datasetName)
             .withDeclaredReadSpec(declaredReadSpec)
-            .withListingContinuation(listingContinuation);
+            .withListingContinuation(listingContinuation)
+            .withPagedListing(pagedListing)
+            .withPruningConditions(pruningConditions.conditions());
     }
 
     /**
@@ -385,19 +488,29 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
      * this produces the same narrow schema on a data node (where the fileList is {@code UNRESOLVED}) as on the
      * coordinator — previously the data-node build silently kept the wider, partition-inclusive view.
      * <p>
-     * Delegates to {@link ExternalSchema#dataAttributesOf(List, Set)}. {@code metadata.schema()} is
-     * constrained to {@code ReferenceAttribute}, so the virtual-column arm is a no-op: the metadata
-     * bind appends to the relation's {@code output}, not to {@code metadata.schema()}. A bound
+     * Delegates to {@link ExternalSchema#withoutPartitionColumns(List, Set)}. {@code metadata.schema()} holds
+     * no virtual columns: the metadata bind appends to the relation's {@code output}, not to
+     * {@code metadata.schema()}. A bound
      * metadata name can therefore leave this unified view wider than the query schema;
      * {@code ColumnMapping.pruneToPerFileQuery} drops the extra output slot.
      */
     private ExternalSchema dataOnlyUnifiedSchema() {
-        return ExternalSchema.dataAttributesOf(metadata.schema(), partitionColumnNames());
+        return ExternalSchema.withoutPartitionColumns(metadata.schema(), partitionColumnNames());
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(sourcePath, metadata, output, fileList, schemaMap, datasetName, metadataFields, declaredReadSpec);
+        return Objects.hash(
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            pruningConditions
+        );
     }
 
     @Override
@@ -419,7 +532,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             && Objects.equals(datasetName, other.datasetName)
             && Objects.equals(metadataFields, other.metadataFields)
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
-            && listingContinuation == other.listingContinuation;
+            && listingContinuation == other.listingContinuation
+            && pagedListing == other.pagedListing
+            && Objects.equals(pruningConditions, other.pruningConditions);
     }
 
     @Override
@@ -446,12 +561,73 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             .append("][")
             .append(sourceType())
             .append("]");
+        if (pruningConditions.isEmpty() == false) {
+            sb.append("[pruning=").append(mapper.opaque(pruningConditions.toString())).append("]");
+        }
         NodeUtils.toString(sb, output, format, mapper);
+    }
+
+    @Override
+    public PruningConditions pruningConditionsHolder() {
+        return pruningConditions;
+    }
+
+    @Override
+    public ExternalRelation withPruningConditions(List<Expression> conditions) {
+        PruningConditions next = pruningConditions.append(conditions);
+        if (next == pruningConditions) {
+            return this;
+        }
+        return new ExternalRelation(
+            source(),
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            listingContinuation,
+            pagedListing,
+            next
+        );
     }
 
     @Nullable
     public ListingContinuation listingContinuation() {
         return listingContinuation;
+    }
+
+    /**
+     * Whether this relation was planned with a paged listing. True whenever a continuation is
+     * attached, and still true after {@link #writeTo} dropped that continuation.
+     */
+    public boolean pagedListing() {
+        return pagedListing;
+    }
+
+    /**
+     * Returns a copy with the serialized paged-listing flag. Does not clear an existing flag.
+     */
+    public ExternalRelation withPagedListing(boolean newPagedListing) {
+        if (pagedListing == (pagedListing || newPagedListing)) {
+            return this;
+        }
+        return new ExternalRelation(
+            source(),
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            listingContinuation,
+            pagedListing || newPagedListing,
+            pruningConditions
+        );
     }
 
     public ExternalRelation withListingContinuation(@Nullable ListingContinuation newListingContinuation) {
@@ -465,7 +641,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             datasetName,
             metadataFields,
             declaredReadSpec,
-            newListingContinuation
+            newListingContinuation,
+            pagedListing || newListingContinuation != null,
+            pruningConditions
         );
     }
 
@@ -480,7 +658,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             datasetName,
             metadataFields,
             declaredReadSpec,
-            listingContinuation
+            listingContinuation,
+            pagedListing,
+            pruningConditions
         );
     }
 
@@ -500,7 +680,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             datasetName,
             metadataFields,
             declaredReadSpec,
-            listingContinuation
+            listingContinuation,
+            pagedListing,
+            pruningConditions
         );
     }
 
@@ -520,7 +702,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             datasetName,
             metadataFields,
             declaredReadSpec,
-            listingContinuation
+            listingContinuation,
+            pagedListing,
+            pruningConditions
         );
     }
 }

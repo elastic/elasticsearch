@@ -65,4 +65,9 @@ public class AntiJoin extends AbstractInSubqueryJoin {
     protected Expression sentinelFilterCondition(Source source, Attribute sentinel) {
         return new IsNull(source, sentinel);
     }
+
+    @Override
+    public String subPlanKind() {
+        return "anti_join";
+    }
 }

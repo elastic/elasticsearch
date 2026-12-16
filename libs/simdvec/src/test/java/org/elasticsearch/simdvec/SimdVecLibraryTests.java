@@ -151,7 +151,7 @@ public abstract class SimdVecLibraryTests extends ESTestCase {
 
     /** A native segment of {@code count} scores, all {@link #UNSELECTED_SCORE}. */
     protected MemorySegment unselectedScoresSegment(int count) {
-        MemorySegment scores = arena.allocate((long) count * Float.BYTES);
+        MemorySegment scores = arena.allocate((long) count * Float.BYTES, Float.BYTES);
         MemorySegment.copy(unselectedScores(count), 0, scores, JAVA_FLOAT_UNALIGNED, 0L, count);
         return scores;
     }

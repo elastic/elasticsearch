@@ -41,7 +41,9 @@ import java.util.Map;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThan;
 
 /** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
 public class ChildPageReaderTests extends ListReadTestCase {
@@ -359,15 +361,14 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
-    /** The decoder of the levels keeps a copy of a packed run, so the levels of a page are charged until the reader closes. */
+    /** The decoder of the levels keeps a copy of a packed run, so the longest levels of a page so far are charged until it closes. */
     public void testLevelsAreCharged() {
-        int[] reps = new int[64];
-        int[] defs = new int[64];
-        for (int i = 0; i < reps.length; i++) {
-            reps[i] = i % 3 == 0 ? 0 : 1;
-            defs[i] = VALUE;
-        }
-        DataPageV2 page = (DataPageV2) v2(reps, defs, 1);
+        DataPageV2 first = levelsPage(64);
+        DataPageV2 longer = levelsPage(512);
+        DataPageV2 shorter = levelsPage(8);
+        long most = longer.getRepetitionLevels().size();
+        assertThat(most, greaterThan(first.getRepetitionLevels().size()));
+        assertThat(shorter.getRepetitionLevels().size(), lessThan(first.getRepetitionLevels().size()));
         long[] charged = new long[1];
         CircuitBreaker counting = new LimitedBreaker("levels", ByteSizeValue.ofMb(1)) {
             @Override
@@ -379,12 +380,28 @@ public class ChildPageReaderTests extends ListReadTestCase {
             }
         };
         ColumnDescriptor x = plan().reference().descriptor();
-        try (ChildPageReader reader = new ChildPageReader(pages(page), x, "items.x", FILE, counting, DefinitionLevels.IGNORED)) {
+        PageReader pages = pages(first, longer, shorter);
+        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, DefinitionLevels.IGNORED)) {
             assertNotNull(reader.readPage());
-            assertEquals(page.getRepetitionLevels().size(), charged[0]);
-            assertThat(counting.getUsed(), greaterThanOrEqualTo(charged[0]));
+            assertEquals(first.getRepetitionLevels().size(), charged[0]);
+            assertNotNull(reader.readPage());
+            assertEquals(most, charged[0]);
+            assertNotNull(reader.readPage());
+            assertEquals(most, charged[0]);
+            assertThat(counting.getUsed(), greaterThanOrEqualTo(most));
         }
         assertEquals(0, counting.getUsed());
+    }
+
+    /** Rows of three entries, so that the repetition levels are packed and grow with the page. */
+    private static DataPageV2 levelsPage(int entries) {
+        int[] reps = new int[entries];
+        int[] defs = new int[entries];
+        for (int i = 0; i < entries; i++) {
+            reps[i] = i % 3 == 0 ? 0 : 1;
+            defs[i] = VALUE;
+        }
+        return (DataPageV2) v2(reps, defs, 1);
     }
 
     /** A page that is cut off, or whose levels are said to be longer than it is. */

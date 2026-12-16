@@ -196,26 +196,29 @@ public class ParquetListExpandBenchmark {
                 throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
             }
             // A child that the reader cannot resolve reads as null, with the right number of rows.
-            String lastName = null;
+            // And the repeated column, which a row count does not show: each output row has the name of its file row.
+            int row = 0;
+            BytesRef scratch = new BytesRef();
             try (CloseableIterator<Page> pages = bench.pages()) {
                 while (pages.hasNext()) {
                     Page page = pages.next();
-                    int rows = page.getPositionCount();
-                    boolean hasNulls = rows > 0 && page.getBlock(2).mayHaveNulls();
-                    if (rows > 0) {
+                    try {
+                        int rows = page.getPositionCount();
+                        if (rows > 0 && page.getBlock(2).mayHaveNulls()) {
+                            throw new AssertionError(cell + " read a null child");
+                        }
                         BytesRefBlock names = page.getBlock(1);
-                        lastName = names.getBytesRef(names.getFirstValueIndex(rows - 1), new BytesRef()).utf8ToString();
-                    }
-                    page.releaseBlocks();
-                    if (hasNulls) {
-                        throw new AssertionError(cell + " read a null child");
+                        for (int p = 0; p < rows && query.equals("all"); p++, row++) {
+                            String name = names.getBytesRef(names.getFirstValueIndex(p), scratch).utf8ToString();
+                            String expectedName = "the name of row " + row / elements;
+                            if (expectedName.equals(name) == false) {
+                                throw new AssertionError(cell + " read [" + name + "] in row " + row + ", expected [" + expectedName + "]");
+                            }
+                        }
+                    } finally {
+                        page.releaseBlocks();
                     }
                 }
-            }
-            // The repeated column, which a row count does not show.
-            String expectedName = "the name of row " + (fileRows - 1);
-            if (query.equals("all") && expectedName.equals(lastName) == false) {
-                throw new AssertionError(cell + " read [" + lastName + "] as the last name, expected [" + expectedName + "]");
             }
         } catch (IOException e) {
             throw new AssertionError(cell + " failed", e);

@@ -45,6 +45,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutionException;
@@ -56,6 +57,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.function.LongFunction;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.greaterThan;
@@ -872,6 +875,615 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             assertEquals(-1L, service.publishPrefixListingIfLonger(key2, smallPrefix, "t1", 4, gen2));
             assertNull("prefix must not overwrite resident complete listing", service.getPrefixListingIfPresent(key2));
             assertSame(complete, service.getListingIfPresent(key2));
+        }
+    }
+
+    /**
+     * Two callers reaching EOF concurrently on the same prefix race through the compactor barrier;
+     * exactly one promotes the listing and invalidates the prefix, while the loser returns {@code false}.
+     * Separately, replacing the prefix during the compactor barrier with the complete store empty pins
+     * the snapshot-identity predicate on its own.
+     */
+    public void testTwoConcurrentPromotersAtEofExactlyOneWins() throws Exception {
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/race/*.csv", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/race/a.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/race/b.csv"), 10, Instant.EPOCH));
+            long gen = service.captureListingGeneration(key);
+            long chain = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen);
+            assertTrue(chain > 0);
+
+            CyclicBarrier bothReadSnapshot = new CyclicBarrier(2);
+            Callable<Boolean> promoteAtBarrier = () -> service.promotePrefixToCompleteListing(
+                key,
+                "t1",
+                p2,
+                chain,
+                2L,
+                100,
+                1000,
+                entries -> {
+                    try {
+                        bothReadSnapshot.await(10, TimeUnit.SECONDS);
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                    return GlobExpander.compactedListingOf(entries, "s3://bucket/race/*.csv", HIVE_ON);
+                }
+            );
+            Future<Boolean> f1 = executor.submit(promoteAtBarrier);
+            Future<Boolean> f2 = executor.submit(promoteAtBarrier);
+
+            boolean r1 = f1.get(10, TimeUnit.SECONDS);
+            boolean r2 = f2.get(10, TimeUnit.SECONDS);
+            assertTrue("exactly one promoter must win: r1=" + r1 + ", r2=" + r2, r1 ^ r2);
+            FileList promoted = service.getListingIfPresent(key);
+            assertNotNull(promoted);
+            assertEquals(2, promoted.fileCount());
+            assertNull("winning promotion must invalidate prefix store", service.getPrefixListingIfPresent(key));
+
+            // Pin snapshot-identity check alone: replace prefix inside compactor while complete store stays empty.
+            ListingCacheKey replaceKey = ListingCacheKey.build("s3", "bucket", "/race-id/*.csv", "ep1", "", Map.of(), "unbounded");
+            long origChain = service.publishPrefixListingIfLonger(replaceKey, p1, "t1", 1, service.captureListingGeneration(replaceKey));
+            long[] replacementChain = { -1L };
+            assertFalse(
+                "replaced prefix snapshot must refuse promotion even with empty complete store",
+                service.promotePrefixToCompleteListing(replaceKey, "t1", p2, origChain, 2L, 100, 1000, entries -> {
+                    assertTrue(service.invalidateIfPrefixTokenMatches(replaceKey, "t1", origChain));
+                    replacementChain[0] = service.publishPrefixListingIfLonger(
+                        replaceKey,
+                        p1,
+                        "t1-new",
+                        1,
+                        service.captureListingGeneration(replaceKey)
+                    );
+                    assertTrue(replacementChain[0] > origChain);
+                    assertNull(service.getListingIfPresent(replaceKey));
+                    return GlobExpander.compactedListingOf(entries, "s3://bucket/race-id/*.csv", HIVE_ON);
+                })
+            );
+            assertNull(service.getListingIfPresent(replaceKey));
+            var surviving = service.getPrefixListingIfPresent(replaceKey);
+            assertNotNull(surviving);
+            assertEquals(replacementChain[0], surviving.chainId());
+        } finally {
+            terminate(executor);
+        }
+    }
+
+    /**
+     * G1: a promoted listing inherits the originating chain's deadline ({@code firstPageWriteNanos + ttl})
+     * and is never served past one TTL from page 1 by any read path.
+     */
+    public void testPromotePrefixDeadlineCapsAtOriginalChainTtl() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            String pattern = "s3://bucket/g1/*.csv";
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/g1/*.csv", "ep1", "", Map.of(), "unbounded");
+            List<StorageEntry> p1 = List.of(new StorageEntry(StoragePath.of("s3://bucket/g1/a.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p2 = List.of(new StorageEntry(StoragePath.of("s3://bucket/g1/b.csv"), 10, Instant.EPOCH));
+            List<StorageEntry> p3 = List.of(new StorageEntry(StoragePath.of("s3://bucket/g1/c.csv"), 10, Instant.EPOCH));
+
+            long gen1 = service.captureListingGeneration(key);
+            long chain1 = service.publishPrefixListingIfLonger(key, p1, "t1", 1, gen1);
+            assertTrue(chain1 > 0);
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(5));
+            assertTrue(service.publishPrefetchedPage(key, "t1", p2, "t2", 2, chain1));
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(7));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t2",
+                    p3,
+                    chain1,
+                    3L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, pattern, HIVE_ON)
+                )
+            );
+            assertNull(service.getPrefixListingIfPresent(key));
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(10) - 1L);
+            FileList live = service.getListingIfPresent(key);
+            assertNotNull("promoted entry must still hit before 1x TTL from page 1", live);
+            assertEquals(3, live.fileCount());
+            assertSame(live, service.getOrComputeListing(key, k -> {
+                fail("live promoted entry must not invoke sync loader");
+                return null;
+            }));
+
+            // Past 1x TTL from page 1 (promoted at t=7s): all read paths treat it as expired,
+            // and reading the expired promoted entry does not count a cache hit or promote it in the LRU.
+            clockNanos.set(TimeUnit.SECONDS.toNanos(10));
+            assertNull("promoted entry must expire at original chain deadline", service.getListingIfPresent(key));
+
+            clockNanos.set(TimeUnit.SECONDS.toNanos(11));
+            assertNull(service.getListingIfPresent(key));
+            long hitsBeforeExpiredRead = (Long) service.usageStats().get("listing_cache.hits");
+            long missesBeforeExpiredRead = (Long) service.usageStats().get("listing_cache.misses");
+            AtomicInteger syncLoads = new AtomicInteger();
+            FileList freshSync = GlobExpander.compactedListingOf(p1, pattern, HIVE_ON);
+            assertSame(freshSync, service.getOrComputeListing(key, k -> {
+                syncLoads.incrementAndGet();
+                return freshSync;
+            }));
+            assertEquals(1, syncLoads.get());
+            assertEquals(
+                "expired entry must not count as cache hit",
+                hitsBeforeExpiredRead,
+                service.usageStats().get("listing_cache.hits")
+            );
+            assertEquals(
+                "expired entry must count as one cache miss",
+                missesBeforeExpiredRead + 1L,
+                service.usageStats().get("listing_cache.misses")
+            );
+
+            // Verify async path and fresh prefix admission after expiry on separate keys.
+            ListingCacheKey asyncKey = ListingCacheKey.build("s3", "bucket", "/g1-async/*.csv", "ep1", "", Map.of(), "unbounded");
+            long chainAsync = service.publishPrefixListingIfLonger(asyncKey, p1, "t1", 1, service.captureListingGeneration(asyncKey));
+            clockNanos.set(TimeUnit.SECONDS.toNanos(18));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    asyncKey,
+                    "t1",
+                    p2,
+                    chainAsync,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, "s3://bucket/g1-async/*.csv", HIVE_ON)
+                )
+            );
+            clockNanos.set(TimeUnit.SECONDS.toNanos(21));
+            AtomicInteger asyncLoads = new AtomicInteger();
+            FileList freshAsync = GlobExpander.compactedListingOf(p1, "s3://bucket/g1-async/*.csv", HIVE_ON);
+            PlainActionFuture<FileList> asyncFut = new PlainActionFuture<>();
+            service.getOrComputeListingAsync(asyncKey, l -> {
+                asyncLoads.incrementAndGet();
+                l.onResponse(freshAsync);
+            }, asyncFut);
+            assertSame(freshAsync, asyncFut.actionGet());
+            assertEquals(1, asyncLoads.get());
+
+            ListingCacheKey prefixReplaceKey = ListingCacheKey.build("s3", "bucket", "/g1-pfx/*.csv", "ep1", "", Map.of(), "unbounded");
+            long chainReplace = service.publishPrefixListingIfLonger(
+                prefixReplaceKey,
+                p1,
+                "t1",
+                1,
+                service.captureListingGeneration(prefixReplaceKey)
+            );
+            clockNanos.set(TimeUnit.SECONDS.toNanos(28));
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    prefixReplaceKey,
+                    "t1",
+                    p2,
+                    chainReplace,
+                    2L,
+                    100,
+                    1000,
+                    entries -> GlobExpander.compactedListingOf(entries, "s3://bucket/g1-pfx/*.csv", HIVE_ON)
+                )
+            );
+            clockNanos.set(TimeUnit.SECONDS.toNanos(31));
+            long freshChain = service.publishPrefixListingIfLonger(
+                prefixReplaceKey,
+                p1,
+                "t1-new",
+                1,
+                service.captureListingGeneration(prefixReplaceKey)
+            );
+            assertTrue("fresh prefix must replace expired promoted listing", freshChain > 0);
+            assertNotNull(service.getPrefixListingIfPresent(prefixReplaceKey));
+        }
+    }
+
+    public void testExpiredPromotedEntryDoesNotCountHitAndCeilingIncludesShallowWeight() throws Exception {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallCache = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "8kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(smallCache, clockNanos::get)) {
+            long maxEntry = service.listingMaxEntryBytes();
+            StoragePath path = StoragePath.of("s3://bucket/lru/a.csv");
+            String pattern = "s3://bucket/lru/*.csv";
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+                .estimatedBytes();
+            LongFunction<FileList> weightedList = targetBytes -> {
+                int padChars = Math.toIntExact((targetBytes - baseBytes) / Character.BYTES);
+                FileList built = GlobExpander.compactedListingOf(
+                    List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                    pattern,
+                    HIVE_ON
+                );
+                assertEquals(targetBytes, built.estimatedBytes());
+                return built;
+            };
+
+            // Shallow wrapper weight is included in both weigher and admission ceiling.
+            StorageEntry e1 = new StorageEntry(path, 10, Instant.EPOCH);
+            ListingCacheKey fitKey = ListingCacheKey.build("s3", "bucket", "/ceil-fit/*.csv", "ep1", "", Map.of(), "unbounded");
+            long fitChain = service.publishPrefixListingIfLonger(fitKey, List.of(e1), "t1", 1, service.captureListingGeneration(fitKey));
+            long maxFileBytes = (maxEntry - ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES) & ~1L;
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    fitKey,
+                    "t1",
+                    List.of(),
+                    fitChain,
+                    1L,
+                    100,
+                    100,
+                    entries -> weightedList.apply(maxFileBytes)
+                )
+            );
+            assertEquals(
+                maxFileBytes + ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES,
+                service.usageStats().get("listing_cache.weight_bytes")
+            );
+
+            ListingCacheKey overKey = ListingCacheKey.build("s3", "bucket", "/ceil-over/*.csv", "ep1", "", Map.of(), "unbounded");
+            long overChain = service.publishPrefixListingIfLonger(overKey, List.of(e1), "t1", 1, service.captureListingGeneration(overKey));
+            assertFalse(
+                "fileCount+shallow bytes exceeding maxEntry must refuse promotion",
+                service.promotePrefixToCompleteListing(
+                    overKey,
+                    "t1",
+                    List.of(),
+                    overChain,
+                    1L,
+                    100,
+                    100,
+                    entries -> weightedList.apply(maxFileBytes + Character.BYTES)
+                )
+            );
+            assertNull(service.getListingIfPresent(overKey));
+            service.clearAll();
+
+            // Reading an expired promoted entry (even when reload fails) must not record a cache hit.
+            ListingCacheKey kExpired = ListingCacheKey.build("s3", "bucket", "/exp-stat/*.csv", "ep1", "", Map.of(), "unbounded");
+            long chainExp = service.publishPrefixListingIfLonger(
+                kExpired,
+                List.of(e1),
+                "t1",
+                1,
+                service.captureListingGeneration(kExpired)
+            );
+            long smallBytes = ((maxFileBytes / 2L) & ~1L);
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    kExpired,
+                    "t1",
+                    List.of(),
+                    chainExp,
+                    1L,
+                    100,
+                    100,
+                    entries -> weightedList.apply(smallBytes)
+                )
+            );
+            clockNanos.set(TimeUnit.SECONDS.toNanos(11));
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            long missesBefore = (Long) service.usageStats().get("listing_cache.misses");
+            expectThrows(
+                RuntimeException.class,
+                () -> service.getOrComputeListing(kExpired, k -> { throw new RuntimeException("reload failed"); })
+            );
+            assertEquals(hitsBefore, service.usageStats().get("listing_cache.hits"));
+            assertEquals(missesBefore + 1L, service.usageStats().get("listing_cache.misses"));
+        }
+    }
+
+    /**
+     * An unexpired prefix entry at an UNBOUNDED key is not servable for a full listing load and
+     * must record a miss (without recording a hit) in {@code listing_cache.misses}.
+     */
+    public void testUnexpiredPrefixEntryRecordsListingCacheMissOnFullLoad() {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/prefix-miss/*.csv", "ep1", "", Map.of(), "unbounded");
+            StorageEntry e1 = new StorageEntry(StoragePath.of("s3://bucket/prefix-miss/a.csv"), 10, Instant.EPOCH);
+            long chain = service.publishPrefixListingIfLonger(key, List.of(e1), "t1", 1, service.captureListingGeneration(key));
+            assertTrue(chain > 0);
+
+            long hitsBefore = (Long) service.usageStats().get("listing_cache.hits");
+            long missesBefore = (Long) service.usageStats().get("listing_cache.misses");
+            expectThrows(
+                RuntimeException.class,
+                () -> service.getOrComputeListing(key, k -> { throw new RuntimeException("full load failed"); })
+            );
+            assertEquals(hitsBefore, service.usageStats().get("listing_cache.hits"));
+            assertEquals(missesBefore + 1L, service.usageStats().get("listing_cache.misses"));
+        }
+    }
+
+    /**
+     * Guards for EOF promotion: G6 pre-copy byte bound, G3 discovered/listed caps, G4 empty-total vs
+     * non-empty prefix with empty tail, stale token/chain, and expired prefix snapshot.
+     */
+    public void testPromotePrefixGuardsExpiredCapsEmptyAndByteBound() {
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings smallCache = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "256kb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(smallCache, clockNanos::get)) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/guards/*.csv", "ep1", "", Map.of(), "unbounded");
+            StorageEntry e1 = new StorageEntry(StoragePath.of("s3://bucket/guards/a.csv"), 10, Instant.EPOCH);
+            StorageEntry e2 = new StorageEntry(StoragePath.of("s3://bucket/guards/b.csv"), 10, Instant.EPOCH);
+            long chain = service.publishPrefixListingIfLonger(key, List.of(e1), "t1", 1, service.captureListingGeneration(key));
+            assertTrue(chain > 0);
+
+            AtomicBoolean compactorCalled = new AtomicBoolean(false);
+            Function<List<StorageEntry>, FileList> trackingCompactor = entries -> {
+                compactorCalled.set(true);
+                return GlobExpander.compactedListingOf(entries, "s3://bucket/guards/*.csv", HIVE_ON);
+            };
+            // Stale token / chainId refused before copying.
+            assertFalse(service.promotePrefixToCompleteListing(key, "wrong-token", List.of(e2), chain, 2L, 100, 100, trackingCompactor));
+            assertFalse(service.promotePrefixToCompleteListing(key, "t1", List.of(e2), chain + 1, 2L, 100, 100, trackingCompactor));
+            // G3 caps refused before copying.
+            assertFalse(service.promotePrefixToCompleteListing(key, "t1", List.of(e2), chain, 2L, 1, 100, trackingCompactor));
+            assertFalse(service.promotePrefixToCompleteListing(key, "t1", List.of(e2), chain, 5L, 100, 4, trackingCompactor));
+            // G6 pre-copy byte bound refused before copying.
+            int overMaxEntries = (int) (service.listingMaxEntryBytes() / FileList.LISTING_BYTES_PER_ENTRY) + 2;
+            List<StorageEntry> oversizedTail = new ArrayList<>(overMaxEntries);
+            for (int i = 0; i < overMaxEntries; i++) {
+                oversizedTail.add(new StorageEntry(StoragePath.of("s3://bucket/guards/f-" + i + ".csv"), 10, Instant.EPOCH));
+            }
+            assertFalse(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    oversizedTail,
+                    chain,
+                    overMaxEntries + 1L,
+                    100_000,
+                    100_000,
+                    trackingCompactor
+                )
+            );
+            assertFalse("guards must refuse before copying or calling compactor", compactorCalled.get());
+
+            // G4: empty snapshot + empty tail refused; non-empty prefix + empty tail succeeds.
+            ListingCacheKey emptyKey = ListingCacheKey.build("s3", "bucket", "/empty/*.csv", "ep1", "", Map.of(), "unbounded");
+            long emptyChain = service.publishPrefixListingIfLonger(
+                emptyKey,
+                List.of(),
+                "t1",
+                2,
+                service.captureListingGeneration(emptyKey)
+            );
+            assertTrue(emptyChain > 0);
+            assertFalse(service.promotePrefixToCompleteListing(emptyKey, "t1", List.of(), emptyChain, 4L, 100, 100, trackingCompactor));
+            assertFalse(compactorCalled.get());
+            assertTrue(
+                "G4: non-empty prefix with empty trailing page must promote",
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    List.of(),
+                    chain,
+                    3L,
+                    100,
+                    100,
+                    entries -> GlobExpander.compactedListingOf(entries, "s3://bucket/guards/*.csv", HIVE_ON)
+                )
+            );
+            assertEquals(1, service.getListingIfPresent(key).fileCount());
+
+            // Expired prefix snapshot refused.
+            ListingCacheKey expKey = ListingCacheKey.build("s3", "bucket", "/exp/*.csv", "ep1", "", Map.of(), "unbounded");
+            long expChain = service.publishPrefixListingIfLonger(expKey, List.of(e1), "t1", 1, service.captureListingGeneration(expKey));
+            clockNanos.set(TimeUnit.SECONDS.toNanos(11));
+            assertFalse(service.promotePrefixToCompleteListing(expKey, "t1", List.of(e2), expChain, 2L, 100, 100, trackingCompactor));
+            assertFalse(compactorCalled.get());
+        }
+    }
+
+    /**
+     * Boundary pin (Sol P2): ordinary eager listings do not pay the 24-byte inherited-deadline wrapper weight,
+     * so a listing within 24 bytes of {@code listingMaxEntryBytes} is admitted and repeat reads hit with 0 LISTs.
+     */
+    public void testOrdinaryListingWithinShallowOverheadAdmittedAndHits() throws Exception {
+        Settings smallCache = Settings.builder().put("esql.external.cache.enabled", true).put("esql.external.cache.size", "8kb").build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(smallCache)) {
+            long maxEntry = service.listingMaxEntryBytes();
+            StoragePath path = StoragePath.of("s3://bucket/boundary/a.csv");
+            String pattern = "s3://bucket/boundary/*.csv";
+            long baseBytes = GlobExpander.compactedListingOf(List.of(new StorageEntry(path, 10, Instant.EPOCH, "")), pattern, HIVE_ON)
+                .estimatedBytes();
+            long boundaryBytes = maxEntry & ~1L;
+            assertTrue(
+                "boundary bytes must be within 24B of maxEntry",
+                maxEntry - boundaryBytes < ExternalSourceCacheService.LISTING_ENTRY_SHALLOW_BYTES
+            );
+            int padChars = Math.toIntExact((boundaryBytes - baseBytes) / Character.BYTES);
+            FileList boundaryList = GlobExpander.compactedListingOf(
+                List.of(new StorageEntry(path, 10, Instant.EPOCH, "v".repeat(padChars))),
+                pattern,
+                HIVE_ON
+            );
+            assertEquals(boundaryBytes, boundaryList.estimatedBytes());
+
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/boundary/*.csv", "ep1", "", Map.of(), "unbounded");
+            AtomicInteger loaderCalls = new AtomicInteger();
+            assertSame(boundaryList, service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return boundaryList;
+            }));
+            assertEquals(1, loaderCalls.get());
+            assertEquals(boundaryBytes, service.usageStats().get("listing_cache.weight_bytes"));
+            assertSame(boundaryList, service.getOrComputeListing(key, k -> {
+                loaderCalls.incrementAndGet();
+                return boundaryList;
+            }));
+            assertEquals("repeat read must hit without invoking loader", 1, loaderCalls.get());
+        }
+    }
+
+    /**
+     * Explicit deadline presence pin (Sol P3): when the head starts at {@code Long.MAX_VALUE - listingTtlNanos},
+     * the prefix carries {@code Long.MAX_VALUE} as a real deadline, promotes, and expires at {@code Long.MAX_VALUE}.
+     */
+    public void testMaxLongRealDeadlinePromotesAndExpiresAtDeadline() {
+        long ttlNanos = TimeUnit.SECONDS.toNanos(10);
+        AtomicLong clockNanos = new AtomicLong(Long.MAX_VALUE - ttlNanos);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/max-long/*.csv", "ep1", "", Map.of(), "unbounded");
+            StorageEntry e1 = new StorageEntry(StoragePath.of("s3://bucket/max-long/a.csv"), 10, Instant.EPOCH);
+            StorageEntry e2 = new StorageEntry(StoragePath.of("s3://bucket/max-long/b.csv"), 10, Instant.EPOCH);
+            long chain = service.publishPrefixListingIfLonger(key, List.of(e1), "t1", 1, service.captureListingGeneration(key));
+            assertTrue(chain > 0);
+            assertEquals(Long.MAX_VALUE, service.getPrefixListingIfPresent(key).expiresAtNanos());
+
+            clockNanos.set(Long.MAX_VALUE - ttlNanos / 2L);
+            assertTrue(
+                service.promotePrefixToCompleteListing(
+                    key,
+                    "t1",
+                    List.of(e2),
+                    chain,
+                    2L,
+                    100,
+                    100,
+                    entries -> GlobExpander.compactedListingOf(entries, "s3://bucket/max-long/*.csv", HIVE_ON)
+                )
+            );
+            clockNanos.set(Long.MAX_VALUE - 1L);
+            assertNotNull(service.getListingIfPresent(key));
+            clockNanos.set(Long.MAX_VALUE);
+            assertNull("promoted entry with Long.MAX_VALUE deadline must expire at Long.MAX_VALUE", service.getListingIfPresent(key));
+        }
+    }
+
+    /**
+     * Listener completion pin (Contrarian P3 #1): when the caller's {@code onResponse} throws,
+     * {@code getOrComputeListingAsync} must not route that failure back into the caller's {@code onFailure}.
+     */
+    public void testAsyncListingCallerOnResponseThrowsCompletesOnce() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            ListingCacheKey key = ListingCacheKey.build("s3", "bucket", "/throw-resp/*.csv", "ep1", "", Map.of(), "unbounded");
+            FileList list = testCompactFileList();
+            AtomicReference<ActionListener<FileList>> loaderCb = new AtomicReference<>();
+            AtomicInteger onResponseCalls = new AtomicInteger();
+            AtomicInteger onFailureCalls = new AtomicInteger();
+
+            service.getOrComputeListingAsync(key, loaderCb::set, new ActionListener<>() {
+                @Override
+                public void onResponse(FileList files) {
+                    onResponseCalls.incrementAndGet();
+                    throw new RuntimeException("caller onResponse failed");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    onFailureCalls.incrementAndGet();
+                }
+            });
+            try {
+                loaderCb.get().onResponse(list);
+            } catch (RuntimeException | AssertionError ignored) {
+                // safeMap rethrows caller onResponse failures (and asserts under -ea) without calling onFailure.
+            }
+            assertEquals(1, onResponseCalls.get());
+            assertEquals("throwing caller onResponse must not call onFailure", 0, onFailureCalls.get());
+        }
+    }
+
+    /**
+     * Near-deadline floor pin (Contrarian P3 #3): multi-page promotion is skipped when remaining chain TTL is
+     * below {@code listingTtlNanos / 4} and promoted when at or above that floor.
+     */
+    public void testPromotePrefixNearDeadlineFloorSkippedAndOutsidePromoted() {
+        long ttlNanos = TimeUnit.SECONDS.toNanos(10);
+        long floorNanos = ttlNanos / 4L;
+        AtomicLong clockNanos = new AtomicLong(0L);
+        Settings settings = Settings.builder()
+            .put("esql.external.cache.enabled", true)
+            .put("esql.external.cache.size", "10mb")
+            .put("esql.external.cache.listing.ttl", "10s")
+            .build();
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(settings, clockNanos::get)) {
+            StorageEntry e1 = new StorageEntry(StoragePath.of("s3://bucket/floor/a.csv"), 10, Instant.EPOCH);
+            StorageEntry e2 = new StorageEntry(StoragePath.of("s3://bucket/floor/b.csv"), 10, Instant.EPOCH);
+            Function<List<StorageEntry>, FileList> compactor = entries -> GlobExpander.compactedListingOf(
+                entries,
+                "s3://bucket/floor/*.csv",
+                HIVE_ON
+            );
+
+            ListingCacheKey insideKey = ListingCacheKey.build("s3", "bucket", "/floor-in/*.csv", "ep1", "", Map.of(), "unbounded");
+            long insideChain = service.publishPrefixListingIfLonger(
+                insideKey,
+                List.of(e1),
+                "t1",
+                1,
+                service.captureListingGeneration(insideKey)
+            );
+            clockNanos.set(ttlNanos - floorNanos + 1L);
+            assertFalse(
+                "promotion inside listingTtlNanos/4 floor must be skipped",
+                service.promotePrefixToCompleteListing(insideKey, "t1", List.of(e2), insideChain, 2L, 100, 100, compactor)
+            );
+            assertNull(service.getListingIfPresent(insideKey));
+            assertNotNull(service.getPrefixListingIfPresent(insideKey));
+
+            clockNanos.set(0L);
+            ListingCacheKey outsideKey = ListingCacheKey.build("s3", "bucket", "/floor-out/*.csv", "ep1", "", Map.of(), "unbounded");
+            long outsideChain = service.publishPrefixListingIfLonger(
+                outsideKey,
+                List.of(e1),
+                "t1",
+                1,
+                service.captureListingGeneration(outsideKey)
+            );
+            clockNanos.set(ttlNanos - floorNanos);
+            assertTrue(
+                "promotion at listingTtlNanos/4 floor must succeed",
+                service.promotePrefixToCompleteListing(outsideKey, "t1", List.of(e2), outsideChain, 2L, 100, 100, compactor)
+            );
+            assertNotNull(service.getListingIfPresent(outsideKey));
+            assertNull(service.getPrefixListingIfPresent(outsideKey));
+
+            // Compaction/wait consuming remaining TTL past the floor must still skip publication inside runIfNoFlight.
+            clockNanos.set(0L);
+            ListingCacheKey driftedKey = ListingCacheKey.build("s3", "bucket", "/floor-drift/*.csv", "ep1", "", Map.of(), "unbounded");
+            long driftedChain = service.publishPrefixListingIfLonger(
+                driftedKey,
+                List.of(e1),
+                "t1",
+                1,
+                service.captureListingGeneration(driftedKey)
+            );
+            clockNanos.set(floorNanos); // 7.5s remaining at entry
+            assertFalse(
+                "promotion whose remaining TTL drops below floor during compaction must be skipped",
+                service.promotePrefixToCompleteListing(driftedKey, "t1", List.of(e2), driftedChain, 2L, 100, 100, entries -> {
+                    clockNanos.set(ttlNanos - 1L);
+                    return compactor.apply(entries);
+                })
+            );
+            assertNull("drifted entry must not be published", service.getListingIfPresent(driftedKey));
+            assertNotNull("prefix must remain when drifted promotion skips", service.getPrefixListingIfPresent(driftedKey));
         }
     }
 

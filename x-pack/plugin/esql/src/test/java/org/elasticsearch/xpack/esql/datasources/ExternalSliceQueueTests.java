@@ -1560,6 +1560,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             List.of(),
             listedFrom,
             res::incrementAndGet,
+            null,
             null
         );
     }

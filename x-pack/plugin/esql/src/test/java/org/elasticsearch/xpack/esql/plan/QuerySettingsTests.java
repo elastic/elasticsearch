@@ -238,27 +238,18 @@ public class QuerySettingsTests extends ESTestCase {
         assertInvalid(setting.name(), Literal.fromBoolean(Source.EMPTY, true), "Setting [param_any_value] must be of type KEYWORD");
     }
 
-    public void testParamAnyValueIsSnapshotOnly() {
+    public void testParamAnyValueIsAvailableOnReleaseBuilds() {
         var setting = QuerySettings.PARAM_ANY_VALUE;
 
-        assertThat(setting.snapshotOnly(), is(true));
+        assertThat(setting.snapshotOnly(), is(false));
         assertThat(QuerySettings.applicableIn(true, false), hasItem(setting));
-        assertThat(QuerySettings.applicableIn(false, false), not(hasItem(setting)));
-        assertThat(QuerySettings.applicableIn(false, true), not(hasItem(setting)));
+        assertThat(QuerySettings.applicableIn(false, false), hasItem(setting));
+        assertThat(QuerySettings.applicableIn(false, true), hasItem(setting));
 
-        // SET is rejected while parsing
-        assertInvalid(
-            setting.name(),
-            new SettingsValidationContext(false, false),
-            of("__ANY__"),
-            "Setting [param_any_value] is only available in snapshot builds"
-        );
-        // the request body is rejected while resolving
-        var ex = expectThrows(
-            VerificationException.class,
-            () -> QuerySettings.resolve(Map.of(QuerySettings.PARAM_ANY_VALUE, "*"), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED)
-        );
-        assertThat(ex.getMessage(), containsString("Setting [param_any_value] is only available in snapshot builds"));
+        // SET is accepted while parsing
+        assertValid(setting, of("*"), equalTo("*"), NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
+        // the request body is accepted while resolving
+        assertThat(setting.get(QuerySettings.resolve(Map.of(setting, "*"), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED)), equalTo("*"));
     }
 
     public void testParamAnyValueIsRequestBodyExposedWithoutAliasOrClusterDefault() {
@@ -270,10 +261,10 @@ public class QuerySettingsTests extends ESTestCase {
     }
 
     public void testResolveParamAnyValuePrecedence() {
-        // Nothing supplied it: the default applies on snapshot builds only. On release builds the setting doesn't exist, so its default
-        // is not resolved, and it doesn't appear in the query log or in the settings sent to other nodes.
+        // Nothing supplied it: the default applies, on release builds too.
         ResolvedSettings onRelease = QuerySettings.resolve(Map.of(), null, NON_SNAPSHOT_CTX_WITH_CPS_ENABLED);
-        assertThat(onRelease, equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null)));
+        assertThat(onRelease, not(equalTo(onRelease.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
+        assertThat(QuerySettings.PARAM_ANY_VALUE.get(onRelease), equalTo("__ANY__"));
         ResolvedSettings onSnapshot = QuerySettings.resolve(Map.of(), null, SNAPSHOT_CTX_WITH_CPS_ENABLED);
         assertThat(onSnapshot, not(equalTo(onSnapshot.withOverride(QuerySettings.PARAM_ANY_VALUE, null))));
         assertThat(

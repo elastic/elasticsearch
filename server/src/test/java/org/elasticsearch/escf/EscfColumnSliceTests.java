@@ -253,6 +253,50 @@ public class EscfColumnSliceTests extends ESTestCase {
         assertNull(EscfColumn.windowBitSet(null, 0, 10));
     }
 
+    /**
+     * Checks {@link EscfColumn#windowValidity} against a bit-by-bit window, for word-aligned and unaligned starts, for
+     * windows that stop before the end of the source and ones that run past it (where the tail reads as absent), and for
+     * every density from all-absent to all-present.
+     */
+    public void testWindowValidityMatchesBitByBit() {
+        for (int iter = 0; iter < 500; iter++) {
+            int srcLength = randomIntBetween(1, 600);
+            FixedBitSet src = new FixedBitSet(srcLength);
+            double density = randomFrom(0.0, 0.5, 0.99, 1.0);
+            for (int i = 0; i < srcLength; i++) {
+                if (randomDouble() < density) {
+                    src.set(i);
+                }
+            }
+            int base = randomBoolean() ? 64 * randomIntBetween(0, srcLength / 64) : randomIntBetween(0, srcLength);
+            int count = randomBoolean() ? randomIntBetween(0, srcLength - base) : randomIntBetween(0, srcLength + 200 - base);
+
+            FixedBitSet expected = null;
+            for (int i = 0; i < count; i++) {
+                if (base + i >= srcLength || src.get(base + i) == false) {
+                    expected = new FixedBitSet(count);
+                    for (int j = 0; j < count; j++) {
+                        if (base + j < srcLength && src.get(base + j)) {
+                            expected.set(j);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            FixedBitSet actual = EscfColumn.windowValidity(src, base, count);
+            String msg = "srcLength=" + srcLength + " base=" + base + " count=" + count;
+            if (expected == null) {
+                assertNull(msg, actual);
+            } else {
+                assertNotNull(msg, actual);
+                assertEquals(msg, count, actual.length());
+                assertEquals(msg, expected, actual);
+            }
+        }
+        assertNull(EscfColumn.windowValidity(null, 0, 10));
+    }
+
     public void testArraySliceReadsAndRoundTrip() {
         // Build an ARRAY column directly:
         // 4 rows: [[1,2], [3], [], [4,5,6]]; child = LONG[1,2,3,4,5,6]

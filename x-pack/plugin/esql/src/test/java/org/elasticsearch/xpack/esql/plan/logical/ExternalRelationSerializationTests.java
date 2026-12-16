@@ -263,6 +263,54 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     }
 
     /**
+     * A list column, in {@code output} or only in the schema, reads back as a plain reference of the same name, type and
+     * nullability: its field is not sent.
+     */
+    public void testListColumnReadsBackWithoutItsField() throws IOException {
+        List<DatasetField> schema = List.of(
+            datasetColumn("id", DataType.LONG, false),
+            DatasetField.list("answers", true, datasetColumn("e", DataType.KEYWORD, true)),
+            DatasetField.list("tags", true, datasetColumn("e", DataType.KEYWORD, true))
+        );
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema.subList(0, 2));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://b/x.parquet", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            Source.EMPTY,
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        TransportVersion v96 = TransportVersion.fromId(9610007); // initial_9.6.1
+        for (TransportVersion version : List.of(TransportVersion.current(), v96)) {
+            ExternalRelation roundTripped = copyInstance(original, version);
+
+            Attribute answers = output.get(1);
+            assertThat(
+                roundTripped.output(),
+                equalTo(
+                    List.of(
+                        output.get(0),
+                        new ReferenceAttribute(Source.EMPTY, null, "answers", DataType.UNSUPPORTED, Nullability.TRUE, answers.id(), false)
+                    )
+                )
+            );
+            assertThat(
+                roundTripped.metadata().schema(),
+                equalTo(
+                    List.of(
+                        datasetColumn("id", DataType.LONG, false),
+                        datasetColumn("answers", DataType.UNSUPPORTED, true),
+                        datasetColumn("tags", DataType.UNSUPPORTED, true)
+                    )
+                )
+            );
+        }
+    }
+
+    /**
      * {@code METADATA _file.path} puts a metadata attribute in {@code output} under the name of a real schema column. The
      * schema slot must still carry the physical column, not the metadata attribute standing in its place: the read-back
      * schema cannot tell the two apart, but a reader keeping the slot as attributes drops virtual ones.

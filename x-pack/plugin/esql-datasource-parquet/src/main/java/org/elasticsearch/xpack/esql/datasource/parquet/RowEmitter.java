@@ -38,18 +38,17 @@ interface RowEmitter extends Releasable {
         }
 
         @Override
-        public Page restOfLastRow() {
+        public Emitted restOfLastRow() {
             return null;
         }
 
         @Override
-        public Page emit(Block[] blocks, @Nullable int[] keptRows, int keptCount) {
-            return new Page(keptCount, blocks);
-        }
-
-        @Override
-        public void countBatch(ParquetColumnDecoding.ListCorruptionHandler errors, int rowsRead, int droppedRows, boolean filtered) {
-            errors.completeBatch(rowsRead, droppedRows);
+        public Emitted emit(Block[] blocks, ReadRows rows) {
+            return new Emitted(
+                new Page(rows.keptCount(), blocks),
+                rows.read(),
+                rows.droppedForErrors() ? rows.read() - rows.keptCount() : 0
+            );
         }
 
         @Override
@@ -80,23 +79,31 @@ interface RowEmitter extends Releasable {
 
     /** The batch, when it is only more of the last row of the one before. Otherwise {@code null}, and its rows are to be read. */
     @Nullable
-    Page restOfLastRow();
+    Emitted restOfLastRow();
 
     /**
-     * The batch, from the rows that were read for it and kept. Puts the blocks of the page into {@code blocks}, which the
-     * caller closes when this fails.
-     *
-     * @param keptRows positions of the kept rows among the ones read, ascending; may be {@code null} when all or none were kept
+     * The batch, from the rows that were read for it. Puts the blocks of the page into {@code blocks}, which the caller closes
+     * when this fails.
      */
-    Page emit(Block[] blocks, @Nullable int[] keptRows, int keptCount);
+    Emitted emit(Block[] blocks, ReadRows rows);
 
     /**
-     * Counts towards the error budget of the read the batch that {@link #emit} or {@link #restOfLastRow} gave last.
+     * The rows read for a batch, of which {@code blocks} hold the kept ones.
      *
-     * @param droppedRows how many of {@code rowsRead} were dropped for a value that could not be converted
-     * @param filtered    whether rows were not kept because a filter rejected them, which is no error
+     * @param read             how many rows were read
+     * @param kept             positions of the kept rows among those, ascending; may be {@code null} when all or none were kept
+     * @param droppedForErrors whether the rows that were not kept held a value that could not be converted. Otherwise a filter
+     *                         rejected them, which is no error.
      */
-    void countBatch(ParquetColumnDecoding.ListCorruptionHandler errors, int rowsRead, int droppedRows, boolean filtered);
+    record ReadRows(int read, @Nullable int[] kept, int keptCount, boolean droppedForErrors) {}
+
+    /**
+     * A batch as it is emitted.
+     *
+     * @param rows   what the batch counts as in the error budget of the read
+     * @param errors how many of those were dropped for an error
+     */
+    record Emitted(Page page, int rows, int errors) {}
 
     /** Whether pages cannot be skipped by the rows that are wanted, so that a row group is read whole or not at all. */
     boolean needsEveryPage();

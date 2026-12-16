@@ -123,17 +123,17 @@ final class ListExpander implements Releasable {
             return values.positionsLeftInPage() > 0;
         }
 
-        /** The values of {@code kept}, {@code null} for all entries; {@code null} when none is kept. */
+        /** The values of the kept entries of the batch; {@code null} when none is kept. */
         @Nullable
-        Block read(@Nullable int[] kept, int keptEntries, BlockFactory blockFactory) {
+        Block read(KeptEntries kept, BlockFactory blockFactory) {
             try {
-                if (keptEntries == 0) {
+                if (kept.count == 0) {
                     values.skipRows(entries);
                     return null;
                 }
-                return kept == null
+                return kept.some == null
                     ? values.readBatch(entries, blockFactory)
-                    : values.readSurvivors(entries, blockFactory, kept, keptEntries);
+                    : values.readSurvivors(entries, blockFactory, kept.some, kept.count);
             } catch (RuntimeException e) {
                 throw readFailure(e);
             }
@@ -167,8 +167,8 @@ final class ListExpander implements Releasable {
         }
 
         @Override
-        Block read(@Nullable int[] kept, int keptEntries, BlockFactory blockFactory) {
-            try (Block inFile = super.read(kept, keptEntries, blockFactory)) {
+        Block read(KeptEntries kept, BlockFactory blockFactory) {
+            try (Block inFile = super.read(kept, blockFactory)) {
                 return inFile == null
                     ? null
                     : DeclaredTypeCoercions.castBlock(
@@ -182,6 +182,33 @@ final class ListExpander implements Releasable {
                         failed::set
                     );
             }
+        }
+    }
+
+    /**
+     * The entries of a batch that are in rows that are kept, in ascending order. One class with an array that can be absent, and
+     * not one class for each of all, some and none: {@link #entry} is asked for every entry of a batch.
+     */
+    private static final class KeptEntries {
+        static final KeptEntries NONE = new KeptEntries(new int[0], 0);
+
+        /** {@code null} when every entry of the batch is kept. */
+        @Nullable
+        private final int[] some;
+        private final int count;
+
+        private KeptEntries(@Nullable int[] some, int count) {
+            this.some = some;
+            this.count = count;
+        }
+
+        static KeptEntries all(int entries) {
+            return new KeptEntries(null, entries);
+        }
+
+        /** The {@code i}th kept entry, as its place in the batch. */
+        int entry(int i) {
+            return some == null ? i : some[i];
         }
     }
 
@@ -376,22 +403,21 @@ final class ListExpander implements Releasable {
         }
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         int[] rowOf = new int[entries];
-        int[] kept = keepsAll ? null : new int[entries];
-        int keptEntries = keepsAll ? allEntries(rowOf) : continuesRow ? 0 : entriesOf(keptRows, keptCount, kept, rowOf);
+        KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.NONE : entriesOf(keptRows, keptCount, rowOf);
         failed.clear();
         nullElementDropped = false;
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
             for (Child child : children) {
-                blocks[child.slot] = child.read(kept, keptEntries, blockFactory);
+                blocks[child.slot] = child.read(kept, blockFactory);
                 checkRowStarts(child);
             }
             if (continuesRow == false) {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
                 lastRowGiven = false;
             }
-            int length = keptEntries == 0 ? 0 : dropElements(blocks, kept, rowOf, keptEntries, blockFactory);
+            int length = kept.count == 0 ? 0 : dropElements(blocks, kept, rowOf, blockFactory);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
                     blocks[slot] = blockFactory.newConstantNullBlock(length);
@@ -406,7 +432,7 @@ final class ListExpander implements Releasable {
             missingElements.drop(entries);
             success = true;
             int[] outputRows = length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length);
-            return new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - keptEntries, failed.cardinality());
+            return new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - kept.count, failed.cardinality());
         } finally {
             if (success == false) {
                 Releasables.close(blocks);
@@ -428,15 +454,18 @@ final class ListExpander implements Releasable {
         }
     }
 
-    private int allEntries(int[] rowOf) {
+    /** Every entry of the batch, and in {@code rowOf} the row of each. */
+    private KeptEntries allEntries(int[] rowOf) {
         if (continuesRow == false) {
             reference.pages.rowStarts().rowOfEach(rowOf, entries);
         }
-        return entries;
+        return KeptEntries.all(entries);
     }
 
-    private int entriesOf(int[] keptRows, int keptCount, int[] kept, int[] rowOf) {
+    /** The entries of the rows in {@code keptRows}, and in {@code rowOf} for each of them its row's place among those. */
+    private KeptEntries entriesOf(int[] keptRows, int keptCount, int[] rowOf) {
         reference.pages.rowStarts().rowOfEach(rowOf, entries);
+        int[] kept = new int[entries];
         int count = 0;
         int next = 0;
         for (int entry = 0; entry < entries; entry++) {
@@ -452,7 +481,7 @@ final class ListExpander implements Releasable {
                 rowOf[count++] = next;
             }
         }
-        return count;
+        return new KeptEntries(kept, count);
     }
 
     private void checkRowStarts(Child child) {
@@ -477,14 +506,16 @@ final class ListExpander implements Releasable {
 
     /**
      * Takes out of the output the elements with a value that could not be converted, and the null elements, except one for a
-     * row that has nothing else. They are rare, so the children are first read with them, which also shows whether a child has
-     * a value where the reference has no element. A child without a value where the reference has an element reads as null.
+     * row that has only null elements. They are rare, so the children are first read with them, which also shows whether a
+     * child has a value where the reference has no element. A child without a value where the reference has an element reads
+     * as null.
      *
-     * @param kept the entries the blocks hold, {@code null} for all
+     * @param kept the entries the blocks hold
      * @return the number of output rows
      */
-    private int dropElements(Block[] blocks, @Nullable int[] kept, int[] rowOf, int count, BlockFactory blockFactory) {
-        checkNoValues(blocks, kept, count);
+    private int dropElements(Block[] blocks, KeptEntries kept, int[] rowOf, BlockFactory blockFactory) {
+        int count = kept.count;
+        checkNoValues(blocks, kept);
         boolean hasNulls = missingElements.hasNullElement(entries);
         if (hasNulls == false && failed.isEmpty()) {
             lastRowGiven = true;
@@ -495,7 +526,7 @@ final class ListExpander implements Releasable {
         boolean dropped = false;
         boolean given = continuesRow && lastRowGiven;
         for (int i = 0; i < count; i++) {
-            int entry = kept == null ? i : kept[i];
+            int entry = kept.entry(i);
             if (i > 0 && rowOf[i] != rowOf[i - 1]) {
                 if (given == false) {
                     output[length++] = i - 1;
@@ -533,19 +564,15 @@ final class ListExpander implements Releasable {
         return length;
     }
 
-    private void checkNoValues(Block[] blocks, @Nullable int[] kept, int count) {
+    private void checkNoValues(Block[] blocks, KeptEntries kept) {
         int position = 0;
         int entry = missingElements.nextMissing(0, entries);
         while (entry < entries) {
-            if (kept == null) {
-                checkNoValue(blocks, entry, entry);
-            } else {
-                while (position < count && kept[position] < entry) {
-                    position++;
-                }
-                if (position < count && kept[position] == entry) {
-                    checkNoValue(blocks, position, entry);
-                }
+            while (position < kept.count && kept.entry(position) < entry) {
+                position++;
+            }
+            if (position < kept.count && kept.entry(position) == entry) {
+                checkNoValue(blocks, position, entry);
             }
             entry = missingElements.nextMissing(entry + 1, entries);
         }

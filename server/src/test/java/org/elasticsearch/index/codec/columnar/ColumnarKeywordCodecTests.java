@@ -527,6 +527,9 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
      * An index created on or after {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} writes {@link FormatVersion#VERSION_NO_NULL_SLOTS}. One
      * created before it keeps its older format, whether it drops nulls or keeps a document of only nulls.
      */
+    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164):
+    // unmute when index.compound_format is wired to CompoundFormat; until then
+    // force-merge packs .cfs and columnarFormatVersion sees no top-level .cnm.
     public void testAnIndexThatDropsNullsWritesNoNullSlots() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         final List<String> docs = List.of("[null]", "[\"a\", null]", "\"\"", "[]", "[null, null]", "\"b\"");

@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapValueRead;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -32,6 +33,11 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
+import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
@@ -49,11 +55,11 @@ import java.util.TreeSet;
  * a name after a {@code STATS}, and a name above a view or a union.
  * <p>
  * This rule replaces the name by that expression where the command takes an expression: in a {@code WHERE}, an {@code EVAL}, a
- * {@code SORT}, a {@code STATS}, a {@code LIMIT ... BY}, a {@code DISSECT} or a {@code GROK}, the input of {@code URI_PARTS},
- * {@code REGISTERED_DOMAIN}, {@code USER_AGENT} and {@code IP_LOCATION}, the prompt of a {@code COMPLETION} and the fields of a
- * {@code RERANK}. It adds no column, so after {@code WHERE a.host == "x"} the
- * output has no {@code a.host}. A grouping {@code BY a.host} is named {@code a.host}, like every grouping expression is named by its
- * text.
+ * {@code SORT}, a {@code STATS}, a {@code LIMIT ... BY}, a {@code DISSECT} or a {@code GROK}, the input of {@code URI_PARTS}, {@code
+ * REGISTERED_DOMAIN}, {@code USER_AGENT} and {@code IP_LOCATION}, the prompt of a {@code COMPLETION}, the fields of a {@code
+ * RERANK}, the groupings of a {@code CHANGE_POINT} and the left side of {@code IN (subquery)}. It adds no column, so after {@code
+ * WHERE a.host == "x"} the output has no {@code a.host}. A grouping {@code BY a.host} is named {@code a.host}, like every grouping
+ * expression is named by its text.
  * <p>
  * A command that takes the name of a column, such as {@code KEEP}, {@code DROP}, {@code RENAME} or {@code MV_EXPAND}, does not take
  * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
@@ -150,6 +156,15 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
             case UnresolvedIpLocation ipLocation -> inExpressions(ipLocation, ipLocation.outputPrefix());
             case Completion completion -> inExpressions(completion, completion.targetField());
             case Rerank rerank -> inExpressions(rerank, rerank.scoreAttribute());
+            // The groupings are expressions; the value, the key and the two columns that it adds are names of columns
+            case ChangePoint changePoint -> inExpressions(
+                changePoint,
+                changePoint.value(),
+                changePoint.key(),
+                changePoint.targetType(),
+                changePoint.targetPvalue()
+            );
+            case AbstractInSubqueryJoin join -> inSubqueryJoin(join);
             // Every other command takes the names of columns, and a child is not a column
             default -> plan;
         };
@@ -169,6 +184,39 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
             }
             return read(name, scope);
         });
+    }
+
+    /**
+     * The left side of {@code IN (subquery)} is the key of a join, and a key is a column. So a child there is read into a column
+     * below the join, as a constant on the left side is, and the key is that column. The column is synthetic and is not part of the
+     * output of the query.
+     */
+    private static LogicalPlan inSubqueryJoin(AbstractInSubqueryJoin join) {
+        List<Attribute> scope = join.left().output();
+        List<Alias> reads = new ArrayList<>();
+        List<Attribute> leftFields = new ArrayList<>(join.config().leftFields().size());
+        for (Attribute field : join.config().leftFields()) {
+            Expression read = field instanceof UnresolvedAttribute name ? valueRead(name, scope) : null;
+            if (read == null) {
+                leftFields.add(field);
+            } else {
+                String column = Attribute.rawTemporaryName("child", field.name(), Integer.toString(reads.size()));
+                Alias alias = new Alias(field.source(), column, read, null, true);
+                reads.add(alias);
+                leftFields.add(alias.toAttribute());
+            }
+        }
+        if (reads.isEmpty()) {
+            return join;
+        }
+        LogicalPlan left = new Eval(join.source(), join.left(), reads);
+        JoinConfig config = new JoinConfig(join.config().type(), leftFields, join.config().rightFields(), join.config().joinOnConditions());
+        return switch (join) {
+            case MarkJoin mark -> new MarkJoin(mark.source(), left, mark.right(), config, mark.markAttribute());
+            case AntiJoin anti -> new AntiJoin(anti.source(), left, anti.right(), config);
+            case SemiJoin semi -> new SemiJoin(semi.source(), left, semi.right(), config);
+            default -> throw new IllegalStateException("unexpected join for IN (subquery) [" + join.getClass().getSimpleName() + "]");
+        };
     }
 
     /**

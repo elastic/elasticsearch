@@ -23,7 +23,9 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
 import java.util.ArrayList;
@@ -33,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -63,6 +66,54 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         LogicalPlan plan = flat().query("FROM flat | WHERE attrs.host == \"x\"");
         assertThat(Expressions.names(plan.output()), containsInAnyOrder("id", "attrs"));
         assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+    }
+
+    /**
+     * The left side of {@code IN (subquery)} is the key of a join. A child there is read into a synthetic column below the join,
+     * which is the key and is not part of the output. That holds in every mode of {@code unmapped_fields}.
+     */
+    public void testInSubqueryTakesAChildOnItsLeftSide() {
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            for (String command : List.of(
+                "WHERE a.host IN (FROM plain | KEEP name)",
+                "WHERE a.host NOT IN (FROM plain | KEEP name)",
+                "WHERE a.host IN (FROM plain | KEEP name) OR id > 3",
+                "WHERE (id, a.host) IN (FROM plain | KEEP id, name)",
+                "EVAL x = a.host IN (FROM plain | KEEP name)",
+                "STATS c = COUNT(*) WHERE a.host IN (FROM plain | KEEP name)"
+            )) {
+                String query = set + "FROM flat | RENAME attrs AS a | " + command;
+                LogicalPlan plan = flat().statement(query);
+                MapValueRead read = singleRead(plan);
+                assertThat(query, mapOf(read).name(), equalTo("a"));
+                assertThat(query, read.path(), equalTo("host"));
+                Join join = EsqlTestUtils.singleValue(plan.collect(AbstractInSubqueryJoin.class));
+                Attribute key = join.config().leftFields().getLast();
+                assertThat(query, key.synthetic(), equalTo(true));
+                Eval eval = as(join.left(), Eval.class);
+                assertThat(query, EsqlTestUtils.singleValue(eval.fields()).toAttribute(), equalTo(key));
+                assertThat(query, plan.output().stream().noneMatch(Attribute::synthetic), equalTo(true));
+            }
+        }
+        // Each IN has its own join, and its own read
+        LogicalPlan plan = flat().query(
+            "FROM flat | EVAL x = attrs.host IN (FROM plain | KEEP name), y = attrs.zone IN (FROM plain | WHERE id > 2 | KEEP name)"
+        );
+        assertThat(reads(plan).stream().map(MapValueRead::path).toList(), containsInAnyOrder("host", "zone"));
+        assertThat(Expressions.names(plan.output()), containsInAnyOrder("id", "attrs", "x", "y"));
+        // A name under no map stays an unknown column
+        flat().error("FROM flat | WHERE nope.x IN (FROM plain | KEEP name)", containsString("Unknown column [nope.x]"));
+    }
+
+    /**
+     * The groupings of a {@code CHANGE_POINT} are expressions. Its value and its key are the names of columns.
+     */
+    public void testChangePointTakesAChildInItsGroupings() {
+        LogicalPlan plan = flat().query("FROM flat | CHANGE_POINT id ON id BY attrs.host");
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+        assertThat(Expressions.names(plan.output()), not(hasItem("attrs.host")));
+        flat().error("FROM flat | CHANGE_POINT attrs.host ON id", containsString("Unknown column [attrs.host]"));
+        flat().error("FROM flat | CHANGE_POINT id ON attrs.host", containsString("Unknown column [attrs.host]"));
     }
 
     public void testSortDissectAndGrokTakeAChild() {

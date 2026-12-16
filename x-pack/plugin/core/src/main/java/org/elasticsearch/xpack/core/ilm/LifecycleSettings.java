@@ -118,22 +118,23 @@ public class LifecycleSettings {
     );
 
     /**
-     * Parses a value of {@link #SLM_RETENTION_SCHEDULE_SETTING}: a cron expression, or failing that a positive interval such as
-     * {@code 1h}, mirroring how the schedule of an SLM policy is interpreted.
+     * A cron expression has at least this many whitespace-separated fields (seconds, minutes, hours, day-of-month, month, day-of-week).
+     * An interval has at most two (a number and a unit, e.g. {@code 30 m}), so the field count tells the two apart.
+     */
+    private static final int MIN_CRON_FIELDS = 6;
+
+    /**
+     * Parses a value of {@link #SLM_RETENTION_SCHEDULE_SETTING}: a cron expression if it has at least {@link #MIN_CRON_FIELDS}
+     * whitespace-separated fields, otherwise an interval such as {@code 1h}, mirroring how the schedule of an SLM policy is
+     * interpreted. Whichever it is decided to be, only that parser's error is reported.
      *
-     * @throws IllegalArgumentException if the value is neither a valid cron expression nor a positive interval
+     * @throws IllegalArgumentException if the value is not a valid cron expression or a positive interval
      */
     public static SchedulerEngine.Schedule parseRetentionSchedule(String schedule) {
-        try {
+        if (schedule.trim().split("\\s+").length >= MIN_CRON_FIELDS) {
             return new CronSchedule(schedule);
-        } catch (IllegalArgumentException cronException) {
-            try {
-                return new TimeValueSchedule(TimeValue.parseTimeValue(schedule, SLM_RETENTION_SCHEDULE));
-            } catch (IllegalArgumentException intervalException) {
-                intervalException.addSuppressed(cronException);
-                throw intervalException;
-            }
         }
+        return new TimeValueSchedule(TimeValue.parseTimeValue(schedule, SLM_RETENTION_SCHEDULE));
     }
 
     public static final Setting<TimeValue> SLM_RETENTION_DURATION_SETTING = Setting.timeSetting(

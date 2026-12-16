@@ -42,7 +42,10 @@ public final class EscfBatch implements SourceBatch {
     private BytesReference serialized;
     // computed once, since a batch does not change
     private final long ramBytesUsed;
-    private boolean closed;
+    /** The batch that owns the memory this batch reads: this batch, unless it is a slice. */
+    private final EscfBatch root;
+    // read only by assertions; volatile, so that they see a close made on another thread
+    private volatile boolean closed;
 
     /** In-memory construction path used by {@link EscfEncoder#buildPartition(int)}. */
     EscfBatch(SourceSchema schema, int docCount, EscfColumnData[] columnData, Releasable releasable) {
@@ -58,10 +61,11 @@ public final class EscfBatch implements SourceBatch {
         this.releasable = releasable;
         this.serialized = serialized;
         this.ramBytesUsed = serialized != null ? serialized.length() + BASE_RAM_BYTES_USED : columnsRamBytes(columnData);
+        this.root = this;
     }
 
     /** Slice construction — shares backing data with the parent via adjusted column bases. */
-    private EscfBatch(SourceSchema schema, int docCount, EscfColumn[] columns, @Nullable BytesReference serialized) {
+    private EscfBatch(SourceSchema schema, int docCount, EscfColumn[] columns, @Nullable BytesReference serialized, EscfBatch root) {
         this.schema = schema;
         this.docCount = docCount;
         this.columnData = null; // slice views share the parent's RAM; no separate accounting
@@ -69,6 +73,7 @@ public final class EscfBatch implements SourceBatch {
         this.releasable = () -> {};
         this.serialized = serialized;
         this.ramBytesUsed = BASE_RAM_BYTES_USED;
+        this.root = root;
     }
 
     private static EscfColumn[] buildColumns(EscfColumnData[] data) {
@@ -164,6 +169,7 @@ public final class EscfBatch implements SourceBatch {
 
     @Override
     public boolean isEmptyObjectColumn(int columnIndex) {
+        assertOpen();
         return EscfColumnTransforms.allNullOrEmptyObject(columns[columnIndex]);
     }
 
@@ -181,18 +187,22 @@ public final class EscfBatch implements SourceBatch {
         // Preserve the cached serialized bytes only for a full-range slice; partial slices must be
         // re-serialized at their new base (slices must not inherit mismatched wire bytes).
         BytesReference slicedSerialized = (from == 0 && to == docCount) ? serialized : null;
-        return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized);
+        return new EscfBatch(schema, newDocCount, slicedColumns, slicedSerialized, root);
     }
 
     @Override
     public void close() {
-        assertOpen();
+        assert closed == false : "batch already closed";
         closed = true;
         releasable.close();
     }
 
+    /**
+     * Asserts that this batch, and the batch that owns its memory, are open. Does not check columns taken before the close.
+     */
     private void assertOpen() {
         assert closed == false : "batch already closed";
+        assert root.closed == false : "slice read after its batch closed";
     }
 
     /**
@@ -200,6 +210,7 @@ public final class EscfBatch implements SourceBatch {
      */
     @Override
     public int estimatedBytes() {
+        assertOpen();
         int size = schemaBytes(schema);
         if (columnData != null) {
             for (EscfColumnData col : columnData) {

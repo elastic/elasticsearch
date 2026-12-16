@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.command.CancelAllocationCommand;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.OperationPurpose;
@@ -77,6 +78,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
@@ -331,6 +333,69 @@ public class StatelessTranslogIT extends AbstractStatelessPluginIntegTestCase {
             assertNoFailures(searchResponse);
             assertThat(searchResponse.getHits().getTotalHits().value(), equalTo((long) docs));
         });
+    }
+
+    /// A shard copy that is closed and recreated on the same node (same node ephemeral id) recovers its operations from
+    /// the translog files of that node. The new copy registers with the node's [TranslogReplicator] as soon as it is
+    /// created, so any translog file the node uploads before the recovery lists the translog files contains an entry for
+    /// the new copy with an empty directory. The recovery should still replay the operations written by the previous copy.
+    public void testTranslogRecoveryOnSameNodeAfterShardFailureWhileOtherShardIsIndexing() {
+        startMasterOnlyNode();
+        final String indexNode = startIndexNode(
+            Settings.builder()
+                .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                .put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK)
+                .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+                .build()
+        );
+        ensureStableCluster(2);
+
+        final String indexName = randomIndexName();
+        final String otherIndexName = randomIndexName();
+        final Settings indexSettings = indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+            .build();
+        createIndex(indexName, indexSettings);
+        createIndex(otherIndexName, indexSettings);
+        ensureGreen(indexName, otherIndexName);
+
+        // Not flushed: these operations are only durable in the translog files of the index node
+        final int docs = randomIntBetween(1, 10);
+        indexDocs(indexName, docs);
+
+        final var translogListingStarted = new CountDownLatch(1);
+        final var releaseTranslogListing = new CountDownLatch(1);
+        final var blockTranslogListing = new AtomicBoolean(true);
+        setNodeRepositoryStrategy(indexNode, new StatelessMockRepositoryStrategy() {
+            @Override
+            public Map<String, BlobMetadata> blobContainerListBlobs(
+                CheckedSupplier<Map<String, BlobMetadata>, IOException> originalSupplier,
+                OperationPurpose purpose
+            ) throws IOException {
+                if (purpose == OperationPurpose.TRANSLOG && blockTranslogListing.compareAndSet(true, false)) {
+                    translogListingStarted.countDown();
+                    safeAwait(releaseTranslogListing);
+                }
+                return originalSupplier.get();
+            }
+        });
+        try {
+            // The single index node gets the shard back, and the new copy recovers from the existing translog files with
+            // the same node ephemeral id
+            findIndexShard(resolveIndex(indexName), 0).failShard("broken", new Exception("boom"));
+            safeAwait(translogListingStarted);
+
+            // The new copy is registered but has not listed the translog files yet. Upload a translog file containing
+            // its empty entry
+            indexDocs(otherIndexName, randomIntBetween(1, 10));
+        } finally {
+            releaseTranslogListing.countDown();
+            setNodeRepositoryStrategy(indexNode, StatelessMockRepositoryStrategy.DEFAULT);
+        }
+
+        ensureGreen(indexName);
+        final var seqNoStats = findIndexShard(resolveIndex(indexName), 0).seqNoStats();
+        assertThat(seqNoStats.getMaxSeqNo(), equalTo((long) docs - 1));
+        assertThat(seqNoStats.getLocalCheckpoint(), equalTo((long) docs - 1));
     }
 
     public void testTranslogReplicatorReaderEmitsMetrics() throws Exception {

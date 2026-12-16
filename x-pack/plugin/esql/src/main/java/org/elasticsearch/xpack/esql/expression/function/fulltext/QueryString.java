@@ -112,6 +112,7 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(QueryString.class)
         .binaryConfig(QueryString::new)
+        .snapshotCapabilities("nested_expand_child_search")
         .name("qstr");
 
     private final Configuration configuration;
@@ -285,9 +286,32 @@ public class QueryString extends FullTextFunction implements OptionalArgument, C
     }
 
     public QueryString(Source source, Expression queryString, Expression options, QueryBuilder queryBuilder, Configuration configuration) {
-        super(source, queryString, options == null ? List.of(queryString) : List.of(queryString, options), queryBuilder);
+        this(
+            source,
+            queryString,
+            options,
+            options == null ? List.of(queryString) : List.of(queryString, options),
+            queryBuilder,
+            configuration
+        );
+    }
+
+    /** For a subclass whose children are the query string, its options and more. */
+    protected QueryString(
+        Source source,
+        Expression queryString,
+        Expression options,
+        List<Expression> children,
+        QueryBuilder queryBuilder,
+        Configuration configuration
+    ) {
+        super(source, queryString, children, queryBuilder);
         this.configuration = configuration;
         this.options = options;
+    }
+
+    protected final Configuration configuration() {
+        return configuration;
     }
 
     private static QueryString readFrom(StreamInput in) throws IOException {

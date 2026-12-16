@@ -869,3 +869,376 @@ FROM nested_notes
 id:keyword | items.note:text
 a          | hello world
 ;
+
+qstrOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+qstrOnKeywordChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.tag:x1")
+| KEEP id, items.tag
+| SORT id, items.tag
+;
+
+id:keyword | items.tag:keyword
+a          | x1
+d          | x1
+;
+
+qstrOnNumericChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.qty:2")
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 2
+b          | 2
+;
+
+qstrOnNumericRangeOfChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.qty:[2 TO 3]")
+| KEEP id, items.qty
+| SORT id, items.qty
+;
+
+id:keyword | items.qty:integer
+a          | 2
+b          | 2
+;
+
+qstrOnBooleanChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.flag:true")
+| KEEP id, items.flag
+| SORT id, items.flag
+;
+
+id:keyword | items.flag:boolean
+a          | true
+b          | true
+;
+
+qstrPhraseOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:\"hello world\"")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+qstrWildcardTermOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hel*")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+qstrOnTwoFieldsOfTheSameChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello AND items.tag:x1")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | hello world     | x1
+;
+
+qstrOnFieldsOfDifferentChildrenOfAParentMatchesNoRow
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:goodbye AND items.tag:x1")
+| KEEP id, items.note, items.tag
+;
+
+id:keyword | items.note:text | items.tag:keyword
+;
+
+qstrOnEitherOfTwoFields
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:goodbye OR items.tag:x2")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | goodbye         | y
+b          | say Hello there | x2
+;
+
+qstrOnChildOrParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello") OR id == "d"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+qstrOnChildAndParentCondition
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello") AND id == "b"
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+b          | say Hello there
+;
+
+notQstrOnChildKeepsRowsWithoutTheField
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE NOT QSTR("items.note:hello")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+c          | null
+d          | nothing
+;
+
+qstrFieldExistsOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("_exists_:items.note")
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | goodbye
+a          | hello world
+b          | say Hello there
+d          | nothing
+;
+
+qstrWithOptionsOnTextChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:(world hello)", {"default_operator": "AND"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+qstrWithDefaultFieldOptionOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("hello", {"default_field": "items.note"})
+| KEEP id, items.note
+| SORT id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+b          | say Hello there
+;
+
+qstrOnChildAfterEval
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| EVAL n = items.qty + 1
+| WHERE QSTR("items.note:hello") AND n > 1
+| KEEP id, items.note, n
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | n:integer
+a          | hello world     | 2
+b          | say Hello there | 3
+;
+
+qstrOnChildAndMatchOnAnotherChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello") AND MATCH(items.tag, "x1")
+| KEEP id, items.note, items.tag
+| SORT id, items.note
+;
+
+id:keyword | items.note:text | items.tag:keyword
+a          | hello world | x1
+;
+
+statsAfterQstrOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| STATS matches = COUNT(*), parents = COUNT_DISTINCT(id)
+;
+
+matches:long | parents:long
+2            | 2
+;
+
+limitAfterQstrOnChild
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| SORT id
+| LIMIT 1
+| KEEP id, items.note
+;
+
+id:keyword | items.note:text
+a          | hello world
+;
+
+qstrOnChildInForkBranches
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+required_capability: fork_v9
+
+FROM nested_notes
+| FORK (NESTED_EXPAND items | WHERE QSTR("items.note:hello") | KEEP id, items.note)
+       (NESTED_EXPAND items | WHERE NOT QSTR("items.note:hello") | KEEP id, items.note)
+| SORT _fork, id, items.note
+;
+
+id:keyword | items.note:text | _fork:keyword
+a          | hello world     | fork1
+b          | say Hello there | fork1
+a          | goodbye         | fork2
+c          | null            | fork2
+d          | nothing         | fork2
+;
+
+qstrOnChildScoresEachMatchingRow
+required_capability: nested_expand
+required_capability: nested_expand_child_search
+required_capability: fn_qstr_nested_expand_child_search
+
+FROM nested_notes METADATA _score
+| NESTED_EXPAND items
+| WHERE QSTR("items.note:hello")
+| EVAL scored = _score > 0.0
+| KEEP id, scored
+| SORT id
+;
+
+id:keyword | scored:boolean
+a          | true
+b          | true
+;

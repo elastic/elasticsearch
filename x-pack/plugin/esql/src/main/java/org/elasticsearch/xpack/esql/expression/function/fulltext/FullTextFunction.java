@@ -286,6 +286,9 @@ public abstract class FullTextFunction extends Function
      * @param failures failures found
      */
     private static void checkFullTextQueryFunctions(LogicalPlan plan, Failures failures) {
+        if (plan instanceof Filter == false && plan instanceof Highlight == false) {
+            rejectQueryStringsOverExpandedChildren(plan, failures);
+        }
         if (plan instanceof Filter f) {
             checkFullTextFunctionsInFilter(f, failures, false);
         } else if (plan instanceof Aggregate agg) {
@@ -307,6 +310,26 @@ public abstract class FullTextFunction extends Function
             );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
         }
+    }
+
+    /**
+     * A {@code QSTR} or {@code KQL} outside a {@code WHERE} names the fields it searches in its query string, so it cannot be tied
+     * to the children of an expanded nested field. Run over the documents the rows were read from, it would search the parents and
+     * match nothing.
+     */
+    private static void rejectQueryStringsOverExpandedChildren(LogicalPlan plan, Failures failures) {
+        boolean[] expanded = { false };
+        for (LogicalPlan child : plan.children()) {
+            IndependentSubqueryJoin.forEachDownInMainScope(child, NestedExpand.class, expansion -> expanded[0] = true);
+        }
+        if (expanded[0] == false) {
+            return;
+        }
+        plan.forEachExpression(FullTextFunction.class, function -> {
+            if (function instanceof QueryString || function instanceof Kql) {
+                failures.add(fail(plan, "[{}] {} cannot be used after NESTED_EXPAND", function.functionName(), function.functionType()));
+            }
+        });
     }
 
     private static void checkFullTextFunctionsInHighlight(LogicalPlan plan, Highlight highlight, Failures failures) {
@@ -356,12 +379,15 @@ public abstract class FullTextFunction extends Function
             || hasFilterPushdownTarget(plan) == false;
         if (checkCommandsBeforeExpression) {
             if (isLookupJoinOnCondition == false) {
+                // A QSTR of expanded children is checked by the rules of the other full-text functions below, as it searches the
+                // child documents of the rows the expansion gives, which the commands allowed here do not keep.
+                Expression outsideChildQueryString = outsideNestedAny.transformDown(ChildQueryString.class, search -> Literal.TRUE);
                 List.of(QueryString.class, Kql.class).forEach(functionClass -> {
                     // Check for limitations of QSTR and KQL function.
                     checkCommandsBeforeExpression(
                         plan,
                         plan,
-                        outsideNestedAny,
+                        outsideChildQueryString,
                         functionClass,
                         lp -> (lp instanceof Filter
                             || lp instanceof OrderBy

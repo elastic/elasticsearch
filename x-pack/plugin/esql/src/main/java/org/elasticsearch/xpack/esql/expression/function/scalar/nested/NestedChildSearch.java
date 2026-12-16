@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.ChildQueryString;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
@@ -48,6 +50,9 @@ import java.util.function.Predicate;
  * rows were read from, with the mapping of the field, the way a {@code NESTED_ANY} body runs them.
  */
 public final class NestedChildSearch {
+    private static final String UNREADABLE_COLUMN =
+        "only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched";
+
     private NestedChildSearch() {}
 
     /**
@@ -70,10 +75,18 @@ public final class NestedChildSearch {
 
     /** Whether {@code expression} is a full-text function that searches one of {@code columns}. */
     public static boolean isSearchOfChildColumn(Expression expression, Set<NameId> columns) {
-        return expression instanceof SingleFieldFullTextFunction function
-            && function instanceof Knn == false
-            && function.field() instanceof Attribute field
-            && columns.contains(field.id());
+        return searchedColumns(expression).stream().anyMatch(column -> columns.contains(column.id()));
+    }
+
+    /** The columns {@code expression} searches when it is a full-text function of expanded children, or none. */
+    private static List<Attribute> searchedColumns(Expression expression) {
+        if (expression instanceof ChildQueryString search) {
+            return search.columns().stream().filter(Attribute.class::isInstance).map(Attribute.class::cast).toList();
+        }
+        if (expression instanceof SingleFieldFullTextFunction function && function instanceof Knn == false) {
+            return function.field() instanceof Attribute field ? List.of(field) : List.of();
+        }
+        return List.of();
     }
 
     /** The expansion a filter's searches of child columns read, and the columns of it that the child documents hold. */
@@ -84,7 +97,7 @@ public final class NestedChildSearch {
          */
         public Expression wrap(Expression condition, Attribute childDocs) {
             return condition.transformUp(
-                SingleFieldFullTextFunction.class,
+                FullTextFunction.class,
                 function -> isSearchOfChildColumn(function, columns)
                     ? new ChildDocSearch(function.source(), function, childDocs, expand.path())
                     : function
@@ -118,7 +131,8 @@ public final class NestedChildSearch {
     }
 
     private static boolean isIndexSearch(Expression expression) {
-        return expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false;
+        return expression instanceof ChildQueryString
+            || (expression instanceof SingleFieldFullTextFunction function && function.isRuntimeSearch() == false);
     }
 
     /**
@@ -133,12 +147,14 @@ public final class NestedChildSearch {
             if (isIndexSearch(function)
                 && function instanceof Knn == false
                 && function.field().anyMatch(e -> e instanceof Attribute column && unreadable.contains(column.id()))) {
-                throw NestedPredicate.cannotSearch(
-                    "NESTED_EXPAND",
-                    function,
-                    Expressions.name(function.field()),
-                    "only the fields of the NESTED_EXPAND that directly precedes the WHERE, mapped as one type, can be searched"
-                );
+                throw NestedPredicate.cannotSearch("NESTED_EXPAND", function, Expressions.name(function.field()), UNREADABLE_COLUMN);
+            }
+        });
+        filter.condition().forEachDown(ChildQueryString.class, search -> {
+            for (Attribute column : searchedColumns(search)) {
+                if (unreadable.contains(column.id())) {
+                    throw NestedPredicate.cannotSearch("NESTED_EXPAND", search.functionName(), column.name(), UNREADABLE_COLUMN);
+                }
             }
         });
     }
@@ -164,13 +180,13 @@ public final class NestedChildSearch {
     public static final class ChildDocSearch extends Function implements EvaluatorMapper, ExpressionScoreMapper {
         private final String path;
 
-        public ChildDocSearch(Source source, SingleFieldFullTextFunction search, Attribute childDocs, String path) {
+        public ChildDocSearch(Source source, FullTextFunction search, Attribute childDocs, String path) {
             super(source, List.of(search, childDocs));
             this.path = path;
         }
 
-        private SingleFieldFullTextFunction search() {
-            return (SingleFieldFullTextFunction) children().get(0);
+        private FullTextFunction search() {
+            return (FullTextFunction) children().get(0);
         }
 
         private Attribute childDocs() {
@@ -194,7 +210,7 @@ public final class NestedChildSearch {
 
         @Override
         public ChildDocSearch replaceChildren(List<Expression> newChildren) {
-            return new ChildDocSearch(source(), (SingleFieldFullTextFunction) newChildren.get(0), (Attribute) newChildren.get(1), path);
+            return new ChildDocSearch(source(), (FullTextFunction) newChildren.get(0), (Attribute) newChildren.get(1), path);
         }
 
         @Override
@@ -240,23 +256,32 @@ public final class NestedChildSearch {
         }
 
         private ToEvaluator onChildDocuments(ToEvaluator parents) {
-            SingleFieldFullTextFunction search = search();
-            String name = ((FieldAttribute) search.field()).fieldName().string();
+            FullTextFunction search = search();
             NestedPredicate.checkSearchesIndexedChildren("NESTED_EXPAND", search, parents.shardContexts());
-            for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
-                if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
-                    throw NestedPredicate.cannotSearch(
-                        "NESTED_EXPAND",
-                        search,
-                        name,
-                        Strings.format(
-                            "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
-                            shard.shardIdentifier()
-                        )
-                    );
+            for (String name : searchedFields(search)) {
+                for (EsPhysicalOperationProviders.ShardContext shard : parents.shardContexts().iterable()) {
+                    if (shard instanceof EsPhysicalOperationProviders.DefaultShardContext context && context.readsKey(name)) {
+                        throw NestedPredicate.cannotSearch(
+                            "NESTED_EXPAND",
+                            search.functionName(),
+                            name,
+                            Strings.format(
+                                "it is a key of a flattened field in [%s], which the expansion reads as a converted value",
+                                shard.shardIdentifier()
+                            )
+                        );
+                    }
                 }
             }
             return NestedPredicate.onChildDocuments(parents, path);
+        }
+
+        /** The fields of the child documents {@code search} reads. */
+        private static List<String> searchedFields(FullTextFunction search) {
+            if (search instanceof ChildQueryString query) {
+                return List.copyOf(QueryStringFields.of("NESTED_EXPAND", query));
+            }
+            return List.of(((FieldAttribute) ((SingleFieldFullTextFunction) search).field()).fieldName().string());
         }
     }
 

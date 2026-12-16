@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.ChildQueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
@@ -87,7 +88,7 @@ public final class NestedChildSearchVerifier {
     }
 
     private static boolean supportsChildSearch(FullTextFunction function) {
-        return function instanceof Match || function instanceof MatchPhrase;
+        return function instanceof Match || function instanceof MatchPhrase || function instanceof ChildQueryString;
     }
 
     private static Failure cannotSearch(FullTextFunction function, Expression field, String reason) {

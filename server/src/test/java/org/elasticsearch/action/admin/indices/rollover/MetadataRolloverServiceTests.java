@@ -630,8 +630,41 @@ public class MetadataRolloverServiceTests extends ESTestCase {
      * @return {@code index.slice.enabled} of the new backing index
      */
     private boolean rolledOverSliceEnabled(boolean writeIndexSliceEnabled, Boolean templateSliceEnabled) throws Exception {
+        return rollOverSliceDataStream(writeIndexSliceEnabled, templateSliceEnabled, Settings.EMPTY).getSettings()
+            .getAsBoolean(IndexSettings.SLICE_ENABLED.getKey(), false);
+    }
+
+    /**
+     * A template stored before slice indices rejected a routing partition size above 1 can still combine the two. Rolling over a data
+     * stream whose write index has slices must not fail on it: the new backing index uses a routing partition size of 1.
+     */
+    public void testRolloverSliceDataStreamIgnoresRoutingPartitionSizeOfTemplate() throws Exception {
+        final IndexMetadata rolledOver = rollOverSliceDataStream(
+            true,
+            true,
+            Settings.builder()
+                .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 3)
+                .put(IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(), 2)
+                .build()
+        );
+        assertThat(rolledOver.getRoutingPartitionSize(), equalTo(1));
+        assertTrue(IndexSettings.SLICE_ENABLED.get(rolledOver.getSettings()));
+    }
+
+    /**
+     * Rolls over a data stream whose write index has the given {@code index.slice.enabled} under a template with the given value.
+     *
+     * @param templateSliceEnabled value of {@code index.slice.enabled} in the template, or {@code null} to leave it out
+     * @param extraTemplateSettings further settings of the template
+     * @return the new backing index
+     */
+    private IndexMetadata rollOverSliceDataStream(
+        boolean writeIndexSliceEnabled,
+        Boolean templateSliceEnabled,
+        Settings extraTemplateSettings
+    ) throws Exception {
         final DataStream dataStream = DataStreamTestHelper.randomInstance().promoteDataStream();
-        final Settings.Builder templateSettings = Settings.builder();
+        final Settings.Builder templateSettings = Settings.builder().put(extraTemplateSettings);
         if (templateSliceEnabled != null) {
             templateSettings.put(IndexSettings.SLICE_ENABLED.getKey(), templateSliceEnabled);
         }
@@ -677,12 +710,7 @@ public class MetadataRolloverServiceTests extends ESTestCase {
                 null,
                 false
             );
-            return result.clusterState()
-                .metadata()
-                .getProject(projectId)
-                .index(result.rolloverIndexName())
-                .getSettings()
-                .getAsBoolean(IndexSettings.SLICE_ENABLED.getKey(), false);
+            return result.clusterState().metadata().getProject(projectId).index(result.rolloverIndexName());
         } finally {
             testThreadPool.shutdown();
         }

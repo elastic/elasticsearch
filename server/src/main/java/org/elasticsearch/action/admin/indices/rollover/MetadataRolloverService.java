@@ -476,16 +476,33 @@ public class MetadataRolloverService {
     ) {
         final ComposableIndexTemplate rolloverTemplate = DataStream.templateForNextBackingIndex(metadata, dataStream, template);
         if (rolloverTemplate != template) {
-            logger.info(
-                "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
-                    + "write index. Create a new data stream to use the template values",
-                dataStream.getName(),
-                IndexSettings.SLICE_ENABLED.getKey(),
-                IndexSettings.SLICE_ENABLED.get(
-                    MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates())
-                ),
-                IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()))
-            );
+            final Settings templateSettings = MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates());
+            final Settings rolloverSettings = MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates());
+            final boolean templateSliceEnabled = DataStream.templateSliceEnabled(templateSettings);
+            final boolean rolloverSliceEnabled = DataStream.templateSliceEnabled(rolloverSettings);
+            if (rolloverSliceEnabled != templateSliceEnabled) {
+                logger.info(
+                    "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
+                        + "write index. Create a new data stream to use the template values",
+                    dataStream.getName(),
+                    IndexSettings.SLICE_ENABLED.getKey(),
+                    rolloverSliceEnabled,
+                    templateSliceEnabled
+                );
+            }
+            final int templatePartitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(templateSettings);
+            final int rolloverPartitionSize = IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.get(rolloverSettings);
+            if (rolloverPartitionSize != templatePartitionSize) {
+                logger.info(
+                    "rolling over data stream [{}]: using [{}] at [{}] instead of [{}] from the index template, because the current "
+                        + "write index has [{}] enabled, which does not support routing partitioning",
+                    dataStream.getName(),
+                    IndexMetadata.INDEX_ROUTING_PARTITION_SIZE_SETTING.getKey(),
+                    rolloverPartitionSize,
+                    templatePartitionSize,
+                    IndexSettings.SLICE_ENABLED.getKey()
+                );
+            }
         }
         return rolloverTemplate;
     }

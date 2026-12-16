@@ -355,12 +355,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
 
     /** The mapping preview includes required routing before the first rollover of a migrated stream. */
     public void testEffectiveMappingsBeforeFirstRolloverAfterMigration() throws Exception {
-        putTemplate(
-            "migrate-ds*",
-            true,
-            true,
-            Settings.builder().put("index.number_of_shards", 3).put("index.routing_partition_size", 2).build()
-        );
+        putTemplate("migrate-ds*", true, true, Settings.builder().put("index.number_of_shards", 3).build());
         assertAcked(prepareCreate("plain-migrate-idx").setMapping("""
             { "_routing": { "required": true }, "properties": { "@timestamp": { "type": "date" } } }
             """).addAlias(new Alias("migrate-ds").writeIndex(true)));
@@ -497,5 +492,20 @@ public class DataStreamSliceIT extends ESIntegTestCase {
             )
         );
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[index.slice.enabled] cannot be used with [index.mode=time_series]"));
+    }
+
+    /**
+     * A partitioned routing index spreads one slice over several shards, so slice indices do not support it; the
+     * combination is rejected when the template is put.
+     */
+    public void testSliceEnabledRoutingPartitionSizeTemplateIsRejected() {
+        Exception e = expectThrows(
+            InvalidIndexTemplateException.class,
+            () -> putTemplate("partitioned-ds*", true, true, Settings.builder().put("index.routing_partition_size", 2).build())
+        );
+        assertThat(
+            ExceptionsHelper.stackTrace(e),
+            containsString("[index.slice.enabled] is not supported together with [index.routing_partition_size=2]")
+        );
     }
 }

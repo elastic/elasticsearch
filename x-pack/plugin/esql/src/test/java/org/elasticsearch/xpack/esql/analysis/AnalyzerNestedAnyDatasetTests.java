@@ -323,6 +323,30 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(message, startsWith("Found 2 problems"));
     }
 
+    public void testPredicateOverAnIndexInAnInSubqueryOfADatasetIsNotRefused() {
+        LogicalPlan plan = analyze(
+            datasetAndIndexAnalyzer(),
+            "FROM dns | WHERE question IN (FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id)"
+        );
+        assertThat(predicate(plan).path(), equalTo("items"));
+    }
+
+    public void testPredicateOverAnIndexBesideAnInSubqueryOfADatasetIsNotRefused() {
+        LogicalPlan plan = analyze(
+            datasetAndIndexAnalyzer(),
+            "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | WHERE id IN (FROM dns | KEEP question)"
+        );
+        assertThat(predicate(plan).path(), equalTo("items"));
+    }
+
+    public void testPredicateOverADatasetInAnInSubqueryOfAnIndexIsRefused() {
+        error(
+            datasetAndIndexAnalyzer(),
+            "FROM ne | WHERE id IN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question)",
+            containsString(REFUSAL)
+        );
+    }
+
     public void testRefusalIsTheOnlyCheckOfABoundPredicate() {
         String message = error("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
         assertThat(message, startsWith("Found 1 problem"));
@@ -438,12 +462,18 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
+    private static TestAnalyzer datasetAndIndexAnalyzer() {
+        return AnalyzerNestedExpandTests.nestedAnalyzer(NestedPredicate.VERSION)
+            .externalSourceUnresolvedFields(project(), S3_PATH, schema());
+    }
+
     private static TestAnalyzer datasetAnalyzer() {
         return analyzer().externalSourceUnresolvedFields(project(), S3_PATH, schema()).minimumTransportVersion(NestedPredicate.VERSION);
     }
 
     private static LogicalPlan analyze(TestAnalyzer analyzer, String query) {
-        return analyzer.buildAnalyzer().analyze(rewrite(query));
+        LogicalPlan resolved = analyzer.resolveViewsAndInSubqueries(TEST_PARSER.parseQuery(query));
+        return analyzer.buildAnalyzer().analyze(rewriteDatasets(resolved));
     }
 
     private static String error(TestAnalyzer analyzer, String query, Matcher<String> messageMatcher) {
@@ -476,7 +506,11 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     private static LogicalPlan rewrite(String query) {
-        return rewriteDatasetsUnsecured(TEST_PARSER.parseQuery(query), project(), TestIndexNameExpressionResolver.newInstance(), false);
+        return rewriteDatasets(TEST_PARSER.parseQuery(query));
+    }
+
+    private static LogicalPlan rewriteDatasets(LogicalPlan plan) {
+        return rewriteDatasetsUnsecured(plan, project(), TestIndexNameExpressionResolver.newInstance(), false);
     }
 
     private static ProjectMetadata project() {

@@ -1427,7 +1427,7 @@ public class FileSplitProvider implements SplitProvider {
      */
     private final class CachedListingPager implements Releasable {
         @Nullable
-        private FileList snapshot;
+        private volatile FileList snapshot;
         private final int totalEntries;
         @Nullable
         private final ListingResume tailResume;
@@ -1458,6 +1458,9 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         ListedPage nextListedPage(SplitDiscoveryContext context, int residentUnclaimed) {
+            if (this.snapshot == null) {
+                throw new IllegalStateException("cached listing pager closed");
+            }
             throwIfCancelled(context);
             int offset = context.resume() == null ? 0 : context.resume().slotIndex();
             if (offset < 0 || (offset > 0 && offset >= totalEntries)) {

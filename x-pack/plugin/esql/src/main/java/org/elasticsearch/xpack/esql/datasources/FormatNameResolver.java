@@ -272,8 +272,7 @@ public final class FormatNameResolver {
             return false;
         }
         Set<String> checked = new HashSet<>(16);
-        int count = listing.fileCount();
-        for (int i = 0; i < count; i++) {
+        for (int i = 0, count = listing.fileCount(); i < count; i++) {
             if ((i & 255) == 0 && cancelled != null && cancelled.getAsBoolean()) {
                 throw new TaskCancelledException("cancelled");
             }

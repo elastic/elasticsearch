@@ -383,10 +383,6 @@ tests:
   - :server:internalClusterTest
   method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
   issue: https://github.com/elastic/elasticsearch/issues/166260
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentTextCopiesHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
-- class: org.elasticsearch.ingest.attachment.heappressure.AttachmentOversizedTextHeapPressureIT
-  issue: https://github.com/elastic/incident-management/issues/3577
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -636,12 +632,14 @@ tests:
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testRequestFilterOnDatasetAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170367
 - class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
   tasks:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testExternalSourceWireCompatibilityInBothDirections
   issue: https://github.com/elastic/elasticsearch/issues/170370
@@ -652,7 +650,26 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
   method: testDatasetSchemaAcrossVersions
   issue: https://github.com/elastic/elasticsearch/issues/170377
-- class: org.elasticsearch.index.mapper.blockloader.GeoPointFieldBlockLoaderTests
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingDeliveryTests
   tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170418
+  - :x-pack:plugin:esql-usage-reporting:test
+  issue: https://github.com/elastic/elasticsearch/issues/170466
+- class: org.elasticsearch.xpack.esql.usage.UsageReportingClusterIT
+  tasks:
+  - :x-pack:plugin:esql-usage-reporting:internalClusterTest
+  issue: https://github.com/elastic/elasticsearch/issues/170468
+- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStressWithRelocationFailures
+  issue: https://github.com/elastic/elasticsearch/issues/170470
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFanOutPagingHonorsCapChangeBetweenPages
+  issue: https://github.com/elastic/elasticsearch/issues/170474
+- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
+  tasks:
+  - :x-pack:plugin:encryption:internalClusterTest
+  method: testKeyIsGeneratedOnFreshCluster
+  issue: https://github.com/elastic/elasticsearch/issues/170499

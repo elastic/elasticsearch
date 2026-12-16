@@ -41,7 +41,7 @@ import java.util.function.ToIntFunction;
  * same moment. Coverage is counted for the whole cluster. Deflection is reported for each search node that has at least one copy
  * with its own demand.
  */
-public class SearchLoadDeciderInputMetrics {
+public class SearchLoadMetrics {
 
     public static final String NODES_MISSING_CAPACITY_METRIC_NAME =
         "es.allocator.search_load.input_coverage.nodes_missing_capacity.current";
@@ -62,7 +62,7 @@ public class SearchLoadDeciderInputMetrics {
     private final AtomicReference<InputCoverage> pendingCpuDeflection = new AtomicReference<>();
     private final AtomicReference<InputCoverage> pendingThreadsDeflection = new AtomicReference<>();
 
-    public SearchLoadDeciderInputMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
+    public SearchLoadMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
         meterRegistry.registerLongAsyncGauge(
             NODES_MISSING_CAPACITY_METRIC_NAME,

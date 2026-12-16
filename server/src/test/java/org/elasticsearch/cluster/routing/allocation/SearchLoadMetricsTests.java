@@ -58,7 +58,7 @@ import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
+public class SearchLoadMetricsTests extends ESTestCase {
 
     /**
      * Two search nodes have reported their own demand and their capacity. Both copies should be charged that measurement.
@@ -71,7 +71,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
 
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME)
+                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.NODES_MISSING_CAPACITY_METRIC_NAME)
             ),
             equalTo(0L)
         );
@@ -80,7 +80,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
                 measurements(
                     fixture,
                     InstrumentType.LONG_ASYNC_GAUGE,
-                    SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
+                    SearchLoadMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
                 )
             ),
             equalTo(2L)
@@ -90,20 +90,20 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
                 measurements(
                     fixture,
                     InstrumentType.LONG_ASYNC_GAUGE,
-                    SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+                    SearchLoadMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
                 )
             ),
             equalTo(0L)
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME)
+                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME)
             ),
             equalTo(0L)
         );
 
-        final List<Measurement> cpu = deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME);
-        final List<Measurement> threads = deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME);
+        final List<Measurement> cpu = deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME);
+        final List<Measurement> threads = deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME);
         assertThat(cpu, hasSize(2));
         assertThat(threads, hasSize(2));
         for (MeasuredNode searchNode : fixture.searchNodes) {
@@ -126,7 +126,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
 
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME)
+                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.NODES_MISSING_CAPACITY_METRIC_NAME)
             ),
             equalTo(1L)
         );
@@ -135,7 +135,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
                 measurements(
                     fixture,
                     InstrumentType.LONG_ASYNC_GAUGE,
-                    SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+                    SearchLoadMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
                 )
             ),
             equalTo(1L)
@@ -145,19 +145,19 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
                 measurements(
                     fixture,
                     InstrumentType.LONG_ASYNC_GAUGE,
-                    SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
+                    SearchLoadMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME
                 )
             ),
             equalTo(0L)
         );
         assertThat(
             onlyCount(
-                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME)
+                measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME)
             ),
             equalTo(1L)
         );
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
     /** A second look of the same update records nothing */
@@ -167,7 +167,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         fixture.metrics.onNewInfo(fixture.clusterInfo);
         fixture.registry.getRecorder().collect();
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
             hasSize(1)
         );
 
@@ -175,27 +175,27 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         fixture.registry.getRecorder().collect();
 
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
             empty()
         );
         assertThat(
             measurements(
                 fixture,
                 InstrumentType.LONG_ASYNC_GAUGE,
-                SearchLoadDeciderInputMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
+                SearchLoadMetrics.COPIES_WITHOUT_MEASURED_DEMAND_METRIC_NAME
             ),
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.SHARDS_MISSING_DEMAND_METRIC_NAME),
             empty()
         );
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
     /**
@@ -208,7 +208,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
 
         first.metrics.onNewInfo(first.clusterInfo);
         first.registry.getRecorder().collect();
-        assertThat(nodeIds(deflection(first, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME)), hasItem(removed.node.getId()));
+        assertThat(nodeIds(deflection(first, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME)), hasItem(removed.node.getId()));
 
         first.registry.getRecorder().resetCalls();
         final Fixture second = measuredSearchNode(first.clusterService, first.registry, first.metrics, kept.node);
@@ -216,13 +216,13 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         first.metrics.onNewInfo(second.clusterInfo);
         first.registry.getRecorder().collect();
 
-        final List<Measurement> cpu = deflection(first, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME);
+        final List<Measurement> cpu = deflection(first, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME);
         assertThat(nodeIds(cpu), not(hasItem(removed.node.getId())));
         assertThat(cpu, hasSize(1));
         assertDeflection(cpu, kept.node, cpuDeflection(second.shardTotal, second.replicas, second.searchNodes.getFirst().measured));
         assertThat(
             onlyCount(
-                measurements(first, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME)
+                measurements(first, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME)
             ),
             equalTo(1L)
         );
@@ -237,15 +237,15 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         fixture.registry.getRecorder().collect();
 
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.NODES_MISSING_CAPACITY_METRIC_NAME),
             empty()
         );
         assertThat(
-            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadDeciderInputMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
+            measurements(fixture, InstrumentType.LONG_ASYNC_GAUGE, SearchLoadMetrics.COPIES_WITH_MEASURED_DEMAND_METRIC_NAME),
             empty()
         );
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
-        assertThat(deflection(fixture, SearchLoadDeciderInputMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_CPU_METRIC_NAME), empty());
+        assertThat(deflection(fixture, SearchLoadMetrics.ARS_DEFLECTION_THREADS_METRIC_NAME), empty());
     }
 
     /**
@@ -285,7 +285,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final RecordingMeterRegistry registry = new RecordingMeterRegistry();
         final ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.lifecycleState()).thenReturn(Lifecycle.State.STARTED);
-        final SearchLoadDeciderInputMetrics metrics = new SearchLoadDeciderInputMetrics(registry, clusterService);
+        final SearchLoadMetrics metrics = new SearchLoadMetrics(registry, clusterService);
         return measuredSearchNode(clusterService, registry, metrics, startedCopies, null);
     }
 
@@ -293,7 +293,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     private Fixture measuredSearchNode(
         ClusterService clusterService,
         RecordingMeterRegistry registry,
-        SearchLoadDeciderInputMetrics metrics,
+        SearchLoadMetrics metrics,
         DiscoveryNode kept
     ) {
         return measuredSearchNode(clusterService, registry, metrics, 1, kept);
@@ -302,7 +302,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     private Fixture measuredSearchNode(
         ClusterService clusterService,
         RecordingMeterRegistry registry,
-        SearchLoadDeciderInputMetrics metrics,
+        SearchLoadMetrics metrics,
         int startedCopies,
         DiscoveryNode firstSearchNode
     ) {
@@ -375,7 +375,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         when(clusterService.lifecycleState()).thenReturn(Lifecycle.State.STARTED);
         when(clusterService.state()).thenReturn(state);
         final RecordingMeterRegistry registry = new RecordingMeterRegistry();
-        final SearchLoadDeciderInputMetrics metrics = new SearchLoadDeciderInputMetrics(registry, clusterService);
+        final SearchLoadMetrics metrics = new SearchLoadMetrics(registry, clusterService);
         return new Fixture(
             clusterService,
             registry,
@@ -464,7 +464,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     private record Fixture(
         ClusterService clusterService,
         RecordingMeterRegistry registry,
-        SearchLoadDeciderInputMetrics metrics,
+        SearchLoadMetrics metrics,
         ClusterState state,
         ClusterInfo clusterInfo,
         DiscoveryNode indexNode,
@@ -491,7 +491,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final SearchCopyDemand measured = randomSearchcopyDemand();
         final SearchCopyDemand shardTotal = retainedShardTotal(measured);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(hostingNodeName, shardId), measured),
             Map.of(hostingNodeName, randomNodeSearchCapacity(), otherSearchNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, shardTotal),
@@ -522,7 +522,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final String primaryNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(),
             Map.of(hostingNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, randomSearchcopyDemand()),
@@ -553,7 +553,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final SearchCopyDemand measuredTotal = retainedShardTotal(measured);
         final SearchCopyDemand unmeasuredTotal = retainedShardTotal(randomSearchcopyDemand());
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(searchNodeName, measuredShardId), measured),
             Map.of(searchNodeName, randomNodeSearchCapacity()),
             Map.of(measuredShardId, measuredTotal, unmeasuredShardId, unmeasuredTotal),
@@ -587,7 +587,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final SearchCopyDemand shardTotal = randomSearchcopyDemand();
         final SearchCopyDemand measured = equalShare(shardTotal, numberOfReplicas);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(searchNodeName, shardId), measured),
             Map.of(searchNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, shardTotal),
@@ -598,7 +598,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
 
         assertThat(coverage.copiesWithMeasuredDemand(), equalTo(1));
-        assertThat(coverage.arsDeflection().get(searchNodeName), equalTo(new SearchLoadDeciderInputMetrics.ArsDeflection(0d, 0d)));
+        assertThat(coverage.arsDeflection().get(searchNodeName), equalTo(new SearchLoadMetrics.ArsDeflection(0d, 0d)));
     }
 
     /**
@@ -620,7 +620,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
             shards[replica + 1] = buildUnassignedSearchCopy(indexMetadata, 0);
         }
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(searchNodeName, shardId), measured),
             Map.of(searchNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, shardTotal),
@@ -656,7 +656,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
             RecoveryPriority.RELOCATION_CAN_REMAIN_NO
         );
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(
                 new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
                 measured,
@@ -689,7 +689,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final ShardId initializingShardId = new ShardId(indexMetadata.getIndex(), 0);
         final ShardId defaultShardId = new ShardId(indexMetadata.getIndex(), 1);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(
                 new ClusterInfo.NodeAndShard(searchNodeName, initializingShardId),
                 randomSearchcopyDemand(),
@@ -725,7 +725,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         );
         final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(),
             Map.of(capacitatedNodeName, randomNodeSearchCapacity()),
             Map.of(),
@@ -768,7 +768,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final ShardId measuredShardId = new ShardId(indexMetadata.getIndex(), 1);
         final SearchCopyDemand measured = randomSearchcopyDemand();
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(measuredNodeName, measuredShardId), measured),
             Map.of(
                 unmeasuredNodeName,
@@ -794,7 +794,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         assertThat(coverage.arsDeflection(), aMapWithSize(1));
         assertThat(
             coverage.arsDeflection().get(measuredNodeName),
-            equalTo(new SearchLoadDeciderInputMetrics.ArsDeflection(-measured.cpuDemand(), -measured.threadDemand()))
+            equalTo(new SearchLoadMetrics.ArsDeflection(-measured.cpuDemand(), -measured.threadDemand()))
         );
         assertThat(coverage.arsDeflection(), not(hasKey(unmeasuredNodeName)));
         assertThat(coverage.arsDeflection(), not(hasKey(otherUnmeasuredNodeName)));
@@ -811,7 +811,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(),
             Map.of(searchNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, new SearchCopyDemand(0d, 0d)),
@@ -836,7 +836,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final String indexNodeName = randomIdentifier();
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
-        final SearchLoadDeciderInputMetrics.InputCoverage coverage = coverageOf(
+        final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(new ClusterInfo.NodeAndShard(indexNodeName, shardId), randomSearchcopyDemand()),
             Map.of(),
             Map.of(shardId, randomSearchcopyDemand()),
@@ -857,16 +857,16 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final int copiesWithMeasuredDemand = randomIntBetween(0, 1_000);
         final int copiesWithoutMeasuredDemand = randomIntBetween(0, 1_000);
         final int shardsMissingDemand = randomIntBetween(0, 1_000);
-        final Map<String, SearchLoadDeciderInputMetrics.ArsDeflection> deflection = new HashMap<>();
+        final Map<String, SearchLoadMetrics.ArsDeflection> deflection = new HashMap<>();
         deflection.put(
             randomIdentifier(),
-            new SearchLoadDeciderInputMetrics.ArsDeflection(
+            new SearchLoadMetrics.ArsDeflection(
                 randomDoubleBetween(-1_000d, 1_000d, true),
                 randomDoubleBetween(-1_000d, 1_000d, true)
             )
         );
 
-        final SearchLoadDeciderInputMetrics.InputCoverage legal = new SearchLoadDeciderInputMetrics.InputCoverage(
+        final SearchLoadMetrics.InputCoverage legal = new SearchLoadMetrics.InputCoverage(
             nodesMissingCapacity,
             copiesWithMeasuredDemand,
             copiesWithoutMeasuredDemand,
@@ -882,7 +882,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final int negativeNodes = randomIntBetween(-1_000, -1);
         final AssertionError nodesError = expectThrows(
             AssertionError.class,
-            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+            () -> new SearchLoadMetrics.InputCoverage(
                 negativeNodes,
                 copiesWithMeasuredDemand,
                 copiesWithoutMeasuredDemand,
@@ -895,7 +895,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final int negativeMeasured = randomIntBetween(-1_000, -1);
         final AssertionError measuredError = expectThrows(
             AssertionError.class,
-            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+            () -> new SearchLoadMetrics.InputCoverage(
                 nodesMissingCapacity,
                 negativeMeasured,
                 copiesWithoutMeasuredDemand,
@@ -908,7 +908,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final int negativeEqualShare = randomIntBetween(-1_000, -1);
         final AssertionError equalShareError = expectThrows(
             AssertionError.class,
-            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+            () -> new SearchLoadMetrics.InputCoverage(
                 nodesMissingCapacity,
                 copiesWithMeasuredDemand,
                 negativeEqualShare,
@@ -921,7 +921,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         final int negativeMissingShards = randomIntBetween(-1_000, -1);
         final AssertionError missingShardsError = expectThrows(
             AssertionError.class,
-            () -> new SearchLoadDeciderInputMetrics.InputCoverage(
+            () -> new SearchLoadMetrics.InputCoverage(
                 nodesMissingCapacity,
                 copiesWithMeasuredDemand,
                 copiesWithoutMeasuredDemand,
@@ -935,26 +935,26 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
     public void testArsDeflectionValidation() {
         final double cpu = randomNegativeDouble();
         final double threads = randomDoubleBetween(-1_000d, 1_000d, true);
-        final SearchLoadDeciderInputMetrics.ArsDeflection legal = new SearchLoadDeciderInputMetrics.ArsDeflection(cpu, threads);
+        final SearchLoadMetrics.ArsDeflection legal = new SearchLoadMetrics.ArsDeflection(cpu, threads);
         assertThat(legal.cpu(), equalTo(cpu));
         assertThat(legal.threads(), equalTo(threads));
 
         for (double invalid : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }) {
             final AssertionError cpuError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadDeciderInputMetrics.ArsDeflection(invalid, threads)
+                () -> new SearchLoadMetrics.ArsDeflection(invalid, threads)
             );
             assertThat(cpuError.getMessage(), containsString("cpu deflection must be finite"));
 
             final AssertionError threadError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadDeciderInputMetrics.ArsDeflection(cpu, invalid)
+                () -> new SearchLoadMetrics.ArsDeflection(cpu, invalid)
             );
             assertThat(threadError.getMessage(), containsString("thread deflection must be finite"));
         }
     }
 
-    private static SearchLoadDeciderInputMetrics.InputCoverage coverageOf(
+    private static SearchLoadMetrics.InputCoverage coverageOf(
         Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands,
         Map<String, NodeSearchCapacity> capacities,
         Map<ShardId, SearchCopyDemand> perShardDemands,
@@ -962,7 +962,7 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         Map<String, Set<DiscoveryNodeRole>> nodeRoles,
         ShardRouting... shards
     ) {
-        return SearchLoadDeciderInputMetrics.inputCoverage(
+        return SearchLoadMetrics.inputCoverage(
             clusterState(index, nodeRoles, shards),
             searchClusterInfo(demands, capacities, perShardDemands)
         );
@@ -973,8 +973,8 @@ public class SearchLoadDeciderInputMetricsTests extends ESTestCase {
         return new SearchCopyDemand(total.cpuDemand() / replicas, total.threadDemand() / replicas);
     }
 
-    private static SearchLoadDeciderInputMetrics.ArsDeflection deflection(SearchCopyDemand share, SearchCopyDemand measured) {
-        return new SearchLoadDeciderInputMetrics.ArsDeflection(
+    private static SearchLoadMetrics.ArsDeflection deflection(SearchCopyDemand share, SearchCopyDemand measured) {
+        return new SearchLoadMetrics.ArsDeflection(
             share.cpuDemand() - measured.cpuDemand(),
             share.threadDemand() - measured.threadDemand()
         );

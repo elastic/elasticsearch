@@ -668,7 +668,7 @@ Use "Any" parameters to make filters optional without changing the query text. W
 
 A query parameter is treated as "Any" when its value is the reserved string or a list containing only that string. Lists with more than one element, parameters declared as patterns, and string literals written directly in the query are not treated as "Any". Parameters used as `SET` values are also treated as ordinary values.
 
-To use a different reserved string, configure the [`param_any_value`](directives/set.md#esql-param_any_value) setting in the request body (`settings.param_any_value`) or with `SET`.
+To use a different reserved string, configure the [`param_any_value`](directives/set.md#esql-param_any_value) setting in the request body (`settings.param_any_value`) or with `SET`. If your data contains the string `__ANY__` and you want to search for it using a parameter, set `param_any_value` to a different string first.
 
 #### Supported WHERE conditions
 
@@ -683,7 +683,7 @@ The following conditions evaluate to `true` when the parameter is "Any", includi
 
 #### Optional grouping keys
 
-In `STATS` and `INLINE STATS`, an identifier parameter with the "Any" value is removed from `BY` if it has no explicit alias, as in `BY ??group`. At least one aggregate expression or another grouping key must remain.
+In `STATS` and `INLINE STATS`, an identifier parameter with the "Any" value is removed from `BY` if it has no explicit alias, as in `BY ??group`. At least one aggregate expression or another grouping key must remain. If a later `SORT` command uses the same parameter to sort by the removed key, the query fails.
 
 A grouping key with an explicit alias, such as `BY name = ??group`, cannot use "Any". A value parameter such as `?group` also cannot use "Any" as a grouping key.
 

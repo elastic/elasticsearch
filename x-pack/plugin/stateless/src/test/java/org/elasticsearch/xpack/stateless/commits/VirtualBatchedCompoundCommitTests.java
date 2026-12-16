@@ -556,11 +556,11 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                         var vbccInputStream = VirtualBatchedCompoundCommitTestUtils.getInputStreamForUpload(virtualBatchedCompoundCommit)
                     ) {
                         // At this point a commit is concurrently appended to this vbcc by `appendThread`.
-                        // Appending a commit appends its slices one by one, and `getTotalSizeInBytes()` includes the commit only once all
-                        // of them are appended. `vbcc#getInputStreamForUpload()` returns a stream with all the slices that are appended
-                        // when it is created, so the commit that is being appended can be partly in it, and some of its files are not
-                        // ready to be read at this point.
-                        // By clamping the commit to `getTotalSizeInBytes()` we ensure we only read files once they are fully appended.
+                        // Appending a commit appends its slices one by one, and `getTotalSizeInBytes()` grows with each slice that is
+                        // appended. `vbcc#getInputStreamForUpload()` returns a stream with the slices that are appended when it is
+                        // created, which can be only the first slices of the commit that is being appended.
+                        // By clamping the stream to `getTotalSizeInBytes()` we ensure we only read slices that are completely appended,
+                        // whether or not the commit they belong to is complete.
                         // Note that this is not a problem in production code since 1) commit appends and freeze/uploads are synchronized
                         // in the caller, 2) callers also clamp the vbcc stream using `getTotalSizeInBytes()`.
                         // This test is still valuable because we want to verify that concurrent appends do not impact

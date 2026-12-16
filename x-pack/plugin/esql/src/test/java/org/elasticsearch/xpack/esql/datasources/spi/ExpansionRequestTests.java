@@ -57,7 +57,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
         DatasetField column = listOf(Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
         Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
-        assertEquals("more than one field has the path [a.b]", e.getMessage());
+        assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
     }
 
     private static DatasetField listOf(Map<String, DatasetField> children) {

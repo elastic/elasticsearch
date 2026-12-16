@@ -40,8 +40,8 @@ import java.util.function.Consumer;
  * the contract.
  * <p>
  * Every file has the columns of {@link #FILE_SCHEMA}: {@code id} and {@code name}, and {@code items}, a list of structs whose
- * elements have the children {@code qty}, {@code sku} and {@code tags}, a list of keywords, unless a test asks for a file where {@code items} has another
- * {@link ItemsShape}.
+ * elements have the children {@code qty}, {@code sku} and {@code tags}, a list of keywords, unless a test asks for a file
+ * where {@code items} has another {@link ItemsShape}.
  */
 public abstract class ListExpansionContractTestCase extends ESTestCase {
 

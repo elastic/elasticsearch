@@ -439,6 +439,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testPredicateOverAnIndexNextToAJoinSubqueryOfADatasetIsNotRefused() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         for (String query : List.of(
             "FROM ne | LEFT OUTER JOIN (FROM dns | EVAL id = question | KEEP id) ON id | WHERE NESTED_ANY(items.sku == \"a\")",
             "FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | LEFT OUTER JOIN (FROM dns | EVAL id = question | KEEP id) ON id"
@@ -448,6 +449,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testPredicateOverAnIndexInAJoinSubqueryOfADatasetIsNotRefused() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         LogicalPlan plan = analyze(
             datasetAndIndexAnalyzer(),
             "FROM dns | EVAL id = question | LEFT OUTER JOIN (FROM ne | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id) ON id"
@@ -456,6 +458,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     }
 
     public void testPredicateOverADatasetInAJoinSubqueryOfAnIndexIsRefused() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
         error(
             datasetAndIndexAnalyzer(),
             "FROM ne | LEFT OUTER JOIN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL id = question | KEEP id) ON id",

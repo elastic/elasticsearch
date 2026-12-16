@@ -31,6 +31,7 @@ import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
@@ -65,6 +66,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -875,6 +877,104 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
     }
 
+    /**
+     * Differential oracle test for {@code CIDR_MATCH} on string-backed declared {@link DataType#IP}
+     * columns across footer-verified {@code DICT}/{@code PLAIN} layouts and {@code STRICT}/{@code PERMISSIVE}
+     * error policies. Reuses PR1's {@link #buildDeclaredIpDataset}, {@link #readDeclaredIp}, and
+     * {@link #evalIpPureJava}, checking raw reader survivors (including {@code 10.0.0.0/29} boundary
+     * rows) without {@code FilterExec} recheck on deterministic exact cases.
+     */
+    public void testCidrMatchDifferential() throws IOException {
+        String[] datasetLabels = { "clean-web-alpha", "clean-api-beta", "web-alpha", "api-beta", "db-gamma", "cache-delta" };
+        List<Expression> deterministicFilters = List.of(
+            cidrMatch(SRC_IP, "0.0.0.0/0"),
+            cidrMatch(SRC_IP, "::/0"),
+            cidrMatch(SRC_IP, "10.0.0.0/32"),
+            cidrMatch(SRC_IP, "10.0.0.0/29"),
+            cidrMatch(SRC_IP, "::1/128"),
+            cidrMatch(SRC_IP, "10.0.0.1"),
+            new CIDRMatch(Source.EMPTY, SRC_IP, List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/16"), DataType.TEXT))),
+            not(cidrMatch(SRC_IP, "::/0")),
+            not(cidrMatch(SRC_IP, "10.0.0.0/16", "2001:db8::/32"))
+        );
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        for (boolean dictionary : List.of(true, false)) {
+            String layoutTag = dictionary ? "DICT_CIDR" : "PLAIN_CIDR";
+            for (ErrorPolicy errorPolicy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+                IpDataset dataset = buildDeclaredIpDataset(dictionary, errorPolicy == ErrorPolicy.STRICT);
+                List<Expression> allFilters = new ArrayList<>(deterministicFilters);
+                int randomCases = scaledRandomIntBetween(10, 20);
+                for (int iter = 0; iter < randomCases; iter++) {
+                    allFilters.add(randomCidrExpression(SRC_IP, IP_LABEL, datasetLabels));
+                }
+
+                for (int f = 0; f < allFilters.size(); f++) {
+                    Expression filter = allFilters.get(f);
+                    assertTrue("CIDR_MATCH filter must push: " + describe(filter), support.pushFilters(List.of(filter)).hasPushedFilter());
+
+                    List<Long> pushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true);
+                    List<Long> unpushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, false);
+                    List<Long> pureJavaIds = evalIpPureJava(dataset.rows(), filter, false);
+
+                    String caseTag = layoutTag + ",case=" + f;
+                    if (f < deterministicFilters.size()) {
+                        List<Long> rawSurvivors = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true, false);
+                        checkIp(caseTag, errorPolicy, filter, "cidr-raw-vs-pureJava", rawSurvivors, pureJavaIds);
+                    }
+                    checkIp(caseTag, errorPolicy, filter, "cidr-unpushed-vs-pureJava", unpushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-pureJava", pushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-unpushed", pushedIds, unpushedIds);
+                }
+            }
+        }
+    }
+
+    private Expression randomCidrExpression(ReferenceAttribute ipAttr, ReferenceAttribute labelAttr, String[] labels) {
+        Expression leaf = randomCidrLeaf(ipAttr);
+        return switch (randomIntBetween(0, 4)) {
+            case 0 -> leaf;
+            case 1 -> not(leaf);
+            case 2 -> and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD));
+            case 3 -> or(
+                and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+            default -> or(
+                and(not(leaf), eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+        };
+    }
+
+    private Expression randomCidrLeaf(ReferenceAttribute ipAttr) {
+        int argCount = randomIntBetween(1, 3);
+        List<Expression> args = new ArrayList<>(argCount);
+        for (int i = 0; i < argCount; i++) {
+            String spec = switch (randomIntBetween(0, 4)) {
+                case 0 -> randomIntBetween(0, 255) + "." + randomIntBetween(0, 255) + ".0.0/" + randomIntBetween(0, 32);
+                case 1 -> "2001:db8:"
+                    + Integer.toHexString(randomIntBetween(0, 3))
+                    + "::/"
+                    + randomFrom(new Integer[] { 0, 32, 48, 64, 96, 128 });
+                case 2 -> "::/" + (randomBoolean() ? 0 : 128);
+                case 3 -> "10.0." + randomIntBetween(0, 3) + "." + randomIntBetween(0, 10);
+                default -> "2001:db8::" + Integer.toHexString(randomIntBetween(1, 10));
+            };
+            DataType litType = randomBoolean() ? DataType.KEYWORD : DataType.TEXT;
+            args.add(new Literal(Source.EMPTY, new BytesRef(spec), litType));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
+    private static Expression cidrMatch(ReferenceAttribute ipAttr, String... specs) {
+        List<Expression> args = new ArrayList<>(specs.length);
+        for (String spec : specs) {
+            args.add(lit(spec, DataType.KEYWORD));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
     // ---------------------------------------------------------------------------------------
     // Differential harness
     // ---------------------------------------------------------------------------------------
@@ -1053,6 +1153,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             String name = ((ReferenceAttribute) wl.field()).name();
             String op = wl.caseInsensitive() ? " LIKE/i " : " LIKE ";
             return name + op + "'" + wl.pattern().asLuceneWildcard() + "'";
+        }
+        if (expr instanceof CIDRMatch cm) {
+            return "CIDR_MATCH(" + ((ReferenceAttribute) cm.ipField()).name() + ", " + cm.matches() + ")";
         }
         return expr.toString();
     }
@@ -1293,6 +1396,31 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 return Boolean.FALSE;
             }
             return cmpOrdered(row, mvLess.field(), mvLess.bound(), -1, false);
+        }
+        if (expr instanceof CIDRMatch cm) {
+            String name = ((ReferenceAttribute) cm.ipField()).name();
+            Object v = row.get(name);
+            if (v == null) {
+                return null;
+            }
+            byte[] ipBytes;
+            if (v instanceof BytesRef br) {
+                ipBytes = Arrays.copyOfRange(br.bytes, br.offset, br.offset + br.length);
+            } else {
+                BytesRef parsed = StringUtils.parseIP((String) v);
+                ipBytes = Arrays.copyOfRange(parsed.bytes, parsed.offset, parsed.offset + parsed.length);
+            }
+            for (Expression m : cm.matches()) {
+                Object litVal = ((Literal) m).value();
+                if (litVal == null) {
+                    return null;
+                }
+                String cidr = litVal instanceof BytesRef br ? br.utf8ToString() : String.valueOf(litVal);
+                if (CIDRUtils.isInRange(ipBytes, cidr)) {
+                    return true;
+                }
+            }
+            return false;
         }
         throw new AssertionError("oracle does not handle expression: " + expr.getClass());
     }
@@ -2504,7 +2632,21 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     private IpDataset buildDeclaredIpDataset(boolean dictionary, boolean cleanOnly) throws IOException {
-        String[] cleanIps = { "10.0.0.1", "192.168.1.1", "2001:db8::1", "::1", "::ffff:10.0.0.1", "0:0::1", "2001:DB8::1", null };
+        String[] cleanIps = {
+            "10.0.0.1",
+            "192.168.1.1",
+            "2001:db8::1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "0:0::1",
+            "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
+            null };
         String[] fullIps = {
             "10.0.0.1",
             "192.168.1.1",
@@ -2513,6 +2655,12 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             "::ffff:10.0.0.1",
             "0:0::1",
             "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
             "010.0.0.1",
             "",
             "AWS Internal",
@@ -2709,6 +2857,17 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         ErrorPolicy policy,
         boolean pushdown
     ) throws IOException {
+        return readDeclaredIp(parquetBytes, filter, readSchema, policy, pushdown, true);
+    }
+
+    private List<Long> readDeclaredIp(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        boolean pushdown,
+        boolean applyRemainder
+    ) throws IOException {
         ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
             Set.of("src_ip")
         );
@@ -2721,6 +2880,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 reader = reader.withPushedFilter(result.pushedFilter());
             }
             remainder = result.remainder();
+        }
+        if (applyRemainder == false) {
+            remainder = List.of();
         }
         FormatReadContext ctx = FormatReadContext.builder()
             .readSchema(ExternalSchema.fieldsOf(readSchema))

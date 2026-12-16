@@ -1005,11 +1005,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 // virtualBcc and may close it.
                 final long translogReleaseEndFile = virtualBcc.getLastPendingCompoundCommit().getTranslogReleaseEndFile();
                 final long ccGeneration = uploadedBcc.lastCompoundCommit().generation();
-                // Every upload takes the same three steps, with or without split targets:
+                // Every upload takes the following three steps:
                 // 1. Publish the commit (latestUploadedBcc) without releasing the next upload.
                 // 2. Queue this generation's copy to the split targets, if there are any.
                 // 3. Release the next upload.
-                // Releasing only after the copy is queued means a later generation cannot enter the FIFO copy
+                // We release only after the copy is queued so that later generation cannot enter the FIFO copy
                 // runner first. The next upload still runs concurrently with the copy.
                 try {
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
@@ -1024,16 +1024,21 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         ),
                         e
                     );
-                    cleanup(false);
+                    // handleUploadedBcc only throws after publishing the commit and moving the VBCC to recentlyUploadedVbccs
+                    // so we should release the next upload
+                    commitState.releaseNextUpload(ccGeneration);
+                    cleanup(true);
                     return;
                 }
-                // Read the split targets only after the commit is published. A starting split marks its target
-                // first and then reads latestUploadedBcc to decide where its bulk copy stops, so either this
-                // upload sees the target and copies the commit, or the split sees the commit and bulk-copies it.
-                // Reading the targets before publishing would let a commit fall between the two.
-                // getSplitTargets() is a live view. Decide once whether this upload has targets and use that
-                // decision for both queueing the copy and running afterCopies inline. A second read can disagree.
+                // Read the split targets only after publishing. A starting split adds its target and then reads
+                // latestUploadedBcc to choose where its bulk copy ends. Because each side writes before it reads,
+                // either this upload sees the new target and copies this commit, or the split sees this commit and
+                // bulk-copies it. Reading the targets before publishing could let both miss this commit.
+                // Note that it is possible the BCC gets copied twice
+                // (as part of copyShard's bulk copy and also this incremental copy), but that's alright.
                 final Set<ShardId> splitTargets = commitState.getSplitTargets();
+                // getSplitTargets() is a live view, so check it once: reading it again could take neither branch below
+                // (listeners never fire) or both (afterCopies runs twice).
                 final boolean hasSplitTargets = splitTargets.isEmpty() == false;
                 // Copies to split targets and search-node notification are dispatched after the commit is published
                 // so that relocation and notification cleanup observe latestUploadedBcc. Fully-uploaded listeners

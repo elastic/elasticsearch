@@ -114,9 +114,6 @@ tests:
   - :server:internalClusterTest
   method: testCircuitBreakerTripCountMetric
   issue: https://github.com/elastic/elasticsearch/issues/150700
-- class: org.elasticsearch.xpack.eql.qa.ccs_rolling_upgrade.EqlCcsRollingUpgradeIT
-  method: testSequences
-  issue: https://github.com/elastic/elasticsearch/issues/150762
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest

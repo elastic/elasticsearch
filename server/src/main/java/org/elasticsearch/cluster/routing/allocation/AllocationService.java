@@ -63,9 +63,9 @@ import org.elasticsearch.gateway.PriorityComparator;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 import org.elasticsearch.snapshots.SnapshotsInfoService;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -73,6 +73,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -112,6 +113,8 @@ public class AllocationService {
     private final SnapshotsInfoService snapshotsInfoService;
     private final ShardRoutingRoleStrategy shardRoutingRoleStrategy;
     private final ShardChangesObserver shardChangesObserver;
+    private Supplier<RestoreService.RestoreInProgressUpdater> restoreInProgressUpdaterFactory =
+        RestoreService.RestoreInProgressUpdater::new;
     private volatile boolean preserveDecisionLabels;
 
     // only for tests that use the GatewayAllocator as the unique ExistingShardsAllocator
@@ -130,7 +133,6 @@ public class AllocationService {
             clusterInfoService,
             snapshotsInfoService,
             shardRoutingRoleStrategy,
-            MeterRegistry.NOOP,
             ClusterSettings.createBuiltInClusterSettings()
         );
         setExistingShardsAllocators(Collections.singletonMap(GatewayAllocator.ALLOCATOR_NAME, gatewayAllocator));
@@ -142,7 +144,6 @@ public class AllocationService {
         ClusterInfoService clusterInfoService,
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
-        MeterRegistry meterRegistry,
         ClusterSettings clusterSettings
     ) {
         this(
@@ -151,7 +152,6 @@ public class AllocationService {
             clusterInfoService,
             snapshotsInfoService,
             shardRoutingRoleStrategy,
-            meterRegistry,
             clusterSettings,
             ShardMovementListener.NOOP
         );
@@ -163,7 +163,6 @@ public class AllocationService {
         ClusterInfoService clusterInfoService,
         SnapshotsInfoService snapshotsInfoService,
         ShardRoutingRoleStrategy shardRoutingRoleStrategy,
-        MeterRegistry meterRegistry,
         ClusterSettings clusterSettings,
         ShardMovementListener shardMovementListener
     ) {
@@ -172,7 +171,7 @@ public class AllocationService {
         this.clusterInfoService = clusterInfoService;
         this.snapshotsInfoService = snapshotsInfoService;
         this.shardRoutingRoleStrategy = shardRoutingRoleStrategy;
-        this.shardChangesObserver = new ShardChangesObserver(meterRegistry, shardMovementListener);
+        this.shardChangesObserver = new ShardChangesObserver(shardMovementListener);
         clusterSettings.initializeAndWatch(PRESERVE_DECISION_LABELS_SETTING, value -> this.preserveDecisionLabels = value);
     }
 
@@ -183,6 +182,10 @@ public class AllocationService {
         assert this.existingShardsAllocators == null : "cannot set allocators " + existingShardsAllocators + " twice";
         assert existingShardsAllocators.isEmpty() == false : "must add at least one ExistingShardsAllocator";
         this.existingShardsAllocators = Collections.unmodifiableMap(existingShardsAllocators);
+    }
+
+    public void setRestoreInProgressUpdaterFactory(Supplier<RestoreService.RestoreInProgressUpdater> restoreInProgressUpdaterFactory) {
+        this.restoreInProgressUpdaterFactory = Objects.requireNonNull(restoreInProgressUpdaterFactory);
     }
 
     public ShardRoutingRoleStrategy getShardRoutingRoleStrategy() {
@@ -891,7 +894,8 @@ public class AllocationService {
             currentNanoTime,
             false,
             observer,
-            preserveDecisionLabels
+            preserveDecisionLabels,
+            restoreInProgressUpdaterFactory.get()
         );
     }
 

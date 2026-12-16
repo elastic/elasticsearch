@@ -24,19 +24,19 @@ public final class ExpansionRequest {
 
     /**
      * @param list the list, with only the children to read
-     * @throws UnsupportedOperationException when {@code list} is not a list of structs, or a child is itself a list or a map
-     * @throws IllegalArgumentException      when two children have the same path
+     * @throws IllegalArgumentException when {@code list} is not a list of structs, a child is itself a list or a map, or two
+     *                                  children have the same path
      */
     public static ExpansionRequest of(DatasetField list) {
         DatasetField element = list.element();
         if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
-            throw new UnsupportedOperationException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
+            throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
         element.leaves().forEach((path, child) -> {
             String name = list.name() + "." + path;
             if (child.kind() != DatasetField.Kind.VALUE) {
-                throw new UnsupportedOperationException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
+                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
             }
             children.put(name, child.withName(name));
         });

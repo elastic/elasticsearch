@@ -27,6 +27,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Where one Parquet file holds an expanded list: the column each requested child is read from, and the column whose levels say
@@ -87,15 +88,16 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      */
     static Resolved resolve(MessageType fileSchema, ExpansionRequest request, String fileLocation) {
         String column = request.column();
-        String[] colPath = find(fileSchema, column);
+        String[] colPath = find(fileSchema, column, ExpansionPlan::isListOfStructs);
         if (colPath == null) {
             return Resolved.NONE;
         }
         Type collection = fileSchema.getType(colPath);
-        GroupType element = collection.isPrimitive() ? null : structElement(collection.asGroupType(), colPath.length);
-        if (element == null) {
+        // Inference describes a list's element only up to a depth.
+        if (isListOfStructs(collection) == false || colPath.length + 1 > DatasetField.MAX_DEPTH) {
             return otherShape(request, describe(collection));
         }
+        GroupType element = ParquetFormatReader.listElement(collection.asGroupType()).asGroupType();
         Type repeated = collection.asGroupType().getType(0);
         String[] repeatedPath = append(colPath, repeated.getName());
         if (fileSchema.getMaxRepetitionLevel(repeatedPath) != 1) {
@@ -110,7 +112,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         Set<String> childrenInFile = new HashSet<>();
         List<String> nullReasons = new ArrayList<>();
         for (DatasetField child : request.children().values()) {
-            String[] below = find(element, child.name().substring(column.length() + 1));
+            String[] below = find(element, child.name().substring(column.length() + 1), ExpansionPlan::isValue);
             ColumnInfo info = null;
             if (below != null) {
                 childrenInFile.add(child.name());
@@ -147,30 +149,40 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
     }
 
     /**
-     * The schema path of a dotted column name. A field can have dots in its own name, so every field the name starts with is
-     * tried. A name does not go through the groups that encode a list, a map or a variant. A struct is the last choice: it is
-     * neither a list nor a value, so another field that the name fits is what was asked for.
+     * The schema path of a dotted name. A field can have dots in its own name, so each part of the name that ends at a dot is
+     * tried, the whole name first, and several fields can fit. One that is {@code wanted} is taken before any other.
      */
     @Nullable
-    static String[] find(GroupType group, String name) {
-        String[] listOrValue = find(group, name, false);
-        return listOrValue != null ? listOrValue : find(group, name, true);
+    static String[] find(GroupType group, String name, Predicate<Type> wanted) {
+        String[] path = find(group, name, wanted, field -> ParquetFormatReader.isStruct(field) && ParquetFormatReader.single(field));
+        return path != null ? path : find(group, name, field -> true, ParquetFormatReader::isStruct);
     }
 
+    /** @param through which fields to look into; never the groups that encode a list, a map or a variant */
     @Nullable
-    private static String[] find(GroupType group, String name, boolean struct) {
-        if (group.containsField(name) && ParquetFormatReader.isStruct(group.getType(name)) == struct) {
+    private static String[] find(GroupType group, String name, Predicate<Type> wanted, Predicate<Type> through) {
+        if (group.containsField(name) && wanted.test(group.getType(name))) {
             return new String[] { name };
         }
-        for (Type field : group.getFields()) {
-            if (name.startsWith(field.getName() + ".") && ParquetFormatReader.isStruct(field)) {
-                String[] below = find(field.asGroupType(), name.substring(field.getName().length() + 1), struct);
+        for (int dot = name.indexOf('.'); dot >= 0; dot = name.indexOf('.', dot + 1)) {
+            String prefix = name.substring(0, dot);
+            if (group.containsField(prefix) && through.test(group.getType(prefix))) {
+                String[] below = find(group.getType(prefix).asGroupType(), name.substring(dot + 1), wanted, through);
                 if (below != null) {
-                    return append(new String[] { field.getName() }, below);
+                    return append(new String[] { prefix }, below);
                 }
             }
         }
         return null;
+    }
+
+    static boolean isListOfStructs(Type field) {
+        Type element = field.isPrimitive() ? null : ParquetFormatReader.listElement(field.asGroupType());
+        return element != null && ParquetFormatReader.isStruct(element);
+    }
+
+    private static boolean isValue(Type field) {
+        return field.isPrimitive() && ParquetFormatReader.single(field);
     }
 
     /** How the child at {@code path} is read, or {@code null} when it is null in every element. */
@@ -194,18 +206,6 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             return null;
         }
         return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, null);
-    }
-
-    /**
-     * The element of {@code list} when it is a struct within the depth that inference describes, or {@code null}.
-     *
-     * @param listDepth the depth of the list, {@code 1} for a top-level field
-     */
-    @Nullable
-    static GroupType structElement(GroupType list, int listDepth) {
-        Type element = ParquetFormatReader.listElement(list);
-        boolean struct = element != null && ParquetFormatReader.isStruct(element) && listDepth + 1 <= DatasetField.MAX_DEPTH;
-        return struct ? element.asGroupType() : null;
     }
 
     /**

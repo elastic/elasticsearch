@@ -38,7 +38,7 @@ public class ExpansionRequestTests extends ESTestCase {
     public void testOnlyAListOfStructsIsExpanded() {
         DatasetField map = DatasetField.map("items", true, DatasetField.value("k", DataType.KEYWORD, true), QTY);
         for (DatasetField column : List.of(QTY, map, DatasetField.list("items", true, QTY))) {
-            Exception e = expectThrows(UnsupportedOperationException.class, () -> ExpansionRequest.of(column));
+            Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
             assertEquals("cannot expand [" + column.name() + "]: only a list of structs can be expanded", e.getMessage());
         }
     }
@@ -48,7 +48,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField map = DatasetField.map("tags", true, DatasetField.value("k", DataType.KEYWORD, true), QTY);
         for (DatasetField child : List.of(tags, map)) {
             DatasetField column = listOf(Map.of("tags", child));
-            Exception e = expectThrows(UnsupportedOperationException.class, () -> ExpansionRequest.of(column));
+            Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
             assertEquals("cannot expand [orders.items]: [orders.items.tags] is a list or a map", e.getMessage());
         }
     }

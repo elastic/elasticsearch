@@ -466,3 +466,8 @@ tests:
   - :modules:ingest-ip-location:internalClusterTest
   method: testGeoIpDatabasesDownloadNoGeoipProcessors
   issue: https://github.com/elastic/elasticsearch/issues/170271
+- class: org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderTests
+  tasks:
+  - :x-pack:plugin:stateless:test
+  method: testTransportBlobReaderChunkSettingByReadingOneChunk
+  issue: https://github.com/elastic/elasticsearch/issues/170497

@@ -12,6 +12,8 @@ import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
+import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -60,9 +62,12 @@ import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ConstantScoreQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
+import org.elasticsearch.index.query.InnerHitsRewriteContext;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.index.query.TermsQueryBuilder;
@@ -182,6 +187,11 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
          * Convert a {@link QueryBuilder} into a real {@link Query lucene query}.
          */
         public abstract Query toQuery(QueryBuilder queryBuilder);
+
+        /**
+         * Convert a {@link QueryBuilder} into a {@link Query lucene query} that evaluates documents already selected.
+         */
+        public abstract Query toEvaluatorQuery(QueryBuilder queryBuilder);
 
         /**
          * A {@link Query lucene query} for the documents that have a value for {@code fieldName}. Unlike {@link #toQuery}
@@ -1119,6 +1129,21 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                     .build();
             }
             return query;
+        }
+
+        @Override
+        public Query toEvaluatorQuery(QueryBuilder queryBuilder) {
+            QueryBuilder rewritten;
+            try {
+                rewritten = Rewriteable.rewrite(queryBuilder, ctx, true);
+                // Reuse the inner hits rewrite, which is for documents already selected
+                rewritten = Rewriteable.rewrite(rewritten, new InnerHitsRewriteContext(ctx.getParserConfig(), ctx::nowInMillis), true);
+            } catch (QueryShardException | ParsingException | CircuitBreakingException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new QueryShardException(ctx, "failed to create query: {}", e, e.getMessage());
+            }
+            return toQuery(rewritten);
         }
 
         @Override

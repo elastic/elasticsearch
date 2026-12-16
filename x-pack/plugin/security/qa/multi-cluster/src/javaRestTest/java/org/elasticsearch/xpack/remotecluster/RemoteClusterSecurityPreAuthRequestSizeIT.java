@@ -26,8 +26,11 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
+import org.elasticsearch.test.cluster.util.resource.Resource;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -42,12 +45,16 @@ import org.elasticsearch.xpack.core.security.authz.RoleDescriptorsIntersection;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
 import org.elasticsearch.xpack.core.security.user.User;
 import org.elasticsearch.xpack.security.authc.CrossClusterAccessHeaders;
+import org.elasticsearch.xpack.security.transport.CrossClusterApiKeySignatureManager;
 import org.junit.After;
 import org.junit.ClassRule;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -95,6 +102,8 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
         .setting("remote_cluster.port", "0")
         .setting("xpack.security.remote_cluster_server.ssl.enabled", "false")
         .setting("remote_cluster.max_authenticated_request_header_size", "1mb")
+        .configFile("signing_ca.crt", Resource.fromClasspath("signing/root.crt"))
+        .setting("cluster.remote.signing.certificate_authorities", "signing_ca.crt")
         .user(USER, PASS.toString())
         .build();
 
@@ -249,6 +258,42 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
         }
     }
 
+    /**
+     * An API key with a certificate identity never gets the larger header limit. The early check authenticates the credentials header
+     * alone, without the signature header that carries the certificate, so the key fails its certificate identity check and a header
+     * above {@code remote_cluster.max_request_header_size} closes the connection. The same signed request with a smaller header is
+     * authenticated, so the key and signature are valid.
+     */
+    public void testOversizedHeaderWithCertificateIdentityApiKeyClosesConnection() throws Exception {
+        final String validApiKey = createValidCrossClusterApiKey();
+        final String certificateIdentityApiKey = createCrossClusterApiKeyWithCertificateIdentity("CN=instance");
+        final CrossClusterApiKeySignatureManager.Signer signer = signer();
+
+        final CheckedConsumer<ThreadContext, IOException> signedHeaders = threadContext -> new CrossClusterAccessHeaders(
+            "ApiKey " + certificateIdentityApiKey,
+            subjectInfoWithIndexNameOfLength(1024)
+        ).writeToContext(threadContext, signer);
+        try (MockTransportService service = startTransport(validApiKey, Map.of(SHARD_GET_ACTION, signedHeaders))) {
+            final Exception e = expectThrows(
+                Exception.class,
+                () -> executeRemote(remoteClusterClient(service), SHARD_GET, new GetRequest("index", "1"))
+            );
+            assertNotAuthenticationFailure(e);
+        }
+
+        final CheckedConsumer<ThreadContext, IOException> oversizedSignedHeaders = threadContext -> new CrossClusterAccessHeaders(
+            "ApiKey " + certificateIdentityApiKey,
+            subjectInfoWithIndexNameOfLength(128 * 1024)
+        ).writeToContext(threadContext, signer);
+        try (MockTransportService service = startTransport(validApiKey, Map.of(SHARD_GET_ACTION, oversizedSignedHeaders))) {
+            final Exception e = expectThrows(
+                Exception.class,
+                () -> executeRemote(remoteClusterClient(service), SHARD_GET, new GetRequest("index", "1"))
+            );
+            assertThat(e, instanceOf(ConnectTransportException.class));
+        }
+    }
+
     private static CrossClusterAccessSubjectInfo subjectInfoWithIndexNameOfLength(int length) throws IOException {
         return new CrossClusterAccessSubjectInfo(
             Authentication.newRealmAuthentication(new User("query-user", "role"), new Authentication.RealmRef("file", "file", "node")),
@@ -294,6 +339,45 @@ public class RemoteClusterSecurityPreAuthRequestSizeIT extends ESRestTestCase {
               ]
             }""");
         return (String) apiKeyMap.get("encoded");
+    }
+
+    private static String createCrossClusterApiKeyWithCertificateIdentity(String certificateIdentity) throws IOException {
+        final Request request = new Request("POST", "/_security/cross_cluster/api_key");
+        request.setJsonEntity(Strings.format("""
+            {
+              "name": "certificate_identity_key",
+              "certificate_identity": "%s",
+              "access": {
+                "search": [
+                  {
+                    "names": ["index"]
+                  }
+                ]
+              }
+            }""", certificateIdentity));
+        return assertOKAndCreateObjectPath(adminClient().performRequest(request)).evaluate("encoded");
+    }
+
+    /**
+     * Signs cross-cluster headers with the test signing certificate, whose subject is {@code CN=instance} and whose issuer the cluster
+     * trusts through {@code cluster.remote.signing.certificate_authorities}.
+     */
+    private CrossClusterApiKeySignatureManager.Signer signer() throws IOException {
+        final Path home = createTempDir();
+        final Path config = Files.createDirectories(home.resolve("config"));
+        for (String file : List.of("signing.crt", "signing.key")) {
+            Files.copy(getDataPath("/signing/" + file), config.resolve(file));
+        }
+        final Settings settings = Settings.builder()
+            .put("path.home", home.toString())
+            .put("cluster.remote.my_remote_cluster.signing.certificate", "signing.crt")
+            .put("cluster.remote.my_remote_cluster.signing.key", "signing.key")
+            .build();
+        final CrossClusterApiKeySignatureManager.Signer signer = new CrossClusterApiKeySignatureManager(
+            TestEnvironment.newEnvironment(settings)
+        ).signerForClusterAlias("my_remote_cluster");
+        assertNotNull(signer);
+        return signer;
     }
 
     private static String invalidEncodedApiKey() {

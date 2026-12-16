@@ -383,7 +383,11 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
         final long ingestStartTimeInNanos = relativeTimeNanos();
         final BulkRequestModifier bulkRequestModifier = new BulkRequestModifier(original);
         final Thread originalThread = Thread.currentThread();
-        final ActionListener<Void> ingestListener = listener.delegateFailureAndWrap((l, unused) -> {
+        // The ingest service may report both that the bulk failed and that every document finished its pipeline, in either order.
+        // The bulk has one outcome, which is the first of the two: one that failed is not executed once its documents have
+        // finished, as whoever sent it has been told that it failed and may send it again, and one that is being executed is
+        // not also failed.
+        final ActionListener<Void> ingestListener = ActionListener.notifyOnce(listener.delegateFailureAndWrap((l, unused) -> {
             long ingestTookInMillis = TimeUnit.NANOSECONDS.toMillis(relativeTimeNanos() - ingestStartTimeInNanos);
             BulkRequest bulkRequest = bulkRequestModifier.getBulkRequest();
             ActionListener<BulkResponse> actionListener = bulkRequestModifier.wrapActionListenerIfNeeded(ingestTookInMillis, l);
@@ -417,10 +421,11 @@ public abstract class TransportAbstractBulkAction extends HandledTransportAction
                     executor.execute(runnable);
                 }
             }
-
-        });
+        }));
         // Held until every document finished its pipeline, which is when the ingest service completes its listener successfully. That
         // also holds when it fails early with documents still in their pipelines, in which case it completes the listener later again.
+        // The release is deliberately outside of the once-only guard: that completion happens exactly once, even after a failure was
+        // reported, and the guard would swallow it, so only a release made outside it always runs.
         expansionAccounting.incRef();
         // A failure is passed on without releasing, as it can be reported while documents are still in their pipelines.
         final ActionListener<Void> releasingIngestListener = ingestListener.delegateFailure((l, unused) -> {

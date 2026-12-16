@@ -13,11 +13,14 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteRequest;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
+import org.elasticsearch.action.admin.cluster.reroute.TransportClusterRerouteAction;
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotResponse;
 import org.elasticsearch.action.admin.indices.close.CloseIndexRequest;
 import org.elasticsearch.action.admin.indices.delete.DeleteIndexRequest;
 import org.elasticsearch.action.admin.indices.open.OpenIndexRequest;
+import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
@@ -34,11 +37,14 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.coordination.ApplyCommitRequest;
 import org.elasticsearch.cluster.coordination.Coordinator;
+import org.elasticsearch.cluster.coordination.LagDetector;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.allocation.command.CancelAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand;
+import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.blobstore.BlobContainer;
@@ -73,6 +79,7 @@ import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.disruption.BlockClusterStateProcessing;
 import org.elasticsearch.test.junit.annotations.TestIssueLogging;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -91,6 +98,7 @@ import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAc
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
+import org.elasticsearch.xpack.stateless.cluster.coordination.TransportConsistentClusterStateReadAction;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
@@ -1461,6 +1469,107 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
 
         var bccBlobsAfterNodeIsStale = listBccBlobsWithAbsolutePath(shardCommitsContainer);
         assertThat(bccBlobsAfterNodeIsStale.containsAll(bccBlobsBeforeTriggeringForceMerge), is(true));
+    }
+
+    /**
+     * An indexing node that is still a member of the cluster, but lags behind applying cluster states, must not delete the commits
+     * of a shard whose primary was failed and reassigned to another node, since the new primary depends on them.
+     */
+    public void testNodeWithStaleClusterStateDoesNotDeleteCommitsOfReassignedPrimary() throws Exception {
+        var masterNode = startMasterOnlyNode(
+            // keep the lagging node in the cluster
+            Settings.builder().put(LagDetector.CLUSTER_FOLLOWER_LAG_TIMEOUT_SETTING.getKey(), TimeValue.timeValueHours(1)).build()
+        );
+        var indexNodeA = startIndexNode();
+        var indexNodeB = startIndexNode();
+        ensureStableCluster(3);
+
+        var indexName = randomIdentifier();
+        createIndex(
+            indexName,
+            indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+                .put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", indexNodeA)
+                .build()
+        );
+        ensureGreen(indexName);
+        var shardId = new ShardId(resolveIndex(indexName), 0);
+        var primaryTermOnA = clusterService().state().metadata().getProject().index(indexName).primaryTerm(0);
+        var shardCommitsContainer = getShardCommitsContainerForCurrentPrimaryTerm(indexName, indexNodeA, 0);
+
+        final int commits = randomIntBetween(2, 5);
+        for (int i = 0; i < commits; i++) {
+            indexDocs(indexName, randomIntBetween(1, 100));
+            flush(indexName);
+        }
+
+        var commitCleanerA = internalCluster().getInstance(StatelessCommitService.class, indexNodeA).getCommitCleaner();
+
+        // pin the shard to B, but disable allocation so it doesn't cleanly relocate there now
+        updateIndexSettings(
+            Settings.builder()
+                .put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", indexNodeB)
+                .put(EnableAllocationDecider.INDEX_ROUTING_ALLOCATION_ENABLE_SETTING.getKey(), EnableAllocationDecider.Allocation.NONE),
+            indexName
+        );
+
+        final Set<String> blobsNeededByNewPrimary;
+        var disruption = new BlockClusterStateProcessing(indexNodeA, random());
+        internalCluster().setDisruptionScheme(disruption);
+        disruption.startDisrupting();
+        try {
+            // fail A's primary without A noticing; it stays unassigned since allocation is disabled. A can't ack, hence no ack timeout
+            client(masterNode).execute(
+                TransportClusterRerouteAction.TYPE,
+                new ClusterRerouteRequest(TEST_REQUEST_TIMEOUT, TimeValue.ZERO).add(
+                    new CancelAllocationCommand(indexName, 0, indexNodeA, true)
+                )
+            ).get();
+            // re-enabling allocation assigns the primary to B, which recovers from A's latest commit
+            client(masterNode).admin()
+                .indices()
+                .updateSettings(
+                    new UpdateSettingsRequest(
+                        Settings.builder().putNull(EnableAllocationDecider.INDEX_ROUTING_ALLOCATION_ENABLE_SETTING.getKey()).build(),
+                        indexName
+                    ).ackTimeout(TimeValue.ZERO)
+                )
+                .get();
+            var indexNodeBId = getNodeId(indexNodeB);
+            awaitClusterState(masterNode, state -> {
+                var primary = state.routingTable().shardRoutingTable(shardId).primaryShard();
+                return primary.started() && primary.currentNodeId().equals(indexNodeBId);
+            });
+            blobsNeededByNewPrimary = internalCluster().getInstance(StatelessCommitService.class, indexNodeB)
+                .getBlobLocations(shardId)
+                .values()
+                .stream()
+                .filter(blobLocation -> blobLocation.primaryTerm() == primaryTermOnA)
+                .map(BlobLocation::blobName)
+                .collect(Collectors.toSet());
+            assertThat(blobsNeededByNewPrimary, not(empty()));
+
+            // detects node A's commit cleaner waiting to catch up with the master's cluster state before deleting anything
+            var consistentReadSentToMaster = new AtomicBoolean();
+            MockTransportService.getInstance(indexNodeA).addSendBehavior((connection, requestId, action, request, options) -> {
+                if (action.equals(TransportConsistentClusterStateReadAction.NAME + "[m]")) {
+                    consistentReadSentToMaster.set(true);
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+
+            // node A still believes it is the primary: a force merge there makes all its previous commits unreferenced
+            client(indexNodeA).admin().indices().prepareForceMerge(indexName).setMaxNumSegments(1).get();
+            client(indexNodeA).admin().indices().prepareRefresh(indexName).get();
+
+            // node A's cleaner must wait for a fresher state rather than delete using its stale one
+            assertBusy(() -> assertTrue(consistentReadSentToMaster.get()));
+        } finally {
+            internalCluster().clearDisruptionScheme();
+        }
+
+        // once node A catches up, it learns that it is no longer the primary
+        assertBusy(() -> assertFalse(commitCleanerA.hasPendingDeletes()));
+        assertThat(listBccBlobNames(shardCommitsContainer), hasItems(blobsNeededByNewPrimary.toArray(String[]::new)));
     }
 
     // Since the commit deletion relies on a NewCommitNotification being processed on all unpromotables, while an unpromotable is

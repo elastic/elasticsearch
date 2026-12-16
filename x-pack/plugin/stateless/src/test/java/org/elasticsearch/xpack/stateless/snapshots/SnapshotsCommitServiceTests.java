@@ -892,7 +892,7 @@ public class SnapshotsCommitServiceTests extends ESTestCase {
 
     private TestFixture createTestFixture(RecordingMeterRegistry meterRegistry, TimeProvider timeProvider) throws IOException {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
-        final var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        final var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);

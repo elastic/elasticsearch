@@ -776,7 +776,7 @@ public class StatelessPlugin extends Plugin
         );
         var consistencyService = new StatelessClusterConsistencyService(clusterService, statelessElectionStrategy, threadPool, settings);
         components.add(consistencyService);
-        var commitCleaner = new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        var commitCleaner = new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, client);
         components.add(commitCleaner);
 
         components.add(new PluginComponentBinding<>(WarmingRatioProviderFactory.class, warmingRatioProviderFactoryRef.get()));

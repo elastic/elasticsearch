@@ -100,7 +100,13 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
             request.setParentTask(clusterService.localNode().getId(), task.getId());
         }
 
-        SubscribableListener.<Void>newForked(l -> consistencyService.ensureClusterStateConsistentWithRootBlob(l, TimeValue.MAX_VALUE))
+        SubscribableListener.<Void>newForked(l -> {
+            if (request.batchedRootBlobCheck) {
+                consistencyService.delayedEnsureClusterStateConsistentWithRootBlob(l);
+            } else {
+                consistencyService.ensureClusterStateConsistentWithRootBlob(l, TimeValue.MAX_VALUE);
+            }
+        })
             .<ReadMasterTermAndVersionResponse>andThen((l, unused) -> getCurrentMasterClusterStateTermAndVersion(l, task))
             .<Response>andThen((l, response) -> waitForClusterStateToBeAppliedLocally(l, response, task))
             .addListener(ActionListener.runBefore(listener, request::decRef));
@@ -246,7 +252,18 @@ public final class TransportConsistentClusterStateReadAction extends TransportAc
     }
 
     public static class Request extends ActionRequest {
-        public Request() {}
+        private final boolean batchedRootBlobCheck;
+
+        public Request() {
+            this(false);
+        }
+
+        /// @param batchedRootBlobCheck if true, wait for the next shared root blob check, else, check the root blob immediately,
+        ///  i.e. [StatelessClusterConsistencyService#delayedEnsureClusterStateConsistentWithRootBlob] vs
+        ///  [StatelessClusterConsistencyService#ensureClusterStateConsistentWithRootBlob]
+        public Request(boolean batchedRootBlobCheck) {
+            this.batchedRootBlobCheck = batchedRootBlobCheck;
+        }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {

@@ -1214,7 +1214,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1302,7 +1302,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
     public void testOldCommitsAreRetainedIfSearchNodesUseThem() throws Exception {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1385,7 +1385,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
 
     public void testOldCommitsAreRetainedIfIndexShardUseThem() throws Exception {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1464,7 +1464,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1588,7 +1588,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         var deletedCommitsLatch = new CountDownLatch(2);
 
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1671,7 +1671,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
     public void testCommitsAreReleasedImmediatelyAfterDeletionWhenThereAreZeroReplicas() throws Exception {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1752,7 +1752,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -1895,7 +1895,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
     public void testUnreferencedCommitsAreReleasedAfterRecovery() throws Exception {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -2024,7 +2024,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
         AtomicBoolean activateSearchNode = new AtomicBoolean();
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -2148,7 +2148,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 deletedCommits.add(staleCompoundCommit);
@@ -2249,7 +2249,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         Set<PrimaryTermAndGeneration> uploadedCommits = Collections.newSetFromMap(new ConcurrentHashMap<>());
         Set<StaleCompoundCommit> deletedCommits = ConcurrentCollections.newConcurrentSet();
         var fakeSearchNode = new FakeSearchNode(threadPool);
-        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+        var commitCleaner = new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
             @Override
             protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                 logger.info("deleting vbcc {}", staleCompoundCommit);
@@ -2830,7 +2830,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 ThreadPool threadPool,
                 ObjectStoreService objectStoreService
             ) {
-                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
                     @Override
                     protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                         deletedBCCs.add(staleCompoundCommit);
@@ -3457,7 +3457,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 ThreadPool threadPool,
                 ObjectStoreService objectStoreService
             ) {
-                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
                     @Override
                     protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                         deletedBCCs.add(staleCompoundCommit);
@@ -3552,7 +3552,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 ThreadPool threadPool,
                 ObjectStoreService objectStoreService
             ) {
-                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)) {
+                return new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null) {
                     @Override
                     protected void deleteCommit(StaleCompoundCommit staleCompoundCommit) {
                         deletedCommits.add(staleCompoundCommit);
@@ -3622,7 +3622,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                     this::getShardRoutingTable,
                     clusterService.threadPool(),
                     client,
-                    new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class)),
+                    new StatelessCommitCleaner(null, null, mock(ObjectStoreService.class), null),
                     sharedCacheService,
                     warmingService,
                     telemetryProvider

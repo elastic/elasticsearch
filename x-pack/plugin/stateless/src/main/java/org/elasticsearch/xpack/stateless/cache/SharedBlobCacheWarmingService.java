@@ -1258,10 +1258,8 @@ public class SharedBlobCacheWarmingService {
             return ActionListener.noop();
         }
 
-        // {@link #onRecoveryCancellationRequested} misses a wait registered after it ran. The cancellation flag is set before it is
-        // called, so checking the flag after registering means either this check or onRecoveryCancellationRequested ends the wait. Done
-        // after subscribing so the outcome is recorded. Unlike above, the listener below is still returned: the entry of a cancelled wait
-        // is only deregistered once its warming has finished.
+        // Same race as above for {@link #onRecoveryCancellationRequested}, which sets the flag before ending waits. Unlike above, the
+        // listener is still returned, see below for why.
         if (indexShard.isRecoveryCancellationRequested()) {
             logger.debug(
                 "{} ending the wait on search recovery warming, recovery cancellation was requested before the wait started",

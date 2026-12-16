@@ -510,6 +510,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         body.forEachDown(Attribute.class, attribute -> attributes.putIfAbsent(attribute.name(), attribute));
         DatasetFieldAttribute column = named;
         List<Attribute> channels = new ArrayList<>();
+        Map<String, Attribute> channelsByName = new HashMap<>();
         List<String> relativePaths = new ArrayList<>();
         for (Attribute attribute : attributes.values()) {
             DatasetFieldAttribute owner = datasetColumn(attribute, input);
@@ -524,15 +525,20 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (read == null || read.kind() != DatasetField.Kind.VALUE) {
                 throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + attribute.name() + "]");
             }
-            channels.add(attribute);
-            relativePaths.add(attribute.name().substring(owner.name().length() + 1));
+            String relative = attribute.name().substring(owner.name().length() + 1);
+            Attribute channel = owner.field().name().equals(owner.name())
+                ? attribute
+                : attribute.withName(owner.field().name() + "." + relative);
+            channels.add(channel);
+            channelsByName.put(attribute.name(), channel);
+            relativePaths.add(relative);
         }
         if (column == null) {
             throw error(nested, "NESTED_ANY requires a mapped nested field");
         }
         checkSearchesChildren(nested, body);
-        Expression bound = body.transformUp(Attribute.class, attribute -> attributes.getOrDefault(attribute.name(), attribute));
-        return new NestedPredicate(nested.source(), column.name(), bound, channels, relativePaths, null, configuration);
+        Expression bound = body.transformUp(Attribute.class, attribute -> channelsByName.getOrDefault(attribute.name(), attribute));
+        return new NestedPredicate(nested.source(), column.field().name(), bound, channels, relativePaths, null, configuration);
     }
 
     /**

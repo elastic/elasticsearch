@@ -306,8 +306,14 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         error("FROM dns | KEEP question | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
     }
 
-    public void testRenamedListColumnKeepsThePredicateBound() {
-        assertThat(predicate(bind("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)")).path(), equalTo("a"));
+    public void testRenamedListColumnKeepsThePredicateBoundToTheFieldsName() {
+        NestedPredicate predicate = predicate(bind("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)"));
+        assertThat(predicate.path(), equalTo("answers"));
+        assertThat(predicate.relativePaths(), contains("ttl"));
+        assertThat(names(predicate.inputs()), contains("answers.ttl"));
+        Set<String> bodyNames = new HashSet<>();
+        predicate.body().forEachDown(Attribute.class, attribute -> bodyNames.add(attribute.name()));
+        assertThat(bodyNames, equalTo(Set.of("answers.ttl")));
     }
 
     public void testQueryDefinedColumnNamedLikeAChildCollides() {

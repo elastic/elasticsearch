@@ -405,7 +405,7 @@ public final class EscfColumnBuilder implements Releasable {
 
     /**
      * Adds a {@code LONG} array row from {@code values[0, size)}, avoiding a packed {@code byte[]}
-     * intermediate. The buffer may be larger than {@code size} but must not be mutated until committed.
+     * intermediate. The buffer may be larger than {@code size}. Its values are copied, so the caller may reuse it.
      */
     public void addLongArray(long[] values, int size) {
         addColumnarFixedArray(EscfColumnKind.LONG, values, size);

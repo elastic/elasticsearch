@@ -146,17 +146,18 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * The scope of a name in a field of an {@code EVAL} is the input with the fields before it: after {@code attrs = "x"} the
-     * name is under no map. It is under a map of the input, though, so it is not unmapped either.
+     * The scope of a name in a field of an {@code EVAL} is the input with the fields before it, also for whether the name is
+     * unmapped: after {@code attrs = "x"} the name is under no map, so {@code unmapped_fields} decides.
      */
     public void testEvalFieldsShadowTheMapForLaterFields() {
-        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
-            flat().statementError(set + "FROM flat | EVAL attrs = \"x\", h = attrs.host", containsString("Unknown column [attrs.host]"));
-        }
+        flat().error("FROM flat | EVAL attrs = \"x\", h = attrs.host", containsString("Unknown column [attrs.host]"));
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL attrs = \"x\", h = attrs.host | KEEP h");
+        assertThat(reads(plan), empty());
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
 
         // A field does not see the fields after it: [m] is not a map yet where [m.host] is written
         flat().error("FROM flat | EVAL h = m.host, m = attrs", containsString("Unknown column [m.host]"));
-        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL h = m.host, m = attrs | KEEP h");
+        plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL h = m.host, m = attrs | KEEP h");
         assertThat(reads(plan), empty());
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
 
@@ -195,13 +196,17 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * Nor do they take a child of a map that has another name than in the index, in any mode of {@code unmapped_fields}: the name
-     * is not nullified, and not loaded from {@code _source}.
+     * Nor do they take a child of a map that has another name than in the index. The name is no column and no child there, so
+     * {@code unmapped_fields} decides.
      */
     public void testCommandsThatTakeColumnsDoNotTakeAChildOfARenamedMap() {
-        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
-            for (String command : List.of("KEEP a.host", "DROP a.host", "RENAME a.host AS h", "MV_EXPAND a.host")) {
-                flat().statementError(set + "FROM flat | RENAME attrs AS a | " + command, containsString("Unknown column [a.host]"));
+        for (String command : List.of("KEEP a.host", "DROP a.host", "RENAME a.host AS h", "MV_EXPAND a.host")) {
+            String query = "FROM flat | RENAME attrs AS a | " + command;
+            flat().error(query, containsString("Unknown column [a.host]"));
+            for (String mode : List.of("nullify", "load")) {
+                LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+                assertThat(mode + ": " + command, reads(plan), empty());
+                assertThat(mode + ": " + command, relationFields(plan, "flat"), hasItem("a.host"));
             }
         }
     }
@@ -267,16 +272,17 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * With the map hidden by a grouping the name is under no map. It is under a map of the input, though, so it is not unmapped
-     * either.
+     * With the map hidden by a grouping the name is under no map, so {@code unmapped_fields} decides, as for any other name.
      */
-    public void testANameUnderAMapThatAGroupingHidesIsNotUnmapped() {
-        for (String mode : List.of("nullify", "load")) {
-            flat().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id",
-                containsString("Unknown column [a.host]")
-            );
-        }
+    public void testANameUnderAMapThatAGroupingHidesIsUnmapped() {
+        String query = "FROM flat | RENAME attrs AS a | STATS v = VALUES(a.host) BY a = id";
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; " + query);
+        assertThat(reads(plan), empty());
+        assertThat(plan.output().getFirst().dataType(), equalTo(DataType.NULL));
+
+        plan = flat().statement("SET unmapped_fields=\"load\"; " + query);
+        assertThat(reads(plan), empty());
+        assertThat(relationFields(plan, "flat"), hasItem("a.host"));
     }
 
     /**
@@ -359,30 +365,39 @@ public class ChildReadsTests extends ESTestCase {
         assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
     }
 
-    public void testAChildIsNotAColumnUnderNullifyOrLoad() {
+    /**
+     * A name in the place of a column is no child, so {@code unmapped_fields} decides, as for any other name that no column has.
+     */
+    public void testANameInThePlaceOfAColumnIsUnmapped() {
         for (String mode : List.of("nullify", "load")) {
-            flat().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM flat | KEEP attrs.host",
-                containsString("Unknown column [attrs.host]")
-            );
+            LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | KEEP attrs.host");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, Expressions.names(plan.output()), contains("attrs.host"));
         }
     }
 
     /**
-     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side stays an unknown
-     * column in every mode of {@code unmapped_fields}: it is not nullified, and not loaded from {@code _source}.
+     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side is no column
+     * and no child, so {@code unmapped_fields} decides.
      */
-    public void testAJoinDoesNotTakeAChildInAnyMode() {
-        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
-            for (String query : List.of(
-                // the map is on the left
-                "FROM flat | LOOKUP JOIN lk_host ON attrs.host",
-                "FROM flat | LOOKUP JOIN lk_name ON attrs.host == lname",
-                // the map is on the right
-                "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
-                "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
-            )) {
-                flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
+    public void testAJoinDoesNotTakeAChild() {
+        for (String query : List.of(
+            // the map is on the left
+            "FROM flat | LOOKUP JOIN lk_host ON attrs.host",
+            "FROM flat | LOOKUP JOIN lk_name ON attrs.host == lname",
+            // the map is on the right
+            "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
+            "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
+        )) {
+            flat().error(query, containsString("Unknown column [attrs.host]"));
+        }
+        for (String mode : List.of("nullify", "load")) {
+            for (String on : List.of("attrs.host", "attrs.host == lname")) {
+                String lookup = on.equals("attrs.host") ? "lk_host" : "lk_name";
+                LogicalPlan plan = flat().statement(
+                    "SET unmapped_fields=\"" + mode + "\"; FROM flat | LOOKUP JOIN " + lookup + " ON " + on
+                );
+                assertThat(mode + ": " + on, reads(plan), empty());
             }
         }
     }

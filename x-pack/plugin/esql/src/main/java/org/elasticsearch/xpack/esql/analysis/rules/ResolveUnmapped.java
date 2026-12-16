@@ -102,7 +102,7 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name under a map-like column of the input is not unmapped, see {@link #isUnderMap}, and is left alone.
+ * A name that may still turn out to be the child of a map-like column is left to ResolveRefs, see {@link #mayBeChild}.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
@@ -254,7 +254,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> isUnderMap(plan, ua, context) == false).toList();
+            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> mayBeChild(plan, ua, context) == false).toList();
             if (unmapped.isEmpty() == false) {
                 unresolved.add(unmapped.getFirst());
                 allUnresolved.addAll(unmapped);
@@ -271,17 +271,17 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Whether {@code name} is under a map-like column of the input of {@code plan}, see {@link ChildReads}. Such a name is not
-     * unmapped, so it is neither loaded nor nullified: ResolveRefs reads the child where the command takes an expression, and the
-     * name is an unknown column where it takes a column.
+     * Whether {@code name} may still turn out to be the child of a map-like column of the input of {@code plan}, see
+     * {@link ChildReads}: it is under one, and ResolveRefs has not been at {@code plan} since its input resolved. Only a name
+     * that ResolveRefs found no column and no child for is unmapped.
      */
-    private static boolean isUnderMap(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+    private static boolean mayBeChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
         if (ChildReads.enabled(context) == false) {
             return false;
         }
         for (LogicalPlan child : plan.children()) {
             if (ChildReads.mapColumn(name, child.output()) != null) {
-                return true;
+                return Analyzer.ResolveRefs.resolves(plan, context);
             }
         }
         return false;

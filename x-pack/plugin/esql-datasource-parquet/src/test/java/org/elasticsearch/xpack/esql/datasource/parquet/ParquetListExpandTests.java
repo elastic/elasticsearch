@@ -272,6 +272,24 @@ public class ParquetListExpandTests extends ESTestCase {
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
     }
 
+    /** A value that cannot be converted, in a row that the filter drops, is not converted and gives no warning. */
+    public void testNoWarningForAFilteredRow() throws IOException {
+        List<List<Elem>> rows = List.of(List.of(new Elem(-5L, "a"), new Elem(1L, "b")), List.of(new Elem(2L, "c"), new Elem(-6L, "d")));
+        byte[] file = write("standard", rows, 5, 5, i -> "c");
+        List<String> columns = List.of("items.s", "items.x", "id");
+        ParquetFormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
+        for (int id = 0; id < 2; id++) {
+            warnings.clear();
+            FormatReader filtered = reader.withPushedFilter(new ParquetPushedExpressions(List.of(equalsId(id))));
+            FormatReadContext skips = contextBuilder(columns, 5).errorPolicy(ErrorPolicy.LENIENT).build();
+            String kept = id == 0 ? "b," + NumericUtils.asLongUnsigned(1) + ",0" : "c," + NumericUtils.asLongUnsigned(2) + ",1";
+            assertEquals(List.of(kept), read(filtered, storage(file), skips));
+            String given = String.join(";", warnings);
+            assertThat(given, containsString(id == 0 ? "[-5]" : "[-6]"));
+            assertThat(given, not(containsString(id == 0 ? "[-6]" : "[-5]")));
+        }
+    }
+
     /** A dropped element is one error among the rows, and a limit is met by rows that were not dropped. */
     public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
         List<List<Elem>> rows = Collections.nCopies(10, List.of(new Elem(-1L, "bad"), new Elem(2L, "good")));

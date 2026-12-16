@@ -17,6 +17,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.util.ArrayList;
@@ -97,18 +98,13 @@ final class ListExpander implements Releasable {
     }
 
     /** A leaf whose values are read too. */
-    private final class Child extends Leaf {
+    private class Child extends Leaf {
         private final PageColumnReader values;
-        private final boolean mayFail;
 
         Child(String name, ChildPageReader pages, ColumnInfo info, @Nullable SkipWarnings coercion, @Nullable Consumer<String> sink) {
             super(name, pages);
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
-            this.mayFail = failedEntries != null && info.esqlType() != info.fileEsqlType();
-            if (mayFail) {
-                values.setFailedPositionSink(failedEntries::set);
-            }
         }
 
         /** The decoder holds the page, so it asks for the next one. */
@@ -125,14 +121,9 @@ final class ListExpander implements Releasable {
                     values.skipRows(entries);
                     return null;
                 }
-                if (kept == null) {
-                    return values.readBatch(entries, blockFactory);
-                }
-                if (mayFail) {
-                    // Failures are reported by position in what is read, so read every entry.
-                    return PageColumnReader.filterAndRelease(values.readBatch(entries, blockFactory), kept, keptEntries, blockFactory);
-                }
-                return values.readSurvivors(entries, blockFactory, kept, keptEntries);
+                return kept == null
+                    ? values.readBatch(entries, blockFactory)
+                    : values.readSurvivors(entries, blockFactory, kept, keptEntries);
             } catch (RuntimeException e) {
                 throw readFailure(e);
             }
@@ -144,14 +135,46 @@ final class ListExpander implements Releasable {
         }
     }
 
+    /**
+     * A child whose values may fail to convert, in a read that drops their elements. It converts only the kept entries, so that
+     * a value in another row neither warns nor fails.
+     */
+    private final class ConvertedChild extends Child {
+        private final ColumnInfo info;
+        private final SkipWarnings coercion;
+
+        ConvertedChild(String name, ChildPageReader pages, ColumnInfo info, SkipWarnings coercion, @Nullable Consumer<String> sink) {
+            super(name, pages, info.fileTyped(), coercion, sink);
+            this.info = info;
+            this.coercion = coercion;
+        }
+
+        @Override
+        Block read(@Nullable int[] kept, int keptEntries, BlockFactory blockFactory) {
+            try (Block inFile = super.read(kept, keptEntries, blockFactory)) {
+                return inFile == null
+                    ? null
+                    : DeclaredTypeCoercions.castBlock(
+                        inFile,
+                        info.fileEsqlType(),
+                        info.esqlType(),
+                        info.dateFormatter(),
+                        blockFactory,
+                        name,
+                        coercion,
+                        failed::set
+                    );
+            }
+        }
+    }
+
     private final ExpansionPlan plan;
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
     private final SkipWarnings nullElementWarnings;
-    /** The entries of the current batch with a value that could not be converted. {@code null} when those are kept. */
-    @Nullable
-    private final BitSet failedEntries;
+    /** Which of the kept entries of the current batch have a value that could not be converted and are to be dropped. */
+    private final BitSet failed = new BitSet();
 
     /** Every leaf that is read. */
     private final List<Leaf> leaves = new ArrayList<>();
@@ -199,7 +222,6 @@ final class ListExpander implements Releasable {
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.nullElementWarnings = nullElementWarnings;
-        this.failedEntries = dropsFailed ? new BitSet() : null;
         this.children = new Child[plan.fields().size()];
         this.missingElements = MissingElements.of(plan, breaker);
         Leaf reference = null;
@@ -216,7 +238,10 @@ final class ListExpander implements Releasable {
                     breaker,
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
-                children[slot] = new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
+                boolean mayFail = DeclaredTypeCoercions.fusedInDecode(info.fileEsqlType(), info.esqlType()) == false;
+                children[slot] = dropsFailed && mayFail
+                    ? new ConvertedChild(field.name(), leafPages, info, coercionWarnings, informationalWarningSink)
+                    : new Child(field.name(), leafPages, info, coercionWarnings, informationalWarningSink);
                 leaves.add(children[slot]);
                 reference = isReference ? children[slot] : reference;
             }
@@ -334,9 +359,7 @@ final class ListExpander implements Releasable {
         int[] rowOf = new int[entries];
         int[] kept = keepsAll ? null : new int[entries];
         int keptEntries = keepsAll ? allEntries(rowOf) : continuesRow ? 0 : entriesOf(keptRows, keptCount, kept, rowOf);
-        if (failedEntries != null) {
-            failedEntries.clear();
-        }
+        failed.clear();
         Block[] blocks = new Block[children.length];
         boolean success = false;
         try {
@@ -350,8 +373,7 @@ final class ListExpander implements Releasable {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
                 lastRowGiven = false;
             }
-            int failed = failedEntries == null ? 0 : failedAmong(kept, keptEntries);
-            int length = keptEntries == 0 ? 0 : dropElements(blocks, kept, rowOf, keptEntries, failed > 0, blockFactory);
+            int length = keptEntries == 0 ? 0 : dropElements(blocks, kept, rowOf, keptEntries, blockFactory);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
                     blocks[slot] = blockFactory.newConstantNullBlock(length);
@@ -362,23 +384,12 @@ final class ListExpander implements Releasable {
             missingElements.drop(entries);
             success = true;
             int[] outputRows = length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length);
-            return new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - keptEntries, failed);
+            return new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - keptEntries, failed.cardinality());
         } finally {
             if (success == false) {
                 Releasables.close(blocks);
             }
         }
-    }
-
-    private int failedAmong(@Nullable int[] kept, int keptEntries) {
-        if (kept == null || failedEntries.isEmpty()) {
-            return failedEntries.cardinality();
-        }
-        int failed = 0;
-        for (int i = 0; i < keptEntries; i++) {
-            failed += failedEntries.get(kept[i]) ? 1 : 0;
-        }
-        return failed;
     }
 
     private Block[] nullRow(BlockFactory blockFactory) {
@@ -450,10 +461,10 @@ final class ListExpander implements Releasable {
      * @param kept the entries the blocks hold, {@code null} for all
      * @return the number of output rows
      */
-    private int dropElements(Block[] blocks, @Nullable int[] kept, int[] rowOf, int count, boolean hasFailed, BlockFactory blockFactory) {
+    private int dropElements(Block[] blocks, @Nullable int[] kept, int[] rowOf, int count, BlockFactory blockFactory) {
         checkNoValues(blocks, kept, count);
         boolean hasNulls = missingElements.hasNullElement(entries);
-        if (hasNulls == false && hasFailed == false) {
+        if (hasNulls == false && failed.isEmpty()) {
             lastRowGiven = true;
             return count;
         }
@@ -469,7 +480,7 @@ final class ListExpander implements Releasable {
                 }
                 given = false;
             }
-            if (hasFailed && failedEntries.get(entry)) {
+            if (failed.get(i)) {
                 given = true;
                 continue;
             }

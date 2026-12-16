@@ -102,10 +102,16 @@ sealed interface SourceStatsContribution {
      * Which source produced a contribution and which object version it read, as the data node stamped them
      * ({@link ExternalStats#SOURCE_IDENTITY_KEY}, {@link ExternalStats#OBJECT_VERSION_KEY}). Either is {@code null} when
      * not known: an older node stamps neither, and a read with no listed version stamps no version. {@code rewritten} is
-     * set by the reconcile when the source read several versions of the path.
+     * set by the reconcile when the source read several versions of the path. {@code bound} is the source that the
+     * stamped part of a group mixing stamped and unstamped contributions came from: the group matches as unstamped (the
+     * unstamped part may come from any source) but must never enrich a record of a different one.
      */
-    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+    record Provenance(@Nullable String source, @Nullable String version, boolean rewritten, @Nullable String bound) {
         static final Provenance UNKNOWN = new Provenance(null, null, false);
+
+        Provenance(@Nullable String source, @Nullable String version, boolean rewritten) {
+            this(source, version, rewritten, null);
+        }
 
         static Provenance of(Map<String, Object> raw) {
             return new Provenance(

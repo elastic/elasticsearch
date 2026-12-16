@@ -2769,6 +2769,45 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * A stripe cover split across a new node reading store A and an older one must not complete onto store B's record
+     * when A's own has been evicted: the stamped part names A, so a record of another store is never a match.
+     */
+    public void testMixedCoverBoundToItsStampedSourceDoesNotEnrichAnotherStore() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeB = storeKey(path, mtime, null, "endpoint=b");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
+
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /** A stripe cover stamped in part by store A's node is not store B's, whatever the unstamped part is. */
+    public void testMixedHarvestBoundToAnotherSourceDoesNotFulfillADatasetAggregate() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=b", Map.of())
+            );
+            service.registerPendingDatasetAggregate(key, Map.of(path, mtime), 1, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
+
+            assertNull(service.getDatasetAggregate(key));
+        }
+    }
+
     /** Several versions of one source cannot all claim a record that knows no version: it is left unenriched. */
     public void testRewrittenSourceDoesNotEnrichAnUnversionedRecord() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {

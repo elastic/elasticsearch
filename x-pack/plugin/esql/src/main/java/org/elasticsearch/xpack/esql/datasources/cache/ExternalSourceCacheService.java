@@ -1067,14 +1067,14 @@ public class ExternalSourceCacheService implements Closeable {
             return groups;
         }
         // The unstamped part may come from any source, so the group no longer vouches for one: it matches as
-        // unstamped, under the cross-store ambiguity check, narrowed only by the stamped part's version.
+        // unstamped, under the cross-store ambiguity check, narrowed by the stamped part's version and bound to its source.
         if (groups.isEmpty()) {
             return Map.of(Provenance.UNKNOWN, unstamped);
         }
         Map.Entry<Provenance, List<Map<String, Object>>> only = groups.entrySet().iterator().next();
         List<Map<String, Object>> joined = new ArrayList<>(only.getValue());
         joined.addAll(unstamped);
-        return Map.of(new Provenance(null, only.getKey().version(), false), joined);
+        return Map.of(new Provenance(null, only.getKey().version(), false, only.getKey().source()), joined);
     }
 
     private void reconcileGroup(
@@ -1330,7 +1330,7 @@ public class ExternalSourceCacheService implements Closeable {
      * The stats {@code producer} measured, else those of an unstamped (older) producer, else {@code null}. The promise
      * records no object version, so when {@code producer} read several versions, completed or not, none of them can be
      * told to be the listed one: {@code null}. An unstamped candidate is unattributed, as before provenance was carried,
-     * even when part of it was stamped by another source.
+     * unless part of it was stamped by another source ({@link Provenance#bound}): then it is not {@code producer}'s.
      */
     @Nullable
     private static Map<String, Object> statsFrom(String producer, @Nullable List<FileStats> completed) {
@@ -1346,7 +1346,7 @@ public class ExternalSourceCacheService implements Closeable {
                     return null;
                 }
                 own = candidate.stats();
-            } else if (source == null) {
+            } else if (source == null && (candidate.provenance().bound() == null || producer.equals(candidate.provenance().bound()))) {
                 unstamped = candidate.stats();
             }
         }
@@ -1447,6 +1447,13 @@ public class ExternalSourceCacheService implements Closeable {
             if (recovered > 0) {
                 logger.debug("recovering [{}] cache entries for [{}] swept by a sibling commit", recovered, path);
             }
+        }
+        if (provenance.bound() != null
+            && matches.stream().anyMatch(m -> provenance.bound().equals(m.getKey().dataset().producer()) == false)) {
+            // The stamped part names its store, and the unstamped part may be another's: a record of any other store
+            // in reach makes the whole ambiguous, which also covers the bound store's own record having been evicted.
+            logger.debug("refusing to enrich entries for [{}]: a mixed contribution may belong to another source", path);
+            return List.of();
         }
         if (matches.size() > 1) {
             // Participants only, which is what this compared before the three components were bundled into one

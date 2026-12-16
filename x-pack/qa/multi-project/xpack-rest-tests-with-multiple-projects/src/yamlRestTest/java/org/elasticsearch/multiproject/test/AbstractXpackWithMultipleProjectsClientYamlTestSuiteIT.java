@@ -85,11 +85,21 @@ public abstract class AbstractXpackWithMultipleProjectsClientYamlTestSuiteIT ext
         super(testCandidate);
     }
 
+    /**
+     * The first segment of the candidate's path below the test root: {@code getApi()} is {@code security/authz} for a file in
+     * {@code security/authz/}, and that file belongs with the {@code security} directory.
+     */
+    static String topLevelDir(ClientYamlTestCandidate candidate) {
+        String api = candidate.getApi();
+        int slash = api.indexOf('/');
+        return slash < 0 ? api : api.substring(0, slash);
+    }
+
     /** The candidates whose top-level directory {@code dirs} contains, or does not contain when {@code include} is false. */
     static List<Object[]> parameters(Set<String> dirs, boolean include) throws Exception {
         List<Object[]> selected = new ArrayList<>();
         for (Object[] candidate : ESClientYamlSuiteTestCase.createParameters()) {
-            if (dirs.contains(((ClientYamlTestCandidate) candidate[0]).getApi()) == include) {
+            if (dirs.contains(topLevelDir((ClientYamlTestCandidate) candidate[0])) == include) {
                 selected.add(candidate);
             }
         }

@@ -260,6 +260,23 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    public void testConversionFailureNamesTheChildAsTheQueryDoes() throws IOException {
+        File file = file("optional int64 qty;", List.of(Map.of("qty", -1L)));
+        Exception e = expectThrows(Exception.class, () -> readChild(file, value("qty", DataType.UNSIGNED_LONG)));
+        assertThat(e.getMessage(), containsString("column [items.qty]: cannot read [long] as [unsigned_long]"));
+    }
+
+    public void testMoreEntriesThanDeclaredFails() {
+        PageReader lying = new FakePages(3, List.of(page(reps(0, 1), defs(4, 4), 1), page(reps(1, 1), defs(4, 4), 0)));
+        try (ChildPageReader x = childPages(lying, plan().reference().descriptor(), "items.x", null)) {
+            assertNotNull(x.readPage());
+            assertEquals(
+                "[items.x] in file [" + FILE + "] has more than the [3] entries its column chunk declares",
+                expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+            );
+        }
+    }
+
     public void testBitPackedRepetitionLevelsAreRefused() {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         DataPage bitPacked = new DataPageV1(

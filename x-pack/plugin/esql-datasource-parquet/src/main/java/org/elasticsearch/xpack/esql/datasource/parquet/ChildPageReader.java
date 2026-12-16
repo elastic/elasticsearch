@@ -220,6 +220,16 @@ final class ChildPageReader implements PageReader, Releasable {
             }
         }
         levelsRead += count;
+        if (levelsRead > totalLevels) {
+            throw new IllegalArgumentException(
+                Strings.format(
+                    "[%s] in file [%s] has more than the [%d] entries its column chunk declares",
+                    name,
+                    fileLocation,
+                    totalLevels
+                )
+            );
+        }
     }
 
     private static void append(EntryBits to, long bits, long entries, boolean inInnerList) {

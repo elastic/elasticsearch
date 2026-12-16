@@ -462,7 +462,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         assert initializingClones.contains(snapshot);
         repositoryDataMasterServiceCache.acquire(
             repository,
-            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE, // Listener is lightweight, only submits a cluster state update task, no need to fork
             listener.delegateFailureAndWrap((l, repositoryDataRef) -> {
                 assert initializingClones.contains(snapshot);
                 final var cloneTaskDescription = "clone_snapshot [" + request.source() + "][" + snapshotName + ']';

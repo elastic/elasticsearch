@@ -79,7 +79,10 @@ public class MeteringUsageStorePlugin extends Plugin implements ActionPlugin, Ex
         if (enabled == false) {
             return List.of();
         }
-        return List.of(new ActionHandler(StoreUsageAction.INSTANCE, TransportStoreUsageAction.class));
+        return List.of(
+            new ActionHandler(StoreUsageAction.INSTANCE, TransportStoreUsageAction.class),
+            new ActionHandler(GetUsageTotalsAction.INSTANCE, TransportGetUsageTotalsAction.class)
+        );
     }
 
     @Override
@@ -91,6 +94,6 @@ public class MeteringUsageStorePlugin extends Plugin implements ActionPlugin, Ex
         if (enabled == false) {
             return List.of();
         }
-        return List.of(new RestStoreUsageAction(Clock.systemUTC()));
+        return List.of(new RestStoreUsageAction(Clock.systemUTC()), new RestGetUsageTotalsAction());
     }
 }

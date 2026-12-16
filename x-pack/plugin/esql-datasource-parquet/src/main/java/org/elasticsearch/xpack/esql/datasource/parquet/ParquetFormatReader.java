@@ -1059,6 +1059,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** Only the optimized iterator expands; a read that would use the baseline one is refused. */
     @Override
     public ParquetFormatReader withExpansion(DatasetField column) {
+        ExpansionRequest request = ExpansionRequest.of(column);
+        if (request.inner() != null) {
+            // ExpansionPlan finds such a list; ListExpander has one mapping, from an entry to its row.
+            throw new IllegalArgumentException(
+                "cannot expand [" + request.column() + "]: [" + request.inner().column() + "] is a list inside its elements"
+            );
+        }
         return new ParquetFormatReader(
             blockFactory,
             pushedFilter,
@@ -1069,7 +1076,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
-            ExpansionRequest.of(column),
+            request,
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -2697,7 +2704,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (expansion != null) {
             // A condition on a child must not bind to a top-level column of the same dotted name, projected or not.
-            expansion.children().keySet().forEach(name -> boundPhysicalPaths.put(name, null));
+            expansion.allChildren().keySet().forEach(name -> boundPhysicalPaths.put(name, null));
         }
         // Mirror validatePlannerTypesAgainstFile: any column whose file type is neither widening-compatible
         // with the planner's type nor a declared supported coercion will be null-filled (or dropped/failed
@@ -4699,7 +4706,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             attributeMap.put(attr.name(), attr);
         }
         if (expansion != null) {
-            attributeMap.putAll(expansion.children());
+            attributeMap.putAll(expansion.allChildren());
         }
         List<DatasetField> result = new ArrayList<>();
         Set<String> included = new HashSet<>(projectedColumns);

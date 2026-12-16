@@ -292,6 +292,8 @@ final class ListExpander implements Releasable {
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.missingElements = MissingElements.of(plan, breaker);
+        assert plan.steps().size() == 1 : "one mapping, from an entry to its row, cannot expand " + plan.steps();
+        int listDepth = plan.innermost().depth();
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
             Field field = plan.fields().get(slot);
@@ -303,6 +305,7 @@ final class ListExpander implements Releasable {
                     info.descriptor(),
                     field.name(),
                     fileLocation,
+                    listDepth,
                     breaker,
                     isReference ? missingElements : ChildPageReader.DefinitionLevels.IGNORED
                 );
@@ -319,7 +322,10 @@ final class ListExpander implements Releasable {
         if (reference == null) {
             ColumnDescriptor leaf = plan.reference().descriptor();
             String name = plan.column();
-            reference = new Leaf(name, new ChildPageReader(pages.apply(leaf), leaf, name, fileLocation, breaker, missingElements));
+            reference = new Leaf(
+                name,
+                new ChildPageReader(pages.apply(leaf), leaf, name, fileLocation, listDepth, breaker, missingElements)
+            );
             leaves.add(reference);
         }
         this.reference = reference;

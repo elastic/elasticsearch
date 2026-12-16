@@ -49,16 +49,20 @@ final class ChildPageReader implements PageReader, Releasable {
     private final Levels rows;
     private final Entries entries;
 
-    /** @param definitionLevels gets the definition levels of each page that is read */
+    /**
+     * @param listDepth        how many lists the list whose entries are the positions is in, itself included
+     * @param definitionLevels gets the definition levels of each page that is read
+     */
     ChildPageReader(
         PageReader pages,
         ColumnDescriptor descriptor,
         String name,
         String fileLocation,
+        int listDepth,
         CircuitBreaker breaker,
         DefinitionLevels definitionLevels
     ) {
-        assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
+        assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
         this.pages = pages;
         this.descriptor = descriptor;
         this.name = name;
@@ -67,7 +71,7 @@ final class ChildPageReader implements PageReader, Releasable {
         this.rowStarts = new EntryBits(breaker);
         this.definitionLevels = definitionLevels;
         this.rows = new Levels("repetition", breaker);
-        this.entries = descriptor.getMaxRepetitionLevel() > 1 ? new EntriesAroundAnInnerList(breaker) : new Entries();
+        this.entries = descriptor.getMaxRepetitionLevel() > listDepth ? new EntriesAroundAnInnerList(listDepth, breaker) : new Entries();
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -225,14 +229,17 @@ final class ChildPageReader implements PageReader, Releasable {
     /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
     private static final class EntriesAroundAnInnerList extends Entries {
         private final Levels levels;
+        /** A repetition level below this one starts an entry of the list. */
+        private final int startsBelow;
 
-        EntriesAroundAnInnerList(CircuitBreaker breaker) {
+        EntriesAroundAnInnerList(int listDepth, CircuitBreaker breaker) {
             this.levels = new Levels("repetition", breaker);
+            this.startsBelow = listDepth + 1;
         }
 
         @Override
         void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {
-            levels.init(repetitionLevels, maxRepLevel, 2, lengthPrefixed);
+            levels.init(repetitionLevels, maxRepLevel, startsBelow, lengthPrefixed);
         }
 
         @Override

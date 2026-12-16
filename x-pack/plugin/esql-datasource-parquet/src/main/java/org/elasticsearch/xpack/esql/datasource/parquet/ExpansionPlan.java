@@ -30,24 +30,51 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 /**
- * Where one Parquet file holds an expanded list: the column each requested child is read from, and the column whose levels say
- * where rows and elements start.
+ * Where one Parquet file holds an expanded list, and the lists expanded inside its elements: the column each requested child is
+ * read from, and the column whose levels say where rows and elements start.
  *
- * @param column          the list's name
- * @param elementDefLevel the definition level from which an entry is an element
- * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
- * @param fields          one per requested child, in the order of the request
- * @param reference       the narrowest child that is read, or another column of the element when none is
+ * @param column    the outermost list's name
+ * @param steps     the lists of the request that the file has, outermost first; never empty
+ * @param fields    one per requested child, the children of an outer list before those of the list inside it
+ * @param reference the narrowest child of the innermost step that is read, or another column of its element when none is
  */
-record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
+record ExpansionPlan(String column, List<Step> steps, List<Field> fields, ColumnInfo reference) {
+
+    /**
+     * One expanded list.
+     *
+     * @param column          the list's name
+     * @param depth           how many lists of the chain an element of this one is in, itself included, which is the
+     *                        repetition level of a value of its element
+     * @param elementDefLevel the definition level from which an entry is an element
+     * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
+     */
+    record Step(String column, int depth, int elementDefLevel, boolean elementOptional) {}
 
     /**
      * One requested child.
      *
      * @param name as a projection names it
+     * @param step the index in {@link #steps} of the list whose element holds it, or of the innermost step when the file
+     *             does not have its list
      * @param info {@code null} when the child is null in every element
      */
-    record Field(String name, @Nullable ColumnInfo info) {}
+    record Field(String name, int step, @Nullable ColumnInfo info) {}
+
+    /** The last list of the chain that the file has, whose entries are the output rows. */
+    Step innermost() {
+        return steps.getLast();
+    }
+
+    /** {@link Step#elementDefLevel} of the innermost step. */
+    int elementDefLevel() {
+        return innermost().elementDefLevel();
+    }
+
+    /** {@link Step#elementOptional} of the innermost step. */
+    boolean elementOptional() {
+        return innermost().elementOptional();
+    }
 
     /**
      * What a file has of the request.
@@ -81,59 +108,100 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
     }
 
     /**
-     * Finds the list in {@code fileSchema}. A child follows the rules of an inferred column: it is null when the file does not
-     * have it, or has it at a type that does not widen to the requested one.
+     * Finds the lists of the chain in {@code fileSchema}, each in the element of the one before. The chain ends at the first
+     * list the file does not have, or has in another shape: the children from there on are null in every row, and the rows
+     * are the elements of the last list found. A child follows the rules of an inferred column: it is null when the file does
+     * not have it, or has it at a type that does not widen to the requested one.
      *
      * @throws IllegalArgumentException when the file has two columns with the path of one to read, or the element has no columns
      */
     static Resolved resolve(MessageType fileSchema, ExpansionRequest request, String fileLocation) {
-        String column = request.column();
-        String[] colPath = find(fileSchema, column, ExpansionPlan::isListOfStructs);
-        if (colPath == null) {
-            return Resolved.NONE;
-        }
-        Type collection = fileSchema.getType(colPath);
-        // Inference describes a list's element only up to a depth.
-        if (isListOfStructs(collection) == false || colPath.length + 1 > DatasetField.MAX_DEPTH) {
-            return otherShape(request, describe(collection));
-        }
-        GroupType element = ParquetFormatReader.listElement(collection.asGroupType()).asGroupType();
-        Type repeated = collection.asGroupType().getType(0);
-        String[] repeatedPath = append(colPath, repeated.getName());
-        if (fileSchema.getMaxRepetitionLevel(repeatedPath) != 1) {
-            return otherShape(request, "a repeated list, or a list inside a repeated field");
-        }
-        // Two-level lists use the repeated group itself as the element.
-        String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
-        int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
-        boolean elementOptional = elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath);
-
-        List<Field> fields = new ArrayList<>(request.children().size());
+        List<Step> steps = new ArrayList<>();
+        List<Field> fields = new ArrayList<>(request.allChildren().size());
         Set<String> childrenInFile = new HashSet<>();
         List<String> nullReasons = new ArrayList<>();
-        for (DatasetField child : request.children().values()) {
-            String[] below = find(element, child.name().substring(column.length() + 1), ExpansionPlan::isValue);
-            ColumnInfo info = null;
-            if (below != null) {
-                childrenInFile.add(child.name());
-                info = resolveField(fileSchema, append(elementPath, below), colPath.length + 1 + below.length, child, nullReasons);
+        // Where the next list is looked for: the file, then the element of the list before.
+        GroupType scope = fileSchema;
+        String[] scopePath = new String[0];
+        String scopeName = null;
+        int describedDepth = 0;
+        for (ExpansionRequest list = request; list != null; list = list.inner()) {
+            String column = list.column();
+            String[] below = find(
+                scope,
+                scopeName == null ? column : column.substring(scopeName.length() + 1),
+                ExpansionPlan::isListOfStructs
+            );
+            String[] listPath = below == null ? null : append(scopePath, below);
+            int listDepth = below == null ? 0 : describedDepth + below.length + 1;
+            String otherShape = below == null ? null : otherShape(fileSchema, listPath, listDepth, steps.size() + 1);
+            if (otherShape != null) {
+                nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column, otherShape, "a list of structs"));
+                childrenInFile.addAll(list.allChildren().keySet());
             }
-            fields.add(new Field(child.name(), info));
+            if (below == null || otherShape != null) {
+                int found = steps.size() - 1;
+                list.allChildren().keySet().forEach(name -> fields.add(new Field(name, found, null)));
+                break;
+            }
+            GroupType collection = fileSchema.getType(listPath).asGroupType();
+            GroupType element = ParquetFormatReader.listElement(collection).asGroupType();
+            Type repeated = collection.getType(0);
+            String[] repeatedPath = append(listPath, repeated.getName());
+            // Two-level lists use the repeated group itself as the element.
+            String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
+            int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
+            Step step = new Step(column, steps.size() + 1, elementDef, elementDef > fileSchema.getMaxDefinitionLevel(repeatedPath));
+            for (DatasetField child : list.children().values()) {
+                String[] childPath = find(element, child.name().substring(column.length() + 1), ExpansionPlan::isValue);
+                ColumnInfo info = null;
+                if (childPath != null) {
+                    childrenInFile.add(child.name());
+                    info = resolveField(fileSchema, append(elementPath, childPath), step, listDepth + childPath.length, child, nullReasons);
+                }
+                fields.add(new Field(child.name(), steps.size(), info));
+            }
+            steps.add(step);
+            scope = element;
+            scopePath = elementPath;
+            scopeName = column;
+            describedDepth = listDepth;
         }
+        if (steps.isEmpty()) {
+            return nullReasons.isEmpty() ? Resolved.NONE : new Resolved(null, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
+        }
+        int innermost = steps.size() - 1;
+        String[] elementPath = scopePath;
         List<ColumnDescriptor> fileColumns = fileSchema.getColumns();
         ColumnInfo reference = fields.stream()
+            .filter(field -> field.step() == innermost)
             .map(Field::info)
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
-            .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
-        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference);
+            .orElseGet(() -> countLeaf(fileColumns, elementPath, steps.getLast().column(), fileLocation));
+        ExpansionPlan plan = new ExpansionPlan(request.column(), List.copyOf(steps), List.copyOf(fields), reference);
         checkUnambiguous(fileColumns, plan, fileLocation);
         return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
     }
 
-    private static Resolved otherShape(ExpansionRequest request, String inFile) {
-        String reason = DeclaredTypeCoercions.uncoercibleColumnDetail(request.column(), inFile, "a list of structs");
-        return new Resolved(null, request.children().keySet(), List.of(reason));
+    /**
+     * What the file holds at {@code listPath} when that is not a list of structs to expand as the list number {@code depth} of
+     * a chain, or {@code null} when it is one.
+     *
+     * @param describedDepth the depth of the list's element as inference counts it
+     */
+    @Nullable
+    private static String otherShape(MessageType fileSchema, String[] listPath, int describedDepth, int depth) {
+        Type collection = fileSchema.getType(listPath);
+        // Inference describes a list's element only up to a depth.
+        if (isListOfStructs(collection) == false || describedDepth > DatasetField.MAX_DEPTH) {
+            return describe(collection);
+        }
+        String[] repeatedPath = append(listPath, collection.asGroupType().getType(0).getName());
+        if (fileSchema.getMaxRepetitionLevel(repeatedPath) != depth) {
+            return "a repeated list, or a list inside a repeated field";
+        }
+        return null;
     }
 
     /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
@@ -207,6 +275,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
     private static ColumnInfo resolveField(
         MessageType fileSchema,
         String[] path,
+        Step step,
         int depth,
         DatasetField requested,
         List<String> nullReasons
@@ -216,7 +285,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             return null;
         }
         Type type = fileSchema.getType(path);
-        boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == 1 && depth <= DatasetField.MAX_DEPTH;
+        boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == step.depth() && depth <= DatasetField.MAX_DEPTH;
         DataType fileType = value ? ParquetFormatReader.convertParquetTypeToEsql(type) : DataType.UNSUPPORTED;
         if (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(wanted, fileType) == false) {
             nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));

@@ -60,6 +60,47 @@ public class ExpansionRequestTests extends ESTestCase {
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
     }
 
+    public void testListOfStructsInTheElementIsExpandedToo() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("amount", AMOUNT)));
+        DatasetField detail = DatasetField.struct("detail", true, Map.of("parts", parts));
+        ExpansionRequest request = ExpansionRequest.of(listOf(Map.of("qty", QTY, "detail", detail)));
+        assertEquals(List.of("orders.items.qty"), List.copyOf(request.children().keySet()));
+        ExpansionRequest inner = request.inner();
+        assertEquals("orders.items.detail.parts", inner.column());
+        assertEquals(List.of("orders.items.detail.parts.amount"), List.copyOf(inner.children().keySet()));
+        assertNull(inner.inner());
+        assertEquals(List.of("orders.items.detail.parts.amount", "orders.items.qty"), List.copyOf(request.allChildren().keySet()));
+        assertEquals(inner.children(), inner.allChildren());
+        for (String name : List.of("orders.items", "orders.items.qty", "orders.items.detail.parts", "orders.items.detail.parts.amount")) {
+            assertTrue(name, request.produces(name));
+        }
+        assertFalse(request.produces("orders.items.detail"));
+        assertFalse(inner.produces("orders.items.qty"));
+        assertNull(ExpansionRequest.of(listOf(Map.of("qty", QTY))).inner());
+    }
+
+    public void testTwoListsOfStructsInOneElementAreRefused() {
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(listOf(Map.of("a", a, "b", b))));
+        assertEquals("cannot expand [orders.items]: [orders.items.a] and [orders.items.b] are both lists of structs", e.getMessage());
+    }
+
+    public void testListOfListsInTheElementIsRefused() {
+        DatasetField inner = DatasetField.list("element", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField column = listOf(Map.of("grid", DatasetField.list("grid", true, inner)));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        assertEquals("cannot expand [orders.items]: [orders.items.grid] is a list or a map", e.getMessage());
+    }
+
+    /** A field with a dot in its name can have the path of a child of the list inside the element. */
+    public void testChildOfAnInnerListWithThePathOfAnOuterFieldIsRefused() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField column = listOf(Map.of("parts", parts, "parts.qty", DatasetField.value("parts.qty", DataType.LONG, true)));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.parts.qty]", e.getMessage());
+    }
+
     private static DatasetField listOf(Map<String, DatasetField> children) {
         return DatasetField.list("orders.items", true, DatasetField.struct("element", true, children));
     }

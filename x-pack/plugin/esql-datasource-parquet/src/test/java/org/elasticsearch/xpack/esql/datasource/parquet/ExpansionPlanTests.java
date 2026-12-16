@@ -704,6 +704,84 @@ public class ExpansionPlanTests extends ESTestCase {
      * The message speaks of ES|QL types and the user's column, never of block element types or the list encoding's
      * wrapper names. An element type that shares its name with an ES|QL type ({@code long}) is the user's word too.
      */
+    /** {@code items}, whose element has {@code x} and the list {@code parts} of {@code partFields}. */
+    private static String listInList(String partFields) {
+        return collection(
+            "standard",
+            "optional int64 x; optional group parts (LIST) { repeated group list { optional group element { " + partFields + " } } }",
+            false
+        );
+    }
+
+    private static DatasetField parts(DatasetField... children) {
+        Map<String, DatasetField> byName = new HashMap<>();
+        for (DatasetField child : children) {
+            byName.put(child.name(), child);
+        }
+        return DatasetField.list("parts", true, DatasetField.struct("element", true, byName));
+    }
+
+    public void testFindsAListInsideTheElement() {
+        String text = listInList("optional binary s (STRING); optional int64 n; " + TAGS.replace("%s", "tags"));
+        MessageType schema = MessageTypeParser.parseMessageType(text);
+        DatasetField inner = parts(value("s", DataType.KEYWORD), value("n", DataType.LONG));
+        Resolved resolved = ExpansionPlan.resolve(schema, request("items", value("x", DataType.LONG), inner), FILE);
+        ExpansionPlan plan = resolved.plan();
+        assertEquals("items", plan.column());
+        // items is optional, its repeated group is one level more, and its optional element one more; the same again for parts.
+        assertEquals(List.of(new ExpansionPlan.Step("items", 1, 3, true), new ExpansionPlan.Step("items.parts", 2, 6, true)), plan.steps());
+        assertEquals(6, plan.elementDefLevel());
+        assertEquals(List.of("items.x", "items.parts.n", "items.parts.s"), plan.fields().stream().map(ExpansionPlan.Field::name).toList());
+        assertEquals(List.of(0, 1, 1), plan.fields().stream().map(ExpansionPlan.Field::step).toList());
+        assertEquals(List.of(1, 2, 2), plan.fields().stream().map(f -> f.info().descriptor().getMaxRepetitionLevel()).toList());
+        assertSame("the narrowest child of the innermost list", plan.fields().get(1).info(), plan.reference());
+        assertEquals(Set.of("items.x", "items.parts.n", "items.parts.s"), resolved.childrenInFile());
+        assertNullReasons(resolved);
+    }
+
+    public void testCountsTheInnerListWhenNoChildOfItIsRead() {
+        String text = listInList(TAGS.replace("%s", "tags") + " optional int64 n;");
+        ExpansionPlan plan = resolve(text, "items", value("x", DataType.LONG), parts());
+        assertEquals(2, plan.steps().size());
+        assertEquals("items.list.element.parts.list.element.n", String.join(".", plan.reference().descriptor().getPath()));
+    }
+
+    public void testInnerChildInAListOfItsOwnIsUnread() {
+        String text = listInList("optional int64 n; " + TAGS.replace("%s", "tags"));
+        Resolved resolved = resolveItems(text, parts(value("n", DataType.LONG), value("tags", DataType.KEYWORD)));
+        assertEquals(List.of("parts.n"), readChildren(resolved.plan()));
+        assertNullReasons(resolved, "column [items.parts.tags]: [unsupported] in the file, [keyword] in the query");
+    }
+
+    /** The rows are then the elements of the last list found, and the children from there on are null. */
+    public void testChainEndsAtAListTheFileDoesNotHave() {
+        String text = collection("standard", "optional int64 x; optional int64 y;", false);
+        DatasetField inner = parts(value("n", DataType.LONG));
+        Resolved resolved = resolveItems(text, value("x", DataType.LONG), inner);
+        ExpansionPlan plan = resolved.plan();
+        assertEquals(List.of(new ExpansionPlan.Step("items", 1, 3, true)), plan.steps());
+        assertEquals(List.of("items.x", "items.parts.n"), plan.fields().stream().map(ExpansionPlan.Field::name).toList());
+        assertEquals(List.of(0, 0), plan.fields().stream().map(ExpansionPlan.Field::step).toList());
+        assertNull(plan.fields().get(1).info());
+        assertSame(plan.fields().get(0).info(), plan.reference());
+        assertEquals(Set.of("items.x"), resolved.childrenInFile());
+        assertNullReasons(resolved);
+    }
+
+    public void testChainEndsAtAListOfAnotherShape() {
+        String text = collection("standard", "optional int64 x; optional group parts { optional int64 n; }", false);
+        Resolved resolved = resolveItems(text, value("x", DataType.LONG), parts(value("n", DataType.LONG)));
+        assertEquals(1, resolved.plan().steps().size());
+        assertEquals(List.of("x"), readChildren(resolved.plan()));
+        assertNullReasons(resolved, "column [items.parts]: [a struct] in the file, [a list of structs] in the query");
+        assertEquals("the file has it, in that shape", Set.of("items.x", "items.parts.n"), resolved.childrenInFile());
+
+        // The same at the first list: no row has elements, and the children of the whole chain are in the file.
+        Resolved none = resolveItems("message m { optional int64 items; }", value("x", DataType.LONG), parts(value("n", DataType.LONG)));
+        assertNoPlan(none, "column [items]: [long] in the file, [a list of structs] in the query");
+        assertEquals(Set.of("items.x", "items.parts.n"), none.childrenInFile());
+    }
+
     private static void assertNoInternalNames(String message) {
         for (String fragment : new String[] { "list.element", "array_element", "_tuple" }) {
             assertThat(message, not(containsString(fragment)));

@@ -881,6 +881,17 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(0L, ((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered());
     }
 
+    /** The plan finds such a list; the expander does not expand it yet. */
+    public void testListInsideTheElementIsRefused() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("x", X)));
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", X, "parts", parts)));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new ParquetFormatReader(blockFactory).withExpansion(items)
+        );
+        assertEquals("cannot expand [items]: [items.parts] is a list inside its elements", e.getMessage());
+    }
+
     public void testRefusals() throws IOException {
         byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
         IllegalStateException asColumn = expectThrows(

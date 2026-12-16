@@ -153,6 +153,61 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** The same column read for the entries of its own list: every level is a position, and still only some start a row. */
+    public void testPositionsAreTheEntriesOfTheListAtTheGivenDepth() throws IOException {
+        File file = file(
+            TAGS,
+            List.of(Map.of("tags", List.of("a", "b")), Map.of(), Map.of("tags", List.of())),
+            List.of(Map.of("tags", List.of("x", "y", "z"))),
+            Arrays.asList((Object) null),
+            null
+        );
+        ColumnDescriptor tags = plan(file).reference().descriptor();
+        assertEquals(2, tags.getMaxRepetitionLevel());
+        List<Boolean> rowStarts = onRowGroup(file.data(), rowGroup -> {
+            ChildPageReader pages = new ChildPageReader(
+                rowGroup.getPageReader(tags),
+                tags,
+                "items.tags",
+                FILE,
+                2,
+                breaker,
+                DefinitionLevels.IGNORED
+            );
+            try (pages) {
+                while (pages.allPagesRead() == false) {
+                    pages.readPage();
+                }
+                List<Boolean> starts = new ArrayList<>();
+                for (int i = 0; i < pages.rowStarts().size(); i++) {
+                    starts.add(pages.rowStarts().get(i));
+                }
+                return starts;
+            }
+        });
+        assertEquals(List.of(true, false, false, false, true, false, false, true, true), rowStarts);
+    }
+
+    /** Below three lists, read for the second: a level below 3 starts an entry of it. */
+    public void testEntriesOfTheSecondListAroundAThird() {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { required group a (LIST) { repeated group list { required group element { "
+                + "required group b (LIST) { repeated group list { required group element { "
+                + "required group c (LIST) { repeated group list { required int64 element; } } } } } } } } }"
+        );
+        ColumnDescriptor leaf = schema.getColumns().get(0);
+        assertEquals(3, leaf.getMaxRepetitionLevel());
+        DataPage page = v1(reps(0, 3, 2, 1, 3, 0), 2, defs(3, 3, 3, 3, 3, 3), 0);
+        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, "a.b", FILE, 2, breaker, DefinitionLevels.IGNORED)) {
+            pages.readPage();
+            assertEquals(4, pages.rowStarts().size());
+            assertTrue(pages.rowStarts().get(0));
+            assertFalse(pages.rowStarts().get(1));
+            assertFalse(pages.rowStarts().get(2));
+            assertTrue(pages.rowStarts().get(3));
+        }
+    }
+
     /** The second page starts in the middle of a row, so only its third entry starts one. */
     public void testRowGoesOnInTheNextPage() {
         int nullElement = VALUE - 2;
@@ -380,7 +435,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         };
         ColumnDescriptor x = plan().reference().descriptor();
         PageReader pages = pages(first, longer, shorter);
-        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, DefinitionLevels.IGNORED)) {
+        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, 1, counting, DefinitionLevels.IGNORED)) {
             assertNotNull(reader.readPage());
             assertEquals(first.getRepetitionLevels().size(), charged[0]);
             long base = counting.getUsed() - first.getRepetitionLevels().size();
@@ -493,7 +548,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
     }
 
     private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, DefinitionLevels levels) {
-        return new ChildPageReader(pages, leaf, name, FILE, breaker, levels);
+        return new ChildPageReader(pages, leaf, name, FILE, 1, breaker, levels);
     }
 
     /** Every value of one child, decoded by the reader of flat columns. */

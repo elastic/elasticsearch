@@ -41,10 +41,7 @@ public class SageMakerElasticTaskSettingsTests extends InferenceSettingsTestCase
         }
         var mutated = new HashMap<>(passthroughSettings);
         String key = randomFrom(mutated.keySet());
-        mutated.put(
-            key,
-            randomValueOtherThan(String.valueOf(mutated.get(key)), () -> randomAlphanumericOfLength(4))
-        );
+        mutated.put(key, randomValueOtherThan(String.valueOf(mutated.get(key)), () -> randomAlphanumericOfLength(4)));
         return new SageMakerElasticTaskSettings(mutated);
     }
 

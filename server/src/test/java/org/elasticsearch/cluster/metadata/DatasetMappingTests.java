@@ -47,7 +47,10 @@ public class DatasetMappingTests extends AbstractWireSerializingTestCase<Dataset
         if (mappings == null) {
             // createTestInstance always builds non-null mappings; keep a one-field non-shortcut path if null appears.
             return new DatasetMapping(
-                new DatasetMapping.Mappings(randomFrom(DatasetMapping.Dynamic.values()), Map.of("col_0", new DatasetFieldMapping("keyword", null)))
+                new DatasetMapping.Mappings(
+                    randomFrom(DatasetMapping.Dynamic.values()),
+                    Map.of("col_0", new DatasetFieldMapping("keyword", null))
+                )
             );
         }
         return switch (between(0, 1)) {

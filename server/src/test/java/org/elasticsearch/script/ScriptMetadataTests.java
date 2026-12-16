@@ -211,10 +211,7 @@ public class ScriptMetadataTests extends AbstractChunkedSerializingTestCase<Scri
                 StoredScriptSource existing = instance.getStoredScript(id);
                 // Append a character so the replacement cannot equal the stored script. Building it once
                 // outside randomValueOtherThan retries the same bytes forever when they happen to match.
-                builder.storeScript(
-                    id,
-                    new StoredScriptSource(existing.getLang(), existing.getSource() + "x", existing.getOptions())
-                );
+                builder.storeScript(id, new StoredScriptSource(existing.getLang(), existing.getSource() + "x", existing.getOptions()));
                 yield builder.build();
             }
         };

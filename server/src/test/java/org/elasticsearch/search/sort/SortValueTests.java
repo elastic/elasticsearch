@@ -68,22 +68,14 @@ public class SortValueTests extends AbstractNamedWriteableTestCase<SortValue> {
             case "bytes" -> {
                 BytesRef key = (BytesRef) instance.getKey();
                 yield SortValue.from(
-                    new BytesRef(
-                        randomValueOtherThan(
-                            key.utf8ToString(),
-                            () -> randomAlphaOfLength(Math.max(1, key.length) + 1)
-                        )
-                    )
+                    new BytesRef(randomValueOtherThan(key.utf8ToString(), () -> randomAlphaOfLength(Math.max(1, key.length) + 1)))
                 );
             }
-            case "empty" -> randomValueOtherThan(
-                instance,
-                () -> switch (between(0, 2)) {
-                    case 0 -> SortValue.from(randomDouble());
-                    case 1 -> SortValue.from(randomLong());
-                    default -> SortValue.from(new BytesRef(randomAlphaOfLength(5)));
-                }
-            );
+            case "empty" -> randomValueOtherThan(instance, () -> switch (between(0, 2)) {
+                case 0 -> SortValue.from(randomDouble());
+                case 1 -> SortValue.from(randomLong());
+                default -> SortValue.from(new BytesRef(randomAlphaOfLength(5)));
+            });
             default -> throw new AssertionError("unexpected sort value type " + instance.getWriteableName());
         };
     }

@@ -330,17 +330,11 @@ public class RemoteClusterPermissionsTests extends AbstractXContentSerializingTe
                     // createTestInstance can already be exactly ["monitor_enrich"], so a constant
                     // supplier would make randomArrayOtherThan retry forever. A longer array never matches.
                     final String[] currentPrivileges = group.clusterPrivileges();
-                    groups.set(
-                        index,
-                        new RemoteClusterPermissionGroup(
-                            randomArrayOtherThan(currentPrivileges, () -> {
-                                String[] longer = Arrays.copyOf(currentPrivileges, currentPrivileges.length + 1);
-                                longer[currentPrivileges.length] = randomAlphaOfLength(5);
-                                return longer;
-                            }),
-                            group.remoteClusterAliases()
-                        )
-                    );
+                    groups.set(index, new RemoteClusterPermissionGroup(randomArrayOtherThan(currentPrivileges, () -> {
+                        String[] longer = Arrays.copyOf(currentPrivileges, currentPrivileges.length + 1);
+                        longer[currentPrivileges.length] = randomAlphaOfLength(5);
+                        return longer;
+                    }), group.remoteClusterAliases()));
                 } else {
                     groups.set(
                         index,

@@ -1,0 +1,5 @@
+pr: 170557
+summary: Count only the loaded synonym set's rules for the synonym limit warning
+area: Relevance
+type: bug
+issues: []

@@ -4570,18 +4570,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         int firstRowOfBatchInRG = (int) (rowsInGroup - rowsRemainingInGroup);
 
         boolean useLateMaterialization = lateMaterialization && currentRowGroupTriviallyPasses == false;
-        Page result = emitter.restOfLastRow();
-        int droppedRows = 0;
-        if (result != null) {
-            counted(result);
+        RowEmitter.Emitted emitted = emitter.restOfLastRow();
+        if (emitted != null) {
+            counted(emitted);
         } else if (useLateMaterialization) {
-            result = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
+            emitted = nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG);
         } else {
-            result = nextStandard(rowsToRead, firstRowOfBatchInRG);
-            droppedRows = rowDropHelper == null ? 0 : rowDropHelper.failedCount();
+            emitted = nextStandard(rowsToRead, firstRowOfBatchInRG);
         }
+        Page result = emitted.page();
         try {
-            emitter.countBatch(listCorruptionHandler, rowsToRead, droppedRows, useLateMaterialization);
+            listCorruptionHandler.completeBatch(emitted.rows(), emitted.errors());
         } catch (RuntimeException e) {
             result.releaseBlocks();
             throw e;
@@ -4605,11 +4604,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return result;
     }
 
-    private Page counted(Page page) {
+    private RowEmitter.Emitted counted(RowEmitter.Emitted emitted) {
         if (counters != null) {
-            counters.addRowsEmitted(page.getPositionCount());
+            counters.addRowsEmitted(emitted.page().getPositionCount());
         }
-        return page;
+        return emitted;
     }
 
     /**
@@ -4845,7 +4844,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return out;
     }
 
-    private Page nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextStandard(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         int producedRows = -1;
         if (rowDropHelper != null) {
@@ -4900,7 +4899,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-            return counted(emitter.emit(blocks, keptRows, producedRows));
+            return counted(emitter.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, true)));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -4919,7 +4918,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
-    private Page nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
+    private RowEmitter.Emitted nextWithLateMaterialization(int rowsToRead, int firstRowOfBatchInRG) {
         Block[] blocks = new Block[attributes.size()];
         try {
             final int survivorCount;
@@ -5026,7 +5025,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return counted(emitter.emit(blocks, positions, survivorCount));
+            return counted(emitter.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, false)));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

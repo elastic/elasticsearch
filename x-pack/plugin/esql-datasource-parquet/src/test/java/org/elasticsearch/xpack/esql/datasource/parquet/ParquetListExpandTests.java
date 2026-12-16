@@ -290,6 +290,17 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** Rows that a filter rejects are no errors, however few errors are allowed. */
+    public void testFilteredRowsAreNoErrors() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(10, Collections.nCopies(10, new Elem(1L, "s")));
+        byte[] file = write("standard", rows, 20_000, 10, i -> "c");
+        FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(equalsId(0))));
+        for (int batchSize : new int[] { 3, 100 }) {
+            FormatReadContext context = contextBuilder(List.of("id", "items.x"), batchSize).errorPolicy(new ErrorPolicy(5, false)).build();
+            assertEquals(Collections.nCopies(10, "0,1"), read(reader, storage(file), context));
+        }
+    }
+
     /** A dropped element is one error among the rows, and a limit is met by rows that were not dropped. */
     public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
         List<List<Elem>> rows = Collections.nCopies(10, List.of(new Elem(-1L, "bad"), new Elem(2L, "good")));
@@ -598,7 +609,7 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** Rows of only null elements, in batches too small for them: each still gives its one row, with its other columns. */
+    /** Rows of only null elements, split over batches or ending at a page end: each still gives its one row, with its other columns. */
     public void testRowOfNullElementsOverSeveralBatches() throws IOException {
         List<List<Elem>> rows = List.of(
             Arrays.asList(null, null),
@@ -766,7 +777,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 }
                 completed = true;
             } catch (CircuitBreakingException | OutOfMemoryError e) {
-                assertEquals(error, e instanceof OutOfMemoryError);
+                assertEquals("batch size " + batchSize + ", charge " + charge, error, e instanceof OutOfMemoryError);
                 tripped++;
             }
             assertEquals("batch size " + batchSize + ", charge " + charge, 0, tripping.getUsed());

@@ -50,10 +50,8 @@ final class RowExpansion implements RowEmitter {
     /** The last row of the last batch, one position per column, while its list may go on in the next one and it is kept. */
     @Nullable
     private Block[] heldRow;
-    /** What became of the entries of the last batch. */
-    private int emittedRows;
-    private int removedEntries;
-    private int failedElements;
+    /** Whether the rows that the last batch did not keep were dropped for an error. A row that goes on stays as it was. */
+    private boolean droppedForErrors;
 
     /** @param dropsFailed whether an element with a value that cannot be converted gives no row, rather than a null value */
     RowExpansion(
@@ -118,7 +116,7 @@ final class RowExpansion implements RowEmitter {
 
     /** A dropped row has no elements to give, so its columns are not held. */
     @Override
-    public Page restOfLastRow() {
+    public Emitted restOfLastRow() {
         if (expander.continuesRow() == false) {
             return null;
         }
@@ -130,22 +128,21 @@ final class RowExpansion implements RowEmitter {
                     blocks[col] = blockFactory.newConstantNullBlock(1);
                 }
             }
-            return emit(blocks, null, 1);
+            return emit(blocks, new ReadRows(1, null, 1, droppedForErrors));
         } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw failure(e);
         }
     }
 
+    /** The adapter above sees only output rows and shares the error budget, so those are counted, and a dropped row as its entries. */
     @Override
-    public Page emit(Block[] blocks, @Nullable int[] keptRows, int keptCount) {
-        try (ListExpander.Expanded expanded = expander.read(keptRows, keptCount, blockFactory)) {
-            emittedRows = expanded.rows().length;
-            removedEntries = expanded.removedEntries();
-            failedElements = expanded.failedElements();
+    public Emitted emit(Block[] blocks, ReadRows rows) {
+        try (ListExpander.Expanded expanded = expander.read(rows.kept(), rows.keptCount(), blockFactory)) {
+            droppedForErrors = rows.droppedForErrors();
             releaseHeldRow();
             if (expanded.lastRowGoesOn()) {
-                holdRow(blocks, keptCount - 1);
+                holdRow(blocks, rows.keptCount() - 1);
             }
             try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), keptCount)) {
                 for (int col = 0; col < blocks.length; col++) {
@@ -160,14 +157,10 @@ final class RowExpansion implements RowEmitter {
                     row.close();
                 }
             }
-            return new Page(emittedRows, blocks);
+            int emitted = expanded.rows().length;
+            int errors = expanded.failedElements() + (droppedForErrors ? expanded.removedEntries() : 0);
+            return new Emitted(new Page(emitted, blocks), emitted + expanded.removedEntries() + expanded.failedElements(), errors);
         }
-    }
-
-    /** The adapter above sees only output rows and shares this budget, so count those, and a dropped row as its entries. */
-    @Override
-    public void countBatch(ParquetColumnDecoding.ListCorruptionHandler errors, int rowsRead, int droppedRows, boolean filtered) {
-        errors.completeBatch(emittedRows + removedEntries + failedElements, failedElements + (filtered ? 0 : removedEntries));
     }
 
     /** The positions of a child are list entries, which row ranges do not select. */

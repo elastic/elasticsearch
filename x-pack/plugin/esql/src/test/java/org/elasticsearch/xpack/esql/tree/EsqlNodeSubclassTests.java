@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -717,6 +718,11 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         if (argClass == UnmappedFieldsPattern.class) {
             // UnmappedFieldsPattern is final; cannot be mocked
             return randomBoolean() ? UnmappedFieldsPattern.ALL : UnmappedFieldsPattern.NONE;
+        }
+
+        if (argClass == DatasetField.class) {
+            // a record, can't be mocked: the field of a DatasetFieldAttribute is a list
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.struct("e", true, Map.of()));
         }
 
         if (argClass == DatasetMapping.class) {

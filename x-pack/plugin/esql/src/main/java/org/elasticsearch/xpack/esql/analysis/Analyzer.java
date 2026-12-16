@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -102,7 +103,6 @@ import org.elasticsearch.xpack.esql.expression.UnresolvedNamePattern;
 import org.elasticsearch.xpack.esql.expression.function.AggregateMetricDoubleNativeSupport;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.TimestampBoundsAware;
-import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Absent;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -149,7 +149,6 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -794,6 +793,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
         // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
+        DatasetField element = field.element();
+        if (element != null && element.kind() == DatasetField.Kind.STRUCT) {
+            return new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
+        }
         return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
     }
 
@@ -1061,10 +1064,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. A dataset's relation
-     * holds it only for a query that uses nested, and then it is dropped from every dataset relation, while an indexed relation
-     * loses it only when a query uses it. The attributes are synthetic, so name resolution already ignores them; removing them
-     * keeps them from being extracted as parent columns.
+     * Drops the private nested schema from the relation once {@code NESTED_EXPAND} has bound its columns. The attributes
+     * are synthetic, so name resolution already ignores them; removing them keeps them from being extracted as parent columns.
      * Every node that lists them above the relation loses them too, or it would reference attributes its child no longer
      * outputs: a {@code Project} that a {@code RENAME} or {@code DROP} placed there, and the output of a {@code FORK} or other
      * merge, which holds them as synthetic reference attributes of the same name.
@@ -1072,20 +1073,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            boolean indexedScopeInUse = plan.anyMatch(NestedExpand.class::isInstance) || plan.anyMatch(NestedPredicate::usedBy);
-            Set<String> hidden = new HashSet<>();
-            if (indexedScopeInUse) {
-                plan.forEachUp(EsRelation.class, relation -> collectNestedScope(relation.output(), hidden));
+            if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+                return plan;
             }
-            plan.forEachUp(ExternalRelation.class, relation -> collectNestedScope(relation.output(), hidden));
+            Set<String> hidden = new HashSet<>();
+            plan.forEachUp(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {
+                        hidden.add(attribute.name());
+                    }
+                }
+            });
             if (hidden.isEmpty()) {
                 return plan;
             }
             Predicate<NamedExpression> visible = e -> (e instanceof Attribute a && a.synthetic() && hidden.contains(a.name())) == false;
             return plan.transformUp(EsRelation.class, relation -> {
-                List<Attribute> output = relation.output().stream().filter(visible).toList();
-                return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
-            }).transformUp(ExternalRelation.class, relation -> {
                 List<Attribute> output = relation.output().stream().filter(visible).toList();
                 return output.size() == relation.output().size() ? relation : relation.withAttributes(output);
             }).transformUp(Project.class, project -> {
@@ -1095,14 +1098,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<Attribute> output = merge.output().stream().filter(visible).toList();
                 return output.size() == merge.output().size() ? merge : merge.replaceSubPlansAndOutput(merge.children(), output);
             });
-        }
-
-        private static void collectNestedScope(List<Attribute> output, Set<String> hidden) {
-            for (Attribute attribute : output) {
-                if (attribute instanceof FieldAttribute field && field.field() instanceof NestedScopeField) {
-                    hidden.add(attribute.name());
-                }
-            }
         }
     }
 
@@ -1150,31 +1145,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class ResolveExternalRelations extends ParameterizedAnalyzerRule<UnresolvedExternalRelation, AnalyzerContext> {
 
         @Override
-        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-            boolean nestedScope = usesNested(plan);
-            return plan.transformUp(
-                UnresolvedExternalRelation.class,
-                relation -> relation.analyzed() || relation.resolved() ? relation : resolve(relation, context, nestedScope)
-            );
-        }
-
-        @Override
         protected LogicalPlan rule(UnresolvedExternalRelation plan, AnalyzerContext context) {
-            return resolve(plan, context, true);
-        }
-
-        private static boolean usesNested(LogicalPlan plan) {
-            boolean[] found = { plan.anyMatch(NestedExpand.class::isInstance) };
-            plan.forEachExpressionDown(Expression.class, expression -> {
-                if (expression instanceof NestedAny
-                    || expression instanceof UnresolvedFunction unresolved && unresolved.name().equalsIgnoreCase("nested_any")) {
-                    found[0] = true;
-                }
-            });
-            return found[0];
-        }
-
-        private static LogicalPlan resolve(UnresolvedExternalRelation plan, AnalyzerContext context, boolean nestedScope) {
             String tablePath = extractTablePath(plan.tablePath());
             if (tablePath == null) {
                 // Path is not a simple literal (e.g., it's a parameter reference)
@@ -1210,11 +1181,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             var sourceMetadata = resolvedSource.metadata();
             var attributes = datasetFieldsAsAttributes(plan.source(), sourceMetadata.schema());
             dropShadowedColumns(attributes, metadata, plan.datasetName(), context);
-            Set<String> columns = attributes.stream().map(Attribute::name).collect(Collectors.toSet());
             attributes.addAll(metadata);
-            if (nestedScope) {
-                attributes.addAll(DatasetNestedScope.attributes(plan.source(), sourceMetadata.schema(), columns));
-            }
 
             return new ExternalRelation(
                 plan.source(),
@@ -2087,6 +2054,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
+            for (Attribute attribute : childrenOutput) {
+                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
+                    throw nestedExpandError(target, "NESTED_EXPAND is not supported over a dataset");
+                }
+            }
             String rootName = NestedScopeField.PREFIX + name;
             FieldAttribute root = null;
             Set<String> collections = new HashSet<>();
@@ -2105,9 +2077,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
                 }
                 return resolveExpressions(expand, childrenOutput);
-            }
-            if (NestedRowChecks.fromDataset(expand.child(), root.id())) {
-                throw nestedExpandError(target, "NESTED_EXPAND is not supported over a dataset");
             }
             NestedScopeField scope = (NestedScopeField) root.field();
             if (scope.conflict() != null) {

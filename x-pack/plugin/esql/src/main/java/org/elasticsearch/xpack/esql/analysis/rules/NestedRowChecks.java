@@ -11,7 +11,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
@@ -44,13 +43,6 @@ public final class NestedRowChecks {
             }
         }
         return false;
-    }
-
-    /** Whether {@code id} is an attribute of a dataset's relation, whose rows are read from files rather than from an index. */
-    public static boolean fromDataset(LogicalPlan plan, NameId id) {
-        return plan.anyMatch(
-            node -> node instanceof ExternalRelation relation && relation.output().stream().anyMatch(attribute -> attribute.id().equals(id))
-        );
     }
 
     /**

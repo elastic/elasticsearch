@@ -273,7 +273,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     public static List<Attribute> makeReference(List<Attribute> output) {
         List<Attribute> out = new ArrayList<>(output.size());
         for (Attribute a : output) {
-            if (a.resolved() && a instanceof ReferenceAttribute == false) {
+            if (a.resolved() && a.getClass() != ReferenceAttribute.class) {
                 out.add(new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic()));
             } else {
                 out.add(a);

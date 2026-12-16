@@ -65,15 +65,14 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * Analysis of {@code NESTED_ANY} over a dataset whose column {@code answers} is a list of structs. The relation holds the private
- * nested schema built from the dataset's fields, while {@code answers} itself stays an unsupported column. {@link #bind} stops
+ * Analysis of {@code NESTED_ANY} over a dataset whose column {@code answers} is a list of structs. The column stays an
+ * unsupported column that carries its dataset field, and the predicate reads the element fields from it. {@link #bind} stops
  * before the verifier, which refuses the bound predicate until a dataset can run it.
  */
 public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     private static final String S3_PATH = "s3://bucket/dns.parquet";
     private static final String DATASET = "dns";
     private static final String REFUSAL = "NESTED_ANY is not supported over a dataset";
-    private static final String COLLISION = "NESTED_ANY cannot use [answers]: a column of that name replaces it here";
 
     @Before
     public void requireCapabilities() {
@@ -110,7 +109,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate(plan).path(), equalTo("answers"));
     }
 
-    public void testChildrenAreFieldAttributesOverTheElementFields() {
+    public void testChildrenAreReferencesWithTheElementFieldTypes() {
         NestedPredicate predicate = predicate(
             bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"A\" AND answers.ttl < 60 AND answers.meta.src == \"x\")")
         );
@@ -118,8 +117,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         List<String> names = new ArrayList<>();
         List<DataType> types = new ArrayList<>();
         for (Attribute input : predicate.inputs()) {
-            assertThat(input, instanceOf(FieldAttribute.class));
-            assertThat(((FieldAttribute) input).field(), not(instanceOf(NestedScopeField.class)));
+            assertThat(input, instanceOf(ReferenceAttribute.class));
+            assertThat(input, not(instanceOf(FieldAttribute.class)));
             names.add(input.name());
             types.add(input.dataType());
         }
@@ -245,12 +244,15 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             "FROM dns | RENAME question AS answers | WHERE NESTED_ANY(answers, answers.ttl < 60)",
             "FROM dns | EVAL answers = 1 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60)"
         )) {
-            error(query, containsString(COLLISION));
+            error(query, containsString("Unknown column [answers.ttl]"));
         }
     }
 
     public void testEvalDefiningTheCollectionsNameInTheSameCommandCollides() {
-        error("FROM dns | EVAL answers = 1, hit = NESTED_ANY(answers, answers.ttl < 60)", containsString(COLLISION));
+        error(
+            "FROM dns | EVAL answers = 1, hit = NESTED_ANY(answers, answers.ttl < 60)",
+            containsString("NESTED_ANY cannot use [answers.ttl]: a column of that name replaces it here")
+        );
     }
 
     public void testListColumnDoesNotCollideWhateverItsPlace() {
@@ -260,8 +262,16 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate(bind("FROM dns | EVAL x = 1 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60)")).path(), equalTo("answers"));
     }
 
-    public void testKeepBeforeThePredicateLeavesItUnboundAsForAnIndex() {
-        error("FROM dns | KEEP answers, question | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
+    public void testKeepingTheListColumnKeepsThePredicateBound() {
+        assertThat(predicate(bind("FROM dns | KEEP answers, question | WHERE NESTED_ANY(answers.ttl < 60)")).path(), equalTo("answers"));
+    }
+
+    public void testKeepingOtherColumnsLeavesThePredicateUnbound() {
+        error("FROM dns | KEEP question | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
+    }
+
+    public void testRenamedListColumnLeavesThePredicateUnbound() {
+        error("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)", containsString("Unknown column [a.ttl]"));
     }
 
     public void testQueryDefinedColumnNamedLikeAChildCollides() {
@@ -271,8 +281,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
     }
 
-    public void testDroppedListColumnStillBinds() {
-        assertThat(predicate(bind("FROM dns | DROP answers | WHERE NESTED_ANY(answers.ttl < 60)")).path(), equalTo("answers"));
+    public void testDroppedListColumnLeavesThePredicateUnbound() {
+        error("FROM dns | DROP answers | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
     }
 
     public void testNestedExpandIsRefused() {

@@ -9,15 +9,18 @@ package org.elasticsearch.xpack.esql.expression.function;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 
 import java.io.IOException;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -68,6 +71,24 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
 
     private static ReferenceAttribute analyzedReference(String valuesAnalyzer) {
         return new ReferenceAttribute(Source.EMPTY, null, "t", DataType.TEXT, Nullability.FALSE, new NameId(), false, valuesAnalyzer);
+    }
+
+    public void testDatasetFieldAttributeIsWrittenAsAPlainReference() throws IOException {
+        DatasetField list = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
+        ReferenceAttribute attribute = new DatasetFieldAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            list,
+            Nullability.TRUE,
+            new NameId(),
+            false
+        );
+        ReferenceAttribute copy = copyInstance(attribute);
+        assertSame(ReferenceAttribute.class, copy.getClass());
+        assertEquals(attribute.name(), copy.name());
+        assertEquals(attribute.dataType(), copy.dataType());
+        assertEquals(attribute.id(), copy.id());
     }
 
     public void testSerializationPreservesValuesAnalyzer() throws IOException {

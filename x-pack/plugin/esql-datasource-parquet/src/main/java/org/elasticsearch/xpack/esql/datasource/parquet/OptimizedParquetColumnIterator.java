@@ -668,8 +668,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         if (expansionPlan != null) {
+            // Not listColumnPaths: the pages of a child are never skipped by row, so they need no offset index.
             projectedColumnPaths.addAll(expansionPlan.leafPaths());
-            listColumnPaths.addAll(expansionPlan.leafPaths());
         }
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);

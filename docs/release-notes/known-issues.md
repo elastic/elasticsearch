@@ -10,7 +10,7 @@ Known issues are significant defects or limitations that may impact your impleme
 
 ## Redact processor timeout in earlier 9.x versions [redact-watchdog-known-issue]
 
-In {{es}} 9.0.0 through 9.5.8 and in 9.6.0, the [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) does not enforce `ingest.grok.watchdog.max_execution_time`, despite the documented behavior. Expensive patterns can run without the configured execution-time limit and occupy the `write_coordination` thread pool. Increasing or decreasing the watchdog timeout does not limit Redact pattern matching in these versions.
+In {{es}} 9.0.0 through 9.5.8 and in 9.6.0, the [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) does not enforce `ingest.grok.watchdog.max_execution_time`, despite the documented behavior. Expensive patterns can run without the configured execution-time limit and occupy a write thread pool (`write` in 9.0.x, `write_coordination` in 9.1 or later). Increasing or decreasing the watchdog timeout does not limit Redact pattern matching in these versions.
 
 The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enforces the timeout starting with 9.5.9, 9.6.1, and 9.7.0. Before upgrading, review the [impact and mitigation for your deployment type](/release-notes/breaking-changes/redact-watchdog.md), because slow patterns that completed in earlier versions can time out. Refer to [#162787](https://github.com/elastic/elasticsearch/issues/162787) for further details.
 

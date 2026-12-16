@@ -270,6 +270,10 @@ tests:
   - :x-pack:qa:runtime-fields:core-with-search:yamlRestTest
   method: test {yaml=aggregations/terms_include_exclude_regex/include with an intersection and complement excludes the complemented language}
   issue: https://github.com/elastic/elasticsearch/issues/162974
+# Lucene 11 dropped the ~ operator, so a~b is no longer rejected (#162974).
+- class: org.elasticsearch.xpack.esql.expression.function.scalar.string.Re2LikeTransportVersionTests
+  method: testRefusesPatternTheSyntaxesReadDifferently
+  issue: https://github.com/elastic/elasticsearch/issues/162974
 # testBasics and testTwoShards need one cache partition. testGetStatsMemory
 # hard-codes Lucene 10's memory overhead per cached entry.
 - class: org.elasticsearch.indices.IndicesQueryCacheTests

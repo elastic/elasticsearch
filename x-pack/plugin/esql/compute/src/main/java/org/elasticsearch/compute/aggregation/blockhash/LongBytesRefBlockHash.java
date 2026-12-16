@@ -18,6 +18,7 @@ import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BytesRefArrayVector;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.IntBlock;
@@ -129,8 +130,36 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
             }
             return addBytesBatchWork.addBytesVectorWithPrefetch(bytesVector, swiss);
         }
-        BytesRef scratch = new BytesRef();
         int positions = bytesVector.getPositionCount();
+        if (bytesVector instanceof BytesRefArrayVector av) {
+            return addArrayBytesVector(av, positions);
+        }
+        if (bytesVector instanceof OrdinalBytesRefVector ov) {
+            return addOrdinalBytesVector(ov, positions);
+        }
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = bytesVector.getBytesRef(i, scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addArrayBytesVector(BytesRefArrayVector bytesVector, int positions) {
+        BytesRef scratch = new BytesRef();
+        try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
+            for (int i = 0; i < positions; i++) {
+                BytesRef v = bytesVector.getBytesRef(i, scratch);
+                builder.appendInt(Math.toIntExact(hashOrdToGroup(bytesHash.add(v))));
+            }
+            return builder.build();
+        }
+    }
+
+    private IntVector addOrdinalBytesVector(OrdinalBytesRefVector bytesVector, int positions) {
+        BytesRef scratch = new BytesRef();
         try (var builder = blockFactory.newIntVectorFixedBuilder(positions, true)) {
             for (int i = 0; i < positions; i++) {
                 BytesRef v = bytesVector.getBytesRef(i, scratch);

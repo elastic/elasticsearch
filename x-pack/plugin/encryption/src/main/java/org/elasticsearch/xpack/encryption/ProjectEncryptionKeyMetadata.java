@@ -164,10 +164,7 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
         Map<String, KeyEntry> wrappedKeys,
         Map<String, String> handlerKeyIds
     ) {
-        /**
-         * Without the handlers' re-encryption progress, which can come from a state that was never committed, while the handlers' data
-         * comes from the elected master's state. Handlers without progress are re-encrypted, and no key retires until they are.
-         */
+        /** Drops handler progress, which may come from an uncommitted state, so a restore re-encrypts every handler. */
         GatewayCopy withoutHandlerProgress() {
             return new GatewayCopy(activeKeyId, passwordId, wrappedKeys, Map.of());
         }
@@ -464,7 +461,7 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
             // a copy for a different active key would roll the key set back if this node were later elected master
             GatewayCopy copy = pekEncryption.gatewayKeys().copyFor(activeKeyId);
             if (copy == null) {
-                setGatewayCopy(null);
+                pekEncryption.gatewayKeys().set(null);
                 return emptyGatewayChunk();
             }
             return gatewayChunk(copy.withoutHandlerProgress());
@@ -482,12 +479,8 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
             wrappedEntries.put(e.getKey(), new KeyEntry(gw.wrappedByKeyId().get(e.getKey()), e.getValue().generatedAt()));
         }
         GatewayCopy copy = new GatewayCopy(activeKeyId, gw.passwordId(), Map.copyOf(wrappedEntries), handlerKeyIds);
-        setGatewayCopy(copy);
-        return gatewayChunk(copy);
-    }
-
-    private void setGatewayCopy(@Nullable GatewayCopy copy) {
         pekEncryption.gatewayKeys().set(copy);
+        return gatewayChunk(copy);
     }
 
     private Iterator<? extends ToXContent> apiChunk() {
@@ -597,11 +590,11 @@ class ProjectEncryptionKeyMetadata extends AbstractNamedDiffable<Metadata.Projec
     static ProjectEncryptionKeyMetadata fromXContent(XContentParser parser, PekEncryption pekEncryption) throws IOException {
         ProjectEncryptionKeyMetadata parsed = PARSER.parse(parser, pekEncryption);
         if (parsed.isUnwrapFailed()) {
-            parsed.setGatewayCopy(null);
+            pekEncryption.gatewayKeys().set(null);
             return parsed;
         }
         GatewayCopy copy = new GatewayCopy(parsed.activeKeyId, parsed.passwordId, parsed.keys, parsed.handlerKeyIds);
-        parsed.setGatewayCopy(copy);
+        pekEncryption.gatewayKeys().set(copy);
         try {
             return unwrap(copy, pekEncryption);
         } catch (RuntimeException e) {

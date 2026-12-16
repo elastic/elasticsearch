@@ -224,9 +224,7 @@ class ProjectEncryptionKeyHealthIndicatorService implements HealthIndicatorServi
                 MASTER_HAS_NO_KEY,
                 details,
                 ENCRYPTION_UNAVAILABLE_IMPACTS,
-                waitingFor.isEmpty()
-                    ? List.of(new Diagnosis(DECRYPTION_FAILED_DEFINITION, List.of()))
-                    : List.of(new Diagnosis(NODES_WITHOUT_PASSWORD_DEFINITION, List.of()))
+                List.of(new Diagnosis(waitingFor.isEmpty() ? DECRYPTION_FAILED_DEFINITION : NODES_WITHOUT_PASSWORD_DEFINITION, List.of()))
             );
         };
     }

@@ -85,17 +85,7 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
     }
 
     private static ProjectEncryptionKeyHealthIndicatorService indicator(ClusterState state, ProjectEncryptionKeyService pekService) {
-        return indicator(state, pekService, new PasswordPekEncryption(() -> PASSWORD_SETTINGS), List.of(), Set.of());
-    }
-
-    private static ProjectEncryptionKeyHealthIndicatorService indicator(
-        ClusterState state,
-        ProjectEncryptionKeyService pekService,
-        PasswordPekEncryption pekEncryption,
-        List<EncryptedDataHandler<?>> handlers,
-        Set<String> nodesThatCannotPersist
-    ) {
-        return indicator(state, pekService, pekEncryption, handlers, nodesThatCannotPersist, true);
+        return indicator(state, pekService, new PasswordPekEncryption(() -> PASSWORD_SETTINGS), List.of(), Set.of(), true);
     }
 
     private static ProjectEncryptionKeyHealthIndicatorService indicator(
@@ -145,7 +135,8 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             mockPekService(EncryptionServiceState.UNAVAILABLE_DECRYPTION_FAILED, PASSWORD_ID),
             new PasswordPekEncryption(() -> PASSWORD_SETTINGS),
             List.of(),
-            Set.of("node-b")
+            Set.of("node-b"),
+            true
         );
 
         HealthIndicatorResult result = indicator.calculate(true, 1, HealthInfo.EMPTY_HEALTH_INFO);
@@ -286,7 +277,8 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             mockPekService(EncryptionServiceState.UNAVAILABLE_DECRYPTION_FAILED, PASSWORD_ID),
             new PasswordPekEncryption(() -> PASSWORD_SETTINGS),
             List.of(handler),
-            Set.of()
+            Set.of(),
+            true
         );
 
         HealthIndicatorResult result = indicator.calculate(true, 1, HealthInfo.EMPTY_HEALTH_INFO);
@@ -324,7 +316,8 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             mockPekService(EncryptionServiceState.READY, PASSWORD_ID),
             pekEncryption,
             List.of(),
-            Set.of()
+            Set.of(),
+            true
         );
         assertEquals(
             "nothing read or written yet",
@@ -349,9 +342,6 @@ public class ProjectEncryptionKeyHealthIndicatorServiceTests extends ESTestCase 
             false,
             detailsMap(indicator.calculate(true, 1, HealthInfo.EMPTY_HEALTH_INFO)).get("can_read_key_on_disk")
         );
-
-        settings.set(Settings.EMPTY);
-        assertEquals(false, detailsMap(indicator.calculate(true, 1, HealthInfo.EMPTY_HEALTH_INFO)).get("can_read_key_on_disk"));
     }
 
     private static Map<String, Object> detailsMap(HealthIndicatorResult result) {

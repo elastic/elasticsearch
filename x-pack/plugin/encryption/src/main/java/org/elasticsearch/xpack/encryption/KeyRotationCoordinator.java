@@ -166,8 +166,7 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
     private volatile Scheduler.Cancellable scheduledTask;
     private volatile boolean closed = false;
     private final AtomicBoolean reEncrypting = new AtomicBoolean(false);
-    // held from the persist check until the install or restore is submitted, or until the retry; RECHECK_REQUESTED by a call
-    // that found it held
+    // held from the persist check until the install or restore is submitted or retried; RECHECK_REQUESTED by a call that found it held
     private final AtomicReference<PersistCheck> persistCheck = new AtomicReference<>(PersistCheck.IDLE);
     private final AtomicBoolean passwordIdRotateInFlight = new AtomicBoolean(false);
     // whichever of the scheduled retry and an early one takes it releases the check
@@ -306,7 +305,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
         if (state.blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
             return;
         }
-        // on every node, not only the master
         forgetCopyIfKeyWasReset(event);
         if (event.localNodeMaster() == false) {
             return;
@@ -539,10 +537,9 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
 
     /**
      * Calls {@code onReady} with the ids of the nodes that reported they can wrap the key, once every node that persists cluster state
-     * has, and asks again while some can't. One check runs at a time. {@code operation} is what waits for it, as a past participle for
-     * the warning ("installed" or "restored"). When every node gets the password from cluster secrets, checks only this node and calls
-     * it with {@code null}. A call made while a check runs doesn't call its {@code onReady}; the master reconciles again once that check
-     * completes.
+     * has, and asks again while some can't. One check runs at a time. {@code operation} is "installed" or "restored", for the warnings.
+     * When every node gets the password from cluster secrets, checks only this node and calls it with {@code null}. A call made while a
+     * check runs doesn't call its {@code onReady}; the master reconciles again once that check completes.
      */
     private void whenEveryNodeCanPersist(ClusterState state, String operation, Consumer<Set<String>> onReady) {
         if (PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless)) {
@@ -748,7 +745,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return;
         }
         Settings settings = settingsSupplier.get();
-        // the unwrap was already tried with these settings
         if (settings == lastRestoreAttempt.getAndSet(settings)) {
             return;
         }
@@ -789,11 +785,9 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
                 logger.warn(
                     () -> Strings.format(
                         "the elected master holds no project encryption key [%s] and cannot read it from its disk, so cluster state"
-                            + " encryption is unavailable. Configure the password the key on its disk is wrapped with and reload secure"
-                            + " settings, or fail the master over to a master-eligible node that can read its copy, for example by"
-                            + " excluding this node from the voting configuration. If no node can, call"
-                            + " POST /_encryption/_reset?accept_data_loss=true, which deletes all encrypted data",
-                        activeKeyId
+                            + " encryption is unavailable. See the [%s] health indicator for how to recover",
+                        activeKeyId,
+                        ProjectEncryptionKeyHealthIndicatorService.NAME
                     ),
                     e
                 );

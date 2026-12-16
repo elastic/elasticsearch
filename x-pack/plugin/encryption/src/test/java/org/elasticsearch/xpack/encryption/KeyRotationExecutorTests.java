@@ -363,13 +363,7 @@ public class KeyRotationExecutorTests extends ESTestCase {
 
     /** A restore never undoes a reset, replaces usable metadata, or brings back a different active key. */
     public void testRestoreOnlyReplacesKeylessMetadataForTheSameActiveKey() {
-        ProjectEncryptionKeyMetadata keys = new ProjectEncryptionKeyMetadata(
-            Map.of("k1", entry(1L)),
-            "k1",
-            PASSWORD_ID,
-            Map.of(),
-            NO_OP_ENCRYPTION
-        );
+        ProjectEncryptionKeyMetadata keys = keysToRestore();
         var task = new KeyRotationCoordinator.RestoreKeysTask(keys, Set.of());
         assertSame(keys, metadataOf(executor.executeTask(task, stateWith(degraded("k1"))).v1()));
 
@@ -380,13 +374,7 @@ public class KeyRotationExecutorTests extends ESTestCase {
 
     /** As for the install, the restore goes ahead only if every node that persists cluster state reported it can persist the key. */
     public void testRestoreRequiresEveryNodeThatPersistsClusterStateToBeReady() {
-        ProjectEncryptionKeyMetadata keys = new ProjectEncryptionKeyMetadata(
-            Map.of("k1", entry(1L)),
-            "k1",
-            PASSWORD_ID,
-            Map.of(),
-            NO_OP_ENCRYPTION
-        );
+        ProjectEncryptionKeyMetadata keys = keysToRestore();
         DiscoveryNode ready = DiscoveryNodeUtils.create("ready");
         DiscoveryNode joined = DiscoveryNodeUtils.create("joined");
         ClusterState state = ClusterState.builder(stateWith(degraded("k1"))).nodes(DiscoveryNodes.builder().add(ready).add(joined)).build();
@@ -412,6 +400,10 @@ public class KeyRotationExecutorTests extends ESTestCase {
         )) {
             assertSame(task.description(), state, executor.executeTask(task, state).v1());
         }
+    }
+
+    private static ProjectEncryptionKeyMetadata keysToRestore() {
+        return new ProjectEncryptionKeyMetadata(Map.of("k1", entry(1L)), "k1", PASSWORD_ID, Map.of(), NO_OP_ENCRYPTION);
     }
 
     private static ProjectEncryptionKeyMetadata degraded(String activeKeyId) {

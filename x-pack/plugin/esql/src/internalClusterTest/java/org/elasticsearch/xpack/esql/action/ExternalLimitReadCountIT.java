@@ -101,12 +101,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     @Before
-    public void resetCountingStorageProvider() {
-        CountingStorageProvider.reset();
-    }
-
     @After
-    public void resetCountingStorageProviderAfter() {
+    public void resetCountingStorageProvider() {
         CountingStorageProvider.reset();
     }
 

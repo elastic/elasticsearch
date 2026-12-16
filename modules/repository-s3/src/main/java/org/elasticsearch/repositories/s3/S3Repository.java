@@ -41,6 +41,7 @@ import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.RepositoryDeprecationInfo;
 import org.elasticsearch.repositories.RepositoryException;
 import org.elasticsearch.repositories.SnapshotMetrics;
+import org.elasticsearch.repositories.blobstore.BlobStoreRepository.RepositoryDataPublicationHandler;
 import org.elasticsearch.repositories.blobstore.MeteredBlobStoreRepository;
 import org.elasticsearch.snapshots.SnapshotId;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -668,6 +669,7 @@ class S3Repository extends MeteredBlobStoreRepository {
         Set<SnapshotId> snapshotIds,
         long repositoryDataGeneration,
         IndexVersion minimumNodeVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> repositoryDataUpdateListener,
         Runnable onCompletion
     ) {
@@ -676,19 +678,26 @@ class S3Repository extends MeteredBlobStoreRepository {
             new ActionListener<>() {
                 @Override
                 public void onResponse(ActionListener<Void> multipartUploadCleanupListener) {
-                    S3Repository.super.deleteSnapshots(snapshotIds, repositoryDataGeneration, minimumNodeVersion, new ActionListener<>() {
-                        @Override
-                        public void onResponse(RepositoryData repositoryData) {
-                            multipartUploadCleanupListener.onResponse(null);
-                            repositoryDataUpdateListener.onResponse(repositoryData);
-                        }
+                    S3Repository.super.deleteSnapshots(
+                        snapshotIds,
+                        repositoryDataGeneration,
+                        minimumNodeVersion,
+                        repositoryDataPublicationHandler,
+                        new ActionListener<>() {
+                            @Override
+                            public void onResponse(RepositoryData repositoryData) {
+                                multipartUploadCleanupListener.onResponse(null);
+                                repositoryDataUpdateListener.onResponse(repositoryData);
+                            }
 
-                        @Override
-                        public void onFailure(Exception e) {
-                            multipartUploadCleanupListener.onFailure(e);
-                            repositoryDataUpdateListener.onFailure(e);
-                        }
-                    }, onCompletion);
+                            @Override
+                            public void onFailure(Exception e) {
+                                multipartUploadCleanupListener.onFailure(e);
+                                repositoryDataUpdateListener.onFailure(e);
+                            }
+                        },
+                        onCompletion
+                    );
                 }
 
                 @Override

@@ -48,6 +48,7 @@ final class InFlightCache<K, V> {
     private final UnaryOperator<ActionListener<V>> followerDecorator;
     private final Consumer<K> onPublish;
     private final BooleanSupplier isEnabled;
+    private final Predicate<V> isServable;
     @SuppressWarnings("unchecked")
     private final Partition<K, V>[] partitions = (Partition<K, V>[]) new Partition<?, ?>[NUM_PARTITIONS];
 
@@ -61,7 +62,7 @@ final class InFlightCache<K, V> {
         UnaryOperator<ActionListener<V>> followerDecorator,
         Consumer<K> onPublish
     ) {
-        this(store, partitioner, followerDecorator, onPublish, () -> true);
+        this(store, partitioner, followerDecorator, onPublish, () -> true, v -> true);
     }
 
     /**
@@ -75,11 +76,27 @@ final class InFlightCache<K, V> {
         Consumer<K> onPublish,
         BooleanSupplier isEnabled
     ) {
+        this(store, partitioner, followerDecorator, onPublish, isEnabled, v -> true);
+    }
+
+    /**
+     * Precondition: {@code store}'s {@code Cache} must not install a {@code RemovalListener} that re-enters this
+     * {@code InFlightCache}, because eviction listeners run under {@code Cache}'s LRU lock and would invert lock order.
+     */
+    InFlightCache(
+        WeightedStore<K, V> store,
+        ToIntFunction<K> partitioner,
+        UnaryOperator<ActionListener<V>> followerDecorator,
+        Consumer<K> onPublish,
+        BooleanSupplier isEnabled,
+        Predicate<V> isServable
+    ) {
         this.store = Objects.requireNonNull(store);
         this.partitioner = Objects.requireNonNull(partitioner);
         this.followerDecorator = Objects.requireNonNull(followerDecorator);
         this.onPublish = Objects.requireNonNull(onPublish);
         this.isEnabled = Objects.requireNonNull(isEnabled);
+        this.isServable = Objects.requireNonNull(isServable);
         Arrays.setAll(partitions, i -> new Partition<>());
     }
 
@@ -90,35 +107,47 @@ final class InFlightCache<K, V> {
         }
     }
 
-    boolean runIfIdle(K key, long expectedGeneration, Runnable action) {
+    boolean runIfIdle(K key, long expectedGeneration, BooleanSupplier action) {
         Partition<K, V> part = partitionOf(key);
         synchronized (part) {
             if (part.generation != expectedGeneration || part.asyncFlights.containsKey(key) || part.syncFlights.containsKey(key)) {
                 return false;
             }
-            action.run();
-            return true;
+            return action.getAsBoolean();
+        }
+    }
+
+    boolean runIfNoFlight(K key, BooleanSupplier action) {
+        Partition<K, V> part = partitionOf(key);
+        synchronized (part) {
+            if (part.asyncFlights.containsKey(key) || part.syncFlights.containsKey(key)) {
+                return false;
+            }
+            return action.getAsBoolean();
         }
     }
 
     boolean offerIfIdle(K key, V value, long expectedGeneration) {
-        boolean[] published = new boolean[1];
-        runIfIdle(key, expectedGeneration, () -> {
-            if (store.cache().getIfCompleted(key) == null) {
+        return runIfIdle(key, expectedGeneration, () -> {
+            V existing = store.cache().getIfCompleted(key);
+            if (existing == null || isServable.test(existing) == false) {
                 store.put(key, value);
                 onPublish.accept(key);
-                published[0] = true;
+                return true;
             }
+            return false;
         });
-        return published[0];
     }
 
     private record Probe<V, F>(boolean disabled, V hit, F flight, F existing) {}
 
     private <F> Probe<V, F> probeOrRegister(Partition<K, V> part, K key, Map<K, F> flights, Supplier<F> factory) {
-        V cached = store.get(key);
-        if (cached != null) {
-            return new Probe<>(false, cached, null, null);
+        V peek = store.cache().getIfCompleted(key);
+        if (peek == null || isServable.test(peek)) {
+            V cached = store.get(key);
+            if (cached != null && isServable.test(cached)) {
+                return new Probe<>(false, cached, null, null);
+            }
         }
         F newFlight = factory.get();
         synchronized (part) {
@@ -126,7 +155,7 @@ final class InFlightCache<K, V> {
                 return new Probe<>(true, null, null, null);
             }
             V raced = store.cache().getIfCompleted(key);
-            return raced != null
+            return raced != null && isServable.test(raced)
                 ? new Probe<>(false, raced, null, null)
                 : new Probe<>(false, null, newFlight, flights.putIfAbsent(key, newFlight));
         }
@@ -240,11 +269,28 @@ final class InFlightCache<K, V> {
         int p = partition & (NUM_PARTITIONS - 1);
         Partition<K, V> part = partitions[p];
         synchronized (part) {
-            part.generation++;
-            part.asyncFlights.keySet().removeIf(keyPredicate);
-            part.syncFlights.keySet().removeIf(keyPredicate);
-            store.cache().removeIf(k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k));
+            invalidatePartitionLocked(p, part, keyPredicate);
         }
+    }
+
+    boolean invalidatePartitionIf(K key, BooleanSupplier condition, Predicate<K> keyPredicate) {
+        int p = partitioner.applyAsInt(key) & (NUM_PARTITIONS - 1);
+        Partition<K, V> part = partitions[p];
+        synchronized (part) {
+            if (condition.getAsBoolean() == false) {
+                return false;
+            }
+            invalidatePartitionLocked(p, part, keyPredicate);
+            return true;
+        }
+    }
+
+    private void invalidatePartitionLocked(int p, Partition<K, V> part, Predicate<K> keyPredicate) {
+        part.generation++;
+        part.asyncFlights.keySet().removeIf(keyPredicate);
+        part.syncFlights.keySet().removeIf(keyPredicate);
+        Predicate<K> partMatch = k -> (partitioner.applyAsInt(k) & (NUM_PARTITIONS - 1)) == p && keyPredicate.test(k);
+        store.cache().removeIf(partMatch);
     }
 
     /**
@@ -265,7 +311,8 @@ final class InFlightCache<K, V> {
     private <F> void publishAndRemove(Partition<K, V> part, K key, Map<K, F> flights, F flight, V result) {
         Objects.requireNonNull(result, "null value loaded");
         synchronized (part) {
-            if (flights.remove(key, flight) && store.cache().getIfCompleted(key) == null) {
+            V existing = store.cache().getIfCompleted(key);
+            if (flights.remove(key, flight) && (existing == null || isServable.test(existing) == false)) {
                 store.put(key, result);
                 onPublish.accept(key);
             }
@@ -274,22 +321,33 @@ final class InFlightCache<K, V> {
 
     private static <V> void invokeDirect(Consumer<ActionListener<V>> loader, ActionListener<V> listener) {
         AtomicBoolean completed = new AtomicBoolean();
+        ActionListener<V> once = ActionListener.assertOnce(ActionListener.notifyOnce(new ActionListener<>() {
+            @Override
+            public void onResponse(V result) {
+                completed.set(true);
+                listener.onResponse(result);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                completed.set(true);
+                listener.onFailure(e);
+            }
+        }));
         try {
-            loader.accept(ActionListener.wrap(result -> {
-                if (completed.compareAndSet(false, true)) {
-                    listener.onResponse(result);
-                }
-            }, e -> {
-                if (completed.compareAndSet(false, true)) {
-                    listener.onFailure(e);
-                }
-            }));
+            loader.accept(once);
         } catch (Throwable t) {
             if (completed.compareAndSet(false, true)) {
-                listener.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
-            }
-            if (t instanceof Error err) {
+                once.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
+            } else if (t instanceof RuntimeException re) {
+                throw re;
+            } else if (t instanceof Error err) {
                 throw err;
+            } else {
+                throw new AssertionError(t);
             }
         }
     }

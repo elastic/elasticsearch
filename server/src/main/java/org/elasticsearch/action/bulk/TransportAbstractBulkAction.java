@@ -69,6 +69,7 @@ import static org.elasticsearch.rest.RestRequest.INTERNAL_MARKER_REQUEST_PARAMET
  * pipelines, and then delegates to the concrete implementation of #doInternalExecute to actually index the data.
  */
 public abstract class TransportAbstractBulkAction extends HandledTransportAction<BulkRequest, BulkResponse> {
+
     private static final Logger logger = LogManager.getLogger(TransportAbstractBulkAction.class);
 
     public static final Set<String> STREAMS_ALLOWED_PARAMS = new HashSet<>() {

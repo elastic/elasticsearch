@@ -168,6 +168,30 @@ public final class ExternalPlanningReservation implements Releasable {
             return held.get();
         }
 
+        /**
+         * Transfers this run's held bytes into query-scoped accounting without releasing them from
+         * the circuit breaker, so an accepted listing keeps its reservation continuously.
+         */
+        public void adoptIntoQuery() {
+            if (released.compareAndSet(false, true) == false) {
+                return;
+            }
+            long bytes;
+            synchronized (released) {
+                bytes = held.getAndSet(0);
+            }
+            if (bytes <= 0) {
+                return;
+            }
+            synchronized (closed) {
+                if (closed.get() == false) {
+                    queryHeld.addAndGet(bytes);
+                    return;
+                }
+            }
+            breaker.addWithoutBreaking(-bytes, EsqlExecutionInfo.EXTERNAL_PLANNING_LABEL);
+        }
+
         @Override
         public void close() {
             if (released.compareAndSet(false, true) == false) {

@@ -201,4 +201,18 @@ public class ExternalPlanningReservationTests extends ESTestCase {
         assertEquals(0, reservation.queryHeld());
     }
 
+    public void testAdoptIntoQueryKeepsReservationWithoutReAdmission() {
+        CountingBreaker breaker = new CountingBreaker(2048);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            run.charge(2048);
+            run.adoptIntoQuery();
+            assertEquals(2048, breaker.outstanding.get());
+            assertEquals(2048, reservation.queryHeld());
+            run.close();
+            assertEquals(2048, breaker.outstanding.get());
+        }
+        assertEquals(0, breaker.outstanding.get());
+    }
+
 }

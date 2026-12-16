@@ -547,7 +547,12 @@ public final class DeclaredTypeCoercions {
      * deferred extractor, for declared and inferred columns alike, so the message cannot drift between them.
      */
     public static String uncoercibleColumnDetail(String columnName, DataType fileType, DataType queryType) {
-        return "column [" + columnName + "]: [" + fileType.typeName() + "] in the file, [" + queryType.typeName() + "] in the query";
+        return uncoercibleColumnDetail(columnName, fileType.typeName(), queryType.typeName());
+    }
+
+    /** The same detail where one side is no single type, such as a list of structs. */
+    public static String uncoercibleColumnDetail(String columnName, String inFile, String inQuery) {
+        return "column [" + columnName + "]: [" + inFile + "] in the file, [" + inQuery + "] in the query";
     }
 
     /** The summary for {@link #uncoercibleColumnDetail} when the columns read as null for the file. */

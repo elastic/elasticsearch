@@ -108,7 +108,7 @@ final class ListExpander implements Releasable {
             super(name, pages);
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
-            this.values = new PageColumnReader(pages, info.descriptor(), info, name, null, coercion, sink);
+            this.values = PageColumnReader.ofListChild(pages, info.descriptor(), info, name, coercion, sink);
         }
 
         /** The decoder holds the page, so it asks for the next one. */

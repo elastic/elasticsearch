@@ -679,6 +679,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         if (argClass == EsField.class) {
             return randomEsField(4);
         }
+        if (argClass == DatasetField.class) {
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
+        }
         if (argClass == EsIndex.class) {
             return randomEsIndex();
         }
@@ -718,11 +721,6 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         if (argClass == UnmappedFieldsPattern.class) {
             // UnmappedFieldsPattern is final; cannot be mocked
             return randomBoolean() ? UnmappedFieldsPattern.ALL : UnmappedFieldsPattern.NONE;
-        }
-
-        if (argClass == DatasetField.class) {
-            // a record, can't be mocked: the field of a DatasetFieldAttribute is a list
-            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.struct("e", true, Map.of()));
         }
 
         if (argClass == DatasetMapping.class) {

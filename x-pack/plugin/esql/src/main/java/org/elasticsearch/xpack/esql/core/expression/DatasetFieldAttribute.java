@@ -16,10 +16,11 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.Objects;
 
 /**
- * A dataset column that is a list. It holds the {@link DatasetField} it was made from, as a {@link FieldAttribute} holds its
- * field, so that what is below the column can be read from the attribute.
+ * A dataset column that is a list or a map. It holds the {@link DatasetField} it was made from, as a {@link FieldAttribute}
+ * holds its field, so that what is below the column can be read from the attribute.
  * <p>
- * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without the field.
+ * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
+ * the field.
  */
 public final class DatasetFieldAttribute extends ReferenceAttribute {
     private final DatasetField field;
@@ -34,7 +35,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute {
         boolean synthetic
     ) {
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
-        assert field.kind() == DatasetField.Kind.LIST : field;
+        assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
         this.field = field;
     }
 

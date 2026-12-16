@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
+import java.util.TreeMap;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -454,8 +455,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /** The values, lists and maps below the elements of {@code column}, by their path below an element. */
     private static SortedMap<String, DatasetField> datasetLeaves(DatasetFieldAttribute column, Expression reader) {
+        DatasetField element = column.field().element();
+        if (element == null) {
+            return new TreeMap<>();
+        }
         try {
-            return column.field().element().leaves();
+            return element.leaves();
         } catch (IllegalArgumentException e) {
             throw error(reader, "NESTED_ANY cannot read [" + column.name() + "]: " + e.getMessage());
         }
@@ -474,6 +479,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return null;
     }
 
+    private static boolean listOfStructs(DatasetFieldAttribute column) {
+        DatasetField element = column.field().element();
+        return element != null && element.kind() == DatasetField.Kind.STRUCT;
+    }
+
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
     private static boolean readsDataset(NestedAny nested, LogicalPlan input) {
         if (nested.collection() instanceof DatasetFieldAttribute) {
@@ -490,7 +500,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
-        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column ? column : null;
+        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column && listOfStructs(column) ? column : null;
         if (nested.collection() != null && named == null) {
             throw error(nested, "NESTED_ANY requires a nested collection first, not [" + nested.collection().sourceText() + "]");
         }

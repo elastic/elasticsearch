@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.expression.function;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -18,9 +20,10 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
-import java.util.Map;
+import java.util.List;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -73,24 +76,6 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         return new ReferenceAttribute(Source.EMPTY, null, "t", DataType.TEXT, Nullability.FALSE, new NameId(), false, valuesAnalyzer);
     }
 
-    public void testDatasetFieldAttributeIsWrittenAsAPlainReference() throws IOException {
-        DatasetField list = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
-        ReferenceAttribute attribute = new DatasetFieldAttribute(
-            Source.EMPTY,
-            null,
-            "answers",
-            list,
-            Nullability.TRUE,
-            new NameId(),
-            false
-        );
-        ReferenceAttribute copy = copyInstance(attribute);
-        assertSame(ReferenceAttribute.class, copy.getClass());
-        assertEquals(attribute.name(), copy.name());
-        assertEquals(attribute.dataType(), copy.dataType());
-        assertEquals(attribute.id(), copy.id());
-    }
-
     public void testSerializationPreservesValuesAnalyzer() throws IOException {
         ReferenceAttribute attribute = analyzedReference("whitespace");
         ReferenceAttribute copy = copyInstance(attribute);
@@ -122,6 +107,29 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withName("renamed")).valuesAnalyzer());
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withId(new NameId())).valuesAnalyzer());
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withQualifier("q")).valuesAnalyzer());
+    }
+
+    /**
+     * A dataset column that carries its field is written as the reference it extends, so a peer reads that reference,
+     * without the field.
+     */
+    public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
+        DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
+        NameId id = new NameId();
+        ReferenceAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, id, false);
+        ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "answers", field.dataType(), Nullability.TRUE, id, false);
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(ToText.ESQL_TO_TEXT_VALUES_ANALYZER);
+        for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {
+            assertEquals(wireBytes(reference, version), wireBytes(column, version));
+            assertEquals(reference, copyInstance(column, version));
+        }
+    }
+
+    private BytesReference wireBytes(ReferenceAttribute attribute, TransportVersion version) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(version);
+        new PlanStreamOutput(out, configuration()).writeNamedWriteable(attribute);
+        return out.bytes();
     }
 
     @Override

@@ -4,7 +4,6 @@
  * 2.0; you may not use this file except in compliance with the Elastic License
  * 2.0.
  */
-
 package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.test.ESTestCase;
@@ -15,51 +14,86 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
-import static org.hamcrest.Matchers.sameInstance;
 
 public class DatasetFieldAttributeTests extends ESTestCase {
-    private static DatasetField list(String childName) {
-        return DatasetField.list(
-            "answers",
-            true,
-            DatasetField.struct("e", true, Map.of(childName, DatasetField.value(childName, DataType.LONG, true)))
-        );
-    }
+    private static final DatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
 
     private static DatasetFieldAttribute attribute(DatasetField field) {
-        return new DatasetFieldAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, new NameId(), false);
+        return new DatasetFieldAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, null, false);
     }
 
-    public void testTypeAndNameComeFromTheField() {
-        DatasetFieldAttribute attribute = attribute(list("ttl"));
-        assertThat(attribute.dataType(), equalTo(DataType.UNSUPPORTED));
-        assertThat(attribute.name(), equalTo("answers"));
+    private static ReferenceAttribute reference(DatasetFieldAttribute attr) {
+        return new ReferenceAttribute(Source.EMPTY, null, attr.name(), attr.dataType(), attr.nullable(), attr.id(), attr.synthetic());
     }
 
-    public void testFieldSurvivesIdAndNameChanges() {
-        DatasetFieldAttribute attribute = attribute(list("ttl"));
-        assertThat(((DatasetFieldAttribute) attribute.withId(new NameId())).field(), sameInstance(attribute.field()));
-        assertThat(((DatasetFieldAttribute) attribute.withName("a")).field(), sameInstance(attribute.field()));
+    public void testToString() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        assertThat(attr.toString(), equalTo("answers{r}#" + attr.id()));
+        assertThat(attr.toString(), equalTo(reference(attr).toString()));
     }
 
-    public void testFieldTakesPartInEquality() {
-        NameId id = new NameId();
-        DatasetField ttl = list("ttl");
-        DatasetFieldAttribute first = new DatasetFieldAttribute(Source.EMPTY, null, "answers", ttl, Nullability.TRUE, id, false);
-        DatasetFieldAttribute same = new DatasetFieldAttribute(Source.EMPTY, null, "answers", list("ttl"), Nullability.TRUE, id, false);
-        DatasetFieldAttribute other = new DatasetFieldAttribute(Source.EMPTY, null, "answers", list("type"), Nullability.TRUE, id, false);
-        assertThat(first, equalTo(same));
-        assertThat(first.hashCode(), equalTo(same.hashCode()));
-        assertThat(first, not(equalTo(other)));
+    public void testField() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        assertSame(ANSWERS, attr.field());
+        assertThat(attr.dataType(), equalTo(DataType.UNSUPPORTED));
     }
 
-    public void testTypeCannotBeChanged() {
-        expectThrows(UnsupportedOperationException.class, () -> attribute(list("ttl")).withDataType(DataType.KEYWORD));
+    public void testEqualsSameId() {
+        DatasetFieldAttribute a = attribute(ANSWERS);
+        DatasetFieldAttribute b = (DatasetFieldAttribute) a.withId(a.id());
+        assertEquals(a, b);
+        assertEquals(a.hashCode(), b.hashCode());
     }
 
-    public void testOnlyAListHasAField() {
-        DatasetField value = DatasetField.value("question", DataType.KEYWORD, true);
+    public void testNotEqualWithDifferentField() {
+        DatasetFieldAttribute a = attribute(ANSWERS);
+        DatasetField other = DatasetField.list("answers", true, DatasetField.value("e", DataType.LONG, true));
+        DatasetFieldAttribute b = new DatasetFieldAttribute(Source.EMPTY, null, "answers", other, Nullability.TRUE, a.id(), false);
+        assertNotEquals(a, b);
+        assertNotEquals(a.ignoreId(), b.ignoreId());
+    }
+
+    public void testNotEqualToReferenceAttribute() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        assertNotEquals(attr, reference(attr));
+        assertNotEquals(reference(attr), attr);
+        assertTrue(attr.semanticEquals(reference(attr)));
+    }
+
+    /**
+     * Every {@code withName}/{@code withId}/... helper routes through {@code clone}, whose signature does not include the
+     * field. A renamed attribute's field keeps its own name.
+     */
+    public void testCloneHelpersKeepField() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withName("renamed")).field());
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withId(new NameId())).field());
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withQualifier("q")).field());
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withNullability(Nullability.FALSE)).field());
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.withLocation(new Source(1, 1, "answers"))).field());
+        assertSame(ANSWERS, ((DatasetFieldAttribute) attr.canonical()).field());
+    }
+
+    public void testWithDataTypeIsRefused() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        Exception e = expectThrows(UnsupportedOperationException.class, () -> attr.withDataType(DataType.KEYWORD));
+        assertThat(e.getMessage(), equalTo("DatasetFieldAttribute obtains its type from the contained DatasetField."));
+    }
+
+    public void testFieldIsAListOrAMap() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        assertThat(attribute(DatasetField.map("tags", true, key, value)).name(), equalTo("tags"));
         expectThrows(AssertionError.class, () -> attribute(value));
+        expectThrows(AssertionError.class, () -> attribute(DatasetField.struct("s", true, Map.of("v", value))));
+    }
+
+    public void testAliasKeepsField() {
+        DatasetFieldAttribute attr = attribute(ANSWERS);
+        Attribute renamed = new Alias(Source.EMPTY, "a", attr).toAttribute();
+        assertThat(renamed.name(), equalTo("a"));
+        assertThat(renamed.dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(renamed.nullable(), equalTo(Nullability.TRUE));
+        assertSame(ANSWERS, ((DatasetFieldAttribute) renamed).field());
     }
 }

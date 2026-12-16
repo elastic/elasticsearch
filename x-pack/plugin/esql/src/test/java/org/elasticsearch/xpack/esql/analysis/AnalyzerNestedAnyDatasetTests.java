@@ -78,7 +78,6 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     public void requireCapabilities() {
         assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
     }
 
     @Override
@@ -270,8 +269,8 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         error("FROM dns | KEEP question | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
     }
 
-    public void testRenamedListColumnLeavesThePredicateUnbound() {
-        error("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)", containsString("Unknown column [a.ttl]"));
+    public void testRenamedListColumnKeepsThePredicateBound() {
+        assertThat(predicate(bind("FROM dns | RENAME answers AS a | WHERE NESTED_ANY(a, a.ttl < 60)")).path(), equalTo("a"));
     }
 
     public void testQueryDefinedColumnNamedLikeAChildCollides() {
@@ -283,23 +282,6 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
 
     public void testDroppedListColumnLeavesThePredicateUnbound() {
         error("FROM dns | DROP answers | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
-    }
-
-    public void testNestedExpandIsRefused() {
-        error("FROM dns | NESTED_EXPAND answers", containsString("NESTED_EXPAND is not supported over a dataset"));
-        error(
-            "FROM dns | NESTED_EXPAND answers | KEEP question, answers.type",
-            containsString("NESTED_EXPAND is not supported over a dataset")
-        );
-        error("FROM dns | WHERE ttl_cap > 1 | NESTED_EXPAND answers", containsString("NESTED_EXPAND is not supported over a dataset"));
-        error(
-            "FROM dns | FORK (NESTED_EXPAND answers) (WHERE ttl_cap > 1)",
-            containsString("NESTED_EXPAND is not supported over a dataset")
-        );
-    }
-
-    public void testNestedExpandOfAColumnThatIsNotACollectionKeepsItsError() {
-        error("FROM dns | NESTED_EXPAND question", containsString("NESTED_EXPAND"));
     }
 
     public void testBoundPredicateIsRefusedAfterAnalysis() {
@@ -347,7 +329,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(message, not(containsString("must be a whole")));
     }
 
-    public void testMergedSchemaWithoutElementFieldsHasNoScope() {
+    public void testMergedSchemaOfSeveralFilesBinds() {
         Map<StoragePath, SourceMetadata> files = new LinkedHashMap<>();
         files.put(StoragePath.of("s3://bucket/a.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/a.parquet"));
         files.put(StoragePath.of("s3://bucket/b.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/b.parquet"));
@@ -358,17 +340,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         LogicalPlan plan = analyze(analyzer, "FROM dns");
         assertNoScope(plan);
         assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
-        error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
-    }
-
-    public void testMergedSchemaNestedExpandHasNoCollection() {
-        Map<StoragePath, SourceMetadata> files = new LinkedHashMap<>();
-        files.put(StoragePath.of("s3://bucket/a.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/a.parquet"));
-        files.put(StoragePath.of("s3://bucket/b.parquet"), new SimpleSourceMetadata(schema(), "parquet", "s3://bucket/b.parquet"));
-        ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(files, WarningSinks.FAILING).unifiedSchema();
-        TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, merged.attributes())
-            .minimumTransportVersion(NestedPredicate.VERSION);
-        error(analyzer, "FROM dns | NESTED_EXPAND answers", containsString("NESTED_EXPAND requires a mapped nested field, not [answers]"));
+        error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
     }
 
     public void testPredicateAboveAUnionLeavesItUnbound() {

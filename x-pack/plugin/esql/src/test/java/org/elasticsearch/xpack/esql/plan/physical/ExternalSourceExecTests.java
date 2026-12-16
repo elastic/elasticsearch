@@ -216,8 +216,12 @@ public class ExternalSourceExecTests extends ESTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> idOnly.withExpandedList(ITEMS));
         assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
         e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(ITEMS.element()));
-        assertEquals("a scan cannot expand [_element], which is not a list", e.getMessage());
+        assertEquals("a scan cannot expand [_element], which is not a list of structs", e.getMessage());
 
+        // A list of values has no fields to read as columns
+        DatasetField numbers = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));
+        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(numbers));
+        assertEquals("a scan cannot expand [items], which is not a list of structs", e.getMessage());
         // The list is not read as a column beside its own expansion
         ExternalSourceExec withTheList = plainScan().withAttributes(
             List.of(field("items", DataType.UNSUPPORTED), field("items.qty", DataType.LONG))

@@ -291,6 +291,22 @@ public class AnomalyRecordTests extends AbstractXContentSerializingTestCase<Anom
         }
     }
 
+    // Only event.ingested is ML-owned; other ECS event.* fields used as partition fields must still be written as input fields
+    public void testPartitionFieldUnderEventNamespaceIsWritten() throws IOException {
+        for (String fieldName : List.of("dataset_name", "event.dataset")) {
+            AnomalyRecord record = new AnomalyRecord("job1", new Date(1000L), 60L);
+            record.setPartitionFieldName(fieldName);
+            record.setPartitionFieldValue("citrix_waf.log");
+            record.setEventIngested(Instant.ofEpochMilli(123456789L));
+
+            BytesReference bytes = XContentHelper.toXContent(record, XContentType.JSON, false);
+            try (XContentParser parser = createParser(XContentType.JSON.xContent(), bytes)) {
+                Map<String, Object> map = parser.map();
+                assertTrue("input field [" + fieldName + "] missing from " + map.keySet(), map.containsKey(fieldName));
+            }
+        }
+    }
+
     public void testEventIngestedAbsentFromXContentWhenNull() throws IOException {
         AnomalyRecord record = new AnomalyRecord("job1", new Date(1000L), 60L);
         assertNull(record.getEventIngested());

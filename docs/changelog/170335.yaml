@@ -1,0 +1,5 @@
+area: Cluster Coordination
+issues: []
+pr: 170335
+summary: Improve data-only node cluster state persistence
+type: bug

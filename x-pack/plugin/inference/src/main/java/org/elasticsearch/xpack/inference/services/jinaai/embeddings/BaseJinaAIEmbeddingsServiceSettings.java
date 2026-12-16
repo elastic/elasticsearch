@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.inference.services.jinaai.JinaAIServiceSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.EnumSet;
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -123,9 +124,10 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
         @Nullable JinaAIEmbeddingType embeddingType,
         boolean dimensionsSetByUser,
         boolean multimodalModel,
+        @Nullable URI url,
         @Nullable RateLimitSettings rateLimitSettings
     ) {
-        super(modelId, rateLimitSettings);
+        super(modelId, url, rateLimitSettings);
         this.similarity = similarity;
         this.dimensions = dimensions;
         this.maxInputTokens = maxInputTokens;
@@ -325,11 +327,12 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
             @Nullable Integer maxInputTokens,
             @Nullable JinaAIEmbeddingType embeddingType,
             boolean dimensionsSetByUser,
+            @Nullable URI url,
             @Nullable RateLimitSettings rateLimitSettings
         );
 
         @Override
-        protected final T build(String modelId, RateLimitSettings rateLimitSettings) {
+        protected final T build(String modelId, @Nullable URI url, RateLimitSettings rateLimitSettings) {
             // In a request the flag is derived from whether dimensions were provided; in a persisted config it is read back from the
             // stored value, defaulting to false when absent.
             var resolvedDimensionsSetByUser = context == ConfigurationParseContext.PERSISTENT
@@ -342,6 +345,7 @@ public abstract class BaseJinaAIEmbeddingsServiceSettings extends JinaAIServiceS
                 maxInputTokens,
                 embeddingType,
                 resolvedDimensionsSetByUser,
+                url,
                 rateLimitSettings
             );
         }

@@ -116,6 +116,8 @@ After adding enrich data to your source indices, use the [create enrich policy A
 Once created, you can't update or change an enrich policy. See [Update an enrich policy](docs-content://manage-data/ingest/transform-enrich/set-up-an-enrich-processor.md#update-enrich-policies).
 ::::
 
+The policy's `match_field` and `enrich_fields` can't be inside a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. To use the data of an [`object`](/reference/elasticsearch/mapping-reference/object.md) field with `ENRICH`, list each of its sub-fields in `enrich_fields` instead of the object field itself. For details, refer to [Enrich policy types and limitations](#_enrich_policy_types_and_limitations).
+
 ### Execute the enrich policy [esql-execute-enrich-policy]
 
 Once the enrich policy is created, you need to execute it using the [execute enrich policy API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-execute-policy) or [Index Management in {{kib}}](https://www.elastic.co/guide/en/elasticsearch/reference/current/index-mgmt.html#manage-enrich-policies) to create an [enrich index](docs-content://manage-data/ingest/transform-enrich/data-enrichment.md#enrich-index).
@@ -215,6 +217,8 @@ While all three enrich policy types are supported, there are some limitations to
 * The `geo_match` enrich policy type only supports the `intersects` spatial relation.
 * It is required that the `match_field` in the `ENRICH` command is of the correct type. For example, if the enrich policy is of type `geo_match`, the `match_field` in the `ENRICH` command must be of type `geo_point` or `geo_shape`. Likewise, a `range` enrich policy requires a `match_field` of type `integer`, `long`, `date`, or `ip`, depending on the type of the range field in the original enrich index.
 * However, this constraint is relaxed for `range` policies when the `match_field` is of type `KEYWORD`. In this case the field values will be parsed during query execution, row by row. If any value fails to parse, the output values for that row will be set to `null`, an appropriate warning will be produced and the query will continue to execute.
+* The policy's `match_field` and `enrich_fields` can't be inside a [`nested`](/reference/elasticsearch/mapping-reference/nested.md) field. For example, if `n` is a `nested` field, the [create enrich policy API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-put-policy) rejects a policy that uses `n.x` as its `match_field` or as one of its `enrich_fields`. If the source indices change after the policy is created, [executing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-enrich-execute-policy) the policy fails instead.
+* `ENRICH` can't use [`object`](/reference/elasticsearch/mapping-reference/object.md) or `nested` fields as enrich fields. If a policy's `enrich_fields` include one, `ENRICH` returns an error. This also happens without a `WITH` clause, because `ENRICH` then adds all of the policy's enrich fields. Selecting only other enrich fields with `WITH` still works. To use the data of an object field, list each of its sub-fields in `enrich_fields` instead, for example `address.city` and `address.zip` instead of `address`. The [enrich processor](/reference/ingest-processor/enrich-processor.md) isn't affected by this and can use object fields as enrich fields.
 
 ## Related pages
   

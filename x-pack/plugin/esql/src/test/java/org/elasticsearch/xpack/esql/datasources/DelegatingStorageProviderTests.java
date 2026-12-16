@@ -96,6 +96,7 @@ public class DelegatingStorageProviderTests extends ESTestCase {
         forwarding.supportedSchemes();
         forwarding.supportsStableMetadata();
         forwarding.listsInKeyOrder();
+        forwarding.supportsDurableContinuation();
 
         assertEquals(
             "a call did not reach the delegate",
@@ -111,7 +112,8 @@ public class DelegatingStorageProviderTests extends ESTestCase {
                 "objectMetadata",
                 "supportedSchemes",
                 "supportsStableMetadata",
-                "listsInKeyOrder"
+                "listsInKeyOrder",
+                "supportsDurableContinuation"
             ),
             delegate.seen
         );
@@ -236,6 +238,12 @@ public class DelegatingStorageProviderTests extends ESTestCase {
         @Override
         public boolean listsInKeyOrder() {
             seen.add("listsInKeyOrder");
+            return true;
+        }
+
+        @Override
+        public boolean supportsDurableContinuation() {
+            seen.add("supportsDurableContinuation");
             return true;
         }
     }

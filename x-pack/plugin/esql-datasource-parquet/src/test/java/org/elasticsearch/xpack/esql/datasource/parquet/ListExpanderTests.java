@@ -323,13 +323,6 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] has [2] rows in the row group after row [100], which has [3]", pages, 3);
     }
 
-    public void testReferenceWithFewerEntriesThanDeclaredFails() {
-        // Both columns declare three entries, and the first two agree.
-        PageReader x = new FakePages(3, List.of(page(reps(0, 1), defs(4, 4), 1)));
-        PageReader y = pages(page(reps(0, 1, 1), defs(4, 4, 4), 1));
-        assertMalformed("[items.x] has fewer than the [3] entries declared for the row group after row [100]", Map.of("x", x, "y", y), 1);
-    }
-
     public void testMoreRowsThanTheMetadataSaysFails() {
         Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
         assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);

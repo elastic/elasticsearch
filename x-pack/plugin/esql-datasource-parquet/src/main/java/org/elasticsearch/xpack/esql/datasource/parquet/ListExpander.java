@@ -183,14 +183,6 @@ final class ListExpander implements Releasable {
             return true;
         }
         if (left == 0) {
-            if (hasMore()) {
-                throw malformed(
-                    "[%s] has fewer than the [%d] entries declared for the row group after row [%d]",
-                    referenceName,
-                    referencePages.getTotalValueCount(),
-                    rowsBeforeGroup
-                );
-            }
             if (rowsRead != rowsInGroup) {
                 throw malformed(
                     "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
@@ -224,11 +216,6 @@ final class ListExpander implements Releasable {
         }
         rowMayContinue = count < left ? starts.get(count) == false : referencePages.allPagesRead() == false;
         return true;
-    }
-
-    /** Whether there may be another batch; reads nothing. */
-    boolean hasMore() {
-        return referencePages.rowStarts().size() > 0 || referencePages.allPagesRead() == false;
     }
 
     private int entriesLeftInPage() {

@@ -2721,14 +2721,6 @@ public class LocalExecutionPlanner {
         // have run.
         Federation.ensureEnabled(settings);
 
-        if (externalSource.expandedList() != null) {
-            // No reader is told of the list, so the scan would return one row per file row. Three things below this point
-            // still take the scan's columns for columns of the file, and have to learn of the list before this goes: the
-            // pruning conditions given to the reader, the row counts a read reports for the per-file statistics cache, and
-            // the read of no columns at all, which a scan narrowed to no field of the list becomes.
-            throw new IllegalStateException("cannot read a scan that expands [" + externalSource.expandedList().name() + "]");
-        }
-
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
@@ -2760,7 +2752,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. A column to expand still reaches the
+        // reader through expandedColumns below, so that read counts one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
@@ -2839,6 +2832,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedList() == null ? List.of() : List.of(externalSource.expandedList()))
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

@@ -148,6 +148,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -512,25 +513,66 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             .withExpandedList(ITEMS);
     }
 
-    /** Until a reader is told of the list, the scan must not run: it would return one row per file row. */
-    public void testScanThatExpandsAListIsNotRun() throws IOException {
+    /** The scan's column reaches the reader's context, in a form the reader can expand, beside the scan's columns. */
+    public void testScanThatExpandsAListPassesItToTheReader() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(
             new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
         );
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
-            () -> planner.plan(
-                "test",
-                FoldContext.small(),
-                PlannerSettings.DEFAULTS,
-                scanThatExpandsItems(),
-                EmptyIndexedByShardId.instance(),
-                randomBoolean()
-            )
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems(),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
         );
-        assertEquals("cannot read a scan that expands [items]", e.getMessage());
-        assertThat(captured.get(), nullValue());
+        assertThat(captured.get(), notNullValue());
+        assertEquals(List.of(ITEMS), captured.get().expandedColumns());
+        assertEquals(List.of("id", "items.qty"), captured.get().projectedColumns());
+        ExpansionRequest.of(captured.get().expandedColumns().getFirst());
+    }
+
+    /**
+     * A scan narrowed to no element field reads no column at all, and the column still reaches the reader, so that it counts
+     * one row per element rather than one per file row.
+     */
+    public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        DatasetField noField = ITEMS.pruneToExisting(List.of());
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            List.of(new ReferenceAttribute(Source.EMPTY, ProjectAwayColumns.ALL_FIELDS_PROJECTED, DataType.NULL)),
+            Map.of(),
+            Map.of(),
+            10
+        ).withExpandedList(noField);
+        planner.plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, scan, EmptyIndexedByShardId.instance(), randomBoolean());
+        assertThat(captured.get(), notNullValue());
+        assertEquals(List.of(), captured.get().projectedColumns());
+        assertEquals(List.of(noField), captured.get().expandedColumns());
+        ExpansionRequest.of(noField);
+    }
+
+    public void testScanThatExpandsNothingPassesNoColumn() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems().withExpandedList(null),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        assertEquals(List.of(), captured.get().expandedColumns());
     }
 
     public void testNoThresholdOnAFieldOfAnExpandedList() {

@@ -668,6 +668,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
+                // On the base reader: every per-file reader the operator factory derives from it keeps the expansion.
+                if (context.expandedColumns().isEmpty() == false) {
+                    format = format.withExpansion(context.expandedColumns());
+                }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
 
                 Map<String, Object> partitionValues = Map.of();
@@ -735,8 +739,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     && context.deferredExtraction()
                     && dropsRowsOnCoercionFailure == false;
 
-                // Once per read, so the two stats arguments below cannot straddle a toggle.
-                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean();
+                // Once per read, so the two stats arguments below cannot straddle a toggle. An expanding read harvests nothing:
+                // its rows are elements, and a count of them recorded as the file's would answer a later COUNT(*) wrongly.
+                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && context.expandedColumns().isEmpty();
 
                 wirePagedRefill(context);
 
@@ -776,6 +781,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .deferredExtraction(deferredExtraction)
                     // Declared `path` renames, applied to reader-facing names (projection + read schema) at the last mile.
                     .renames(context.declaredReadSpec().renames())
+                    .expandedColumns(context.expandedColumns())
                     // How a file's bytes get interpreted, bound to this query's declaration and applied per file by
                     // the operator factory. Computed here because the declared spec lives here; derived rather than
                     // shipped, so both sides reach the same value from what the coordinator already minted.
@@ -1001,9 +1007,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
             return List.of();
         }
         Set<String> partitionCols = context.partitionColumnNames();
+        Map<String, String> renames = context.declaredReadSpec().renames();
         Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
         for (Attribute attr : attrs) {
-            if (isDataFieldBinding(attr) && (partitionCols == null || partitionCols.contains(attr.name()) == false)) {
+            // A column below an expanded column binds no condition: the reader matches conditions against the file's own
+            // columns and statistics, which do not have it.
+            if (isDataFieldBinding(attr)
+                && (partitionCols == null || partitionCols.contains(attr.name()) == false)
+                && ExpandedListFields.isBelowAny(context.expandedColumns(), attr.name(), renames) == false) {
                 bindings.put(attr.id(), attr);
             }
         }
@@ -1028,7 +1039,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 bound.add(expr.transformDown(Attribute.class, a -> bindings.get(a.id())));
             }
         }
-        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, context.declaredReadSpec().renames());
+        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, renames);
     }
 
     private static boolean isDataFieldBinding(Attribute attr) {

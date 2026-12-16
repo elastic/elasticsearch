@@ -36,6 +36,16 @@ public final class ExpandedListFields {
         return expandedList != null && PhysicalNames.translate(columnName, renames).startsWith(expandedList.name() + ".");
     }
 
+    /** Whether a column is below any of {@code expandedColumns}; see {@link #isBelow}. */
+    public static boolean isBelowAny(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
+        for (DatasetField expanded : expandedColumns) {
+            if (isBelow(expanded, columnName, renames)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** {@code expandedList} with only the element fields that are among {@code columns}. */
     @Nullable
     public static DatasetField narrowTo(@Nullable DatasetField expandedList, List<Attribute> columns, Map<String, String> renames) {

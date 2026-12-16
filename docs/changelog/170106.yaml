@@ -1,0 +1,5 @@
+area: Recovery
+issues: []
+pr: 170106
+summary: '`IndexShard` notifies about shard recovery cancellation request'
+type: enhancement

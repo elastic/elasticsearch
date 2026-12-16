@@ -82,6 +82,7 @@ public class DeferredPoolLeaseTests extends ESTestCase {
         expectThrows(IllegalStateException.class, lease::supportedSchemes);
         expectThrows(IllegalStateException.class, lease::supportsStableMetadata);
         expectThrows(IllegalStateException.class, lease::listsInKeyOrder);
+        expectThrows(IllegalStateException.class, lease::supportsDurableContinuation);
     }
 
     private static StorageProvider countingProvider(AtomicInteger borrows) {

@@ -36,6 +36,7 @@ import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresentWith;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
@@ -650,5 +651,48 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(breaker.getTrippedCount(), equalTo(0L));
         assertThat("the sum is started", accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES + SUM_BYTES));
         assertThat(breaker.getUsed(), equalTo(SUM_BYTES));
+    }
+
+    public void testFlushTrainingRefusedForTheSumDiscardsTheSum() {
+        AsymmetricHashingQuantizer unrestricted = quantizer();
+        int nDims = unrestricted.nDims(DIM);
+        Flush flush = Flush.planted(VectorTestUtils.plantedSubspace(random(), DIM, nDims), randomIntBetween(2 * nDims, MAX_FLUSH_ROWS));
+        long training = AsymmetricHashingQuantizer.trainingBytes(flush.size(), DIM, nDims, unrestricted.trainingSize(flush.size(), DIM), 0);
+        assertThat("the training holds the second-moment matrix, so outweighs the sum", training, greaterThan(SUM_BYTES));
+        // half the limit fits the sum, the whole limit the training but not both
+        CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(SUM_BYTES + training - 1);
+        AsymmetricHashingQuantizer quantizer = new AsymmetricHashingQuantizer(
+            0.5f,
+            Integer.MAX_VALUE,
+            2,
+            AsymmetricHashingQuantizer.Method.LEARNED,
+            0,
+            10,
+            42L,
+            null,
+            breaker
+        );
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
+            DIM,
+            MAX_FLUSH_ROWS + 1,
+            (a, sum) -> fail("handed off"),
+            breaker
+        );
+        AsymmetricHashingQuantizer.TrainedProjection expected;
+        try {
+            expected = unrestricted.train(ord -> flush.vectors()[ord], flush.size(), DIM, ord -> flush.centroid());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+
+        for (int i = 0; i < 2; i++) {
+            AsymmetricHashingQuantizer.TrainedProjection trained = flush.trainIn(accumulator, quantizer, ord -> flush.vectors()[ord]);
+            assertThat(trained.wT(), equalTo(expected.wT()));
+            assertThat(accumulator.refused(), is(true));
+            assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
+            assertThat(breaker.getUsed(), equalTo(0L));
+            assertThat("only the first flush's training is refused", breaker.getTrippedCount(), equalTo(1L));
+        }
     }
 }

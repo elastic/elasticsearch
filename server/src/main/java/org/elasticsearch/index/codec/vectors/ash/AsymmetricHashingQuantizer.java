@@ -12,6 +12,7 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -462,7 +463,8 @@ public final class AsymmetricHashingQuantizer {
      * flush that learns its own W adds the second-moment matrix it learns W from, built once, see
      * {@link SecondMomentAccumulator#addSecondMoment}; any other deposits its sampled rows, see
      * {@link SecondMomentAccumulator#add}. If the accumulator's breaker refuses the contribution, the accumulator discards
-     * itself and the flush trains all the same.
+     * itself and the flush trains all the same; if the breaker refuses the flush's training while the accumulator holds memory,
+     * training takes precedence and the accumulator is discarded before the training is reserved again.
      */
     TrainedProjection trainAccumulating(
         SecondMomentAccumulator accumulator,
@@ -478,7 +480,18 @@ public final class AsymmetricHashingQuantizer {
         int nDims = nDims(originalDim);
         int trainingSize = trainingSize(count, originalDim);
         boolean adds = accumulator.reserveSumFor(trainingSize);
-        try (Releasable ignored = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_train")) {
+        long trainingBytes = trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations);
+        Releasable reservation;
+        try {
+            reservation = reserve(trainingBytes, "ash_train");
+        } catch (CircuitBreakingException e) {
+            if (accumulator.yieldToTraining() == false) {
+                throw e;
+            }
+            adds = false;
+            reservation = reserve(trainingBytes, "ash_train");
+        }
+        try (Releasable ignored = reservation) {
             TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
             if (adds && AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
                 accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());

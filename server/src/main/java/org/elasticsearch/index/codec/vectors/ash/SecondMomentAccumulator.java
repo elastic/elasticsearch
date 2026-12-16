@@ -41,7 +41,8 @@ import java.util.function.BiConsumer;
  * before its training, the buffer and a batch building are reserved on the breaker before they are allocated. A handed-off
  * sum keeps its reservation until closed; {@link #discard} releases the rest, a batch building when its build ends. A
  * reservation that would take the breaker beyond {@link #MAX_BREAKER_SHARE} of its limit, or that the breaker refuses,
- * discards the accumulator, which stays {@link #refused}; the flush trains as without it.
+ * discards the accumulator, which stays {@link #refused}; the flush trains as without it. Training takes precedence: the
+ * accumulator is discarded too if it holds the memory a flush's training is refused, see {@link #yieldToTraining}.
  */
 public final class SecondMomentAccumulator implements Accountable {
 
@@ -399,13 +400,34 @@ public final class SecondMomentAccumulator implements Accountable {
             }
         }
         if (reserved == false) {
-            logger.info("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
-            refused = true;
-            discardHoldingLock();
+            refuse();
             return false;
         }
         reservedBytes += bytes;
         return true;
+    }
+
+    /**
+     * Discards the accumulator, if it holds a sum or buffered rows, for a flush whose training the breaker refused, as a
+     * refused reservation does: training takes precedence over the sum.
+     *
+     * @return whether it released anything, so that the flush may retry its training
+     */
+    boolean yieldToTraining() {
+        synchronized (mutex) {
+            if (done || (sum == null && buffer == null)) {
+                return false;
+            }
+            refuse();
+            return true;
+        }
+    }
+
+    private void refuse() {
+        assert Thread.holdsLock(mutex);
+        logger.info("ASH flush sample sum for field [{}] refused by circuit breaker [{}], discarding it", field, breaker.getName());
+        refused = true;
+        discardHoldingLock();
     }
 
     /** Updates {@link #ramBytesUsed}, and releases what is reserved beyond it: what a step reserved and no longer holds. */

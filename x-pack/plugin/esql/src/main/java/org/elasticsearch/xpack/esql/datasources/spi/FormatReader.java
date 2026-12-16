@@ -349,6 +349,7 @@ public interface FormatReader extends Closeable {
      * @param column the list, with only the children to read and named by its full path. A child
      *               has the dataset's type, or the file's own where that does not widen to it, and then the caller converts.
      * @throws UnsupportedOperationException when this reader cannot expand {@code column}
+     * @throws IllegalArgumentException when two children have the same path
      */
     default FormatReader withExpansion(DatasetField column) {
         throw new UnsupportedOperationException("format [" + formatName() + "] cannot expand [" + column.name() + "]");

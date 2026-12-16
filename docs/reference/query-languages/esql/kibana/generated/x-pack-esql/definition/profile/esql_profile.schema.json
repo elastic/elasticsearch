@@ -157,6 +157,34 @@
         "split_discovery_probes" : {
           "type" : "integer"
         },
+        "cost" : {
+          "type" : "object",
+          "properties" : {
+            "fqs" : {
+              "type" : "number"
+            },
+            "cpu_nanos" : {
+              "type" : "integer"
+            },
+            "read_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "planning_cpu_nanos" : {
+              "type" : "integer"
+            },
+            "split_discovery_cpu_nanos" : {
+              "type" : "integer"
+            }
+          },
+          "required" : [
+            "fqs",
+            "cpu_nanos",
+            "read_cpu_nanos",
+            "planning_cpu_nanos",
+            "split_discovery_cpu_nanos"
+          ],
+          "additionalProperties" : false
+        },
         "drivers" : {
           "type" : "array",
           "items" : {

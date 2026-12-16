@@ -11,6 +11,10 @@ package org.elasticsearch.index.codec.vectors.ash;
 
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -25,6 +29,7 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.Random;
 import java.util.UUID;
 import java.util.function.IntUnaryOperator;
@@ -44,6 +49,13 @@ import java.util.function.IntUnaryOperator;
  *   <li>Vectors are projected via W, then quantized (binary or multi-bit spherical)</li>
  *   <li>Per-vector scale and offset are stored for dot product reconstruction</li>
  * </ol>
+ * <p>
+ * The code carries the direction of a vector and the scale its magnitude, so ASH is a gain-shape quantizer. The scale is
+ * {@code γ ‖x - μ‖ / ‖code‖}, with the gain {@code γ = C / (λ + (1 - λ) C²)}, where {@code C} is the cosine between the
+ * projected vector and its code. The weight {@code λ} runs from the unbiased gain ({@code λ = 0}, {@code γ = 1 / C}) to
+ * the projection gain ({@code λ = 1}, {@code γ = C}), and includes the stored norm ({@code γ = 1}) at the per-vector weight
+ * {@code λ = C / (1 + C)}. The code maximizes {@code C} whatever {@code λ} is, so only the scale depends on it; see
+ * {@link #GAIN_WEIGHT} for the value used.
  * <p>
  * At query time, the query is projected via W but NOT quantized (asymmetric scoring),
  * yielding higher recall than symmetric approaches.
@@ -74,6 +86,8 @@ public final class AsymmetricHashingQuantizer {
     private final long seed;
     private final AshSphericalScalarQuantizer quantizer;
     private final TaskExecutor executor;
+    // Training reserves its working memory here before allocating it, and throws CircuitBreakingException if it can't.
+    private final CircuitBreaker breaker;
 
     /**
      * Rows of the training sample gathered before they are folded into the second-moment matrix. The
@@ -94,6 +108,17 @@ public final class AsymmetricHashingQuantizer {
      * error is as large as the quantization step, and doubles the dot product reconstruction error.
      */
     static final int MAX_INT8_PROJECTION_BITS = 4;
+
+    /**
+     * The weight {@code λ} of the gain, chosen from recall sweeps over embedding datasets at 1, 2 and 4 bits with quantized
+     * queries; see https://github.com/elastic/elasticsearch/pull/169497.
+     */
+    static final double GAIN_WEIGHT = 0.2;
+
+    /** The gain for the cosine {@code C} between a projected vector and its code, at weight {@code λ}; see the class Javadoc. */
+    static double gain(double cosine, double weight) {
+        return cosine / Math.fma(1 - weight, cosine * cosine, weight);
+    }
 
     /**
      * Creates an ASH quantizer with the given configuration.
@@ -120,6 +145,36 @@ public final class AsymmetricHashingQuantizer {
         long seed,
         TaskExecutor executor
     ) {
+        this(
+            projectedDimsFraction,
+            maxProjectedDims,
+            bitsPerDim,
+            method,
+            nTrainingIterations,
+            trainingFactor,
+            seed,
+            executor,
+            NoopCircuitBreaker.INSTANCE
+        );
+    }
+
+    /**
+     * As {@link #AsymmetricHashingQuantizer(float, int, int, Method, int, int, long, TaskExecutor)}, with the circuit breaker
+     * that the training methods reserve their working memory on. They throw
+     * {@link org.elasticsearch.common.breaker.CircuitBreakingException} before they allocate it if the breaker refuses, and
+     * callers fall back to a projection that needs no training, see {@link #seededProjection}.
+     */
+    public AsymmetricHashingQuantizer(
+        float projectedDimsFraction,
+        int maxProjectedDims,
+        int bitsPerDim,
+        Method method,
+        int nTrainingIterations,
+        int trainingFactor,
+        long seed,
+        TaskExecutor executor,
+        CircuitBreaker breaker
+    ) {
         if (projectedDimsFraction <= 0 || projectedDimsFraction > 1.0f) {
             throw new IllegalArgumentException("projectedDimsFraction must be in (0, 1]");
         }
@@ -139,6 +194,7 @@ public final class AsymmetricHashingQuantizer {
         this.seed = seed;
         this.quantizer = FACTORY.newAshSphericalScalarQuantizer(bitsPerDim);
         this.executor = executor;
+        this.breaker = Objects.requireNonNull(breaker);
     }
 
     /**
@@ -197,7 +253,7 @@ public final class AsymmetricHashingQuantizer {
      * The random orthonormal projection generated from this quantizer's seed, which segments store as the seed alone and
      * share, see {@link AshProjectionMatrix#seeded}. Nothing is learned into it, so it is never inherited at merge.
      */
-    private TrainedProjection seededProjection(int originalDim, int nDims) {
+    TrainedProjection seededProjection(int originalDim, int nDims) {
         return withW(AshProjectionMatrix.seeded(originalDim, nDims, seed, executor));
     }
 
@@ -208,6 +264,49 @@ public final class AsymmetricHashingQuantizer {
     /** An existing projection, unchanged, keeping its id and training sample size. */
     static TrainedProjection unchangedProjection(AshProjectionMatrix matrix) {
         return withW(matrix);
+    }
+
+    /**
+     * Reserves {@code bytes} on the breaker, throwing {@link org.elasticsearch.common.breaker.CircuitBreakingException} if it
+     * refuses. The caller allocates only after this returns, and releases the reservation when it no longer holds the memory.
+     */
+    private Releasable reserve(long bytes, String label) {
+        breaker.addEstimateBytesAndMaybeBreak(bytes, label);
+        return Releasables.assertOnce(() -> breaker.addWithoutBreaking(-bytes));
+    }
+
+    /**
+     * An upper bound of the bytes that learning W from the second-moment matrix of a training sample holds at once:
+     * the sample's indices, the second-moment matrix and its block product, the sample blocks, the subspace iteration and its
+     * orthonormalization, the rotation and, with Procrustes iterations, the projected training sample. The projection that is
+     * returned is not included: it is needed whether W is learned or not.
+     */
+    static long trainingBytes(int count, int originalDim, int nDims, int trainingSize, int nTrainingIterations) {
+        long d = originalDim;
+        long k = nDims;
+        long block = Math.min(trainingSize, SECOND_MOMENT_BLOCK_ROWS);
+        // secondMoment + blockProduct + block + blockT + dominantSubspace + randomOrthogonal + another spare d*k
+        // this over-estimates a bit, as these blocks are not all allocated all at once
+        // there are also several smaller allocations not included here, so we make sure those are covered by default
+        long floats = 2 * d * d + 2 * block * d + 4 * d * k + k * k + d * k;
+        long procrustesSize = Math.min(trainingSize, MAX_PROCRUSTES_SAMPLES);
+        if (nTrainingIterations > 0 && procrustesSize >= nDims) {
+            // xTraining + xLD + xLdT + xTransformed + centeredCodes + codeNorms + p + w + m + r + 4x procrustes arrays
+            floats += procrustesSize * d + 4 * procrustesSize * k + procrustesSize + 2 * d * k + 2 * k * k + 4 * k * k;
+        }
+        // sampleIndices holds all the indices and the sample's copy of them at once
+        long ints = (long) count + trainingSize;
+        return (floats + ints) * Float.BYTES;
+    }
+
+    /** An upper bound of the bytes that {@link #sampledRetainedEnergy} holds at once. */
+    static long sampledEnergyBytes(int count, int originalDim, int nDims) {
+        long sample = Math.min(count, FIT_CHECK_SAMPLE_SIZE);
+        long block = Math.min(sample, SECOND_MOMENT_BLOCK_ROWS);
+        // sample array
+        long ints = (long) count + sample;
+        // + block + projected
+        return (ints + block * originalDim + block * nDims) * Float.BYTES;
     }
 
     /** The most vectors of a segment on which {@link #useSharedIfFits} estimates the energy a W retains. */
@@ -233,7 +332,10 @@ public final class AsymmetricHashingQuantizer {
         }
         // W unchanged, transposed, as encoding needs it; the check uses that transposed W too
         TrainedProjection unchanged = unchangedProjection(shared);
-        double retained = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+        double retained;
+        try (Releasable ignored = reserve(sampledEnergyBytes(count, originalDim, nDims), "ash_shared_fit")) {
+            retained = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+        }
         boolean fits = retained >= (1 - tolerance) * shared.retainedEnergy();
         logger.debug(
             "ASH shared projection check: [{}] retains [{}] of the segment's energy, [{}] of what it retained when learned, [{}]",
@@ -332,13 +434,15 @@ public final class AsymmetricHashingQuantizer {
         }
 
         int trainingSize = Math.min(originalDim * trainingFactor, count);
-        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-        if (trace(secondMoment, originalDim) <= 0) {
-            // every training vector is its own centroid: there is no variance to learn from
-            return seededProjection(originalDim, nDims);
-        }
+        try (Releasable ignored = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_train")) {
+            float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
+            if (trace(secondMoment, originalDim) <= 0) {
+                // every training vector is its own centroid: there is no variance to learn from
+                return seededProjection(originalDim, nDims);
+            }
 
-        return learnedFrom(secondMoment, trainingSize, vectors, count, centroids, originalDim);
+            return learnedFrom(secondMoment, trainingSize, vectors, count, centroids, originalDim);
+        }
     }
 
     /**
@@ -440,7 +544,12 @@ public final class AsymmetricHashingQuantizer {
     ) throws IOException {
         // #160522: unlike reuseIfFits, no check of how well the refined W fits
         Refinement refinement = refine(vectors, count, originalDim, centroids, inherited, refineIterations);
-        return refinement == null ? unchangedProjection(inherited) : warmStarted(refinement, vectors, count, centroids, originalDim);
+        if (refinement == null) {
+            return unchangedProjection(inherited);
+        }
+        try (refinement) {
+            return warmStarted(refinement, vectors, count, centroids, originalDim);
+        }
     }
 
     /**
@@ -463,30 +572,40 @@ public final class AsymmetricHashingQuantizer {
         if (refinement == null) {
             return unchangedProjection(candidate);
         }
-        int nDims = nDims(originalDim);
-        double candidateEnergy = refinement.inheritedEnergy();
-        double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
-        double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
-        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
-            && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
-        logger.debug(
-            "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
-                + " learned, [{}]",
-            candidate.id(),
-            candidateEnergy / refinedEnergy,
-            retained / candidate.retainedEnergy(),
-            fits ? "reused" : "replaced"
-        );
-        return fits
-            ? unchangedProjection(candidate)
-            : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
+        try (refinement) {
+            int nDims = nDims(originalDim);
+            double candidateEnergy = refinement.inheritedEnergy();
+            double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
+            double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
+            boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
+                && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
+            logger.debug(
+                "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
+                    + " learned, [{}]",
+                candidate.id(),
+                candidateEnergy / refinedEnergy,
+                retained / candidate.retainedEnergy(),
+                fits ? "reused" : "replaced"
+            );
+            return fits
+                ? unchangedProjection(candidate)
+                : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
+        }
     }
 
     /**
      * The second-moment matrix of a segment's training sample, the subspace refined against it from an inherited matrix's,
-     * and the energy of the matrix that the inherited subspace retains.
+     * and the energy of the matrix that the inherited subspace retains. Closing it releases the memory reserved for the
+     * training that the caller does with them.
      */
-    private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize) {}
+    private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize, Releasable reservation)
+        implements
+            Releasable {
+        @Override
+        public void close() {
+            reservation.close();
+        }
+    }
 
     /**
      * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
@@ -515,13 +634,24 @@ public final class AsymmetricHashingQuantizer {
         }
 
         int trainingSize = Math.min(originalDim * trainingFactor, count);
-        float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
-        if (trace(secondMoment, originalDim) <= 0) {
-            return null;
+        // The caller trains from the refinement, which can learn a new W from the same second-moment matrix, so the
+        // reservation is the whole of the training and is released when the caller closes the refinement
+        Releasable reservation = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_refine");
+        boolean refined = false;
+        try {
+            float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
+            if (trace(secondMoment, originalDim) <= 0) {
+                return null;
+            }
+            // refineSubspace overwrites its starting basis, and the inherited matrix stays in use by its segment
+            var subspace = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
+            refined = true;
+            return new Refinement(secondMoment, subspace.basisT(), subspace.startingEnergy(), trainingSize, reservation);
+        } finally {
+            if (refined == false) {
+                reservation.close();
+            }
         }
-        // refineSubspace overwrites its starting basis, and the inherited matrix stays in use by its segment
-        var refined = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
-        return new Refinement(secondMoment, refined.basisT(), refined.startingEnergy(), trainingSize);
     }
 
     /** The warm-started projection: the refined subspace, rotated, as a new matrix. */
@@ -716,8 +846,16 @@ public final class AsymmetricHashingQuantizer {
 
             for (int i = 0; i < size; i++) {
                 float[] code = codes[i];
-                float codeNorm = quantizer.quantizeExact(latent, i * nDims, code, 0, nDims);
-                float scale = codeNorm > 0 ? (float) Math.sqrt(normSqs[i]) / codeNorm : 0;
+                int base = i * nDims;
+                float codeNorm = quantizer.quantizeExact(latent, base, code, 0, nDims);
+                float latentNormSq = ESVectorUtil.dotProduct(latent, base, latent, base, nDims);
+                // a vector with no projection, one orthogonal to the subspace of W, contributes nothing to the projected
+                // inner product, so it gets no scale
+                float scale = 0;
+                if (codeNorm > 0 && latentNormSq > 0) {
+                    double cosine = ESVectorUtil.dotProduct(latent, base, code, 0, nDims) / (Math.sqrt(latentNormSq) * codeNorm);
+                    scale = (float) (gain(cosine, GAIN_WEIGHT) * Math.sqrt(normSqs[i]) / codeNorm);
+                }
                 scales[i] = scale;
                 offsets[i] = computeOffset(vecCentroidDots[i], scale, code, precomputed);
             }

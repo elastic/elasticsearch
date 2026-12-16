@@ -339,9 +339,10 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a reader that expands a list of structs into one row per element, repeating the other columns. An empty or null
-     * list gives one row with null children. A null element beside others is dropped with a warning. The projection names a
-     * child {@code <column>.<path>}, with the path from {@link DatasetField#leaves()}, and never the list itself.
+     * Returns a reader that expands a list of structs into one row per element, repeating the other columns. A list that
+     * is null, empty or has only null elements gives one row with null children. A null element beside others is dropped with
+     * a warning. The projection names a child {@code <column>.<path>}, with the path from {@link DatasetField#leaves()}, and
+     * never the list itself.
      * <p>
      * Batch sizes count the rows after expanding.
      *

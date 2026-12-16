@@ -2786,7 +2786,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     @Override
     public AggregatePushdownSupport aggregatePushdownSupport() {
-        return new ParquetAggregatePushdownSupport();
+        // The footer counts the rows of the file, and not the rows after expanding.
+        return expansion == null ? new ParquetAggregatePushdownSupport() : AggregatePushdownSupport.UNSUPPORTED;
     }
 
     @Override

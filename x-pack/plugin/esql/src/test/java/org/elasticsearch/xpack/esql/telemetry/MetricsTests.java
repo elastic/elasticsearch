@@ -115,6 +115,59 @@ public class MetricsTests extends ESTestCase {
         assertThat(metrics.stats().get("queries.rest.failed"), equalTo(0L));
     }
 
+    public void testKibanaFeaturesStartAtZero() {
+        MapMatcher expected = matchesMap();
+        for (KibanaFeature feature : KibanaFeature.values()) {
+            expected = expected.entry(feature.toString(), operations(0, 0));
+        }
+        assertMap(kibanaFeatures(newMetrics().stats()), expected);
+    }
+
+    public void testKibanaFeaturesSumToKibanaOrigin() {
+        Metrics metrics = newMetrics();
+        Map<KibanaFeature, Long> totals = new EnumMap<>(KibanaFeature.class);
+        Map<KibanaFeature, Long> failures = new EnumMap<>(KibanaFeature.class);
+        int queries = between(1, 50);
+        for (int i = 0; i < queries; i++) {
+            KibanaFeature feature = randomFrom(KibanaFeature.values());
+            metrics.total(RestOrigin.KIBANA);
+            metrics.incKibanaFeatureTotal(RestOrigin.KIBANA, feature);
+            totals.merge(feature, 1L, Long::sum);
+            if (randomBoolean()) {
+                metrics.failed(RestOrigin.KIBANA);
+                metrics.incKibanaFeatureFailed(RestOrigin.KIBANA, feature);
+                failures.merge(feature, 1L, Long::sum);
+            }
+        }
+
+        Counters stats = metrics.stats();
+        MapMatcher expected = matchesMap();
+        long total = 0;
+        long failed = 0;
+        for (KibanaFeature feature : KibanaFeature.values()) {
+            total += totals.getOrDefault(feature, 0L);
+            failed += failures.getOrDefault(feature, 0L);
+            expected = expected.entry(feature.toString(), operations(totals.getOrDefault(feature, 0L), failures.getOrDefault(feature, 0L)));
+        }
+        assertMap(kibanaFeatures(stats), expected);
+        assertThat(stats.get("rest_origins.kibana.total"), equalTo(total));
+        assertThat(stats.get("rest_origins.kibana.failed"), equalTo(failed));
+    }
+
+    public void testKibanaFeaturesDoNotCountOtherOrigins() {
+        Metrics metrics = newMetrics();
+        KibanaFeature feature = randomFrom(KibanaFeature.values());
+        RestOrigin origin = randomValueOtherThan(RestOrigin.KIBANA, () -> randomFrom(RestOrigin.values()));
+        metrics.incKibanaFeatureTotal(origin, feature);
+        metrics.incKibanaFeatureFailed(origin, feature);
+
+        MapMatcher expected = matchesMap();
+        for (KibanaFeature kibanaFeature : KibanaFeature.values()) {
+            expected = expected.entry(kibanaFeature.toString(), operations(0, 0));
+        }
+        assertMap(kibanaFeatures(metrics.stats()), expected);
+    }
+
     public void testSourceCommandsStartAtZeroWithLowercaseKeys() {
         MapMatcher expected = matchesMap();
         for (QuerySourceCommand sourceCommand : QuerySourceCommand.values()) {
@@ -173,6 +226,11 @@ public class MetricsTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private static Map<String, Object> directClients(Counters stats) {
         return (Map<String, Object>) stats.toNestedMap().get("direct_clients");
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> kibanaFeatures(Counters stats) {
+        return (Map<String, Object>) stats.toNestedMap().get("kibana_features");
     }
 
     @SuppressWarnings("unchecked")

@@ -114,8 +114,9 @@ import java.util.function.IntToLongFunction;
  *   <li><b>{@code ip}</b>: string sources in the shared predicate, parsed with the same underlying
  *       primitive the ip mapper delegates to ({@code InetAddresses} parse + the 16-byte doc-values
  *       encoding); individual formats may widen this via {@link FormatReader#supportsDeclaredCoercion}
- *       (e.g., Parquet admits unsigned/signed 32-bit values promoted to {@code long} in [0..4294967295]
- *       as IPv4-mapped IPv6).</li>
+ *       (e.g., Parquet admits {@code LONG} values — from {@code INT64} or widened {@code UINT_32} — in
+ *       {@code [0..4294967295]} as IPv4-mapped IPv6; signed 32-bit Parquet values map to
+ *       {@code INTEGER} and remain rejected).</li>
  * </ul>
  *
  * <h2>The unit rule: what a raw number in a temporal column means</h2>
@@ -151,7 +152,8 @@ import java.util.function.IntToLongFunction;
  * <h2>Where the conversion runs — same predicate, different timing</h2>
  * <ul>
  *   <li><b>Columnar formats</b> (Parquet, ORC) know the physical type upfront from the file
- *       footer, so {@code ExternalSourceResolver} runs {@link #supports} once at resolution and
+ *       footer, so {@code ExternalSourceResolver} runs the effective format coercion predicate
+ *       ({@link #coercionSupport}) once at resolution and
  *       fails fast. The readers fuse a handful of pairs directly into their decode loops
  *       ({@link #fusedInDecode}); every other supported pair decodes the column at the file's
  *       own type and coerces it with {@link #castBlock}. Per-value failures (numeric overflow,
@@ -165,7 +167,7 @@ import java.util.function.IntToLongFunction;
  *       {@link #onCoercionFailure} chokepoint so the two paths cannot disagree. A value of a
  *       multi-valued cell that fails under {@code null_field} is removed from the cell and the
  *       readable values are kept; the cell nulls only when none survives. Readers also
- *       re-check {@link #supports} per file for a <b>declared</b> column, since a multi-file glob
+ *       re-check the effective coercion predicate ({@link #coercionSupport}) per file for a <b>declared</b> column, since a multi-file glob
  *       can drift from the anchor footer; a declared column a file cannot supply is a read failure
  *       of the whole column in that file and follows the {@link ErrorPolicy} through
  *       {@link #onUncoercibleColumn}. An <b>inferred</b> column may only widen, so a drifted

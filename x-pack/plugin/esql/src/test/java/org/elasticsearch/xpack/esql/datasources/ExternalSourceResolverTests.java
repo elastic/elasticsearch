@@ -2838,7 +2838,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         String secondFile = PREFIX + "b.parquet";
         Map<String, List<DatasetField>> schemas = Map.of(
             firstFile,
-            List.of(attr("ip", DataType.KEYWORD)),
+            List.of(attr("ip", DataType.IP)),
             secondFile,
             List.of(attr("ip", DataType.LONG))
         );
@@ -2908,8 +2908,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(future.actionGet(), GLOB);
         Map<String, Object> stats = resolved.metadata().sourceMetadata();
         assertEquals(5L, ((Number) stats.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
-        // File 1 contributes 2 non-null keyword values; file 2 (LONG -> IP) is coercible so its counts are dropped
-        // as unknown rather than rewritten to all-null (value_count=2, null_count=3).
+        // File 1 has an IP anchor (2 non-null values); file 2 (LONG -> IP) is admitted by Parquet's format
+        // predicate so its counts are dropped as unknown rather than rewritten to all-null (value_count=2, null_count=3).
         assertNull(stats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
         assertNull(stats.get(SourceStatisticsSerializer.columnNullCountKey("ip")));
     }

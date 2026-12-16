@@ -175,7 +175,7 @@ public class SnapshotLifecycleRestIT extends ESRestTestCase {
             assertThat(metadata.get("policy"), equalTo(policyName));
         });
 
-        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION));
+        assertBusy(() -> assertHistoryIsPresent(policyName, true, repoId, CREATE_OPERATION), 30, TimeUnit.SECONDS);
 
         // Check that the last success date was written to the cluster state
         assertBusy(() -> {

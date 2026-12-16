@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
@@ -73,7 +72,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
@@ -957,18 +955,14 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     private boolean[] streamDropNullColumns(String query) throws Exception {
-        AtomicReference<boolean[]> nullColumnsRef = new AtomicReference<>();
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
         EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest(query);
         ActionFuture<ActionResponse.Empty> future = client(coordinatingNode).execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(source, ActionListener.wrap(resultStream -> {
-                nullColumnsRef.set(resultStream.nullColumns());
-                resultStream.publisher().subscribe(subscriber);
-            }, subscriber.failure::set), true)
+            new EsqlStreamQueryRequest(source, subscriber, true)
         );
         future.actionGet(TimeValue.timeValueSeconds(60));
         subscriber.rethrowIfFailed();
-        return nullColumnsRef.get();
+        return subscriber.header.nullColumns();
     }
 }

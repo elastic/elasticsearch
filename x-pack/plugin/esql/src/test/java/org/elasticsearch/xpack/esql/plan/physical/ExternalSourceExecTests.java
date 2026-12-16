@@ -115,7 +115,7 @@ public class ExternalSourceExecTests extends ESTestCase {
     }
 
     public void testNodePropertiesOmitsSecretsPlainStringPath() {
-        // Inline EXTERNAL path: config map carries plain String values (foldOptionLiterals output).
+        // The config map carries plain String values (foldOptionLiterals output).
         Map<String, Object> secretConfig = Map.of("secret_key", "PLAINTEXT_DO_NOT_LEAK_String");
         ExternalSourceExec exec = new ExternalSourceExec(
             Source.EMPTY,

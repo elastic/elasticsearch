@@ -3350,7 +3350,7 @@ final class ParquetPushedExpressions {
      * The non-null literal values of an {@link In} or {@link MvIntersects}, or {@code null} when there are none or
      * when an {@code In} item is not a literal (e.g. a column reference carried through partial AND): skipping only
      * that item would drop matching rows, whereas null keeps all rows for the retained FilterExec under RECHECK.
-     * A null element can match nothing, and leaving it in would give In its three-valued "null when unmatched".
+     * Null elements are dropped, since they can match nothing.
      */
     @Nullable
     private static List<Object> inValues(Expression expr) {

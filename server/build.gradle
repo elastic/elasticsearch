@@ -200,6 +200,14 @@ tasks.named("test").configure {
   }
 }
 
+// Runs only the covering-array suites: ./gradlew coveringArrayTest. CI runs them through :server:test. To disable one in CI, mute its
+// classes (e.g. BatchPathParityCoveringArrayTests) in muted-tests.yml with `tasks: [":server:test"]`; this task ignores such a mute.
+tasks.register('coveringArrayTest', Test) {
+  include '**/*CoveringArrayTests.class'
+  testClassesDirs = sourceSets.test.output.classesDirs
+  classpath = sourceSets.test.runtimeClasspath
+}
+
 tasks.named('internalClusterTest') {
   jacoco {
     enabled = false

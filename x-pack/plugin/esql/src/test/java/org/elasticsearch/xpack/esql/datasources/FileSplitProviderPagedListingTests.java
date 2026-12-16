@@ -5257,6 +5257,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             terminate(io);
         }
     }
+
     private static FileSplitProvider cachedProvider(StorageProviderRegistry reg, ExternalSourceCacheService cache) {
         return cachedProvider(reg, new DatasetListingService(Settings.EMPTY, cache, null, null, null));
     }

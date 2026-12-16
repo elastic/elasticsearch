@@ -1307,6 +1307,7 @@ public class FileSplitProvider implements SplitProvider {
         }
         return false;
     }
+
     private boolean isRangeAwareShape(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
         String pattern = context.metadata() == null ? null : context.metadata().location();

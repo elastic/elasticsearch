@@ -7,15 +7,23 @@ applies_to:
 
 # Slice indices [slice-indices]
 
-A slice index is an index whose documents are partitioned into named slices. Each slice holds a group of related documents that you read and write together. Every document in a slice index belongs to exactly one slice, and every read, write, and search names the slice or slices it targets.
+Slice indices are a technical preview feature. Their APIs, settings, and behavior can change or be removed without notice.
+
+A slice index is an index whose documents are partitioned into named slices. Each slice holds a group of related documents that you read and write together. Every document in a slice index belongs to exactly one slice, and every read, write, and search names the slice or slices it targets. The only exception is [reindex](#slice-reindex), which can read every slice of a source index.
+
+::::{warning}
+Slices partition data. They are not a security or resource isolation boundary. A user who can read a slice index can read every slice in it, and slices share the index mappings, shard resources, and search queue. Refer to [Slice index limitations and trade-offs](/reference/elasticsearch/index-settings/slice-indices-limitations.md#slice-isolation).
+::::
 
 Slices behave like a stricter form of [custom routing](/reference/elasticsearch/mapping-reference/mapping-routing-field.md):
 
 * The slice is used as the routing value, so all documents of a slice are stored on the same shard, and searches that name a slice only go to the shards that hold it.
 * A document's `_id` is unique within its slice, not within the index. The same `_id` can exist in several slices as independent documents.
-* Searches must name the slices they read. A search of a slice index that doesn't name a slice is rejected, so one slice can't accidentally read the documents of another.
+* Searches must name the slices they read. A search of a slice index that doesn't name a slice is rejected. Naming a slice is not access control: any caller that can search the index can name any slice.
 * Documents are sorted by slice on disk, so each slice occupies a contiguous range of every segment. This makes slice-scoped searches efficient.
 * [DiskBBQ](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk) is particularly optimized for slice indices. It clusters the vectors of each slice separately, so a kNN search only visits the vectors of the requested slices. Refer to [kNN search](#slice-knn).
+
+For the limits of this preview and guidance on sizing, refer to [Slice index limitations and trade-offs](/reference/elasticsearch/index-settings/slice-indices-limitations.md).
 
 ## Create a slice index [create-slice-index]
 
@@ -37,20 +45,24 @@ PUT my-index-000001
 
 `index.slice.enabled` is a static setting and can't be changed after the index is created. The following restrictions apply to slice indices:
 
-* The setting can't be combined with [`index.mode: time_series`](/reference/elasticsearch/index-settings/time-series.md#index-mode).
+* The setting can't be combined with [`index.mode: time_series`](/reference/elasticsearch/index-settings/time-series.md#index-mode). Other index modes, such as `logsdb`, are allowed.
+* The setting can't be combined with an [`index.routing_partition_size`](/reference/elasticsearch/index-settings/index-modules.md#routing-partition-size) greater than 1, so that every slice is stored on a single shard.
 * Documents are always sorted by slice first. Your own [index sort](/reference/elasticsearch/index-settings/sorting.md) is applied within each slice, and can't sort on `_routing`.
 * The field names `_slice`, `_slice_key`, and `_slice_hash` are reserved and can't be used in mappings or index sorts.
+* The [`_routing`](/reference/elasticsearch/mapping-reference/mapping-routing-field.md) mapping can't be configured. Mappings that set `_routing.required` to `false` or `_routing.doc_values` to `false` are rejected.
 * The `routing` parameter isn't accepted. Use the slice instead.
 
-For a data stream, set `index.slice.enabled` in the index template. On rollover, a new backing index always keeps the `index.slice.enabled` value of the current write index, even if the template has since changed. A template change to `index.slice.enabled` only affects new data streams.
+Slice indices use [dynamic mapping](/reference/elasticsearch/mapping-reference/dynamic.md) by default, like any other index, and all slices share one mapping. To keep a new slice from adding fields to the mapping for every other slice, consider setting `dynamic` to `strict` or `false`. Refer to [Slice index limitations and trade-offs](/reference/elasticsearch/index-settings/slice-indices-limitations.md#slice-mappings).
 
 ## Slice names [slice-names]
 
 A slice name:
 
 * Is 1 to 128 characters long.
-* Contains only letters, digits, `.`, `_`, `:`, and `-`.
-* Starts and ends with a letter or digit. Names that start with `_`, such as `_all`, are reserved.
+* Contains only the ASCII letters `a` to `z` and `A` to `Z`, the digits `0` to `9`, and `.`, `_`, `:`, and `-`. Names are case-sensitive.
+* Starts and ends with an ASCII letter or digit. Names that start with `_`, such as `_all`, are reserved.
+
+A name that breaks these rules is rejected with an `invalid [_slice] value` error. The error lists the allowed characters but doesn't mention the rule about the first and last character.
 
 ## Specify the slice in a request [slice-in-requests]
 
@@ -74,11 +86,18 @@ The slice is part of the request path, right after the index name: `/<index>/<sl
 | [Delete by query](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-delete-by-query) | `/<index>/<slices>/_delete_by_query` |
 | [Fleet search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-fleet-search) | `/<index>/<slices>/_fleet/_fleet_search` |
 
-Single-document APIs, bulk, and multi get take exactly one slice. Search-style APIs (marked `<slices>`) take one slice or a comma-separated list of slices, such as `slice_a,slice_b`.
+Single-document APIs take exactly one slice. Bulk and multi get take one default slice in the path, and each item can name its own slice. Search-style APIs (marked `<slices>`) take one slice or a comma-separated list of slices, such as `slice_a,slice_b`. Wildcards aren't allowed in a slice name.
 
-The [open point in time](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time) and [multi search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-msearch) APIs take the slice as the `_slice` query parameter instead, because they don't have a per-index path.
+Search-style APIs also accept the slice as the `_slice` query parameter. This is the only form for APIs that don't have a per-index path or that don't accept a slice in the path:
+
+* [Open point in time](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time)
+* [Multi search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-msearch) and multi search template
+* [Validate query](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-validate-query)
+* [Search shards](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search-shards)
 
 The slice can't be combined with the `routing` parameter in the same request.
+
+A slice in the path of a request that targets an index that isn't a slice index is rejected for write and get requests, for example `PUT my-plain-index/slice_a/_doc/1`. For search requests it is accepted. Refer to [Search slices](#slice-search).
 
 ## Index and retrieve documents [slice-documents]
 
@@ -130,6 +149,8 @@ GET my-index-000001/_mget
 }
 ```
 
+A bulk request with an item that doesn't name a slice, or that contains both `routing` and `_slice`, is rejected as a whole. The other items aren't indexed.
+
 ## Search slices [slice-search]
 
 A search of a slice index must name one or more slices. It only returns documents from those slices, and each hit returns its slice as `_slice`:
@@ -154,11 +175,19 @@ GET my-index-000001/slice_a,slice_b/_search
 }
 ```
 
-A search, count, or other search-style request that targets a slice index without naming a slice is rejected with a `search_slice_missing_exception`. This applies whether the index is named directly or matched by a wildcard or alias:
+A slice name that doesn't exist in the index isn't an error. The search returns no hits for it.
+
+A search, count, or other search-style request that targets a slice index without naming a slice is rejected with a `search_slice_missing_exception`. This applies whether the index is named directly or matched by a wildcard, an alias, or `_all`, and when a mix of slice indices and other indices is targeted without a slice:
 
 ```console-result
 {
   "error": {
+    "root_cause": [
+      {
+        "type": "search_slice_missing_exception",
+        "reason": "[_slice] is required when [index.slice.enabled] is true for search request: at least one targeted index is slice-enabled"
+      }
+    ],
     "type": "search_slice_missing_exception",
     "reason": "[_slice] is required when [index.slice.enabled] is true for search request: at least one targeted index is slice-enabled"
   },
@@ -166,7 +195,7 @@ A search, count, or other search-style request that targets a slice index withou
 }
 ```
 
-A slice acts as a filter, so you can also give a slice when searching indices that aren't slice indices. Those indices hold no documents of any slice and return no hits. When a search targets a mix of slice indices and other indices, only the slice indices contribute hits.
+A slice acts as a filter, so you can also give a slice when searching indices that aren't slice indices. Those indices hold no documents of any slice and return no hits. When a search targets a mix of slice indices and other indices, and names a slice, only the slice indices contribute hits. For example, `GET my-*/slice_a/_search` only returns documents from the slice indices that match `my-*`.
 
 ### Point in time [slice-pit]
 
@@ -196,6 +225,10 @@ GET _search
 
 The `pit` object's `_slice` is honored by the search, multi search, and search template APIs.
 
+::::{important}
+The slices you open a point in time with only determine which shards it opens. Searching the point in time with a slice that is stored on another shard doesn't return an error, it returns no hits. Search the point in time only with the slices that you opened it with.
+::::
+
 ### Multi search [slice-msearch]
 
 In a `_msearch` request, set the default slices for all searches with the `_slice` query parameter, or name the slices of a single search with `_slice` in its header line. A `_msearch` request can't use both `routing` and `_slice`.
@@ -208,13 +241,45 @@ GET my-index-000001/_msearch
 { "query": { "match_all": {} } }
 ```
 
+A search in a `_msearch` request that doesn't name a slice returns a `search_slice_missing_exception` in its own entry of the `responses` array. The HTTP status of the `_msearch` request itself is `200`.
+
 ### kNN search [slice-knn]
 
-A [kNN search](docs-content://solutions/search/vector/knn.md) of a `dense_vector` field in a slice index only considers vectors in the named slices, so the `k` nearest neighbors are always taken from the requested slices.
+A [kNN search](docs-content://solutions/search/vector/knn.md) of a `dense_vector` field in a slice index only considers vectors in the named slices, so the `k` nearest neighbors are always taken from the requested slices. This is true for every `dense_vector` index type.
 
-[DiskBBQ](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk) (`bbq_disk`) is particularly optimized for slice indices. It clusters the vectors of each slice separately, so a kNN search only visits the clusters of the requested slices and skips segments that don't contain them, without filtering out vectors of other slices. Slices with few vectors aren't clustered at all and are searched exhaustively. Other index types, such as HNSW, apply the requested slices as a filter on the kNN search.
+[DiskBBQ](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk) (`bbq_disk`) is particularly optimized for slice indices. It clusters the vectors of each slice separately, so a kNN search only visits the clusters of the requested slices and skips segments that don't contain them, without filtering out vectors of other slices. When the slices in a segment are small on average, DiskBBQ doesn't cluster that segment and scans the documents of the requested slices exhaustively instead. Other index types, such as HNSW, apply the requested slices as a filter on the kNN search.
 
-For slice indices with vector fields, use `bbq_disk`, which is the default index type when it's available under your license. The per-slice layout only applies to indices created in 9.7 or later.
+For slice indices with vector fields, set `index_options.type` to `bbq_disk`. {applies_to}`stack: preview 9.7` On a self-managed or hosted deployment, `bbq_disk` isn't the default index type, so you must set it explicitly. {applies_to}`serverless: preview` On {{serverless-short}}, `bbq_disk` is the default index type. 
+
+```console
+PUT my-vector-index
+{
+  "settings": {
+    "index.slice.enabled": true
+  },
+  "mappings": {
+    "properties": {
+      "embedding": {
+        "type": "dense_vector",
+        "dims": 4,
+        "index_options": { "type": "bbq_disk" }
+      }
+    }
+  }
+}
+```
+
+```console
+GET my-vector-index/slice_a/_search
+{
+  "knn": {
+    "field": "embedding",
+    "query_vector": [1, 0, 0, 0],
+    "k": 10,
+    "num_candidates": 50
+  }
+}
+```
 
 ### ES|QL [slice-esql]
 
@@ -226,7 +291,47 @@ FROM my-index-000001 METADATA _slice
 | KEEP title, _slice
 ```
 
-Like a search, an {{esql}} query of a slice index must filter on `_slice`.
+Like a search, an {{esql}} query of a slice index must filter on `_slice`, or it fails with a `search_slice_missing_exception`. {{esql}} only uses a filter that it can push down to the index as a slice selection:
+
+* A filter that is `_slice == "<slice>"`, `_slice IN (...)`, or several of these combined with `OR`, selects slices. It can be one of several conditions combined with `AND`, such as `WHERE _slice == "slice_a" AND title : "first"`.
+* The filter must come before commands that change the rows, such as `STATS` or `LIMIT`.
+* Other conditions on `_slice` don't select slices, and the query fails: `!=`, `NOT`, `LIKE`, range comparisons, `IS NOT NULL`, and functions of `_slice` such as `TO_LOWER(_slice)`. A `_slice` condition combined with `OR` and a condition on another field fails for the same reason.
+
+## Data streams [slice-data-streams]
+
+To create a data stream whose backing indices are slice indices, set `index.slice.enabled` in the index template and set [`allow_custom_routing`](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-put-index-template) to `true` on the template's `data_stream` object. Without `allow_custom_routing`, the template is rejected because data streams otherwise configure their own `_routing` mapping.
+
+```console
+PUT _index_template/my-slice-template
+{
+  "index_patterns": ["my-slice-stream*"],
+  "data_stream": { "allow_custom_routing": true },
+  "priority": 500,
+  "template": {
+    "settings": {
+      "index.slice.enabled": true
+    }
+  }
+}
+```
+
+Index into a data stream with `_create`, as for any data stream, and name the slice in the path:
+
+```console
+PUT my-slice-stream/slice_a/_create/1?refresh=true
+{
+  "@timestamp": "2026-12-16T10:00:00Z",
+  "title": "First document in slice_a"
+}
+```
+
+Searches of the data stream must name slices:
+
+```console
+GET my-slice-stream/slice_a/_search
+```
+
+A new backing index created by a rollover always keeps the `index.slice.enabled` value of the current write index. A later change to the template only affects new data streams, so you can't turn slices on or off for an existing data stream. Refer to [Data stream caveats](/reference/elasticsearch/index-settings/slice-indices-limitations.md#slice-data-stream-caveats).
 
 ## Update and delete by query [slice-by-query]
 
@@ -242,19 +347,30 @@ POST my-index-000001/slice_a/_delete_by_query
 ```
 
 ::::{note}
-The slice in the request path selects slices of a slice index. It is unrelated to the `slices` query parameter of these APIs, which splits a task into parallel subtasks using [sliced scroll](/reference/elasticsearch/rest-apis/paginate-search-results.md#slice-scroll).
+The slice in the request path selects slices of a slice index. It is unrelated to the `slices` query parameter of these APIs, which splits a task into parallel subtasks using [sliced scroll](/reference/elasticsearch/rest-apis/paginate-search-results.md#slice-scroll). You can use both in the same request.
 ::::
+
+If you run one of these APIs with `wait_for_completion=false` and without a slice, the request returns a task ID with a `200` status. The `search_slice_missing_exception` is only reported in the result of the task. Check the task with the [task management API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-tasks-get).
 
 ## Reindex [slice-reindex]
 
 The [reindex API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) takes a slice in `source._slice` and `dest._slice`:
 
-* `source._slice` restricts the documents that are read to a single slice. Unlike a search, reindex can read from a slice index without a slice, in which case it reads every slice.
+* `source._slice` restricts the documents that are read to a single slice. It takes a single slice name, not a list. Unlike a search, reindex can read from a slice index without a slice, in which case it reads every slice. Reindex from a remote cluster can't read a slice index.
 * `dest._slice` writes every document into the given slice of the destination slice index.
 * When `dest._slice` is omitted and the destination is a slice index, each document is written to the slice it was read from. This requires every source index to be a slice index, a `source._slice`, or a script that sets `ctx._slice`.
-* When the destination isn't a slice index, the slice is dropped, and the document isn't given a routing value. `dest._slice` isn't accepted for such a destination.
+* When the destination isn't a slice index, the slice is dropped, and the document isn't given a routing value. `dest._slice` isn't accepted for such a destination. Because `_id` is only unique within a slice, documents of different slices that share an `_id` overwrite each other in the destination.
 
-For example, to copy the documents of `slice_a` into the `slice_c` slice of another index:
+For example, to copy the documents of `slice_a` into the `slice_c` slice of another slice index, first create the destination:
+
+```console
+PUT my-index-000002
+{
+  "settings": {
+    "index.slice.enabled": true
+  }
+}
+```
 
 ```console
 POST _reindex
@@ -270,7 +386,7 @@ POST _reindex
 }
 ```
 
-A reindex script can read and set the slice of each document with `ctx._slice`:
+A reindex script can read and set the slice of each document with `ctx._slice`. A slice set by the script takes precedence over `dest._slice`, and must follow the [slice name](#slice-names) rules. The following request reindexes the documents of an index that isn't a slice index, and uses the `group` field of each document as its slice. Every document must have a `group` field that is a valid slice name:
 
 ```console
 POST _reindex
@@ -286,8 +402,3 @@ POST _reindex
   }
 }
 ```
-
-## Limitations [slice-limitations]
-
-* APIs that run a search without accepting a slice can't read a slice index. This includes EQL, SQL, the rank evaluation and vector tile search APIs, transforms, {{watcher}}, and {{ml}} datafeeds.
-* Reindex from a remote cluster can't read a slice index as the source, and doesn't support `source._slice`.

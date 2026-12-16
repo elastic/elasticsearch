@@ -129,19 +129,65 @@ public final class ExternalSliceQueue {
      * {@code listedFrom} is the continuation token this LIST used; a later refill discards
      * the page when it does not match, so a raced load cannot append the same page twice.
      */
-    public record PrefetchedPage(
-        FileList files,
-        @Nullable ListingResume resume,
-        List<String> warnings,
-        @Nullable ListingResume listedFrom,
-        @Nullable Releasable listingReservation
-    ) {
-        public PrefetchedPage {
-            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+    /**
+     * One prefetched LIST+filter page awaiting consumption on {@link #refill}.
+     * Clears {@link #files} via {@link #releaseFiles()} once split planning takes ownership so
+     * shrinking retries do not retain the old slice after refunding its lease.
+     */
+    public static final class PrefetchedPage {
+        @Nullable
+        private FileList files;
+        @Nullable
+        private final ListingResume resume;
+        private final List<String> warnings;
+        @Nullable
+        private final ListingResume listedFrom;
+        @Nullable
+        private final Releasable listingReservation;
+
+        public PrefetchedPage(
+            FileList files,
+            @Nullable ListingResume resume,
+            List<String> warnings,
+            @Nullable ListingResume listedFrom,
+            @Nullable Releasable listingReservation
+        ) {
+            this.files = files;
+            this.resume = resume;
+            this.warnings = warnings == null ? List.of() : List.copyOf(warnings);
+            this.listedFrom = listedFrom;
+            this.listingReservation = listingReservation;
         }
 
         public PrefetchedPage(FileList files, @Nullable ListingResume resume, List<String> warnings, @Nullable ListingResume listedFrom) {
             this(files, resume, warnings, listedFrom, null);
+        }
+
+        public FileList files() {
+            return files;
+        }
+
+        @Nullable
+        public ListingResume resume() {
+            return resume;
+        }
+
+        public List<String> warnings() {
+            return warnings;
+        }
+
+        @Nullable
+        public ListingResume listedFrom() {
+            return listedFrom;
+        }
+
+        @Nullable
+        public Releasable listingReservation() {
+            return listingReservation;
+        }
+
+        void releaseFiles() {
+            files = null;
         }
     }
 
@@ -694,6 +740,7 @@ public final class ExternalSliceQueue {
             listener.onResponse(null);
             return;
         }
+        Releasable listingReservation = page.listingReservation();
         try {
             planner.plan(page, cont, isCancelled, ActionListener.wrap(result -> {
                 try {
@@ -702,11 +749,11 @@ public final class ExternalSliceQueue {
                     failRefill(listener, e);
                 }
             }, e -> {
-                closeListing(page);
+                Releasables.close(listingReservation);
                 failRefill(listener, e);
             }));
         } catch (Exception e) {
-            closeListing(page);
+            Releasables.close(listingReservation);
             failRefill(listener, e);
         }
     }

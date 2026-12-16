@@ -171,7 +171,7 @@ public class AshProjectionRegistryTests extends ESTestCase {
     /** Completes {@code pending} as the field's accumulator does, or as one no longer registered if it has none. */
     private static void complete(AshProjectionRegistry registry, AshProjectionRegistry.PendingSum pending) {
         SecondMomentAccumulator accumulator = registry.accumulator("f", DIMS, N_DIMS, FULL_SAMPLE, NoopCircuitBreaker.INSTANCE)
-            .orElseGet(() -> new SecondMomentAccumulator("f", DIMS, FULL_SAMPLE, sum -> {}, NoopCircuitBreaker.INSTANCE));
+            .orElseGet(() -> new SecondMomentAccumulator("f", DIMS, FULL_SAMPLE, (a, sum) -> {}, NoopCircuitBreaker.INSTANCE));
         registry.completed("f", accumulator, pending);
     }
 

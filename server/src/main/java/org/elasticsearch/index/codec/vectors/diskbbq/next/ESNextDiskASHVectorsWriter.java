@@ -352,7 +352,8 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             );
             return Optional.empty();
         } catch (Exception e) {
-            // best-effort: this merge falls back to its usual choice, and later merges share a W as before
+            // refusals are handled above; anything else is unexpected, and learning from the sum is best effort, so the merge
+            // falls back to its usual choice rather than fails, and later merges share a W as before
             logger.warn(() -> Strings.format("failed to learn a shared W from [%d] summed vectors of [%s]", sum.sampleSize(), field), e);
             return Optional.empty();
         } finally {

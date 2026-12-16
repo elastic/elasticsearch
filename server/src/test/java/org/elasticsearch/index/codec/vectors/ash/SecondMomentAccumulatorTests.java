@@ -12,7 +12,6 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.ash.SecondMomentAccumulator.Batch;
@@ -53,7 +52,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     private static final long BUFFER_BYTES = RamUsageEstimator.sizeOf(new float[BUFFER_ROWS * DIM]);
 
     private static SecondMomentAccumulator accumulator(int required, List<Completed> completed) {
-        return new SecondMomentAccumulator("f", DIM, required, completed::add, NoopCircuitBreaker.INSTANCE);
+        return new SecondMomentAccumulator("f", DIM, required, (a, sum) -> completed.add(sum), NoopCircuitBreaker.INSTANCE);
     }
 
     /** Projects to half the dimensions, without Procrustes iterations; flushes of up to {@code 10 x dims} deposit all vectors. */
@@ -193,7 +192,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             "f",
             DIM,
             required,
-            sum -> fail("handed off"),
+            (a, sum) -> fail("handed off"),
             NoopCircuitBreaker.INSTANCE
         );
         for (int deposited = 0; deposited < required;) {
@@ -214,7 +213,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             "f",
             DIM,
             required,
-            sum -> fail("handed off"),
+            (a, sum) -> fail("handed off"),
             NoopCircuitBreaker.INSTANCE
         );
         Flush.ofRandom(randomIntBetween(required, 2 * required)).addTo(untouched, quantizer);
@@ -506,7 +505,7 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(1024L * 1024 * 1024);
         List<Completed> completed = new ArrayList<>();
         int required = randomIntBetween(BATCH_ROWS, 4 * BUFFER_ROWS);
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, completed::add, breaker);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, required, (a, sum) -> completed.add(sum), breaker);
         boolean discard = randomBoolean();
         int steps = randomIntBetween(1, 20);
         while (completed.isEmpty() && (discard == false || steps-- > 0)) {
@@ -536,26 +535,27 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** A refused reservation discards the accumulator, releasing all it reserved, and rethrows; later flushes add nothing. */
+    /** A refused reservation discards the accumulator, releasing all it reserved; later flushes add nothing. */
     public void testRefusedReservationReleasesEverything() {
         AsymmetricHashingQuantizer quantizer = quantizer();
         // less than a first batch building needs, so a reservation is refused before the sample completes
         CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(randomLongBetween(1, SUM_BYTES + bufferBytes(BATCH_ROWS)));
         List<Completed> completed = new ArrayList<>();
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, 4 * BUFFER_ROWS, completed::add, breaker);
-        boolean refused = false;
-        while (refused == false) {
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
+            DIM,
+            4 * BUFFER_ROWS,
+            (a, sum) -> completed.add(sum),
+            breaker
+        );
+        while (accumulator.refused() == false) {
             Flush flush = Flush.ofRandom(randomIntBetween(1, MAX_FLUSH_ROWS));
-            try {
-                if (randomBoolean()) {
-                    flush.addTo(accumulator, quantizer);
-                } else {
-                    accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
-                }
-                assertReserved(breaker, accumulator, 0);
-            } catch (CircuitBreakingException e) {
-                refused = true;
+            if (randomBoolean()) {
+                flush.addTo(accumulator, quantizer);
+            } else {
+                accumulator.addSecondMoment(quantizer, flush.secondMoment(quantizer), flush.size());
             }
+            assertReserved(breaker, accumulator, 0);
         }
         assertThat(completed, empty());
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));
@@ -591,7 +591,13 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
             null,
             breaker
         );
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, MAX_FLUSH_ROWS + 1, sum -> fail("handed off"), breaker);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
+            DIM,
+            MAX_FLUSH_ROWS + 1,
+            (a, sum) -> fail("handed off"),
+            breaker
+        );
 
         AsymmetricHashingQuantizer.TrainedProjection trained = flush.trainIn(accumulator, quantizer, ord -> flush.vectors()[ord]);
         AsymmetricHashingQuantizer.TrainedProjection expected = unrestricted.train(
@@ -609,8 +615,8 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
     }
 
     /**
-     * The sum is reserved up front, when a batch is taken or a matrix added, so a refusal of it comes from that call, before
-     * any build, and leaves nothing reserved.
+     * The sum is reserved up front, when a batch is taken or a matrix added, so it is refused in that call, before any
+     * build, and leaves nothing reserved.
      */
     public void testSumIsRefusedUpFront() {
         AsymmetricHashingQuantizer quantizer = quantizer();
@@ -622,14 +628,20 @@ public class SecondMomentAccumulatorTests extends ESTestCase {
         CircuitBreaker breaker = VectorTestUtils.segmentBuildBreaker(
             batch ? 2 * (bufferBytes(first) + bufferBytes(grown)) : 2 * SUM_BYTES - 2
         );
-        SecondMomentAccumulator accumulator = new SecondMomentAccumulator("f", DIM, first + second, sum -> fail("handed off"), breaker);
+        SecondMomentAccumulator accumulator = new SecondMomentAccumulator(
+            "f",
+            DIM,
+            first + second,
+            (a, sum) -> fail("handed off"),
+            breaker
+        );
         if (batch) {
             assertThat(Flush.ofRandom(first).depositIn(accumulator, quantizer), isEmpty());
-            expectThrows(CircuitBreakingException.class, () -> Flush.ofRandom(second).depositIn(accumulator, quantizer));
+            assertThat(Flush.ofRandom(second).depositIn(accumulator, quantizer), isEmpty());
         } else {
             Flush flush = Flush.ofRandom(first);
             float[] secondMoment = flush.secondMoment(quantizer);
-            expectThrows(CircuitBreakingException.class, () -> accumulator.addSecondMoment(quantizer, secondMoment, flush.size()));
+            accumulator.addSecondMoment(quantizer, secondMoment, flush.size());
         }
         assertThat(accumulator.refused(), is(true));
         assertThat(accumulator.ramBytesUsed(), equalTo(SHALLOW_BYTES));

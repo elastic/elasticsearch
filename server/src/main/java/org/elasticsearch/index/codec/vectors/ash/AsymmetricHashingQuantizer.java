@@ -12,7 +12,6 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -447,7 +446,7 @@ public final class AsymmetricHashingQuantizer {
         int originalDim,
         CheckedIntFunction<float[], IOException> centroids
     ) throws IOException {
-        if (learns(count, originalDim) == false) {
+        if (learnsFrom(count, originalDim) == false) {
             return seededProjection(originalDim, nDims(originalDim));
         }
         int nDims = nDims(originalDim);
@@ -472,12 +471,8 @@ public final class AsymmetricHashingQuantizer {
         int originalDim,
         CheckedIntFunction<float[], IOException> centroids
     ) throws IOException {
-        if (learns(count, originalDim) == false) {
-            try {
-                accumulator.add(this, vectors, count, centroids);
-            } catch (CircuitBreakingException e) {
-                // the accumulator logged and discarded itself
-            }
+        if (learnsFrom(count, originalDim) == false) {
+            accumulator.add(this, vectors, count, centroids);
             return train(vectors, count, originalDim, centroids);
         }
         int nDims = nDims(originalDim);
@@ -485,11 +480,7 @@ public final class AsymmetricHashingQuantizer {
         try (Releasable ignored = reserve(trainingBytes(count, originalDim, nDims, trainingSize, nTrainingIterations), "ash_train")) {
             TrainingSample sample = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
             if (AshUtils.trace(sample.secondMoment(), originalDim) > 0) {
-                try {
-                    accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
-                } catch (CircuitBreakingException e) {
-                    // the accumulator logged and discarded itself
-                }
+                accumulator.addSecondMoment(this, sample.secondMoment(), sample.size());
             }
             return learnedOrSeeded(sample, vectors, count, centroids, originalDim);
         }
@@ -499,16 +490,16 @@ public final class AsymmetricHashingQuantizer {
      * Whether {@link #train} learns W from {@code count} vectors; for flushes summing their samples, see
      * {@link IvfSegmentConfig.AshConfig#sumsFlushSamples}.
      */
-    private boolean learns(int count, int originalDim) {
-        return method == Method.LEARNED && learns(count, originalDim, nDims(originalDim), nTrainingIterations);
+    private boolean learnsFrom(int count, int originalDim) {
+        return method == Method.LEARNED && canLearn(count, originalDim, nDims(originalDim), nTrainingIterations);
     }
 
     /** Whether a flush or merge configured by {@code ashConfig} learns W from {@code count} vectors, see {@link #train}. */
     public static boolean learns(IvfSegmentConfig.AshConfig ashConfig, int count, int originalDim) {
-        return learns(count, originalDim, ashConfig.projectedDims(originalDim), ashConfig.trainingIterations());
+        return canLearn(count, originalDim, ashConfig.projectedDims(originalDim), ashConfig.trainingIterations());
     }
 
-    private static boolean learns(int count, int originalDim, int nDims, int trainingIterations) {
+    private static boolean canLearn(int count, int originalDim, int nDims, int trainingIterations) {
         return count >= nDims * 2 && (nDims != originalDim || trainingIterations != 0);
     }
 

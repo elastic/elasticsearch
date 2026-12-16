@@ -19,7 +19,6 @@ import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * The W the segments of one shard share, per field, and until there is one, the sum of its flushes' samples that the next
@@ -153,17 +152,13 @@ final class AshProjectionRegistry implements ShardCodecState {
         int requiredSampleSize,
         CircuitBreaker breaker
     ) {
-        AtomicReference<SecondMomentAccumulator> accumulator = new AtomicReference<>();
-        accumulator.set(
-            new SecondMomentAccumulator(
-                field,
-                originalDim,
-                requiredSampleSize,
-                sum -> completed(field, accumulator.get(), new PendingSum(sum, originalDim, nDims)),
-                breaker
-            )
+        return new SecondMomentAccumulator(
+            field,
+            originalDim,
+            requiredSampleSize,
+            (accumulator, sum) -> completed(field, accumulator, new PendingSum(sum, originalDim, nDims)),
+            breaker
         );
-        return accumulator.get();
     }
 
     /** Returns the field's {@link SecondMomentAccumulator} if one was started ({@link #accumulator}) and is still registered. */
@@ -177,22 +172,17 @@ final class AshProjectionRegistry implements ShardCodecState {
      * if a W is shared meanwhile.
      */
     void completed(String field, SecondMomentAccumulator accumulator, PendingSum pending) {
-        // set inside computeIfPresent, as checking the accumulator and handing its sum off must be atomic with accumulator()
-        boolean[] handedOff = new boolean[1];
-        // the sum is pending before the accumulator is removed, so no flush starts another
-        accumulators.computeIfPresent(field, (f, current) -> {
-            if (current != accumulator) {
-                return current;
+        // checking the accumulator and handing its sum off is atomic with accumulator(); the sum is pending before the
+        // accumulator is removed, so no flush starts another
+        accumulators.compute(field, (f, current) -> {
+            if (current == accumulator) {
+                Pending previous = pendingSums.put(f, pending);
+                assert previous == null : "a field's accumulator starts only without a pending sum";
+                return null;
             }
-            Pending previous = pendingSums.put(f, pending);
-            assert previous == null : "a field's accumulator starts only without a pending sum";
-            handedOff[0] = true;
-            return null;
-        });
-        if (handedOff[0] == false) {
             pending.sum().close();
-            return;
-        }
+            return current;
+        });
         // a W shared meanwhile dropped the pending sums before this one was put
         if (shared(field, pending.originalDim(), pending.nDims()).isPresent() && pendingSums.remove(field, pending)) {
             pending.sum().close();

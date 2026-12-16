@@ -49,6 +49,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 /**
@@ -217,6 +218,7 @@ public final class ListingWalkHarness implements StorageProvider {
     volatile boolean failListObjectsRuntime;
     volatile Consumer<String> onListObjectsExit;
     volatile Consumer<String> onListObjectsPageExit;
+    volatile Function<StoragePath, InputStream> onNewStream;
     volatile boolean failListChildrenUnavailable;
     volatile boolean failListChildrenRuntime;
     /** Return {@code null} from {@link #listChildren} after this many successful calls. {@code -1} disables. */
@@ -310,6 +312,11 @@ public final class ListingWalkHarness implements StorageProvider {
     /** Invoked when a {@link #listObjectsPage} call returns. */
     public void setOnListObjectsPageExit(Consumer<String> observer) {
         this.onListObjectsPageExit = observer;
+    }
+
+    /** Hook invoked when opening a stub object stream. */
+    public void setOnNewStream(Function<StoragePath, InputStream> hook) {
+        this.onNewStream = hook;
     }
 
     /** Snapshot of enumerated file paths, in enumeration order. */
@@ -1194,12 +1201,12 @@ public final class ListingWalkHarness implements StorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        return new StubStorageObject(path, length, true);
+        return new StubStorageObject(path, length, exists(path));
     }
 
     @Override
@@ -1232,7 +1239,7 @@ public final class ListingWalkHarness implements StorageProvider {
         boolean inferenceAnchor
     ) {}
 
-    private static final class StubStorageObject extends AbstractTestStorageObject {
+    private final class StubStorageObject extends AbstractTestStorageObject {
         private final StoragePath path;
         private final long length;
         private final boolean exists;
@@ -1245,12 +1252,13 @@ public final class ListingWalkHarness implements StorageProvider {
 
         @Override
         public InputStream newStream() {
-            return InputStream.nullInputStream();
+            Function<StoragePath, InputStream> hook = onNewStream;
+            return hook != null ? hook.apply(path) : InputStream.nullInputStream();
         }
 
         @Override
         public InputStream newStream(long position, long length) {
-            return InputStream.nullInputStream();
+            return newStream();
         }
 
         @Override

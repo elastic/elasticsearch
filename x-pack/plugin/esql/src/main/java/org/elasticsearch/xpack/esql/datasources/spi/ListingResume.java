@@ -16,7 +16,8 @@ import org.elasticsearch.core.Releasable;
  * {@code token} is valid only with the same directory, name prefix, recursive flag, and provider
  * config that produced it. On a parallel slot fan-out reducing scan, {@code slotIndex} names the
  * next slot to emit, {@code token} is that slot's continuation token (or {@code null} when starting
- * a new slot), and {@code fanOut} holds the coordinator's live parallel slot buffer. Every
+ * a new slot), and {@code fanOut} holds the coordinator's live parallel slot buffer; with a
+ * {@code CachedListingPager}, {@code slotIndex} is the next slice offset and {@code token == null}. Every
  * subsequent resume emitted during a fan-out must carry the exact same {@code fanOut} instance
  * because {@code ExternalSliceQueue} retains and closes only the initial continuation's handle; do
  * not copy a resume or swap in a different coordinator.

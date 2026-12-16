@@ -13,8 +13,8 @@ import org.elasticsearch.action.ActionType;
 /**
  * Action type for streaming ES|QL execution on {@code POST /_query/stream}.
  * Unlike {@link EsqlQueryAction}, the response type is {@link ActionResponse.Empty}: the action
- * completes only when compute finishes, so the transport task stays registered and cancellable for
- * the full duration of the query.
+ * completes only when the stream ends: when the consumer gets the footer, cancels or fails the stream, or when the query fails.
+ * So the transport task stays registered and cancellable while the consumer reads the stream.
  *
  * <p>The schema and pages are delivered out-of-band to the {@link EsqlStreamListener} of the
  * {@link EsqlStreamQueryRequest}, which the REST layer sets before dispatching.

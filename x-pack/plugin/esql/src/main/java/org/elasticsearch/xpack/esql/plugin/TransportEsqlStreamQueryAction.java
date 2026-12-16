@@ -107,9 +107,9 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
  * Transport action for streaming ES|QL execution on {@code POST /_query/stream}.
  * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and pages out-of-band
  * (via {@link EsqlStreamQueryRequest#streamSubscriber()}) before compute finishes, so the
- * transport task stays registered for the full duration of the query. This keeps
- * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
- * remains in its close set until compute is done, so a client disconnect issues a cancellation
+ * transport task stays registered until the stream ends, which is after the consumer gets the footer, cancels or fails the stream,
+ * or after the query fails. This keeps {@link org.elasticsearch.rest.action.RestCancellableNodeClient} working correctly: the task
+ * remains in its close set until the stream ends, so a client disconnect issues a cancellation
  * and {@code ((CancellableTask) task)::isCancelled} flips as expected.
  */
 public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQueryRequest, ActionResponse.Empty> {
@@ -550,9 +550,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                 }));
             }, failure -> {
                 computeDone.set(true);
-                Exception consumerFailure = publisher.failure();
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
-                Exception ex = consumerFailure != null ? consumerFailure : QueryCpuCap.resolve(failure, executionInfo);
+                Exception ex = QueryCpuCap.resolve(failure, executionInfo);
                 transportEsqlQueryAction.recordCCSTelemetry(task, executionInfo, request, ex);
                 DriverCompletionInfo workDone = TransportEsqlQueryAction.workDoneBeforeFailure(
                     executionInfo,
@@ -568,14 +567,24 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     threadPool.getThreadContext()
                 );
                 executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
+                Exception actionFailure = withConsumerFailure(publisher, ex);
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
-                    listener.onFailure(ex);
+                    listener.onFailure(actionFailure);
                 } else {
-                    request.streamSubscriber().failBeforeStart(footer, ex, listener);
+                    request.streamSubscriber().failBeforeStart(footer, actionFailure, listener);
                 }
             })
         );
+    }
+
+    private static Exception withConsumerFailure(PageStreamPublisher publisher, Exception computeFailure) {
+        Exception consumerFailure = publisher.failure();
+        if (consumerFailure == null || consumerFailure == computeFailure) {
+            return computeFailure;
+        }
+        consumerFailure.addSuppressed(computeFailure);
+        return consumerFailure;
     }
 
     /**

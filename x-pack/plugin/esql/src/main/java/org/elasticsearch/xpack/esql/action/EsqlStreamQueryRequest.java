@@ -22,7 +22,7 @@ import java.util.Map;
  *
  * The listener is started once analysis is complete and compute is about to start, delivering
  * the schema and pages to the REST layer before the transport action's own response arrives.
- * This keeps the transport task alive for the full duration of compute, so
+ * This keeps the transport task alive until the stream ends, so
  * {@link org.elasticsearch.rest.action.RestCancellableNodeClient} and task cancellation work correctly.
  */
 public class EsqlStreamQueryRequest extends EsqlQueryRequest {

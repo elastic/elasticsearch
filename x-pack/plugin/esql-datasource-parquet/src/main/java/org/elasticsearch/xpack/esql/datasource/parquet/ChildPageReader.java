@@ -114,7 +114,7 @@ final class ChildPageReader implements PageReader, Releasable {
         // Repetition levels, definition levels and values follow each other, the first two each after their length.
         ByteBuffer bytes = page.getBytes().toByteBuffer().slice().order(ByteOrder.LITTLE_ENDIAN);
         if (bytes.limit() < Integer.BYTES) {
-            throw new IllegalArgumentException("the page ends before its repetition levels");
+            throw new IllegalArgumentException("the page ends before the length of its repetition levels");
         }
         long levelsEnd = Integer.toUnsignedLong(bytes.getInt(0)) + Integer.BYTES;
         if (levelsEnd > bytes.limit()) {
@@ -256,7 +256,7 @@ final class ChildPageReader implements PageReader, Releasable {
             try {
                 decoder.readBatch(count, mask, 0);
             } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException("in the " + kind + " levels: " + e.getMessage(), e);
+                throw new IllegalArgumentException(kind + " levels: " + e.getMessage(), e);
             }
         }
 

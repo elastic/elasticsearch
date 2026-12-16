@@ -328,7 +328,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
             try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in [" + FILE + "]: in the repetition levels: level [2] is outside [0, 1]",
+                    "Failed to read the levels of [items.x] in [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
@@ -339,7 +339,23 @@ public class ChildPageReaderTests extends ListReadTestCase {
     public void testTruncatedPageIsRefused() {
         byte[] tooLong = new byte[8];
         tooLong[0] = 100;
-        for (byte[] bytes : List.of(new byte[2], tooLong, new byte[] { -1, -1, -1, -1, 0, 0 })) {
+        Map<byte[], String> pages = Map.of(
+            new byte[2],
+            "the page ends before the length of its repetition levels",
+            tooLong,
+            "the repetition levels are longer than the page",
+            new byte[] { -1, -1, -1, -1, 0, 0 },
+            "the repetition levels are longer than the page",
+            // A run of repetition levels without its value, before definition levels of no length.
+            new byte[] { 1, 0, 0, 0, 2, 0, 0, 0, 0 },
+            "repetition levels: Truncated padded level value",
+            // Nothing after the repetition levels.
+            new byte[4],
+            "Truncated level payload",
+            new byte[] { 0, 0, 0, 0, -1, -1, -1, -1 },
+            "Truncated level payload"
+        );
+        pages.forEach((bytes, expected) -> {
             DataPage page = new DataPageV1(
                 BytesInput.from(bytes),
                 1,
@@ -349,11 +365,16 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 Encoding.RLE,
                 Encoding.PLAIN
             );
-            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", DefinitionLevels.IGNORED)) {
-                String message = expectThrows(IllegalArgumentException.class, x::readPage).getMessage();
-                assertThat(message, containsString("Failed to read the levels of [items.x] in [" + FILE + "]: the "));
+            try (
+                MissingElements missing = MissingElements.of(plan(), breaker);
+                ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
+            ) {
+                assertEquals(
+                    "Failed to read the levels of [items.x] in [" + FILE + "]: " + expected,
+                    expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+                );
             }
-        }
+        });
     }
 
     public void testReadFailureNamesTheChildAndTheFile() {

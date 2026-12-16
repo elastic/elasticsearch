@@ -184,6 +184,7 @@ public abstract class AbstractSearchAsyncAction<Result extends SearchPhaseResult
         this.executor = executor;
         this.request = request;
         this.task = task;
+        task.setDirectoryMetricsSoFar(mergedDirectoryMetrics::get);
         this.listener = ActionListener.runBefore(listener, () -> doneFuture.onResponse(null));
         this.nodeIdToConnection = nodeIdToConnection;
         this.concreteIndexBoosts = concreteIndexBoosts;

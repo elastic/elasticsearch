@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.search;
 
+import org.elasticsearch.index.store.DirectoryMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskId;
 
@@ -23,6 +24,7 @@ public class SearchTask extends CancellableTask {
     private final Supplier<String> descriptionSupplier;
     private SearchProgressListener progressListener = SearchProgressListener.NOOP;
     private Supplier<SearchResponseMerger> searchResponseMergerSupplier;  // used for CCS minimize_roundtrips=true
+    private volatile Supplier<DirectoryMetrics> directoryMetricsSoFar = () -> DirectoryMetrics.EMPTY;
 
     public SearchTask(
         long id,
@@ -69,6 +71,17 @@ public class SearchTask extends CancellableTask {
      */
     public void setSearchResponseMergerSupplier(Supplier<SearchResponseMerger> supplier) {
         this.searchResponseMergerSupplier = supplier;
+    }
+
+    /**
+     * The metrics the shards of this search reported so far, which a search that fails has no response to carry.
+     */
+    public final DirectoryMetrics directoryMetricsSoFar() {
+        return directoryMetricsSoFar.get();
+    }
+
+    final void setDirectoryMetricsSoFar(Supplier<DirectoryMetrics> directoryMetricsSoFar) {
+        this.directoryMetricsSoFar = directoryMetricsSoFar;
     }
 
     /**

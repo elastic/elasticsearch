@@ -24,8 +24,20 @@ public class DownsampleFeatures implements FeatureSpecification {
         "downsample.cumulative_histogram_consecutive_resets_fix"
     );
 
+    /**
+     * Marks the nodes that check the target index of a downsample request:
+     * the caller cannot have privileges on the target that it lacks on the source
+     * the target name cannot be reserved for system indices or system data streams.
+     */
+    public static final NodeFeature TARGET_INDEX_CHECKS = new NodeFeature("downsample.target_index_checks");
+
     @Override
     public Set<NodeFeature> getFeatures() {
         return Set.of(CUMULATIVE_HISTOGRAM_CONSECUTIVE_RESETS_FIX);
+    }
+
+    @Override
+    public Set<NodeFeature> getTestFeatures() {
+        return Set.of(TARGET_INDEX_CHECKS);
     }
 }

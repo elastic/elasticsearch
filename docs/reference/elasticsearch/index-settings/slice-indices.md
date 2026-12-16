@@ -19,7 +19,7 @@ Slices behave like a stricter form of [custom routing](/reference/elasticsearch/
 
 * The slice is used as the routing value, so all documents of a slice are stored on the same shard, and searches that name a slice only go to the shards that hold it.
 * A document's `_id` is unique within its slice, not within the index. The same `_id` can exist in several slices as independent documents.
-* Searches must name the slices they read. A search of a slice index that doesn't name a slice is rejected. Naming a slice is not access control: any caller that can search the index can name any slice.
+* Searches must name the slices they read. A search of a slice index that doesn't name a slice is rejected. Naming a slice isn't access control: a caller that can search the index can name any slice.
 * Documents are sorted by slice on disk, so each slice occupies a contiguous range of every segment. This makes slice-scoped searches efficient.
 * [DiskBBQ](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk) is particularly optimized for slice indices. It clusters the vectors of each slice separately, so a kNN search only visits the vectors of the requested slices. Refer to [kNN search](#slice-knn).
 
@@ -62,7 +62,21 @@ A slice name:
 * Contains only the ASCII letters `a` to `z` and `A` to `Z`, the digits `0` to `9`, and `.`, `_`, `:`, and `-`. Names are case-sensitive.
 * Starts and ends with an ASCII letter or digit. Names that start with `_`, such as `_all`, are reserved.
 
-A name that breaks these rules is rejected with an `invalid [_slice] value` error. The error lists the allowed characters but doesn't mention the rule about the first and last character.
+A name that breaks these rules is rejected with an `invalid [_slice] value` error.
+
+## Plan your slices [slice-planning]
+
+How you group documents into slices decides how data is spread over the shards of the index. Elasticsearch doesn't limit the number of documents or the size of a slice. The limits of the shard that holds a slice apply, and all slices on a shard count toward them. Slices are assigned to shards by their name, so you don't choose which slices share a shard.
+
+Consider the following when you model your slices:
+
+* **A slice is stored on one shard.** A large slice makes its shard large, and searches of that slice slow down as the shard grows.
+* **Skewed slices make skewed shards.** Many small slices spread evenly over shards, while a few very large slices concentrate load on the shards that hold them. Plan for your largest slices rather than the average.
+* **The number of shards is a capacity decision.** More shards spread slices over more shards, so fewer slices share each one. You can't change the number of primary shards of an existing index without a split or reindex, so choose it with growth in mind.
+* **Data streams add capacity by rolling over.** Each backing index is a separate slice index, so the number of shards of the backing indices matters. A slice that spans a rollover has documents in several backing indices.
+* {applies_to}`serverless: preview` On {{serverless-short}}, slice indices start with more primary shards than other indices and are resharded based on the size of their largest shard.
+
+Elasticsearch doesn't report statistics per slice, so measure search latency and document counts per slice in your application, and watch the size of your shards. If a slice becomes too large, you can index its documents under more slice names, for example by adding a date or a hash to the name.
 
 ## Specify the slice in a request [slice-in-requests]
 
@@ -295,7 +309,7 @@ Like a search, an {{esql}} query of a slice index must filter on `_slice`, or it
 
 * A filter that is `_slice == "<slice>"`, `_slice IN (...)`, or several of these combined with `OR`, selects slices. It can be one of several conditions combined with `AND`, such as `WHERE _slice == "slice_a" AND title : "first"`.
 * The filter must come before commands that change the rows, such as `STATS` or `LIMIT`.
-* Other conditions on `_slice` don't select slices, and the query fails: `!=`, `NOT`, `LIKE`, range comparisons, `IS NOT NULL`, and functions of `_slice` such as `TO_LOWER(_slice)`. A `_slice` condition combined with `OR` and a condition on another field fails for the same reason.
+* Other conditions on `_slice`, such as `!=`, `NOT`, `LIKE`, range comparisons, `IS NOT NULL`, and functions of `_slice` like `TO_LOWER(_slice)`, don't select slices yet, and a query that relies on them fails. The same applies to a `_slice` condition combined with `OR` and a condition on another field.
 
 ## Data streams [slice-data-streams]
 
@@ -331,7 +345,7 @@ Searches of the data stream must name slices:
 GET my-slice-stream/slice_a/_search
 ```
 
-A new backing index created by a rollover always keeps the `index.slice.enabled` value of the current write index. A later change to the template only affects new data streams, so you can't turn slices on or off for an existing data stream. Refer to [Data stream caveats](/reference/elasticsearch/index-settings/slice-indices-limitations.md#slice-data-stream-caveats).
+A new backing index created by a rollover always keeps the `index.slice.enabled` value of the current write index. A later change to the template only affects new data streams, so the slice setting of an existing data stream stays as it is. Refer to [Data streams](/reference/elasticsearch/index-settings/slice-indices-limitations.md#slice-data-stream-caveats).
 
 ## Update and delete by query [slice-by-query]
 

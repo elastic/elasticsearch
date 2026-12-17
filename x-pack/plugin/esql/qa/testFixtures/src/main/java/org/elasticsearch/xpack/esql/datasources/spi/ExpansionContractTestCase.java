@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -321,6 +322,26 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
             assertEquals(
                 List.of(List.of(1L, "p"), List.of(1L, "q")),
                 read(second, file, List.of("id", "items.sku"), FormatReader.NO_LIMIT)
+            );
+        }
+    }
+
+    /** The file source configures each file's reader after the expansion is set, so every later setting must keep it. */
+    public void testLaterSettingsKeepTheExpansion() throws IOException {
+        StorageObject file = writeFile(
+            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z"))))
+        );
+        try (
+            FormatReader reader = newReader();
+            FormatReader expanding = reader.withExpansion(List.of(items("qty")));
+            FormatReader pruned = expanding.withPruningConditions(List.of());
+            FormatReader declared = pruned.withDeclaredTypeColumns(Set.of());
+            FormatReader stamped = declared.withReadConfig("config");
+            FormatReader bound = stamped.withBlockFactory(blockFactory())
+        ) {
+            assertEquals(
+                List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(2L, 30L)),
+                read(bound, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
             );
         }
     }

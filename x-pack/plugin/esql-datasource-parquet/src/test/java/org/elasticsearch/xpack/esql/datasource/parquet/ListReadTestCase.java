@@ -235,7 +235,7 @@ public abstract class ListReadTestCase extends ESTestCase {
 
     /**
      * One row per entry of {@code rows}: {@code null} is a null list, otherwise a list of elements, each {@code null} for a
-     * null element or a map of its fields, where a list value is a list of strings.
+     * null element or a map of its fields, where a list value is a list of strings and a map value is a struct.
      */
     static List<Group> groups(MessageType schema, Object... rows) {
         SimpleGroupFactory groups = new SimpleGroupFactory(schema);
@@ -292,6 +292,10 @@ public abstract class ListReadTestCase extends ESTestCase {
             case List<?> list -> {
                 Group inner = group.addGroup(name);
                 list.forEach(v -> inner.addGroup("list").append("element", (String) v));
+            }
+            case Map<?, ?> struct -> {
+                Group inner = group.addGroup(name);
+                struct.forEach((field, v) -> append(inner, (String) field, v));
             }
             default -> throw new AssertionError(value);
         }

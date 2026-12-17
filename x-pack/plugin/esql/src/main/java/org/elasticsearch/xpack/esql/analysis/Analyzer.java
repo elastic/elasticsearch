@@ -798,17 +798,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return DatasetFieldAttribute.column(source, field);
     }
 
-    /**
-     * The nullability of the attribute {@link #datasetFieldAsAttribute} builds for a dataset column.
-     */
-    public static Nullability datasetFieldNullability(DatasetField field) {
-        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
-    }
-
-    private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
-        return FieldAttribute.ofMappedField(source, parentName, name, field, synthetic);
-    }
-
     private static void mappingAsAttributes(List<Attribute> list, Source source, String parentName, Map<String, EsField> mapping) {
         for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
             String name = entry.getKey();
@@ -822,7 +811,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
                 // Nested-scope fields exist only for NESTED_EXPAND. Marking them synthetic keeps them out of name
                 // resolution and out of the query output.
-                FieldAttribute attribute = fieldAttribute(source, parentName, name, t, t instanceof NestedScopeField);
+                FieldAttribute attribute = FieldAttribute.ofMappedField(source, parentName, name, t, t instanceof NestedScopeField);
                 // primitive branch
                 if (DataType.isPrimitive(type)) {
                     list.add(attribute);
@@ -2111,7 +2100,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                FieldAttribute expandedChild = fieldAttribute(
+                FieldAttribute expandedChild = FieldAttribute.ofMappedField(
                     expand.source(),
                     parentName,
                     childName,

@@ -68,8 +68,7 @@ public abstract sealed class NestedAttribute extends ReferenceAttribute permits 
      * name. How a column is named is up to the source: a dataset's is named after this column, and an index's by where its
      * field is in the index, which is the name a shard loads.
      * <p>
-     * A list or a map below the element is a {@link NestedAttribute} of the same source, whose {@link #sourcePath} starts
-     * with this one's, so it gives its own children the same way. Each call gives new columns.
+     * Each call gives new columns.
      */
     public abstract SortedMap<String, List<Attribute>> children(Source source);
 

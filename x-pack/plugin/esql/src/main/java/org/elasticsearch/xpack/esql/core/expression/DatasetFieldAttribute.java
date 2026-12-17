@@ -28,18 +28,6 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         @Nullable String qualifier,
         String name,
         DatasetField field,
-        Nullability nullability,
-        @Nullable NameId id,
-        boolean synthetic
-    ) {
-        this(source, qualifier, name, field, field.name(), nullability, id, synthetic);
-    }
-
-    public DatasetFieldAttribute(
-        Source source,
-        @Nullable String qualifier,
-        String name,
-        DatasetField field,
         String sourcePath,
         Nullability nullability,
         @Nullable NameId id,
@@ -57,15 +45,23 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         return column(source, field, field.name(), field.name());
     }
 
+    /** The nullability of the column {@link #column} builds for a field. */
+    public static Nullability nullability(DatasetField field) {
+        return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+    }
+
     private static ReferenceAttribute column(Source source, DatasetField field, String name, String sourcePath) {
-        Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+        Nullability nullability = nullability(field);
         return switch (field.kind()) {
             case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
             case LIST, MAP -> new DatasetFieldAttribute(source, null, name, field, sourcePath, nullability, null, false);
         };
     }
 
-    /** A list of structs has children. A list of values or of lists, and a map, have none. */
+    /**
+     * A list of structs has children. A list of values or of lists, and a map, have none. A list or a map below the element is
+     * a {@link DatasetFieldAttribute} whose {@link #sourcePath} starts with this one's, so it gives its own children the same way.
+     */
     @Override
     public SortedMap<String, List<Attribute>> children(Source source) {
         SortedMap<String, List<Attribute>> children = new TreeMap<>();

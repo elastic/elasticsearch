@@ -19,8 +19,9 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
- * The parent of an index's nested objects, as a column: the {@link NestedAttribute} whose field is an {@link EsField}. The
- * fields of one nested object are the field's children.
+ * A column that stands for the parent of an index's nested objects: the {@link NestedAttribute} whose field is an
+ * {@link EsField}. The fields of one nested object are the field's children. Like every {@link NestedAttribute} it is a
+ * reference, so it is not the {@link FieldAttribute} of the mapped parent.
  */
 public final class IndexNestedAttribute extends NestedAttribute {
 
@@ -58,10 +59,6 @@ public final class IndexNestedAttribute extends NestedAttribute {
         return children;
     }
 
-    /**
-     * As {@code Analyzer.mappingAsAttributes} gives the columns of an index: by the mapping's keys, widened, with what is
-     * unsupported saying so.
-     */
     private void collect(Source source, String prefix, Map<String, EsField> fields, SortedMap<String, List<Attribute>> children) {
         for (Map.Entry<String, EsField> entry : fields.entrySet()) {
             EsField child = entry.getValue();
@@ -72,7 +69,6 @@ public final class IndexNestedAttribute extends NestedAttribute {
             String path = prefix + entry.getKey();
             Map<String, EsField> below = child.children();
             child = child.withWidenedSmallNumeric();
-            // An object is no column. Its fields are, and so are the other forms of a field indexed in more than one way
             if (DataType.isPrimitive(child.getDataType())) {
                 String childName = sourcePath() + "." + path;
                 String parentName = childName.substring(0, childName.lastIndexOf('.'));

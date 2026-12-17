@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.SortedMap;
@@ -80,7 +81,16 @@ public class NestedAttributeTests extends ESTestCase {
     /** A copy of a dataset's column stays the attribute of a dataset, so its commands read a {@link DatasetField} from it. */
     public void testACopyStaysTheAttributeOfItsSource() {
         DatasetField answers = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
-        NestedAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", answers, Nullability.TRUE, null, false);
+        NestedAttribute column = new DatasetFieldAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            answers,
+            "answers",
+            Nullability.TRUE,
+            null,
+            false
+        );
         Attribute copy = new Alias(Source.EMPTY, "a", column).toAttribute();
         assertThat(copy, instanceOf(DatasetFieldAttribute.class));
         assertSame(answers, ((DatasetFieldAttribute) copy).field());
@@ -188,5 +198,14 @@ public class NestedAttributeTests extends ESTestCase {
         SortedMap<String, List<Attribute>> children = attribute(field).children(Source.EMPTY);
         assertThat(children.keySet(), contains("qty"));
         assertThat(((FieldAttribute) children.get("qty").getFirst()).fieldName().string(), equalTo("items.qty"));
+    }
+
+    /** A field without properties is a column with nothing below it, and a name the mapping gives no field is skipped. */
+    public void testChildrenWithoutPropertiesAndNamesWithoutAField() {
+        Map<String, EsField> mapping = new HashMap<>();
+        mapping.put("qty", new EsField("qty", DataType.LONG, null, true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put("gone", null);
+        EsField field = new EsField("items", DataType.UNSUPPORTED, mapping, false, EsField.TimeSeriesFieldType.NONE);
+        assertThat(attribute(field).children(Source.EMPTY).keySet(), contains("qty"));
     }
 }

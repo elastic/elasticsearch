@@ -22,7 +22,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
     private static final DatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
 
     private static DatasetFieldAttribute attribute(DatasetField field) {
-        return new DatasetFieldAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, null, false);
+        return new DatasetFieldAttribute(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
     }
 
     private static ReferenceAttribute reference(DatasetFieldAttribute attr) {
@@ -51,7 +51,16 @@ public class DatasetFieldAttributeTests extends ESTestCase {
     public void testNotEqualWithDifferentField() {
         DatasetFieldAttribute a = attribute(ANSWERS);
         DatasetField other = DatasetField.list("answers", true, DatasetField.value("e", DataType.LONG, true));
-        DatasetFieldAttribute b = new DatasetFieldAttribute(Source.EMPTY, null, "answers", other, Nullability.TRUE, a.id(), false);
+        DatasetFieldAttribute b = new DatasetFieldAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            other,
+            "answers",
+            Nullability.TRUE,
+            a.id(),
+            false
+        );
         assertNotEquals(a, b);
         assertNotEquals(a.ignoreId(), b.ignoreId());
     }
@@ -128,7 +137,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertThat(copy.sourcePath(), equalTo("items.parts"));
         assertNotEquals(
             inner,
-            new DatasetFieldAttribute(Source.EMPTY, null, "i.parts", inner.field(), Nullability.TRUE, inner.id(), false)
+            new DatasetFieldAttribute(Source.EMPTY, null, "i.parts", inner.field(), "parts", Nullability.TRUE, inner.id(), false)
         );
         Attribute below = inner.children(Source.EMPTY).get("pn").getFirst();
         assertThat(below.name(), equalTo("i.parts.pn"));

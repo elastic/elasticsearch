@@ -119,7 +119,7 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
         DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
         NameId id = new NameId();
-        ReferenceAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, id, false);
+        ReferenceAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, "answers", Nullability.TRUE, id, false);
         ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "answers", field.dataType(), Nullability.TRUE, id, false);
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(ToText.ESQL_TO_TEXT_VALUES_ANALYZER);
         for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {

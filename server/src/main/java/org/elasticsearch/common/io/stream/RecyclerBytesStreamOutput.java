@@ -332,16 +332,10 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         int currentOffset = this.currentOffset;
         final int charCount = str.length();
         int bytesNeededForVInt = vIntLength(charCount);
-<<<<<<< HEAD
         // maximum serialized length is 3 bytes per char + n bytes for the vint
-        if (charCount * 3 + bytesNeededForVInt > maxOffset - currentOffset) {
+        if (/* beware overflow */ (long) charCount * 3 + bytesNeededForVInt > maxOffset - currentOffset) {
             // Technically no need for scratch buffer here, we can do the same thing directly on the pages just with bounds checks -- TODO
             StreamOutputHelper.writeString(str, this);
-=======
-        // maximum serialized length is 3 bytes per char + n bytes for the vInt
-        if (/* beware overflow */ (long) charCount * MAX_CHAR_BYTES + bytesNeededForVInt > maxOffset - currentOffset) {
-            writeStringWithBoundsChecks(charCount, str);
->>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
             return;
         }
 
@@ -384,62 +378,6 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
     }
 
     @Override
-<<<<<<< HEAD
-=======
-    public void writeText(Text text) throws IOException {
-        if (text.hasBytes()) {
-            super.writeText(text);
-            return;
-        }
-        final String str = text.string();
-        final int byteLength = UnicodeUtil.calcUTF16toUTF8Length(str, 0, str.length());
-        final int currentOffset = this.currentOffset;
-        if (/* beware overflow */ byteLength <= maxOffset - currentOffset - Integer.BYTES) {
-            final byte[] currentBufferPool = this.currentBufferPool;
-            ByteUtils.writeIntBE(byteLength, currentBufferPool, currentOffset);
-            final int end = UnicodeUtil.UTF16toUTF8(str, 0, str.length(), currentBufferPool, currentOffset + Integer.BYTES);
-            assert end == currentOffset + Integer.BYTES + byteLength : end + " vs " + currentOffset + " plus " + byteLength;
-            this.currentOffset = end;
-        } else {
-            writeTextWithBoundsChecks(str, byteLength);
-        }
-    }
-
-    // slower (cold) path extracted to its own method to allow fast & hot path to be inlined
-    private void writeTextWithBoundsChecks(String str, int byteLength) throws IOException {
-        writeInt(byteLength);
-        final long startPosition = position();
-        // a code point that straddles the end of a page is encoded here first and then written across the boundary one byte at a time
-        final byte[] straddlingCodePoint = new byte[MAX_CODE_POINT_BYTES];
-        final int charCount = str.length();
-        int i = 0;
-        while (i < charCount) {
-            final byte[] currentBufferPool = this.currentBufferPool;
-            final int currentOffset = this.currentOffset;
-            // no char needs more than MAX_CHAR_BYTES, including the pair of chars making up a supplementary code point
-            int chunkChars = Math.min((this.maxOffset - currentOffset) / MAX_CHAR_BYTES, charCount - i);
-            if (0 < chunkChars && i + chunkChars < charCount && Character.isHighSurrogate(str.charAt(i + chunkChars - 1))) {
-                // leave the whole surrogate pair for the next step, otherwise each half would be encoded as the replacement character
-                chunkChars -= 1;
-            }
-            if (0 < chunkChars) {
-                this.currentOffset = UnicodeUtil.UTF16toUTF8(str, i, chunkChars, currentBufferPool, currentOffset);
-                i += chunkChars;
-            } else {
-                // too little of the page left to fit another char, so this code point straddles the boundary
-                final int chars = Character.charCount(str.codePointAt(i));
-                final int length = UnicodeUtil.UTF16toUTF8(str, i, chars, straddlingCodePoint, 0);
-                for (int b = 0; b < length; b++) {
-                    writeByte(straddlingCodePoint[b]);
-                }
-                i += chars;
-            }
-        }
-        assert position() - startPosition == byteLength : position() - startPosition + " bytes written but expected " + byteLength;
-    }
-
-    @Override
->>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
     public void flush() {
         // nothing to do
     }

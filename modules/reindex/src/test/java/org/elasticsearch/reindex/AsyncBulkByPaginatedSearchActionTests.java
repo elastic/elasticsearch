@@ -2930,11 +2930,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         }
     }
 
-    public void testFirstDocOverTheBudgetGoesAlone() {
-        final int budget = between(1000, 5000);
-        useBulkBudget(budget);
+    public void testFirstDocOverTheMaxSizeGoesAlone() {
+        final int bulkMaxSize = between(1000, 5000);
+        useBulkMaxSize(bulkMaxSize);
         final int small = between(1, 100);
-        final var page = page(false, budget + between(1, 1000), small, small);
+        final var page = page(false, bulkMaxSize + between(1, 1000), small, small);
 
         runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
 
@@ -2944,12 +2944,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a small budget splits deletes while keeping every id once and in order. Delete by query doesn't fetch the source, so
-     * its hits have none and a delete only adds its entry overhead, which a bulk fits while the overhead so far is within the budget.
+     * Assert a small max size splits deletes while keeping every id once and in order. Delete by query doesn't fetch the source, so
+     * its hits have none and a delete only adds its entry overhead, which a bulk fits while the overhead so far is within the max size.
      */
-    public void testSmallBudgetSplitsDeletesWithoutLosingAny() {
+    public void testSmallMaxSizeSplitsDeletesWithoutLosingAny() {
         final int deletesPerBulk = between(1, 5);
-        useBulkBudget((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES - 1);
+        useBulkMaxSize((long) deletesPerBulk * BULK_ENTRY_OVERHEAD_BYTES - 1);
         final int docs = between(2 * deletesPerBulk + 1, 8 * deletesPerBulk);
         final var page = page(docs, 0);
 
@@ -2966,7 +2966,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      */
     public void testScriptRunsOncePerHitWhenAPageWithNoopsIsSplit() {
         final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
+        useBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
         final int docs = between(2 * docsPerBulk + 1, 8 * docsPerBulk);
         final var page = page(docs, DOC_SOURCE_BYTES);
         final Map<String, AtomicInteger> scriptRuns = new ConcurrentHashMap<>();
@@ -2991,12 +2991,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert each bulk takes the smaller of the budget and the docs left under max_docs, so the job writes exactly max_docs docs, and a
+     * Assert each bulk takes the smaller of the max size and the docs left under max_docs, so the job writes exactly max_docs docs, and a
      * page trimmed by max_docs and split into several bulks still counts as one batch.
      */
-    public void testMaxDocsAndBudgetBoundEachBulkByTheSmallerLimit() {
+    public void testMaxDocsAndMaxSizeBoundEachBulkByTheSmallerLimit() {
         final int docsPerBulk = between(2, 5);
-        useBulkBudget(budgetForDocs(docsPerBulk));
+        useBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
         final int maxDocs = between(1, 3 * docsPerBulk);
         testRequest.setMaxDocs(maxDocs);
         final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
@@ -3010,8 +3010,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         page.assertEveryHitReleasedOnce();
     }
 
-    public void testBudgetLoweredBetweenBulksAppliesToTheNextBulk() {
-        useBulkBudget(THREE_DOC_BUDGET);
+    public void testMaxSizeLoweredBetweenBulksAppliesToTheNextBulk() {
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var page = page(10, DOC_SOURCE_BYTES);
         client.bulkObserver = bulk -> {
             if (client.bulks.size() == 1) {
@@ -3027,7 +3027,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     public void testBreakerTripWhileBuildingABulkReleasesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         // Each of the page's four bulks makes one reservation, so this trips the first, a middle or the last bulk.
         final int tripOnReservation = between(1, 4);
         final var reservations = new AtomicInteger();
@@ -3071,7 +3071,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * built, which is the window the throttle delay leaves.
      */
     public void testPageIsFreedWhenTheJobEndsBeforeItsFirstBulkIsBuilt() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         final var consumable = page.consumable();
@@ -3096,7 +3096,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * still building the first bulk.
      */
     public void testFinishingWhileAScriptIsBuildingTheBulkSendsNothingAndFreesEverything() throws Exception {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         final var inScript = new CountDownLatch(1);
@@ -3123,7 +3123,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * Assert cancelling the job while a bulk is in flight, or between two bulks, sends no more bulks and frees the rest of the page.
      */
     public void testCancellingMidPageFreesTheRestOfThePage() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         final boolean duringABulk = randomBoolean();
@@ -3154,7 +3154,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     public void testNon429FailureOfAMiddleBulkFailsTheJobAndFreesEverything() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.bulkFailure = attempt -> attempt == 2 ? new IllegalStateException("bulk failed") : null;
@@ -3173,7 +3173,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     public void testVersionConflictInABulkOfASplitPageFreesEverything() {
         final boolean aborts = randomBoolean();
         testRequest.setAbortOnVersionConflict(aborts);
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(10, DOC_SOURCE_BYTES);
         client.firstItemFailure = attempt -> aborts && attempt != 2 ? null : versionConflict();
@@ -3204,7 +3204,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         } else {
             client.bulksToReject = 1;
         }
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
         final var heldAtRetry = new AtomicReference<List<Object>>();
@@ -3224,7 +3224,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
 
@@ -3237,7 +3237,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     public void testRestOfAPageWhoseFirstBulkWasAlreadySentIsNotCountedAgain() {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var page = page(9, DOC_SOURCE_BYTES);
         page.consumable().consumeHits(3);
 
@@ -3253,7 +3253,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * whole page over the new rate. The rates are far enough apart that a delay worked out from the old rate would fail.
      */
     public void testRethrottleBetweenTheBulksOfASplitPageSetsTheNextPageDelay() throws Exception {
-        useBulkBudget(THREE_DOC_BUDGET);
+        useBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final int hitCount = between(4, 12);
         final int newRate = between(4, 10);
         final var delaysScheduled = new AtomicInteger();
@@ -3289,16 +3289,16 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private static final int DOC_SOURCE_BYTES = 990;
 
     /** Fits three docs of {@link #DOC_SOURCE_BYTES} bytes, since each entry costs its source plus 50 bytes of overhead. */
-    private static final long THREE_DOC_BUDGET = ByteSizeValue.ofKb(3).getBytes();
+    private static final long THREE_DOC_BULK_MAX_SIZE = ByteSizeValue.ofKb(3).getBytes();
 
     /** What {@link BulkRequest#estimatedSizeInBytes()} adds on top of the source for each entry, which is a delete's whole size. */
     private static final int BULK_ENTRY_OVERHEAD_BYTES = 50;
 
     /**
-     * A bulk size that fits exactly {@code docsPerBulk} docs of {@link #DOC_SOURCE_BYTES}. Half the time it is the tightest budget that
+     * A bulk size that fits exactly {@code docsPerBulk} docs of {@link #DOC_SOURCE_BYTES}. Half the time it is the tightest max size that
      * still fits the last doc, so a doc that fits exactly is covered, and otherwise it has a random amount of room left over.
      */
-    private static long budgetForDocs(int docsPerBulk) {
+    private static long bulkMaxSizeForDocs(int docsPerBulk) {
         final long room = randomBoolean() ? -BULK_ENTRY_OVERHEAD_BYTES : randomIntBetween(0, DOC_SOURCE_BYTES - 1);
         return (long) docsPerBulk * (DOC_SOURCE_BYTES + BULK_ENTRY_OVERHEAD_BYTES) + room;
     }
@@ -3315,7 +3315,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private void assertFailureAfterAScriptGrewADocFreesTheBytesReservedForTheBulk(boolean breakerTrips) {
         useBulkSettings(
             Settings.builder()
-                .put(bulkSizeSettings(THREE_DOC_BUDGET))
+                .put(bulkSizeSettings(THREE_DOC_BULK_MAX_SIZE))
                 .put(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.getKey(), ByteSizeValue.ofKb(1))
                 .build()
         );
@@ -3363,8 +3363,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertEverythingFreed(page, breaker);
     }
 
-    private void useBulkBudget(long budgetInBytes) {
-        useBulkSettings(bulkSizeSettings(budgetInBytes));
+    private void useBulkMaxSize(long bulkMaxSizeInBytes) {
+        useBulkSettings(bulkSizeSettings(bulkMaxSizeInBytes));
     }
 
     private void useBulkSettings(Settings nodeSettings) {
@@ -3379,9 +3379,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         reindexSettings = new ReindexSettings(bulkClusterSettings);
     }
 
-    private static Settings bulkSizeSettings(long budgetInBytes) {
+    private static Settings bulkSizeSettings(long bulkMaxSizeInBytes) {
         return Settings.builder()
-            .put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(budgetInBytes).getStringRep())
+            .put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(bulkMaxSizeInBytes).getStringRep())
             .build();
     }
 

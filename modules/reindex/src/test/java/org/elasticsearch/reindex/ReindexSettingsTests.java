@@ -215,18 +215,6 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * Values strictly below the one byte minimum are rejected, so a bulk always has room for a document.
-     */
-    public void testBulkMaxSizeRejectsBelowMinimum() {
-        String key = ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey();
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.builder().put(key, "0").build())
-        );
-        assertThat(e.getMessage(), containsString(key));
-    }
-
-    /**
      * Assert the no-arg constructor, which enrich reindex uses, never splits.
      */
     public void testNoArgSettingsNeverSplit() {

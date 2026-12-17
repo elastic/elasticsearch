@@ -51,6 +51,19 @@ public class ReindexBulkMaxSizeIT extends ReindexTestCase {
         assertRequestBreakerIsReleased();
     }
 
+    public void testReindexWritesEveryDocWhenPagesAreSplit() throws Exception {
+        final int numDocs = between(8, 20);
+        indexLargeDocs("source", numDocs);
+        setBulkMaxSize("256kb");
+
+        final var response = reindex().source("source").destination("dest").get();
+
+        assertThat(response.getBulkFailures(), empty());
+        assertThat(response.getCreated(), equalTo((long) numDocs));
+        assertThat(response.getBatches(), equalTo(1));
+        assertRequestBreakerIsReleased();
+    }
+
     private void indexLargeDocs(String index, int numDocs) {
         for (int i = 0; i < numDocs; i++) {
             prepareIndex(index).setId(Integer.toString(i)).setSource("data", randomAlphaOfLength(DOC_BYTES)).get();

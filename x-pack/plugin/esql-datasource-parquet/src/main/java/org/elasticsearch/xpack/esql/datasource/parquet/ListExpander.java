@@ -273,7 +273,8 @@ final class ListExpander implements Releasable {
      * @param rowsInGroup     how many rows the file says the row group has
      * @param rowsBeforeGroup how many rows the file has before it, to name a row in a failure
      * @param dropsFailed     whether an element with a value that cannot be converted gives no row, rather than a null value
-     * @param rowGroup        which row group of the file this is, from 0, to name it in a failure
+     * @param rowGroup        the place of the row group among those this read covers, from 0, to name it in a failure as the
+     *                        reader of a list column does
      */
     ListExpander(
         ExpansionPlan plan,

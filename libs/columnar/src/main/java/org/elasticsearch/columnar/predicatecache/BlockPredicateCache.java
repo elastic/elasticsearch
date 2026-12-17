@@ -16,6 +16,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * The {@link BlockStates} of the queries run against one segment, least recently used out first. It belongs to the
@@ -112,7 +113,9 @@ public final class BlockPredicateCache implements Releasable {
     private final int blockShift;
     private final int maxEntries;
     private final long maxBytes;
-    /** Least recently used first. */
+    /** Guards the entries and what they are charged; see {@link #states} for why a lookup only tries it. */
+    private final ReentrantLock lock = new ReentrantLock();
+    /** Least recently used first. A lookup reorders it, so a hit takes the lock as a miss does. */
     private final Map<Object, BlockStates> entries = new LinkedHashMap<>(16, 0.75f, true);
     /** What this cache has charged the node for, which is what it holds. */
     private long bytes;
@@ -137,12 +140,27 @@ public final class BlockPredicateCache implements Releasable {
     }
 
     /**
-     * The states for {@code key}, which are all {@link BlockStates#UNKNOWN} the first time, or null when there is no room
-     * for them: the entry is larger than the cache may hold, or nothing is left to evict and the node is at its ceiling,
-     * or the cache is closed. The caller then runs its query without the cache.
+     * The states for {@code key}, which are all {@link BlockStates#UNKNOWN} the first time, or null when there are none to
+     * have: another search holds the cache's lock, the entry is larger than the cache may hold, nothing is left to evict
+     * and the node is at its ceiling, or the cache is closed. The caller then runs its query without the cache.
+     *
+     * <p>As Lucene's {@code LRUQueryCache} does, a search that finds the lock busy runs without the cache rather than
+     * wait for it. A lookup is short, but its key's {@code equals} can be as costly as a large set of terms or a large
+     * automaton, and a search must never queue behind the cache.
      */
     @Nullable
-    public synchronized BlockStates states(Object key) {
+    public BlockStates states(Object key) {
+        if (lock.tryLock() == false) {
+            return null;
+        }
+        try {
+            return statesLocked(key);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private BlockStates statesLocked(Object key) {
         final BlockStates found = entries.get(key);
         if (found != null) {
             return found;
@@ -183,25 +201,46 @@ public final class BlockPredicateCache implements Releasable {
     }
 
     /** Forgets everything, so the next query of each kind starts with every block unknown. */
-    public synchronized void clear() {
-        entries.clear();
-        totalBytes.addAndGet(-bytes);
-        bytes = 0;
+    public void clear() {
+        lock.lock();
+        try {
+            entries.clear();
+            totalBytes.addAndGet(-bytes);
+            bytes = 0;
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** Gives back everything and takes no more entries, as the segment it belongs to is closed. */
     @Override
-    public synchronized void close() {
-        clear();
-        closed = true;
+    public void close() {
+        // Waits for the lock, as a lookup does not: what the cache holds must go back.
+        lock.lock();
+        try {
+            clear();
+            closed = true;
+        } finally {
+            lock.unlock();
+        }
     }
 
-    public synchronized int size() {
-        return entries.size();
+    public int size() {
+        lock.lock();
+        try {
+            return entries.size();
+        } finally {
+            lock.unlock();
+        }
     }
 
     /** What this cache holds, estimated: the states and a share for the key and the map. */
-    public synchronized long ramBytesUsed() {
-        return bytes;
+    public long ramBytesUsed() {
+        lock.lock();
+        try {
+            return bytes;
+        } finally {
+            lock.unlock();
+        }
     }
 }

@@ -26,6 +26,9 @@ import org.junit.After;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.found;
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.indexOneSegment;
@@ -169,5 +172,41 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
             }
             assertEquals("closing the reader gave them back", before, BlockPredicateCache.totalRamBytesUsed());
         }
+    }
+
+    /**
+     * A lookup that finds another holding the lock gets nothing and runs without the cache, rather than wait. The lock is held
+     * by a real lookup, whose key takes its time computing its hash, as a key of many terms or a large automaton does.
+     */
+    public void testALookupDoesNotWaitForABusyLock() throws Exception {
+        final BlockPredicateCache cache = newCache(between(7, 10), 128, Long.MAX_VALUE);
+        final CountDownLatch inside = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final Object slowKey = new Object() {
+            @Override
+            public int hashCode() {
+                inside.countDown();
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return 42;
+            }
+        };
+        final AtomicReference<BlockStates> slow = new AtomicReference<>();
+        final Thread holder = new Thread(() -> slow.set(cache.states(slowKey)));
+        holder.start();
+        try {
+            assertTrue(inside.await(10, TimeUnit.SECONDS));
+            assertNull("the lock is busy, so the lookup gets nothing", cache.states("other"));
+        } finally {
+            release.countDown();
+            holder.join(10_000);
+        }
+        assertNotNull("the lookup that held the lock got its entry", slow.get());
+        assertNotNull("once the lock is free a lookup takes it", cache.states("other"));
+        assertEquals(2, cache.size());
     }
 }

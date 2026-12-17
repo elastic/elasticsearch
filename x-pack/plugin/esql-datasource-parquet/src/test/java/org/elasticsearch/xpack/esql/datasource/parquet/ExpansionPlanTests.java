@@ -752,8 +752,10 @@ public class ExpansionPlanTests extends ESTestCase {
      * A repeated group in the element, without the annotation of a list, is a list of structs: inference describes it as one,
      * and so does the format. Its element is the group itself, which is never null.
      */
-    public void testRepeatedGroupInTheElementIsAListOfStructs() {
+    public void testRepeatedGroupInTheElementIsAListOfStructs() throws IOException {
         String text = collection("standard", "optional int64 x; repeated group parts { optional int64 n; }", false);
+        DatasetField element = inferred(MessageTypeParser.parseMessageType(text), "items").children().get(DatasetField.ELEMENT_NAME);
+        assertTrue(element.children().get("parts").isListOfStructs());
         Resolved resolved = resolveItems(text, value("x", DataType.LONG), parts(value("n", DataType.LONG)));
         ExpansionPlan plan = resolved.plan();
         assertEquals(
@@ -892,9 +894,29 @@ public class ExpansionPlanTests extends ESTestCase {
         );
         assertEquals(List.of(4, 4, 7, 7), IntStream.range(0, 4).mapToObj(plan::structDefLevel).toList());
         for (int slot = 0; slot < 4; slot++) {
-            ExpansionPlan.Step list = plan.steps().get(plan.fields().get(slot).step());
-            MissingElements.of(list, plan.structDefLevel(slot), new NoopCircuitBreaker("test")).close();
+            MissingElements.of(plan.step(slot), plan.structDefLevel(slot), new NoopCircuitBreaker("test")).close();
         }
+    }
+
+    /** A struct of the outer element that is deeper than the inner element is still a struct of the outer list only. */
+    public void testSharedStructOfAnOuterElementDeeperThanTheInnerElement() {
+        String text = "message m { optional group items (LIST) { repeated group list { optional group element { "
+            + "optional group s { optional group u { optional group v { optional group w { optional int64 a; optional int64 b; } } } } "
+            + "optional group parts (LIST) { repeated group list { optional group element { optional int64 n; } } } } } } }";
+        DatasetField w = DatasetField.struct("w", true, Map.of("a", value("a", DataType.LONG), "b", value("b", DataType.LONG)));
+        DatasetField v = DatasetField.struct("v", true, Map.of("w", w));
+        DatasetField s = DatasetField.struct("s", true, Map.of("u", DatasetField.struct("u", true, Map.of("v", v))));
+        ExpansionPlan plan = ExpansionPlan.resolve(
+            MessageTypeParser.parseMessageType(text),
+            request("items", s, parts(value("n", DataType.LONG))),
+            FILE
+        ).plan();
+        assertEquals(List.of(new ExpansionPlan.Step("items", 1, 3, true), new ExpansionPlan.Step("items.parts", 2, 6, true)), plan.steps());
+        assertEquals(
+            List.of("items.s.u.v.w.a", "items.s.u.v.w.b", "items.parts.n"),
+            plan.fields().stream().map(ExpansionPlan.Field::name).toList()
+        );
+        assertEquals(List.of(new ExpansionPlan.SharedStruct("items.s.u.v.w", 0, 1, 7)), plan.sharedStructs());
     }
 
     public void testCountsTheInnerListWhenNoChildOfItIsRead() {

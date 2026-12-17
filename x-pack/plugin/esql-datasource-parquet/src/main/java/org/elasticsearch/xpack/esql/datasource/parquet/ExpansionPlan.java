@@ -57,7 +57,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
      *
      * @param name as a projection names it
      * @param step the index in {@link #steps} of the list whose element holds it, or of the innermost step when the file
-     *             does not have its list
+     *             does not have its list as a list of structs
      * @param info {@code null} when the child is null in every element
      */
     record Field(String name, int step, @Nullable ColumnInfo info) {}
@@ -65,6 +65,11 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
     /** The last list of the chain that the file has, whose entries are the output rows. */
     Step innermost() {
         return steps.getLast();
+    }
+
+    /** The list whose element holds the child at {@code slot} of {@link #fields}. */
+    Step step(int slot) {
+        return steps.get(fields.get(slot).step());
     }
 
     /** {@link Step#elementDefLevel} of the innermost step. */
@@ -88,7 +93,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
      * element's when it shares none.
      */
     int structDefLevel(int slot) {
-        int level = steps.get(fields.get(slot).step()).elementDefLevel();
+        int level = step(slot).elementDefLevel();
         for (SharedStruct shared : sharedStructs) {
             if (shared.first() == slot || shared.second() == slot) {
                 level = Math.max(level, shared.defLevel());
@@ -237,7 +242,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         return inElement && isRepeatedStruct(collection) ? listPath : null;
     }
 
-    /** As inference sees it: a field of a struct that is repeated is a list, and a group that is no list or map a struct. */
+    /** As inference sees it: a field of a struct that is repeated is a list, and a group that is no list, map or variant a struct. */
     private static boolean isRepeatedStruct(Type field) {
         return ParquetFormatReader.single(field) == false && ParquetFormatReader.isStruct(field);
     }

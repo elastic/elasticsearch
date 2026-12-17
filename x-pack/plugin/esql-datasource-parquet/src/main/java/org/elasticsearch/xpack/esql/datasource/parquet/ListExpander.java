@@ -125,13 +125,7 @@ final class ListExpander implements Releasable {
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(
-                name,
-                info.descriptor(),
-                pages,
-                breaker,
-                MissingElements.of(plan.steps().get(plan.fields().get(slot).step()), plan.structDefLevel(slot), breaker)
-            );
+            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan.step(slot), plan.structDefLevel(slot), breaker));
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);

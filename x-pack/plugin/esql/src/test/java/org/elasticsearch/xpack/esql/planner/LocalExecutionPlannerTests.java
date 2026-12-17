@@ -684,8 +684,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
-     * The limit pushed into a scan that expands counts file rows, each of which gives at least one row, so the read is shaped
-     * as without the expansion, and a limit above the scan observes the rows it gives.
+     * A limit pushed into a scan that expands counts file rows, not element rows. So the expansion does not change how the
+     * read is shaped. A limit above the scan still applies to the rows the scan returns.
      */
     public void testScanThatExpandsIsShapedByItsFileRows() {
         ExternalSourceExec scan = scanThatExpandsItems().withPushedLimit(5);

@@ -78,7 +78,8 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
             randomAlphaOfLength(10),
             sessionId,
             randomConfiguration(query, randomTables()),
-            new RemoteClusterPlan(physicalPlan, targetIndices, originalIndices)
+            new RemoteClusterPlan(physicalPlan, targetIndices, originalIndices),
+            randomBoolean() ? null : SnapshotReadersTests.randomReaders()
         );
         request.setParentTask(randomAlphaOfLength(10), randomNonNegativeLong());
         return request;
@@ -86,13 +87,14 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
 
     @Override
     protected ClusterComputeRequest mutateInstance(ClusterComputeRequest in) throws IOException {
-        return switch (between(0, 4)) {
+        return switch (between(0, 5)) {
             case 0 -> {
                 var request = new ClusterComputeRequest(
                     randomValueOtherThan(in.clusterAlias(), () -> randomAlphaOfLength(10)),
                     in.sessionId(),
                     in.configuration(),
-                    in.remoteClusterPlan()
+                    in.remoteClusterPlan(),
+                    in.snapshot()
                 );
                 request.setParentTask(in.getParentTask());
                 yield request;
@@ -102,7 +104,8 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
                     in.clusterAlias(),
                     randomValueOtherThan(in.sessionId(), () -> randomAlphaOfLength(10)),
                     in.configuration(),
-                    in.remoteClusterPlan()
+                    in.remoteClusterPlan(),
+                    in.snapshot()
                 );
                 request.setParentTask(in.getParentTask());
                 yield request;
@@ -112,7 +115,8 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
                     in.clusterAlias(),
                     in.sessionId(),
                     randomValueOtherThan(in.configuration(), ConfigurationTestUtils::randomConfiguration),
-                    in.remoteClusterPlan()
+                    in.remoteClusterPlan(),
+                    in.snapshot()
                 );
                 request.setParentTask(in.getParentTask());
                 yield request;
@@ -127,7 +131,8 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
                         plan.plan(),
                         randomArrayOtherThan(plan.targetIndices(), () -> generateRandomStringArray(10, 10, false, false)),
                         plan.originalIndices()
-                    )
+                    ),
+                    in.snapshot()
                 );
                 request.setParentTask(in.getParentTask());
                 yield request;
@@ -148,7 +153,19 @@ public class ClusterRequestTests extends AbstractWireSerializingTestCase<Cluster
                                 () -> IndicesOptions.fromOptions(randomBoolean(), randomBoolean(), randomBoolean(), randomBoolean())
                             )
                         )
-                    )
+                    ),
+                    in.snapshot()
+                );
+                request.setParentTask(in.getParentTask());
+                yield request;
+            }
+            case 5 -> {
+                var request = new ClusterComputeRequest(
+                    in.clusterAlias(),
+                    in.sessionId(),
+                    in.configuration(),
+                    in.remoteClusterPlan(),
+                    randomValueOtherThan(in.snapshot(), () -> randomBoolean() ? null : SnapshotReadersTests.randomReaders())
                 );
                 request.setParentTask(in.getParentTask());
                 yield request;

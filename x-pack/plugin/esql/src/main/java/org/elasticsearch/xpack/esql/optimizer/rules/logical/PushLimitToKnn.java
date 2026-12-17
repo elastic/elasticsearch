@@ -21,8 +21,6 @@ import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
-import static org.elasticsearch.index.query.MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K;
-
 /**
  * Traverses the logical plan and pushes down the limit to filter predicates that can execute a kNN search, including MATCH on dense semantic text.
  *
@@ -81,7 +79,7 @@ public class PushLimitToKnn extends OptimizerRules.ParameterizedOptimizerRule<Li
             if (exp instanceof Knn knn) {
                 return knn.withImplicitK((Integer) limit.limit().fold(ctx.foldCtx()));
             }
-            if (pushToMatch && exp instanceof Match match && ctx.minimumVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            if (pushToMatch && exp instanceof Match match) {
                 return match.withImplicitK((Integer) limit.limit().fold(ctx.foldCtx()));
             }
             return exp;

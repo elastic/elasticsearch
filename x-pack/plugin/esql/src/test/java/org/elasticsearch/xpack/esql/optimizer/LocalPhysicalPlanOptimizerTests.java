@@ -1939,8 +1939,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 var actualLuceneQuery = as(fieldExtract.child(), EsQueryExec.class).query();
 
                 var expectedLuceneQuery = new MatchQueryBuilder(fieldName, expectedValueProvider.apply(queryValue)).lenient(true);
-                if (fieldDataType == DataType.TEXT
-                    && analyzer.context().minimumVersion().supports(MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K)) {
+                if (fieldDataType == DataType.TEXT) {
                     expectedLuceneQuery.semanticK(1000);
                 }
                 assertThat("Unexpected match query for data type " + fieldDataType, actualLuceneQuery, equalTo(expectedLuceneQuery));
@@ -2077,16 +2076,11 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
     }
 
     public void testSemanticMatchUsesNearestLimit() {
-        var analyzer = EsqlTestUtils.analyzer()
-            .configuration(config)
-            .addIndex("test", "mapping-all-types.json")
-            .minimumTransportVersion(randomVersionSupporting(MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K))
-            .buildAnalyzer();
+        var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
         for (String predicate : List.of("MATCH(text, \"violins\")", "text : \"violins\"")) {
-            var plan = plannerOptimizer.plan(
+            var plan = planner.plan(
                 "FROM test METADATA _score | WHERE " + predicate + " | LIMIT 3 | SORT _score DESC | LIMIT 1",
-                IS_SV_STATS,
-                analyzer
+                IS_SV_STATS
             );
             var match = as(plan.collect(EsQueryExec.class).getFirst().query(), MatchQueryBuilder.class);
             assertEquals(Integer.valueOf(3), match.semanticK());

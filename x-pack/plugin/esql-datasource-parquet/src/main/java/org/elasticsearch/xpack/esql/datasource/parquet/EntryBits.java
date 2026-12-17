@@ -117,6 +117,20 @@ final class EntryBits implements Releasable {
         return count;
     }
 
+    /**
+     * The first of the first {@code count} entries that is set here while the entry {@code ahead} after it is not set in
+     * {@code other}, or {@code count}. {@code other} has at least {@code count + ahead} entries.
+     */
+    int firstSetWithout(EntryBits other, int ahead, int count) {
+        for (int i = 0; i < count; i += 64) {
+            long alone = word(i) & ~other.word(i + ahead);
+            if (alone != 0) {
+                return Math.min(count, i + Long.numberOfTrailingZeros(alone));
+            }
+        }
+        return count;
+    }
+
     /** The first set bit in {@code [from, to)}, or {@code to}. */
     int nextSet(int from, int to) {
         for (int i = from; i < to; i += 64) {

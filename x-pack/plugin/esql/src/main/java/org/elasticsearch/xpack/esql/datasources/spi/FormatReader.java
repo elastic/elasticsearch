@@ -294,7 +294,8 @@ public interface FormatReader extends Closeable {
      * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
      * may not list the field. The reader converts it as it would a top-level column of the same types.
      * <p>
-     * An empty {@code columns} means no expansion and returns {@code this}. A format that expands refuses more than one
+     * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
+     * expands returns one that does not. A format that expands refuses more than one
      * column with an {@link IllegalArgumentException}, since the first version expands only one. A later call replaces an
      * earlier one. Every other setting applied to the returned reader keeps the expansion.
      *

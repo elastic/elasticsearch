@@ -468,11 +468,30 @@ class QueryConcurrencyBudget implements Closeable, RowGroupScheduler {
             lock.unlock();
         }
         runCompletions(completions);
-        for (RowGroupIo io : toCancel) {
-            io.cancel();
+        try {
+            cancelLeases(toCancel);
+        } finally {
+            if (allocator != null) {
+                allocator.deregister(this);
+            }
         }
-        if (allocator != null) {
-            allocator.deregister(this);
+    }
+
+    private static void cancelLeases(List<RowGroupIo> toCancel) {
+        RuntimeException failure = null;
+        for (RowGroupIo io : toCancel) {
+            try {
+                io.cancel();
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else if (failure != e) {
+                    failure.addSuppressed(e);
+                }
+            }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 

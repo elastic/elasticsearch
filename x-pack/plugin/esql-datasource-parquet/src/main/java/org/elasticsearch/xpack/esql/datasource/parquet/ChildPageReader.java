@@ -38,7 +38,7 @@ final class ChildPageReader implements PageReader, Releasable {
     /** Levels decoded at a time; keeps the masks small however large a page is. */
     private static final int CHUNK = 4096;
 
-    private final PageReader pages;
+    private final ReadAheadPages pages;
     private final ColumnDescriptor descriptor;
     private final String name;
     private final String fileLocation;
@@ -52,7 +52,6 @@ final class ChildPageReader implements PageReader, Releasable {
     private final Entries entries;
     /** The pages {@link #readAhead} took the levels out of, for {@link #readPage} to give. */
     private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
-    private boolean keptEarlier;
 
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
     ChildPageReader(
@@ -64,7 +63,7 @@ final class ChildPageReader implements PageReader, Releasable {
         MissingElements missing
     ) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
-        this.pages = pages;
+        this.pages = ReadAheadPages.of(pages);
         this.descriptor = descriptor;
         this.name = name;
         this.fileLocation = fileLocation;
@@ -112,13 +111,7 @@ final class ChildPageReader implements PageReader, Releasable {
      * @return {@code false} after the last page
      */
     boolean readAhead() {
-        DataPage page;
-        if (pages instanceof PrefetchedPageReader prefetched) {
-            keptEarlier = true;
-            page = flattened(prefetched.readPageKeepingEarlier());
-        } else {
-            page = flattened(pages.readPage());
-        }
+        DataPage page = flattened(pages.readPageKeepingEarlier());
         if (page == null) {
             return false;
         }
@@ -138,10 +131,7 @@ final class ChildPageReader implements PageReader, Releasable {
             return next;
         }
         // Whoever decodes the values asks for a page when it is done with the one before, the last of those read ahead.
-        if (keptEarlier && pages instanceof PrefetchedPageReader prefetched) {
-            prefetched.releaseEarlier();
-            keptEarlier = false;
-        }
+        pages.releaseEarlier();
         return flattened(pages.readPage());
     }
 

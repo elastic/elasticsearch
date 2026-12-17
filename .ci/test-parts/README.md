@@ -39,9 +39,9 @@ as fast, so a week of noise doesn't flip it. `--parts N` sets the count.
 ## Refreshing
 
 The `elasticsearch-ci-parts-refresh` pipeline (`.buildkite/scripts/ci-parts/refresh.sh`) runs weekly: it regenerates
-all three files from the last 7 days, runs `./gradlew updateCIBwcVersions` so the generated pipelines list the new parts,
-checks the result and opens or updates one pull request from the `ci-parts/auto-rebalance` branch. Run it locally with
-`DRY_RUN=true` and `CI_STATS_URL`/`CI_STATS_API_KEY` set to see what it would propose.
+all three files from the last 7 days, checks the result and opens or updates one pull request from the
+`ci-parts/auto-rebalance` branch. The pipelines read the part counts from these files, so nothing else changes. Run it
+locally with `DRY_RUN=true` and `CI_STATS_URL`/`CI_STATS_API_KEY` set to see what it would propose.
 
 By hand, with a read-only key for the CI stats cluster's `gradle-tasks` index:
 

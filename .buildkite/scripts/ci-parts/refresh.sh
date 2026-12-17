@@ -1,9 +1,9 @@
 #!/bin/bash
 
 # Weekly CI part rebalancing: regenerates .ci/test-parts/{check,bwc,bc-upgrade}.json from the last week of pull request
-# part jobs, part counts included (see choosePartCount in plan.ts), regenerates the pipelines with updateCIBwcVersions
-# so they list the new parts, checks the result, and opens or updates one pull request from a fixed branch for a person
-# to review and merge.
+# part jobs, part counts included (see choosePartCount in plan.ts), checks the result, and opens or updates one pull
+# request from a fixed branch for a person to review and merge. Pipelines read the part counts from those files when
+# they run or are uploaded, so the files are the whole change.
 #
 # CI_STATS_URL / CI_STATS_API_KEY are read from Vault when unset. GH_TOKEN (set by the pre-command hook) is needed
 # unless DRY_RUN=true, which stops after printing the pull request description and the diff.
@@ -18,7 +18,7 @@ PR_BRANCH=ci-parts/auto-rebalance
 BASE_BRANCH="${BUILDKITE_BRANCH:-main}"
 REPO=elastic/elasticsearch
 SUITES=(check bwc bc-upgrade)
-CHANGED_PATHS=(.ci/test-parts .buildkite/pipelines)
+CHANGED_PATHS=(.ci/test-parts)
 
 if [[ -z "${CI_STATS_URL:-}" || -z "${CI_STATS_API_KEY:-}" ]]; then
   CI_STATS_URL=$(vault read -field=url secret/ci/elastic-elasticsearch/ci-stats)
@@ -35,12 +35,12 @@ gradle() {
   fi
 }
 
-# updateCIBwcVersions expands the suites' part lists into the generated pipelines only once their templates use the
-# part placeholders; until then a new part count would leave pipelines without the new parts
-if grep -rqF --include='*.template.yml' -e '$CHECK_PARTS' -e '$CHECK_PART_TASKS' .buildkite/pipelines; then
-  GENERATED_PART_LISTS=true
+# Fixed pipelines take their part lists from .ci/test-parts once render.ts fills them in at upload; before that they
+# list their parts by hand, and a new part count would leave them without the new parts
+if [[ -f .buildkite/scripts/pipelines/render.ts ]]; then
+  PIPELINES_FOLLOW_PARTS=true
 else
-  GENERATED_PART_LISTS=false
+  PIPELINES_FOLLOW_PARTS=false
 fi
 
 WORK=build/ci-parts-refresh
@@ -50,18 +50,14 @@ mkdir -p "$WORK"
 for suite in "${SUITES[@]}"; do
   echo "--- Export $suite"
   args=(--suite "$suite" --days "$DAYS" --summary "$WORK/$suite.json")
-  if [[ "$GENERATED_PART_LISTS" != "true" ]]; then
-    # nothing can bring the pipelines in line with a new part count, so keep the checked-in one
+  if [[ "$PIPELINES_FOLLOW_PARTS" != "true" ]]; then
     args+=(--parts "$(node -p "require('./.ci/test-parts/$suite.json').parts")")
   fi
   node .buildkite/scripts/ci-parts/export.ts "${args[@]}"
 done
 
-if [[ "$GENERATED_PART_LISTS" == "true" ]]; then
-  echo "--- Regenerate pipelines with the part counts"
-  gradle updateCIBwcVersions
-else
-  echo "--- Pipeline templates have no part placeholders; part counts stay as checked in"
+if [[ "$PIPELINES_FOLLOW_PARTS" != "true" ]]; then
+  echo "--- Pipelines list their parts by hand; part counts stay as checked in"
 fi
 
 summaries=()

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -81,8 +82,9 @@ public final class ExpandedColumns {
     }
 
     /**
-     * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs. Each
-     * element field it reads needs a scan column. The scan cannot also read the column to expand itself as a column.
+     * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs that
+     * {@link ExpansionRequest#of} accepts, so the reader can be asked for it: each element field it reads is a value, not a
+     * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read the column to expand itself as a column.
      * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
      * for those last two.
      * <p>
@@ -118,6 +120,13 @@ public final class ExpandedColumns {
         if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
             throw new IllegalStateException("a scan cannot expand [" + expanded.name() + "], which is not a list of structs");
         }
+        // The reader is asked for the same column, so the scan refuses what the reader would
+        ExpansionRequest request;
+        try {
+            request = ExpansionRequest.of(expanded);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("a scan " + e.getMessage(), e);
+        }
         for (Attribute column : columns) {
             if (PhysicalNames.translate(column.name(), renames).equals(expanded.name())) {
                 throw new IllegalStateException("a scan that expands [" + expanded.name() + "] cannot also read it as a column");
@@ -133,13 +142,9 @@ public final class ExpandedColumns {
                     + columns.stream().map(Attribute::name).toList()
             );
         }
-        Set<String> fields = new HashSet<>();
-        for (String path : element.leaves().keySet()) {
-            fields.add(expanded.name() + "." + path);
-        }
         for (Attribute column : columns) {
             String nameInFile = PhysicalNames.translate(column.name(), renames);
-            if (isBelow(expanded, nameInFile) && fields.contains(nameInFile) == false) {
+            if (isBelow(expanded, nameInFile) && request.children().containsKey(nameInFile) == false) {
                 String read = nameInFile.equals(column.name())
                     ? "[" + column.name() + "],"
                     : "[" + column.name() + "], named [" + nameInFile + "] in the file,";

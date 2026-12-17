@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 170875
+pr: 170911
+summary: Apply the KNN threshold to runtime scores
+type: bug

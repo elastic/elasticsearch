@@ -27,7 +27,8 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.escf.EscfBatch;
-import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -83,6 +84,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
+    // A single value next to a multi-value of the same column is an array of one, and a null stays absent
     public void testMultiValuedLong() throws IOException {
         try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(3)) {
             b.beginPositionEntry().appendLong(10_000_000_000L).appendLong(20_000_000_000L).endPositionEntry();
@@ -90,7 +92,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
             b.appendNull();
             assertThat(
                 rows(List.of(DataType.LONG), b.build()),
-                equalTo(List.of(Map.of("c0", List.of(10_000_000_000L, 20_000_000_000L)), Map.of("c0", 30_000_000_000L), Map.of()))
+                equalTo(List.of(Map.of("c0", List.of(10_000_000_000L, 20_000_000_000L)), Map.of("c0", List.of(30_000_000_000L)), Map.of()))
             );
         }
     }
@@ -99,7 +101,59 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         try (DoubleBlock.Builder b = blockFactory().newDoubleBlockBuilder(2)) {
             b.beginPositionEntry().appendDouble(1.1).appendDouble(2.2).endPositionEntry();
             b.appendDouble(3.3);
-            assertThat(rows(List.of(DataType.DOUBLE), b.build()), equalTo(List.of(Map.of("c0", List.of(1.1, 2.2)), Map.of("c0", 3.3))));
+            assertThat(
+                rows(List.of(DataType.DOUBLE), b.build()),
+                equalTo(List.of(Map.of("c0", List.of(1.1, 2.2)), Map.of("c0", List.of(3.3))))
+            );
+        }
+    }
+
+    /**
+     * A column that holds single values in its first pages and a multi-value in a later one is an array column, which the batch
+     * mappers take, and not a union. Its rows without a value stay absent.
+     */
+    public void testMultiValueInALaterPageMakesAnArrayColumn() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+                b.appendLong(1L);
+                b.appendNull();
+                appendPage(builder, List.of(DataType.LONG), b.build());
+            }
+            try (LongBlock.Builder b = blockFactory().newLongBlockBuilder(2)) {
+                b.beginPositionEntry().appendLong(2L).appendLong(3L).endPositionEntry();
+                b.appendLong(4L);
+                appendPage(builder, List.of(DataType.LONG), b.build());
+            }
+            try (EscfBatch batch = builder.build()) {
+                assertThat(EscfColumnKind.name(batch.column(0).kind()), equalTo(EscfColumnKind.name(EscfColumnKind.ARRAY)));
+                assertThat(
+                    toMaps(batch),
+                    equalTo(List.of(Map.of("c0", List.of(1)), Map.of(), Map.of("c0", List.of(2, 3)), Map.of("c0", List.of(4))))
+                );
+            }
+        }
+    }
+
+    /** Booleans have no array column, so a boolean column with a multi-value in a later page is still a union. */
+    public void testBooleanMultiValueInALaterPageMakesAUnion() throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            try (BooleanBlock.Builder b = blockFactory().newBooleanBlockBuilder(2)) {
+                b.appendBoolean(true);
+                b.appendNull();
+                appendPage(builder, List.of(DataType.BOOLEAN), b.build());
+            }
+            try (BooleanBlock.Builder b = blockFactory().newBooleanBlockBuilder(2)) {
+                b.beginPositionEntry().appendBoolean(true).appendBoolean(false).endPositionEntry();
+                b.appendBoolean(false);
+                appendPage(builder, List.of(DataType.BOOLEAN), b.build());
+            }
+            try (EscfBatch batch = builder.build()) {
+                assertThat(EscfColumnKind.name(batch.column(0).kind()), equalTo(EscfColumnKind.name(EscfColumnKind.UNION)));
+                assertThat(
+                    toMaps(batch),
+                    equalTo(List.of(Map.of("c0", true), Map.of(), Map.of("c0", List.of(true, false)), Map.of("c0", false)))
+                );
+            }
         }
     }
 
@@ -134,7 +188,10 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(2)) {
             b.beginPositionEntry().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).endPositionEntry();
             b.appendBytesRef(new BytesRef("c"));
-            assertThat(rows(List.of(DataType.KEYWORD), b.build()), equalTo(List.of(Map.of("c0", List.of("a", "b")), Map.of("c0", "c"))));
+            assertThat(
+                rows(List.of(DataType.KEYWORD), b.build()),
+                equalTo(List.of(Map.of("c0", List.of("a", "b")), Map.of("c0", List.of("c"))))
+            );
         }
     }
 
@@ -226,11 +283,14 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    public void testMixedStringCardinalityKeepsScalarRows() throws IOException {
+    public void testSingleStringBeforeAMultiValueIsAnArrayOfOne() throws IOException {
         try (BytesRefBlock.Builder b = blockFactory().newBytesRefBlockBuilder(2)) {
             b.appendBytesRef(new BytesRef("c"));
             b.beginPositionEntry().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).endPositionEntry();
-            assertThat(rows(List.of(DataType.KEYWORD), b.build()), equalTo(List.of(Map.of("c0", "c"), Map.of("c0", List.of("a", "b")))));
+            assertThat(
+                rows(List.of(DataType.KEYWORD), b.build()),
+                equalTo(List.of(Map.of("c0", List.of("c")), Map.of("c0", List.of("a", "b"))))
+            );
         }
     }
 
@@ -332,7 +392,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
             b.beginPositionEntry().appendLong(20_000_000_000L).appendLong(30_000_000_000L).endPositionEntry();
             assertThat(
                 rows(List.of(DataType.LONG), b.build()),
-                equalTo(List.of(Map.of("c0", 10_000_000_000L), Map.of(), Map.of("c0", List.of(20_000_000_000L, 30_000_000_000L))))
+                equalTo(List.of(Map.of("c0", List.of(10_000_000_000L)), Map.of(), Map.of("c0", List.of(20_000_000_000L, 30_000_000_000L))))
             );
         }
     }
@@ -350,7 +410,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
         int skipped = randomBoolean() ? -1 : between(0, types.size() - 1);
         List<Map<String, Object>> expected = new ArrayList<>();
-        try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
             int pages = between(1, 4);
             for (int p = 0; p < pages; p++) {
                 int positions = between(1, 50);
@@ -388,7 +448,7 @@ public class PageToEscfBatchTests extends ComputeTestCase {
             List<Map<String, Object>> actual = toMaps(builder);
             assertThat(actual.size(), equalTo(expected.size()));
             for (int row = 0; row < expected.size(); row++) {
-                assertThat("row " + row, withLongs(actual.get(row)), equalTo(expected.get(row)));
+                assertThat("row " + row, normalize(actual.get(row)), equalTo(expected.get(row)));
             }
         }
     }
@@ -448,11 +508,18 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    /** JSON reads a small integer back as an {@link Integer}: makes every integer a {@link Long}, as the blocks hold them. */
-    private static Map<String, Object> withLongs(Map<String, Object> row) {
+    /**
+     * Makes a row read back comparable to the values of the blocks. JSON reads a small integer back as an {@link Integer}, so every
+     * integer becomes a {@link Long}, as the blocks hold them. A single value in a column that also holds multi-values is read back
+     * as an array of one, so that becomes the value, as the generated multi-values have at least two.
+     */
+    private static Map<String, Object> normalize(Map<String, Object> row) {
         Map<String, Object> result = new HashMap<>();
         for (Map.Entry<String, Object> entry : row.entrySet()) {
             Object value = entry.getValue();
+            if (value instanceof List<?> list && list.size() == 1) {
+                value = list.getFirst();
+            }
             if (value instanceof List<?> list) {
                 List<Object> elements = new ArrayList<>(list.size());
                 for (Object element : list) {
@@ -468,27 +535,38 @@ public class PageToEscfBatchTests extends ComputeTestCase {
     }
 
     private List<Map<String, Object>> rows(List<DataType> types, Block... blocks) throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+            appendPage(builder, types, blocks);
+            return builder.docCount() == 0 ? List.of() : toMaps(builder);
+        }
+    }
+
+    /** Appends the page of {@code blocks}, with columns named {@code c0}, {@code c1}..., and releases it. */
+    private static void appendPage(EscfColumnBatchBuilder builder, List<DataType> types, Block... blocks) {
         Page page = new Page(blocks);
         List<String> names = IntStream.range(0, types.size()).mapToObj(i -> "c" + i).toList();
-        try (EscfBatchBuilder builder = new EscfBatchBuilder(bigArrays.bytesRefRecycler())) {
+        try {
             PageToEscfBatch.append(builder, page, names, types);
-            return page.getPositionCount() == 0 ? List.of() : toMaps(builder);
         } finally {
             page.releaseBlocks();
         }
     }
 
-    private static List<Map<String, Object>> toMaps(EscfBatchBuilder builder) throws IOException {
-        try (EscfBatch batch = builder.buildPartition(0)) {
-            List<Map<String, Object>> result = new ArrayList<>();
-            for (int row = 0; row < batch.docCount(); row++) {
-                IndexSource src = new IndexSource();
-                src.setSourceRow(batch, row, XContentType.JSON);
-                src.ensureInlineSource();
-                result.add(XContentHelper.convertToMap(src.bytes(), false, XContentType.JSON).v2());
-            }
-            return result;
+    private static List<Map<String, Object>> toMaps(EscfColumnBatchBuilder builder) throws IOException {
+        try (EscfBatch batch = builder.build()) {
+            return toMaps(batch);
         }
+    }
+
+    private static List<Map<String, Object>> toMaps(EscfBatch batch) throws IOException {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (int row = 0; row < batch.docCount(); row++) {
+            IndexSource src = new IndexSource();
+            src.setSourceRow(batch, row, XContentType.JSON);
+            src.ensureInlineSource();
+            result.add(XContentHelper.convertToMap(src.bytes(), false, XContentType.JSON).v2());
+        }
+        return result;
     }
 
     private static String string(byte[] first) {

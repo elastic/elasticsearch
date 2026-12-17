@@ -312,7 +312,7 @@ public final class EscfRowBuffer {
         return new IllegalArgumentException("Duplicate field [" + name + "]");
     }
 
-    void ensureScratchCapacity(int size) {
+    private void ensureScratchCapacity(int size) {
         if (size <= scratchType.length) {
             return;
         }

@@ -18,6 +18,9 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchOperator;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
@@ -49,6 +52,9 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.is;
 
 /**
  * The logical rules that move other commands past {@code NESTED_EXPAND} or narrow it. The index is the one
@@ -191,6 +197,99 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         var project = as(plan, Project.class);
         var expand = as(asLimit(project.child(), 1000).child(), NestedExpand.class);
         assertThat(names(expand.expanded()), containsInAnyOrder("items.qty", "items.loc"));
+    }
+
+    /**
+     * A search of a child column stays a search of the child documents, which the operator planned over the expansion runs, so
+     * the filter stays directly above the expansion and the search is not a runtime search.
+     */
+    public void testMatchOnKeywordChildStaysAnIndexSearch() {
+        Filter filter = filterAboveExpansion("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\")" + KEEP);
+        Match match = as(filter.condition(), Match.class);
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.sku"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    public void testMatchOnTextChildStaysAnIndexSearch() {
+        Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id, items.note");
+        Match match = as(filter.condition(), Match.class);
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    public void testMatchPhraseOnChildStaysAnIndexSearch() {
+        Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.note, \"a b\") | KEEP id");
+        MatchPhrase match = as(filter.condition(), MatchPhrase.class);
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    public void testMatchOperatorOnChildStaysAnIndexSearch() {
+        Filter filter = filterAboveExpansion("FROM ne_text | NESTED_EXPAND items | WHERE items.note : \"a\" | KEEP id");
+        MatchOperator match = as(filter.condition(), MatchOperator.class);
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    /** The optimizer removes the rename, so the search names the child itself. */
+    public void testMatchOnRenamedChildSearchesTheChild() {
+        Filter filter = filterAboveExpansion(
+            "FROM ne_text | NESTED_EXPAND items | RENAME items.note AS note | WHERE MATCH(note, \"a\") | KEEP id, note"
+        );
+        Match match = as(filter.condition(), Match.class);
+        assertThat(as(match.field(), FieldAttribute.class).name(), equalTo("items.note"));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    public void testMatchOnChildInADisjunctionStaysAboveTheExpansion() {
+        Filter filter = filterAboveExpansion("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") OR id == \"1\"" + KEEP);
+        List<Match> matches = new ArrayList<>();
+        filter.condition().forEachDown(Match.class, matches::add);
+        assertThat(matches, hasSize(1));
+        assertThat(matches.getFirst().isRuntimeSearch(), is(false));
+    }
+
+    /** The parent document is the one the query runs on, so a search of a parent column stays an index search below the expansion. */
+    public void testMatchOnParentColumnStaysAnIndexSearchBelowTheExpansion() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | WHERE MATCH(id, \"1\")" + KEEP);
+        var limit = asLimit(as(plan, Project.class).child(), 1000, true, false);
+        var expand = as(limit.child(), NestedExpand.class);
+        var local = asLimit(expand.child(), 1000, null, true);
+        Match match = as(as(local.child(), Filter.class).condition(), Match.class);
+        assertThat(match.field(), instanceOf(FieldAttribute.class));
+        assertThat(match.isRuntimeSearch(), is(false));
+    }
+
+    /** The filter reads a column the join adds, so it stays above the join, where the child documents of the rows are not read. */
+    public void testSearchOfAChildInAFilterLeftAboveALookupJoinIsRefusedBeforeDispatch() {
+        assertThat(
+            error(
+                "FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup_rt ON id "
+                    + "| WHERE MATCH(items.sku, \"a\") OR items.calc == 1 | KEEP id, items.sku"
+            ),
+            containsString("only the fields of the NESTED_EXPAND that directly precedes the WHERE can be searched")
+        );
+    }
+
+    public void testSearchOfAColumnOfAnEarlierExpansionMovesBelowTheLaterExpansion() {
+        LogicalPlan plan = nestedPlan("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(items.sku, \"a\")" + KEEP);
+        List<Filter> filters = new ArrayList<>();
+        plan.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(1));
+        NestedExpand expand = as(filters.get(0).child(), NestedExpand.class);
+        assertThat(expand.expanded().stream().anyMatch(column -> column.name().equals("items.sku")), is(true));
+    }
+
+    public void testSearchOfAChildInAFilterAboveAnEvalItReadsIsAccepted() {
+        nestedPlan("FROM ne | NESTED_EXPAND items | EVAL n = items.qty + 1 | WHERE MATCH(items.sku, \"a\") OR n == 1" + KEEP);
+    }
+
+    private Filter filterAboveExpansion(String query) {
+        LogicalPlan plan = nestedPlan(query);
+        var limit = asLimit(as(plan, Project.class).child(), 1000, false);
+        Filter filter = as(limit.child(), Filter.class);
+        as(filter.child(), NestedExpand.class);
+        return filter;
     }
 
     /** The filter on a child column keeps the limit from reaching the SORT, so nothing bounds it. */

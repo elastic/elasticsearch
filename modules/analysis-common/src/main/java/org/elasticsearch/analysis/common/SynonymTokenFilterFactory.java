@@ -314,9 +314,9 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         List<TokenFilterFactory> previousTokenFilters,
         Function<String, TokenFilterFactory> allFilters
     ) {
-        ParseChain parseChain = parseChain(tokenizer, charFilters, previousTokenFilters);
+        CustomAnalyzer analyzer = buildSynonymAnalyzer(tokenizer, charFilters, previousTokenFilters);
         ReaderWithOrigin rulesReader = synonymsSource.getRulesReader(this, context);
-        final SynonymMap synonyms = buildSynonyms(parseChain, rulesReader);
+        final SynonymMap synonyms = buildSynonyms(analyzer, rulesReader);
         return buildChainedFactory(name(), synonyms, analysisMode, rulesReader, ts -> new SynonymFilter(ts, synonyms, false));
     }
 
@@ -409,58 +409,52 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         }
     }
 
-    static Analyzer buildSynonymAnalyzer(
+    static CustomAnalyzer buildSynonymAnalyzer(
         TokenizerFactory tokenizer,
         List<CharFilterFactory> charFilters,
         List<TokenFilterFactory> tokenFilters
     ) {
-        return parseChain(tokenizer, charFilters, tokenFilters).analyzer();
+        return new CustomAnalyzer(
+            tokenizer,
+            charFilters.toArray(CharFilterFactory[]::new),
+            tokenFilters.stream().map(TokenFilterFactory::getSynonymFilter).toArray(TokenFilterFactory[]::new)
+        );
     }
-
-    /**
-     * The analyzer that synonym rules are parsed through, and a key that is equal for chains that parse rules the same way. The key
-     * is made of the components' sharing keys, so a component that does not opt into sharing keeps its chain's maps unshared.
-     */
-    protected record ParseChain(Analyzer analyzer, List<ComponentKey> key) {}
 
     private record ComponentKey(Class<?> type, Object sharingKey) {}
 
-    protected static ParseChain parseChain(
-        TokenizerFactory tokenizer,
-        List<CharFilterFactory> charFilters,
-        List<TokenFilterFactory> previousTokenFilters
-    ) {
-        // getSynonymFilter() may warn or throw, so call it once per filter.
-        List<TokenFilterFactory> synonymFilters = previousTokenFilters.stream().map(TokenFilterFactory::getSynonymFilter).toList();
-        Analyzer analyzer = new CustomAnalyzer(
-            tokenizer,
-            charFilters.toArray(new CharFilterFactory[0]),
-            synonymFilters.toArray(new TokenFilterFactory[0])
-        );
+    /** Keys the actual components used to parse rules, including each token filter's synonym-compatible variant. */
+    private static List<ComponentKey> parseChainKey(CustomAnalyzer analyzer) {
         List<ComponentKey> key = new ArrayList<>();
+        TokenizerFactory tokenizer = analyzer.tokenizerFactory();
         key.add(new ComponentKey(tokenizer.getClass(), tokenizer.sharingKey()));
-        for (CharFilterFactory charFilter : charFilters) {
+        for (CharFilterFactory charFilter : analyzer.charFilters()) {
             key.add(new ComponentKey(charFilter.getClass(), charFilter.sharingKey()));
         }
-        for (TokenFilterFactory filter : synonymFilters) {
+        for (TokenFilterFactory filter : analyzer.tokenFilters()) {
             key.add(new ComponentKey(filter.getClass(), filter.sharingKey()));
         }
-        return new ParseChain(analyzer, List.copyOf(key));
+        return List.copyOf(key);
     }
 
     /** Everything a parsed {@link SynonymMap} depends on: the rule text, the parser options, and the chain the rules are parsed through. */
     private record MapKey(String rulesSha256, boolean wordnet, boolean expand, boolean lenient, List<ComponentKey> parseChain) {}
 
-    SynonymMap buildSynonyms(ParseChain parseChain, ReaderWithOrigin rules) {
+    SynonymMap buildSynonyms(CustomAnalyzer analyzer, ReaderWithOrigin rules) {
         try {
-            StringWriter text = new StringWriter();
-            try (Reader reader = rules.reader) {
-                reader.transferTo(text);
-            }
-            String ruleText = text.toString();
             boolean wordnet = "wordnet".equalsIgnoreCase(format);
-            MapKey key = new MapKey(Analysis.sha256Hex(ruleText), wordnet, expand, lenient, parseChain.key());
-            return synonymMaps.getOrBuild(key, () -> parse(parseChain.analyzer(), ruleText, wordnet));
+            String ruleText;
+            try (Reader reader = rules.reader) {
+                if (synonymMaps.isEnabled() == false) {
+                    // Keep the streaming parser path when there is no cache key to compute.
+                    return parse(analyzer, reader, wordnet);
+                }
+                StringWriter text = new StringWriter();
+                reader.transferTo(text);
+                ruleText = text.toString();
+            }
+            MapKey key = new MapKey(Analysis.sha256Hex(ruleText), wordnet, expand, lenient, parseChainKey(analyzer));
+            return synonymMaps.getOrBuild(key, () -> parse(analyzer, new StringReader(ruleText), wordnet));
         } catch (Exception e) {
             String message = "failed to build synonyms from [" + rules.origin + "]";
             if (lenient && e instanceof CircuitBreakingException) {
@@ -472,14 +466,14 @@ public class SynonymTokenFilterFactory extends AbstractTokenFilterFactory {
         }
     }
 
-    private SynonymMap parse(Analyzer analyzer, String rules, boolean wordnet) throws IOException, ParseException {
+    private SynonymMap parse(Analyzer analyzer, Reader rules, boolean wordnet) throws IOException, ParseException {
         if (wordnet) {
             ESWordnetSynonymParser parser = new ESWordnetSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
-            parser.parse(new StringReader(rules));
+            parser.parse(rules);
             return parser.build();
         }
         ESSolrSynonymParser parser = new ESSolrSynonymParser(true, expand, lenient, analyzer, circuitBreaker);
-        parser.parse(new StringReader(rules));
+        parser.parse(rules);
         return parser.build();
     }
 

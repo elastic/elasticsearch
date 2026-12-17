@@ -40,6 +40,10 @@ final class SynonymMapCache {
         this.enabled = enabled;
     }
 
+    boolean isEnabled() {
+        return enabled;
+    }
+
     /** A map built for {@link #key}, cleared once the map is unreachable. */
     private static final class Built extends WeakReference<SynonymMap> {
         private final Object key;

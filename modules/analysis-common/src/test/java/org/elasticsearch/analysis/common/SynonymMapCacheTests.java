@@ -34,7 +34,6 @@ public class SynonymMapCacheTests extends ESTestCase {
         assertNotSame(first, cache.getOrBuild("other", SynonymMapCacheTests::newMap));
     }
 
-    /** Callers that arrive while a build is running wait for it rather than build the same map again. */
     public void testDisabledCacheAlwaysBuilds() throws Exception {
         SynonymMapCache cache = new SynonymMapCache(false);
         assertNotSame(cache.getOrBuild("k", SynonymMapCacheTests::newMap), cache.getOrBuild("k", SynonymMapCacheTests::newMap));
@@ -43,6 +42,7 @@ public class SynonymMapCacheTests extends ESTestCase {
         assertSame(cache.getOrBuild("k", SynonymMapCacheTests::newMap), cache.getOrBuild("k", SynonymMapCacheTests::newMap));
     }
 
+    /** Callers that arrive while a build is running wait for it rather than build the same map again. */
     public void testConcurrentBuildsOfOneKeyBuildOnce() throws Exception {
         SynonymMapCache cache = new SynonymMapCache(true);
         int threads = between(2, 8);
@@ -59,23 +59,31 @@ public class SynonymMapCacheTests extends ESTestCase {
             return newMap();
         }));
         builder.start();
-        safeAwait(buildStarted);
-        for (int i = 1; i < threads; i++) {
-            int slot = i;
-            Thread waiter = new Thread(() -> results[slot] = getOrBuild(cache, () -> {
-                builds.incrementAndGet();
-                return newMap();
-            }));
-            waiters.add(waiter);
-            waiter.start();
+        try {
+            safeAwait(buildStarted);
+            for (int i = 1; i < threads; i++) {
+                int slot = i;
+                Thread waiter = new Thread(() -> results[slot] = getOrBuild(cache, () -> {
+                    builds.incrementAndGet();
+                    return newMap();
+                }));
+                waiters.add(waiter);
+                waiter.start();
+            }
+            // Waiters must join the in-flight build, not arrive after it publishes the map.
+            for (Thread waiter : waiters) {
+                assertBusy(() -> assertEquals(Thread.State.WAITING, waiter.getState()));
+            }
+        } finally {
+            releaseBuild.countDown();
         }
-        releaseBuild.countDown();
         builder.join(TimeUnit.SECONDS.toMillis(10));
         for (Thread waiter : waiters) {
             waiter.join(TimeUnit.SECONDS.toMillis(10));
         }
 
         assertEquals(1, builds.get());
+        assertNotNull(results[0]);
         for (SynonymMap result : results) {
             assertThat(result, sameInstance(results[0]));
         }

@@ -267,6 +267,28 @@ public class SharingKeyTests extends ESTestCase {
         );
     }
 
+    public void testSynonymMapSharesAcrossAsciiFoldingPreserveOriginalSettings() throws IOException {
+        Settings preserveOriginal = Settings.builder()
+            .put(synonymChain("synonyms", List.of("café => coffee"), true))
+            .putList("index.analysis.analyzer.a.filter", "folding", "syn")
+            .put("index.analysis.filter.folding.type", "asciifolding")
+            .put("index.analysis.filter.folding.preserve_original", true)
+            .build();
+        Analyzer first = build(IndexVersion.current(), preserveOriginal);
+        Analyzer second = build(IndexVersion.current(), preserveOriginal);
+        assertNotSame(first, second);
+        SynonymMap map = synonymMap(first);
+        assertNotNull(map.fst);
+        assertSame(map, synonymMap(second));
+
+        Settings foldOnly = Settings.builder().put(preserveOriginal).put("index.analysis.filter.folding.preserve_original", false).build();
+        assertSame(
+            "synonym parsing always folds without preserving the original",
+            map,
+            synonymMap(build(IndexVersion.current(), foldOnly))
+        );
+    }
+
     /** An updateable file is read at every load, so indices share its map only while they read the same content. */
     public void testUpdateableSynonymsFileSharesMapByContent() throws IOException {
         writeConfigFile("one.txt", "a, b");

@@ -64,7 +64,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
      * <p>
      * A list {@code items} is {@code []} when empty. Otherwise its elements are separated by {@code |}. Each element is
      * {@code \N} or {@code <qty>,<sku>,<tags>}, with the tags separated by {@code ;}. A keyword {@code items} is {@code x}.
-     * An absent {@code items} is not written. A top-level column {@code items.qty} follows {@code items}.
+     * An absent {@code items} is not written. In a file of shape {@link ItemsShape#LIST_OF_STRUCTS_AND_DOTTED_COLUMN}, a
+     * top-level column {@code items.qty} follows {@code items}.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;
@@ -155,7 +156,20 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     /** A row as the file holds it, with the value of the top-level column {@code items.qty} when the file has one. */
     private record FileRow(Row row, @Nullable String dottedQty) {}
 
-    private static List<FileRow> decode(StorageObject object) throws IOException {
+    /** A file's shape and rows. */
+    private record FileContents(ItemsShape shape, List<FileRow> rows) {}
+
+    /** The columns of a file of {@code shape}. */
+    private static List<DatasetField> fileSchema(ItemsShape shape) {
+        if (shape != ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN) {
+            return ExpansionContractTestCase.FILE_SCHEMA;
+        }
+        List<DatasetField> schema = new ArrayList<>(ExpansionContractTestCase.FILE_SCHEMA);
+        schema.add(DatasetField.value("items.qty", DataType.KEYWORD, true));
+        return schema;
+    }
+
+    private static FileContents decode(StorageObject object) throws IOException {
         String text;
         try (InputStream in = object.newStream()) {
             text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
@@ -189,7 +203,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             Row row = new Row(Long.parseLong(values[0]), nullable(values[1]), items);
             rows.add(new FileRow(row, hasDottedQty ? nullable(values[3]) : null));
         }
-        return rows;
+        return new FileContents(shape, rows);
     }
 
     @Nullable
@@ -260,8 +274,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             public Pushability canPush(Expression expr) {
                 return expr instanceof Equals equals
                     && equals.left() instanceof Attribute column
-                    && fileColumn(column.name()) != null
-                    && fileColumn(column.name()).dataType() == DataType.LONG
+                    && fileColumn(ExpansionContractTestCase.FILE_SCHEMA, column.name()) != null
+                    && fileColumn(ExpansionContractTestCase.FILE_SCHEMA, column.name()).dataType() == DataType.LONG
                     && equals.right() instanceof Literal literal
                     && literal.value() instanceof Long ? Pushability.YES : Pushability.NO;
             }
@@ -271,12 +285,14 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     @Override
     public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
         List<String> projection = context.projectedColumns();
+        FileContents file = decode(object);
+        List<DatasetField> schema = fileSchema(file.shape());
         List<DataType> types = new ArrayList<>(projection.size());
         for (String name : projection) {
-            types.add(typeOf(name));
+            types.add(typeOf(schema, name));
         }
         List<List<Object>> rows = new ArrayList<>();
-        for (FileRow fileRow : decode(object)) {
+        for (FileRow fileRow : file.rows()) {
             Row row = fileRow.row();
             if (filter != null && ((Long) fileValue(fileRow, filter.column)) != filter.value) {
                 continue;
@@ -297,7 +313,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         return pages(rows, types, context.batchSize());
     }
 
-    private DataType typeOf(String name) {
+    private DataType typeOf(List<DatasetField> schema, String name) {
         if (expansion != null && name.equals(expansion.column())) {
             throw new IllegalStateException("[" + name + "] is expanded, so it cannot be read as a column");
         }
@@ -310,7 +326,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                 "a read that expands [" + expansion.column() + "] cannot read [" + name + "], which is not one of the fields it reads there"
             );
         }
-        DatasetField column = fileColumn(name);
+        DatasetField column = fileColumn(schema, name);
         if (column == null || column.kind() != DatasetField.Kind.VALUE) {
             throw new IllegalArgumentException("no column [" + name + "]");
         }
@@ -352,8 +368,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     }
 
     @Nullable
-    private static DatasetField fileColumn(String name) {
-        for (DatasetField column : ExpansionContractTestCase.FILE_SCHEMA) {
+    private static DatasetField fileColumn(List<DatasetField> schema, String name) {
+        for (DatasetField column : schema) {
             if (column.name().equals(name)) {
                 return column;
             }
@@ -437,8 +453,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     }
 
     @Override
-    public SourceMetadata metadata(StorageObject object) {
-        return new SimpleSourceMetadata(ExpansionContractTestCase.FILE_SCHEMA, formatName(), object.path().toString());
+    public SourceMetadata metadata(StorageObject object) throws IOException {
+        return new SimpleSourceMetadata(fileSchema(decode(object).shape()), formatName(), object.path().toString());
     }
 
     @Override

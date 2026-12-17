@@ -122,6 +122,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         "TRACE"
     );
 
+    /** Index of the {@code testCase} constructor argument in the parameter arrays {@link SpecReader} builds. */
+    private static final int TEST_CASE_PARAM = 4;
+
     @ParametersFactory(argumentFormatting = "csv-spec:%2$s.%3$s")
     public static List<Object[]> readScriptSpec() throws Exception {
         List<URL> urls = classpathResources("/*.csv-spec");
@@ -144,7 +147,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
      * {@link #readScriptSpec(String)} with a call to this so the cases they would always skip aren't generated as tests.
      */
     protected static List<Object[]> readScriptSpec(String specFile, Predicate<CsvTestCase> runnable) throws Exception {
-        return readScriptSpec(specFile).stream().filter(spec -> runnable.test((CsvTestCase) spec[4])).toList();
+        return readScriptSpec(specFile).stream().filter(spec -> runnable.test((CsvTestCase) spec[TEST_CASE_PARAM])).toList();
     }
 
     protected EsqlSpecTestCase(

@@ -10699,6 +10699,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             config,
             config.newFoldContext(),
             sinkWithDoc,
+            name -> false,
             true,
             true,
             null

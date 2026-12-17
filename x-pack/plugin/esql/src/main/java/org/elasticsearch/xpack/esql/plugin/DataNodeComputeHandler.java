@@ -57,6 +57,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
@@ -129,6 +130,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * Handles computes within a single cluster by dispatching {@link DataNodeRequest} to data nodes
@@ -2296,6 +2298,32 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
     }
 
+    /**
+     * Whether an index of the shards of {@code request} defines the field of that name as a runtime field. An index this node no
+     * longer holds defines none.
+     */
+    private Predicate<String> runtimeFields(DataNodeRequest request) {
+        Set<Index> seen = new HashSet<>();
+        List<IndexService> indices = new ArrayList<>();
+        for (DataNodeRequest.Shard shard : request.shards()) {
+            Index index = shard.shardId().getIndex();
+            if (seen.add(index)) {
+                IndexService indexService = searchService.getIndicesService().indexService(index);
+                if (indexService != null) {
+                    indices.add(indexService);
+                }
+            }
+        }
+        return name -> {
+            for (IndexService indexService : indices) {
+                if (indexService.mapperService().mappingLookup().isRuntimeField(name)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+    }
+
     private void startCompute(
         DataNodeRequest request,
         TransportVersion channelVersion,
@@ -2327,6 +2355,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 configuration,
                 configuration.newFoldContext(),
                 plan,
+                runtimeFields(request),
                 request.runNodeLevelReduction(),
                 request.reductionLateMaterialization(),
                 planTimeProfile

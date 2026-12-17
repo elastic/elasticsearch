@@ -22,6 +22,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 
@@ -61,7 +62,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
-        return List.of(CsvDataSourcePlugin.class);
+        return List.of(CsvDataSourcePlugin.class, ParquetDataSourcePlugin.class);
     }
 
     @After
@@ -256,11 +257,18 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * Release-build {@code WHERE | LIMIT} query that must refill through the last listing page
      * (only the last file matches). Runs with default pragmas (no snapshot-only
      * {@code external_paged_reducers}), so Page-1-only scan or planning-I/O accounting fails.
+     * Uses {@code partition_sample_size = 1} without a warmup query so neither Phase 1 nor a prior
+     * warmup populates the prefix or complete listing cache before the profiled query runs.
      */
     public void testReleaseBuildLimitRefillProfile() throws Exception {
-        String dataset = registerCsvActionDataset("release_limit_refill_profile", FILES, ROWS_PER_FILE, f -> f == FILES - 1);
+        String dataset = registerCsvActionDataset(
+            "release_limit_refill_profile",
+            FILES,
+            ROWS_PER_FILE,
+            f -> f == FILES - 1,
+            Map.of("partition_sample_size", 1)
+        );
         String coordinator = internalCluster().getNodeNames()[0];
-        query(coordinator, "FROM " + dataset + " | LIMIT 1", QueryPragmas.EMPTY).close();
 
         long planningBytesPerList = 128L;
         String q = "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10";
@@ -276,8 +284,11 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         assertThat(pagedProfile.filesScanned(), equalTo(FILES));
         assertThat(pagedProfile.splitsScanned(), equalTo(FILES));
         assertThat(pagedProfile.bytesPlanned(), greaterThan(0L));
-        assertThat(pagedProfile.externalPlanningRequests(), equalTo((long) FILES / PAGE_SIZE));
-        assertThat(pagedProfile.externalPlanningBytesRead(), equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList));
+        assertThat(pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(), equalTo((long) FILES / PAGE_SIZE));
+        assertThat(
+            pagedProfile.externalPlanningBytesRead() - pagedProfile.externalResolutionBytesRead(),
+            equalTo((long) (FILES / PAGE_SIZE) * planningBytesPerList)
+        );
 
         QueryPragmas eager = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
         CountingStorageProvider.reset();
@@ -298,7 +309,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
         String dataset = registerCsvDataset("adaptive_single", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchema(coordinator, dataset);
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
         QueryPragmas adaptive = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
@@ -316,7 +326,6 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String streamed = registerCsvDataset("union_streamed", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String eager = registerCsvDataset("union_eager", 1, ROWS_PER_FILE);
         String coordinator = internalCluster().getNodeNames()[0];
-        warmSchema(coordinator, streamed);
         warmSchema(coordinator, eager);
 
         String q = "FROM " + streamed + ", " + eager + " | SORT id";
@@ -445,6 +454,214 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /**
+     * Ungrouped {@code STATS COUNT(*)} over a wildcard-folder CSV glob with
+     * {@code external_paged_reducers} must bound Phase 1 to {@code partition_sample_size} and
+     * page Phase 2, while Parquet ungrouped {@code STATS} still lists {@code UNBOUNDED} in Phase 1.
+     */
+    public void testUngroupedWildcardFolderStatsPagesInsteadOfHoldingFullListing() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        int folders = 10;
+        int filesPerFolder = 4;
+        Path csvRoot = createTempDir();
+        for (int folder = 0; folder < folders; folder++) {
+            Path sub = csvRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
+            Files.createDirectories(sub);
+            for (int f = 0; f < filesPerFolder; f++) {
+                Files.writeString(
+                    sub.resolve(String.format(Locale.ROOT, "part-%02d.csv", f)),
+                    "id,v\n" + f + ",x\n",
+                    StandardCharsets.UTF_8
+                );
+            }
+        }
+        String csvGlob = CountingStorageProvider.location(csvRoot) + "/*/*.csv";
+        String csvDataset = registerDataset(
+            "wildcard_csv_stats",
+            csvGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+
+        String coordinator = internalCluster().getNodeNames()[0];
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + csvDataset + " | STATS c = COUNT(*)", pagedReducers())) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) folders * filesPerFolder));
+        }
+        assertThat(
+            "wildcard-folder CSV ungrouped STATS must page Phase 2 instead of listing UNBOUNDED in Phase 1",
+            CountingStorageProvider.listingPages(),
+            greaterThan(0L)
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Guard: Parquet ungrouped STATS must still list UNBOUNDED in Phase 1 (0 Phase-2 pages).
+        Path pqRoot = createTempDir();
+        int pqFilesPerFolder = 2;
+        for (int folder = 0; folder < folders; folder++) {
+            Path sub = pqRoot.resolve(String.format(Locale.ROOT, "f%02d", folder));
+            Files.createDirectories(sub);
+            for (int f = 0; f < pqFilesPerFolder; f++) {
+                writeParquet(sub.resolve(String.format(Locale.ROOT, "part-%02d.parquet", f)), 1, 1024);
+            }
+        }
+        String pqGlob = CountingStorageProvider.location(pqRoot) + "/*/*.parquet";
+        String pqDataset = registerDataset(
+            "wildcard_pq_stats",
+            pqGlob,
+            Map.of("format", "parquet", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + pqDataset + " | STATS c = COUNT(*)", pagedReducers())) {
+            assertThat(getValuesList(response).get(0).get(0), equalTo((long) folders * pqFilesPerFolder));
+        }
+        assertThat("Parquet ungrouped STATS must still list UNBOUNDED in Phase 1", CountingStorageProvider.listingPages(), equalTo(0L));
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    public void testUngroupedStatsWithInferredPartitionColumnsKeepsBaseResult() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        Path root = createTempDir();
+        Path p1 = root.resolve("p=1");
+        Path pus = root.resolve("p=us");
+        Files.createDirectories(p1);
+        Files.createDirectories(pus);
+        Files.writeString(p1.resolve("a.csv"), "id,v\n1,a\n", StandardCharsets.UTF_8);
+        Files.writeString(pus.resolve("b.csv"), "id,v\n2,b\n", StandardCharsets.UTF_8);
+        String glob = CountingStorageProvider.location(root) + "/*/*.csv";
+        String inferredDs = registerDataset(
+            "inferred_part_stats",
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+
+        String coordinator = internalCluster().getNodeNames()[0];
+        List<List<Object>> expected;
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | STATS c = COUNT(p), n = COUNT(*)", eagerPragmas())
+        ) {
+            expected = getValuesList(response);
+        }
+        assertThat(expected, equalTo(List.of(List.of(2L, 2L))));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + inferredDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
+        ) {
+            assertThat(getValuesList(response), equalTo(expected));
+        }
+        assertThat(
+            "inferred partition column must drop the Phase 1 bound and resolve eagerly",
+            CountingStorageProvider.listingPages(),
+            equalTo(0L)
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Uniform declared partition_types also drops the Phase 1 bound and resolves eagerly (no partial partition trap).
+        Path p3 = root.resolve("p=3");
+        Files.createDirectories(p3);
+        Files.writeString(p3.resolve("c.csv"), "id,v\n3,c\n", StandardCharsets.UTF_8);
+        String declaredDs = registerDataset(
+            "declared_part_stats",
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
+        );
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + declaredDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
+        ) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(3L, 3L))));
+        }
+        assertThat(
+            "uniform declared partition_types also falls back to eager resolution when partition keys are detected",
+            CountingStorageProvider.listingPages(),
+            equalTo(0L)
+        );
+        awaitRequestBreakerZero(coordinator);
+
+        // Mismatched partition keys (p=1 vs q=us) with declared partition_types=p:keyword and physical field p must match base (2, 2).
+        Path mismatchRoot = createTempDir();
+        Path mp = mismatchRoot.resolve("p=1");
+        Path mq = mismatchRoot.resolve("q=us");
+        Files.createDirectories(mp);
+        Files.createDirectories(mq);
+        Files.writeString(mp.resolve("a.csv"), "p,id\n10,1\n", StandardCharsets.UTF_8);
+        Files.writeString(mq.resolve("b.csv"), "p,id\n20,2\n", StandardCharsets.UTF_8);
+        String mismatchGlob = CountingStorageProvider.location(mismatchRoot) + "/*/*.csv";
+        String mismatchDs = registerDataset(
+            "mismatch_part_stats",
+            mismatchGlob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1, "partition_types", "p:keyword")
+        );
+        List<List<Object>> mismatchExpected;
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + mismatchDs + " | STATS c = COUNT(p), n = COUNT(*)", eagerPragmas())
+        ) {
+            mismatchExpected = getValuesList(response);
+        }
+        assertThat(mismatchExpected, equalTo(List.of(List.of(2L, 2L))));
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + mismatchDs + " | STATS c = COUNT(p), n = COUNT(*)", pagedReducers())
+        ) {
+            assertThat(getValuesList(response), equalTo(mismatchExpected));
+        }
+        assertThat(
+            "mismatched partition keys must drop Phase 1 bound and resolve eagerly",
+            CountingStorageProvider.listingPages(),
+            equalTo(0L)
+        );
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    public void testExactSampleSizeEqualityWhenEofKnownKeepsCompleteListingShortcut() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        Path root = createTempDir();
+        Path y2024 = root.resolve("year=2024");
+        Path y2023 = root.resolve("year=2023");
+        Files.createDirectories(y2024);
+        Files.createDirectories(y2023);
+        for (int f = 0; f < 4; f++) {
+            Files.writeString(y2024.resolve("part-" + f + ".csv"), "id,v\n" + f + ",x\n", StandardCharsets.UTF_8);
+        }
+        Files.writeString(y2023.resolve("other.csv"), "id,v\n9,y\n", StandardCharsets.UTF_8);
+        String glob = CountingStorageProvider.location(root) + "/**" + "/*.csv";
+        String ds = registerDataset(
+            "exact_sample_eq",
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 4, "partition_types", "year:integer")
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        EsqlQueryProfile profile;
+        try (
+            EsqlQueryResponse response = queryWithProfile(
+                coordinator,
+                "FROM " + ds + " | WHERE year == 2024 | STATS c = COUNT(*)",
+                pagedReducers()
+            )
+        ) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of(4L))));
+            profile = response.getExecutionInfo().queryProfile();
+        }
+        assertThat(
+            "exact sample_size equality with known EOF must keep complete listing and avoid Phase 2 paging",
+            CountingStorageProvider.listingPages(),
+            equalTo(0L)
+        );
+        assertThat(
+            "exact sample_size equality with known EOF must not issue Phase 2 planning requests",
+            profile.externalPlanningRequests(),
+            equalTo(profile.externalResolutionRequests())
+        );
+        awaitRequestBreakerZero(coordinator);
+    }
+
     private void assertPagedEqualsEager(String dataset, String query) throws Exception {
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
@@ -460,7 +677,9 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     }
 
     private void warmSchema(String coordinator, String dataset) {
-        query(coordinator, "FROM " + dataset + " | LIMIT 1", eagerPragmas()).close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        query(coordinator, "FROM " + dataset + " | LIMIT 0", eagerPragmas()).close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
     }

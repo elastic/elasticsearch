@@ -244,6 +244,7 @@ public class DateHistogramValuesSourceBuilder extends CompositeValuesSourceBuild
                         IndexReader reader,
                         int size,
                         LongConsumer addRequestCircuitBreakerBytes,
+                        boolean queryMatchesNoDocs,
                         CompositeValuesSourceConfig compositeValuesSourceConfig) -> {
                         final RoundingValuesSource roundingValuesSource = (RoundingValuesSource) compositeValuesSourceConfig.valuesSource();
                         return new DateHistogramValuesSource(

@@ -391,6 +391,7 @@ esqlDataSourceBwc {
   classFilter 'org.elasticsearch.xpack.esql.qa.parquet.ParquetFormatSpecIT'
   classFilter 'org.elasticsearch.xpack.esql.qa.parquet.ParquetCompressedFormatSpecIT'
   classFilter 'org.elasticsearch.xpack.esql.qa.parquet.ParquetCompressedMultifileSpecIT'
+  classFilter 'org.elasticsearch.xpack.esql.qa.parquet.ParquetColumnKindConflictBwcIT'
   coordinators 'old', 'current'
   systemProperty 'tests.rest.client_timeout', '60'
   systemProperty 'tests.rest.socket_timeout', '60'

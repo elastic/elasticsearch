@@ -967,7 +967,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     /**
      * Snapshots of the query so far. It is partial if the execution info's flag is set, or if work already completed by an earlier
      * phase is partial. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with
-     * one that fails. The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
+     * one that fails. The same snapshot has the warnings that explain it, from {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
      */
     static Supplier<StreamedQueryStats> statsSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
         return () -> new StreamedQueryStats(

@@ -371,24 +371,25 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
         updateClusterSettings(Settings.builder().put(EnableAllocationDecider.CLUSTER_ROUTING_REBALANCE_ENABLE_SETTING.getKey(), "none"));
 
         // Columnar indices created on or after IndexVersions#COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS reject an explicit
-        // "index.use_time_series_doc_values_format". This test still toggles it to cover the stored-field fallback, so it creates
-        // its indices on the last version that accepts the setting.
+        // "index.use_time_series_doc_values_format". Only the legacy stored-field fallback (false) needs to set it, so only then are the
+        // indices created on the last version that accepts the setting. Otherwise the current version and the mode default are used.
         var syntheticSettings = Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC.toString())
-            .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), useTimeSeriesDocValuesFormat)
-            .put(IndexMetadata.SETTING_VERSION_CREATED, versionAllowingDocValuesFormatSetting())
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), ByteSizeValue.ofGb(1));
         var columnarStoredSettings = Settings.builder()
             .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
             .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.COLUMNAR_STORED.toString())
-            .put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), useTimeSeriesDocValuesFormat)
-            .put(IndexMetadata.SETTING_VERSION_CREATED, versionAllowingDocValuesFormatSetting())
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
             .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), ByteSizeValue.ofGb(1));
+
+        if (useTimeSeriesDocValuesFormat == false) {
+            configureTimeSeriesDocValuesFormatSettings(syntheticSettings, useTimeSeriesDocValuesFormat);
+            configureTimeSeriesDocValuesFormatSettings(columnarStoredSettings, useTimeSeriesDocValuesFormat);
+        }
 
         assertAcked(prepareCreate("test_synthetic").setMapping(mappingXContent).setSettings(syntheticSettings));
         assertAcked(prepareCreate("test_columnar_stored").setMapping(mappingXContent).setSettings(columnarStoredSettings));
@@ -400,6 +401,11 @@ public class SyntheticVersusColumnarStoredSourceIT extends ESIntegTestCase {
         var syntheticSource = client().prepareGet("test_synthetic", "1").get().getSourceAsMap();
         var columnarStoredSource = client().prepareGet("test_columnar_stored", "1").get().getSourceAsMap();
         return List.of(syntheticSource, columnarStoredSource);
+    }
+
+    private static void configureTimeSeriesDocValuesFormatSettings(Settings.Builder settings, boolean useTimeSeriesDocValuesFormat) {
+        settings.put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), useTimeSeriesDocValuesFormat)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, versionAllowingDocValuesFormatSetting());
     }
 
     private DataGeneratorSpecification buildSpec() {

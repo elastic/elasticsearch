@@ -170,6 +170,12 @@ final class RowExpansion implements RowEmitter {
         return true;
     }
 
+    /** To drop the elements of the rows that a bad value dropped. */
+    @Override
+    public boolean needsKeptRows() {
+        return true;
+    }
+
     private ListExpander.Expanded readChildren(ReadRows rows) {
         try {
             return expander.read(rows.kept(), rows.keptCount(), blockFactory);

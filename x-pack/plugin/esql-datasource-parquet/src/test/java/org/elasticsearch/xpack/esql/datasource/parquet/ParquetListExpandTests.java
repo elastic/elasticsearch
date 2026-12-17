@@ -171,7 +171,6 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
     }
 
-    /** One file of a dataset can hold the column as something else; its rows stay, as they do when a column's type differs. */
     /**
      * A file where the column is a struct has no list to expand, and the read gives one row per file row. A filter in Parquet's
      * own form on a name below the column is refused all the same, as the same condition is when it is an expression: what
@@ -195,6 +194,7 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** One file of a dataset can hold the column as something else; its rows stay, as they do when a column's type differs. */
     public void testFileWithAnotherShapeGivesOneRowPerFileRow() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional int64 element; } } }";
         byte[] file = writeSchema(schema, 20, 20, (g, i) -> {
@@ -575,7 +575,10 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** Where the element holds only lists, the footer counts their values. That is at least one for each element. */
+    /**
+     * Where the element holds only lists, the footer counts their values, which is at least one for each element. Here it
+     * counts 200 for 100 elements, and a budget between the two is exceeded.
+     */
     public void testDroppedFileWhoseElementsHoldOnlyListsExceedsTheBudget() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional group element { "
             + "optional group tags (LIST) { repeated group list { optional binary element (STRING); } } } } } }";
@@ -590,7 +593,7 @@ public class ParquetListExpandTests extends ESTestCase {
         });
         ParquetFormatReader reader = (ParquetFormatReader) reader().withDeclaredTypeColumns(Set.of("id"));
         List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true));
-        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(99, false), warnings::add);
+        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(150, false), warnings::add);
         Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows"));
     }

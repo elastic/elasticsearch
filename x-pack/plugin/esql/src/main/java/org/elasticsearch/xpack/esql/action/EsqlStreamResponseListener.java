@@ -207,6 +207,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
     private volatile StreamFooter preStartFooter;
     private volatile String streamId;
     private volatile boolean streamIdEncoded;
+    private final AtomicReference<Runnable> onChannelClose = new AtomicReference<>();
     private final AtomicLong rowsSeen = new AtomicLong();
     private volatile long currentOffset;
     private volatile Supplier<ThreadContext.StoredContext> contextRestorer;
@@ -468,6 +469,16 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             );
         }
         subscribed = true;
+        if (writer != null) {
+            onChannelClose.set(this::failUnlessStoring);
+            AtomicReference<Runnable> onClose = onChannelClose;
+            channel.request().getHttpChannel().addCloseListener(ActionListener.running(() -> {
+                Runnable action = onClose.getAndSet(null);
+                if (action != null) {
+                    action.run();
+                }
+            }));
+        }
         requestNextPage();
     }
 
@@ -501,7 +512,21 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         }
     }
 
+    private boolean keepStoring() {
+        return writer != null
+            && streamIdEncoded
+            && storeFailure == null
+            && (options.store() == StreamOptions.Store.ALL || terminalEmitted.get());
+    }
+
+    private void failUnlessStoring() {
+        if (keepStoring() == false) {
+            subscription.fail(new TaskCancelledException("the client closed the connection"));
+        }
+    }
+
     private void release() {
+        onChannelClose.set(null);
         releasedMillis.compareAndSet(-1, (nanoTime.getAsLong() - startNanos) / 1_000_000L);
         if (deferredSendState.compareAndSet(SendState.IN_PROGRESS, SendState.RELEASED_IN_PROGRESS) == false) {
             recordMetrics();
@@ -511,10 +536,7 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             nextBodyPartListener = null;
         }
         EsqlStreamSubscription subscription = this.subscription;
-        boolean keepStoring = writer != null
-            && streamIdEncoded
-            && storeFailure == null
-            && (options.store() == StreamOptions.Store.ALL || terminalEmitted.get());
+        boolean keepStoring = keepStoring();
         try {
             if (subscription != null && keepStoring == false) {
                 subscription.cancel();

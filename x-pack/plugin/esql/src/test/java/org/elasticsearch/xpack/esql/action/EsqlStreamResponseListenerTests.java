@@ -99,6 +99,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class EsqlStreamResponseListenerTests extends ESTestCase {
@@ -1815,6 +1816,17 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
         s.response().close();
 
         assertTrue(s.publisher().isClosed());
+    }
+
+    public void testDisconnectBeforeTheFirstPageCancelsAStoredStream() {
+        Subscribed s = subscribeWithWriter();
+
+        s.channel().request().getHttpChannel().close();
+
+        assertTrue(s.publisher().isClosed());
+        assertThat(s.publisher().failure(), instanceOf(TaskCancelledException.class));
+        assertNotNull("the failure must still send a response", s.response());
+        s.response().close();
     }
 
     public void testDisconnectAfterTheStreamIdIsSentKeepsAStoreAllStreamRunning() throws IOException {

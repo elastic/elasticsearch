@@ -916,9 +916,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, or to
-     * refusing, and this wrapper must override each one to hand the call down and re-wrap — otherwise a compressed file
-     * quietly loses warmth, or is refused a request its reader supports. That has happened once already, for the
+     * The class, not the instance. Every {@code with*} on the SPI defaults to returning the reader unchanged, and this
+     * wrapper must override each one to hand the call down and re-wrap — otherwise the inner reader is never
+     * configured and only warmth quietly disappears for compressed files. That has happened once already, for the
      * read-configuration stamp. A test pinning one wither would not stop the eighth from repeating it, so enumerate
      * them: every default method on {@link FormatReader} returning a {@link FormatReader} must be overridden here.
      */

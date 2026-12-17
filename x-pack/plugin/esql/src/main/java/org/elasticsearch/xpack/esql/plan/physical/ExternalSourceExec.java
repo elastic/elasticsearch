@@ -188,10 +188,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final PruningConditions pruningConditions;
     /**
      * The columns this scan expands, each a list of structs, in the order given to the reader; empty when it expands none.
-     * A reader that expands must return one row per element, and one row with nulls for a file row whose list is empty or
-     * missing, so a file's row count is not the number of rows it gives but is never more than it. A limit pushed into the
-     * scan is safe whichever rows the reader counts for it. The row budget of split discovery counts file rows, and relies
-     * on that. Each has its full name in the file and only the element fields to read, which are columns of the scan named
+     * A reader that expands returns one row per element, and one row with nulls for a file row whose list is empty or
+     * missing, so a file's row count is not the number of rows it gives. Where bad rows are skipped it can be more or
+     * fewer. Each has its full name in the file and only the element fields to read, which are columns of the scan named
      * {@code <column>.<path>} by their name in the file. {@link #writeTo} refuses a scan that has any.
      */
     private final List<DatasetField> expandedColumns;

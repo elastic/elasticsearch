@@ -285,6 +285,7 @@ public interface FormatReader extends Closeable {
      * <p>
      * An empty {@code columns} means no expansion, and returns {@code this}. A format that expands refuses more than one
      * column with an {@link IllegalArgumentException}: the first version expands one. A later call replaces an earlier one.
+     * Every other setting applied to the returned reader keeps the expansion.
      *
      * @param columns the columns to expand, each with only the children to read and named by its full path
      * @throws UnsupportedOperationException when this format cannot expand a column

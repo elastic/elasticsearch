@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPatt
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
-import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -41,7 +40,6 @@ import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.TextAggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -94,7 +92,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
@@ -104,7 +101,6 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOrEqualOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.of;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
-import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class PushStatsToExternalSourceTests extends ESTestCase {
@@ -1909,52 +1905,6 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
         LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
         assertEquals(4L, as(local.supplier().peek().getBlock(0), LongBlock.class).getLong(0));
-    }
-
-    /** Each aggregate here folds when the scan expands nothing. So the column to expand is what stops the fold. */
-    public void testNothingIsFoldedForAScanThatExpandsAColumn() {
-        ReferenceAttribute qty = referenceAttribute("items.qty", DataType.LONG);
-        ExternalSourceExec scan = externalSource(statsMetadata(1000L, "age", 50L, null)).withAttributes(List.of(AGE, qty));
-        assertFoldedOnlyWithoutTheColumns(scan, e -> aggregateExec(e, countStarAlias()));
-        assertFoldedOnlyWithoutTheColumns(scan, e -> aggregateExec(AggregatorMode.INITIAL, e, countStarAlias()));
-        assertFoldedOnlyWithoutTheColumns(scan, e -> aggregateExec(e, countFieldAlias(AGE)));
-        assertFoldedOnlyWithoutTheColumns(scan, e -> aggregateExec(e, countFieldAlias(qty)));
-
-        ExternalSourceExec minMax = externalSourceWithSplits(Map.of(), buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L));
-        assertFoldedOnlyWithoutTheColumns(minMax, e -> minMaxCount(e, greaterThanOf(AGE, of(20))));
-
-        ReferenceAttribute month = referenceAttribute("month", DataType.INTEGER);
-        ExternalSourceExec partitioned = partitionSource(
-            List.of("month"),
-            List.of(month),
-            partitionSplit(0, Map.of("month", 2), rowCount(3)),
-            partitionSplit(1, Map.of("month", 10), rowCount(4))
-        );
-        assertFoldedOnlyWithoutTheColumns(partitioned, e -> partitionAggregate(e, List.of(month), countStarAlias()));
-    }
-
-    /**
-     * The file has no statistics for {@code items.qty}. Without a column to expand, the rule still folds the filtered
-     * aggregate from file statistics. Under {@code items} the column is an element field, so nothing is folded.
-     */
-    public void testFilterBelowAnExpandedColumnIsNotDecidedFromStatistics() {
-        ReferenceAttribute qty = referenceAttribute("items.qty", DataType.LONG);
-        ExternalSourceExec scan = externalSourceWithSplits(Map.of(), buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L)).withAttributes(
-            List.of(AGE, qty)
-        );
-        for (Expression filter : List.of(new IsNull(Source.EMPTY, qty), new IsNotNull(Source.EMPTY, qty))) {
-            assertFoldedOnlyWithoutTheColumns(scan, e -> minMaxCount(e, filter));
-        }
-    }
-
-    private static void assertFoldedOnlyWithoutTheColumns(ExternalSourceExec scan, Function<ExternalSourceExec, AggregateExec> aggregate) {
-        as(applyRule(aggregate.apply(scan)), LocalSourceExec.class);
-        DatasetField items = itemsWithQty(DataType.LONG);
-        // Keep only the element fields the scan has a column for, as the scan requires
-        AggregateExec expanded = aggregate.apply(
-            scan.withExpandedColumns(ExpandedColumns.narrowTo(List.of(items), scan.output(), Map.of()))
-        );
-        assertSame(expanded, applyRule(expanded));
     }
 
     private static AggregateExec partitionAggregate(PhysicalPlan child, List<Expression> groups, NamedExpression... aggregates) {

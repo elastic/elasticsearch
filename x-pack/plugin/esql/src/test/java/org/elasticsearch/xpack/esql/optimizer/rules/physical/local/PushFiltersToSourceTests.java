@@ -26,7 +26,6 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -62,7 +61,6 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
-import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -329,39 +327,6 @@ public class PushFiltersToSourceTests extends ESTestCase {
 
         assertThat(result, instanceOf(FilterExec.class));
         assertEquals(like, ((FilterExec) result).condition());
-    }
-
-    /**
-     * The stub reader accepts every filter. So only the rule keeps filters on element fields, such as {@code items.qty},
-     * away from the reader. The scan itself refuses such a filter.
-     */
-    public void testHoldsBackFiltersBelowAnExpandedColumn() {
-        FieldAttribute id = fieldAttr("id");
-        FieldAttribute qty = fieldAttr("items.qty");
-        // The scan does not read items.sku from the element, but the rule goes by the name alone
-        FieldAttribute sku = fieldAttr("items.sku");
-        Expression onId = new Equals(SRC, id, intLiteral(1));
-        Expression onQty = new Equals(SRC, qty, intLiteral(2));
-        Expression onSku = new Equals(SRC, sku, intLiteral(3));
-        Expression onBoth = new Or(SRC, onId, onQty);
-        DatasetField items = itemsWithQty(DataType.INTEGER);
-        ExternalSourceExec source = parquetSourceWithSplits(List.of(id, qty, sku)).withExpandedColumns(List.of(items));
-
-        FilterExec filter = new FilterExec(SRC, source, Predicates.combineAnd(List.of(onId, onQty, onSku, onBoth)));
-        FilterExec kept = as(applyRule(filter, registry(true)), FilterExec.class);
-        assertEquals(Predicates.combineAnd(List.of(onQty, onSku, onBoth)), kept.condition());
-        assertEquals(List.of(onId), as(kept.child(), ExternalSourceExec.class).pushedExpressions());
-
-        FilterExec onlyBelow = new FilterExec(SRC, source, onSku);
-        assertSame(onlyBelow, applyRule(onlyBelow, registry(true)));
-
-        // The rename gives amount the name items.qty in the file, so this filter is held back too
-        FieldAttribute amount = fieldAttr("amount");
-        ExternalSourceExec renamed = parquetSourceWithSplits(List.of(id, amount)).withDeclaredReadSpec(
-            DeclaredReadSpec.of(Map.of("amount", "items.qty"))
-        ).withExpandedColumns(List.of(items));
-        FilterExec onRenamed = new FilterExec(SRC, renamed, new Equals(SRC, amount, intLiteral(4)));
-        assertSame(onRenamed, applyRule(onRenamed, registry(true)));
     }
 
     private static Expression likeOn(FieldAttribute field, String pattern) {

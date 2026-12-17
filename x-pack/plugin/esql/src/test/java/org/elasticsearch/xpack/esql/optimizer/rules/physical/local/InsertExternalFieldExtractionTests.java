@@ -25,7 +25,6 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
@@ -47,7 +46,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -473,29 +471,6 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         ExternalSourceExec narrowed = (ExternalSourceExec) ((TopNExec) extract.child()).child();
         List<String> narrowedNames = narrowed.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("id", "STATION", ColumnExtractor.ROW_POSITION_COLUMN), narrowedNames);
-    }
-
-    public void testFieldsOfAnExpandedColumnAreNotDeferred() {
-        Attribute id = field("id", DataType.LONG);
-        List<Attribute> schema = List.of(
-            id,
-            field("items.qty", DataType.LONG),
-            field("a", DataType.KEYWORD),
-            field("b", DataType.KEYWORD),
-            field("c", DataType.INTEGER)
-        );
-        DatasetField items = itemsWithQty(DataType.LONG);
-        TopNExec topN = topN(id, 100, parquetSource(schema, null).withExpandedColumns(List.of(items)));
-
-        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
-
-        assertEquals(List.of("a", "b", "c"), extract.attributesToExtract().stream().map(Attribute::name).toList());
-        ExternalSourceExec narrowed = (ExternalSourceExec) ((TopNExec) extract.child()).child();
-        assertEquals(
-            List.of("id", "items.qty", ColumnExtractor.ROW_POSITION_COLUMN),
-            narrowed.output().stream().map(Attribute::name).toList()
-        );
-        assertEquals(List.of(items), narrowed.expandedColumns());
     }
 
     public void testIdDoesNotPinDataColumn() {

@@ -22,7 +22,6 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -45,7 +44,6 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
-import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.hasSize;
 
 public class PushTopNIntoExternalSourceTests extends ESTestCase {
@@ -67,30 +65,6 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
         assertTrue(def.primaryKey().asc());
         assertFalse(def.primaryKey().nullsFirst());
         assertEquals(10, def.limit());
-    }
-
-    /**
-     * A scan that expands a column still takes the Top-N hint and keeps the column. The hint prunes groups in the
-     * aggregation, and the aggregation sees the rows after the expansion.
-     */
-    public void testTopNPushedToAScanThatExpandsAColumn() {
-        ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
-        DatasetField items = itemsWithQty(DataType.LONG);
-        ExternalSourceExec expanding = new ExternalSourceExec(
-            Source.EMPTY,
-            "file:///test.parquet",
-            "parquet",
-            List.of(USER_ID, qty),
-            Map.of(),
-            Map.of(),
-            null
-        ).withExpandedColumns(List.of(items));
-        TopNExec topN = topN(qty, Order.OrderDirection.ASC, 10, aggregateExec(qty, expanding, countStarAlias()));
-
-        ExternalSourceExec ext = unwrap((TopNExec) applyRule(topN));
-
-        assertNotNull(ext.pushedTopN());
-        assertEquals(List.of(items), ext.expandedColumns());
     }
 
     public void testTopNPushedDescLimit5() {

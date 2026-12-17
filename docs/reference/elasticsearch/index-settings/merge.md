@@ -18,24 +18,20 @@ The merge process uses auto-throttling to balance the use of hardware resources 
 
 ## Merge policy [merge-policy]
 
-The merge policy decides which segments to merge.
-
 $$$index-merge-policy-type$$$
 
 `index.merge.policy.type` {applies_to}`serverless: all`
-:   ([Dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings), string) The merge policy to use. Changes apply to a shard the next time it starts, for example after the index is closed and reopened. Possible values are:
+:   ([Dynamic](/reference/elasticsearch/index-settings/index-modules.md#dynamic-index-settings), string) How segments are selected for merging. Changes take effect the next time the shard starts.
 
     `unset` (default)
-    :   {{es}} chooses the policy:
-
-        * {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` `time_based` for indices that are part of a data stream or use the `time_series`, `logsdb`, or `logsdb_columnar` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting), and `tiered` for all other indices. Indices created before this change keep their previous default.
-        * {applies_to}`stack: ga 9.0-9.6` `time_based` for indices with a `@timestamp` field, and `tiered` for all other indices.
+    :   * {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` `time_based` for data streams and the `time_series`, `logsdb`, and `logsdb_columnar` index modes, otherwise `tiered`. Only applies to new indices.
+        * {applies_to}`stack: ga 9.0-9.6` `time_based` for indices with a `@timestamp` field, otherwise `tiered`.
 
     `tiered`
-    :   Merges segments of similar size, even if they aren't adjacent, and favors segments with many deleted documents. Best for indices with frequent updates or deletes.
+    :   Best for indices with frequent updates or deletes.
 
     `time_based`
-    :   Only merges adjacent segments, so that each segment covers a narrow time range when documents are indexed in time order. Best for append-mostly time series data.
+    :   Best for append-mostly data indexed in time order.
 
 ## Merge scheduling [merge-scheduling]
 

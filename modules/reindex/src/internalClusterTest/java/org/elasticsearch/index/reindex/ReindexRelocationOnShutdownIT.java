@@ -131,7 +131,8 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
 
         ensureStableCluster(3);
 
-        // Randomly send every doc in a bulk of its own, so relocation has to wait for the last bulk of a page
+        // At the default size these small docs go out as a single bulk per page. Half the time, cap bulks at 1 byte so every doc gets a
+        // bulk of its own and a page takes many of them. That gives the shutdown a chance to relocate the task part way through a page.
         if (randomBoolean()) {
             updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1b"));
         }
@@ -211,7 +212,8 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
         final var reportedTotal = (Integer) responseMap.get(BulkByPaginatedSearchTask.Status.TOTAL_FIELD);
         assertNotNull("relocated reindex response must include Status#total", reportedTotal);
         assertEquals("relocated reindex Status#total must equal numDocs across the relocation boundary", numDocs, reportedTotal.intValue());
-        // The destination index starts empty, so every first write is a create and a doc written twice would count as an update
+        // Relocation must not write a doc twice, for example by resuming a page from the start. The destination starts empty, so the
+        // first write of a doc is a create and any later write of it is an update, which means no updates shows none were repeated.
         assertEquals(
             "relocated reindex must not write any doc twice",
             0,

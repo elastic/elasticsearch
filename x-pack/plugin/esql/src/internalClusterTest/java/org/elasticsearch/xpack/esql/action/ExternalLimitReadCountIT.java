@@ -566,6 +566,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertThat(
+                "Page 1 must be served from the prefix cache, so the parked Page-2 LIST is the only LIST so far",
+                CountingStorageProvider.listingPages(),
+                equalTo(1L)
+            );
             assertBusy(
                 () -> assertThat(
                     "Page-1 split must start reading while Page-2 LIST is parked, read=" + CountingStorageProvider.pathsRead(),
@@ -584,7 +589,9 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
             assertThat(getValuesList(response).size(), equalTo(5));
         }
-        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L)));
+        // Page 1 is served from the prefix cache Step 1 published, so the held Page-2 LIST is the only required one.
+        // A Page-3 prefetch may add one more, unless LIMIT 5 fills before it reaches its LIST.
+        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(1L)).and(lessThanOrEqualTo(2L)));
         assertThat(CountingStorageProvider.childListings(), equalTo(0L));
         assertThat(CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(3L)));
         assertThat(CountingStorageProvider.bytesRead(), greaterThan(0L));

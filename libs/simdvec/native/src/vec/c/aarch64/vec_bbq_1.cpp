@@ -167,24 +167,40 @@ static inline void dotd1qN_inner_bulk(
             });
         });
 
-        // Byte tail. Single-byte loads only: with sparse addresses a vector can
-        // end right before an unmapped page, so wider loads could fault.
-        for (int r = blk; r < length; r++) {
-            uint8_t vs[batches];
-            apply_indexed<batches>([&](auto I) {
-                vs[I] = as[I][r];
-            });
-
-            uint8_t qs[query_bits];
-            apply_indexed<query_bits>([&](auto I) {
-                qs[I] = query[I][r];
-            });
-
-            apply_indexed<batches>([&](auto B) {
-                apply_indexed<query_bits>([&](auto Q) {
-                    res[B] += __builtin_popcount(qs[Q] & vs[B]) << Q;
+        if constexpr (query_bits == 4) {
+            // Take at most one step each of 8, 4, 2 and 1 bytes. Each load stays within its bit plane,
+            // even when a sparse vector ends immediately before an unmapped page.
+            if (blk < length) {
+                int r = blk;
+                apply_indexed<4>([&](auto I) {
+                    constexpr int bytes = (chunk_size / 2) >> I;
+                    if (length - r >= bytes) {
+                        apply_indexed<batches>([&](auto B) {
+                            dot_striped_scalar<1, query_bits, bytes>(res[B], (const int8_t*)as[B], q, length, r);
+                        });
+                        r += bytes;
+                    }
                 });
-            });
+            }
+        } else {
+            // Keep the byte tail for D1Q1, where the extra width checks slow down masked scoring.
+            for (int r = blk; r < length; r++) {
+                uint8_t vs[batches];
+                apply_indexed<batches>([&](auto I) {
+                    vs[I] = as[I][r];
+                });
+
+                uint8_t qs[query_bits];
+                apply_indexed<query_bits>([&](auto I) {
+                    qs[I] = query[I][r];
+                });
+
+                apply_indexed<batches>([&](auto B) {
+                    apply_indexed<query_bits>([&](auto Q) {
+                        res[B] += __builtin_popcount(qs[Q] & vs[B]) << Q;
+                    });
+                });
+            }
         }
         apply_indexed<batches>([&](auto B) {
             results[out_mapper(offsets, c + B)] = (f32_t)res[B];

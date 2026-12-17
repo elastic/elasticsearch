@@ -298,6 +298,53 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(writer.stats(), equalTo(noFailures(2, 2)));
     }
 
+    /** An async STOP runs the stop hooks of the driver: the writer drops what it is offered from then on. */
+    public void testStopDropsLaterPagesAndFinishesWithWhatWasTaken() {
+        writer.consume(page("h1"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("a write was cut", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        writer.consume(page("h2"));
+        writer.finish();
+        assertThat("no page is written after the stop", client.bulks, hasSize(1));
+        assertFalse("the bulk in flight still settles", writer.isFinished());
+
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(client.bulks, empty());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A stopped query answers as soon as it can: the rows that were taken but not sent are dropped, not sent after the stop. */
+    public void testStopDropsTheRowsThatWereNotSent() {
+        writer.consume(page("sent"));
+        writer.consume(page("held"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue(driverContext.runStopHooks());
+        assertTrue("a stopped writer does not wait for capacity", writer.isBlocked().listener().isDone());
+        writer.finish();
+        client.answer(CREATED);
+        assertThat("the held rows are not sent", client.bulks, empty());
+        assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    public void testStopAfterTheLastPageCutsNothing() {
+        writer.consume(page("h1"));
+        writer.finish();
+        assertFalse("the write is winding down on its own", driverContext.runStopHooks());
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+    }
+
     public void testCloseAfterFinishKeepsTheAsyncActionUntilBulksSettle() {
         writer.consume(page("h1"));
         writer.finish();

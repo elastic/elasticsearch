@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -102,6 +103,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     @Before
+    @After
     public void resetCountingStorageProvider() {
         CountingStorageProvider.reset();
     }
@@ -564,6 +566,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertThat(
+                "Page 1 must be served from the prefix cache, so the parked Page-2 LIST is the only LIST so far",
+                CountingStorageProvider.listingPages(),
+                equalTo(1L)
+            );
             assertBusy(
                 () -> assertThat(
                     "Page-1 split must start reading while Page-2 LIST is parked, read=" + CountingStorageProvider.pathsRead(),
@@ -582,7 +589,9 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
             assertThat(getValuesList(response).size(), equalTo(5));
         }
-        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L)));
+        // Page 1 is served from the prefix cache Step 1 published, so the held Page-2 LIST is the only required one.
+        // A Page-3 prefetch may add one more, unless LIMIT 5 fills before it reaches its LIST.
+        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(1L)).and(lessThanOrEqualTo(2L)));
         assertThat(CountingStorageProvider.childListings(), equalTo(0L));
         assertThat(CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(3L)));
         assertThat(CountingStorageProvider.bytesRead(), greaterThan(0L));
@@ -831,7 +840,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(warm).get(0).get(0), equalTo(600L));
         }
         var breaker = internalCluster().getInstance(CircuitBreakerService.class, coordinator).getBreaker(CircuitBreaker.REQUEST);
-        long before = breaker.getUsed();
         for (int pass = 0; pass < 2; pass++) {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(2);
@@ -849,7 +857,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 equalTo(0L)
             );
         }
-        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
     }
 
     public void testWarmLimitSucceedsAfterLoweringMaxDiscoveredFilesWhenLivePageOneFits() throws Exception {
@@ -1859,5 +1867,192 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
         assertThat("rows returned", rows.get(), equalTo(expectedRows));
         return warnings;
+    }
+
+    public void testSinglePrefixRewrittenKeyedGlobPagesLimitAndPromotesEof() throws Exception {
+        RegisteredDataset dataset = registerHiveRegionCsvDataset(
+            "region_rewrite_limit",
+            List.of("eu-west", "us-east"),
+            12,
+            2,
+            "/region=*/*.csv",
+            Map.of("partition_sample_size", 2)
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset.name() + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(3);
+        CountingStorageProvider.failOnResume();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset.name() + " | WHERE region == \"us-east\" | LIMIT 2")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(2));
+        }
+        assertThat("single-prefix rewritten keyed glob must page Page 1", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat(
+            "Page 1 LIST must hit only rewritten region=us-east/ prefix",
+            CountingStorageProvider.listingPagesForPrefix(dataset.location() + "/region=us-east/"),
+            equalTo(1L)
+        );
+        assertThat("rewritten single-prefix must not walk directories", CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat("Phase 1 (1) + Phase 2 Page 1 (1) = 2 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(2L));
+        assertThat(CountingStorageProvider.pathsRead().isEmpty(), equalTo(false));
+        for (String path : CountingStorageProvider.pathsRead()) {
+            assertThat("read path must stay inside region=us-east/", path.contains("/region=us-east/"), equalTo(true));
+        }
+
+        // Warm repeat hits S2b-1 prefix cache with 0 LISTs.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(3);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset.name() + " | WHERE region == \"us-east\" | LIMIT 2")) {
+            assertThat(getValuesList(response).size(), equalTo(2));
+        }
+        assertThat("warm repeat must pay 0 listing passes", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("warm repeat must pay 0 listing pages", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("warm repeat must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
+
+        // Empty-rewrite spelling-miss fallback: Hive percent-encoded folder falls back cleanly to eager retry.
+        Path fallbackDir = createTempDir();
+        Files.createDirectories(fallbackDir.resolve("region=eu-west"));
+        Files.createDirectories(fallbackDir.resolve("region=us%2Deast"));
+        Files.writeString(fallbackDir.resolve("region=eu-west/b.csv"), "id\n1\n", StandardCharsets.UTF_8);
+        Files.writeString(fallbackDir.resolve("region=us%2Deast/a.csv"), "id\n42\n", StandardCharsets.UTF_8);
+        String fallbackDs = registerDataset(
+            "region_rewrite_miss_fallback",
+            CountingStorageProvider.location(fallbackDir) + "/region=*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
+        );
+        query(coordinator, "FROM " + fallbackDs + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(3);
+        try (
+            EsqlQueryResponse fallback = query(
+                coordinator,
+                "FROM " + fallbackDs + " | WHERE region == \"us-east\" | KEEP id, region | LIMIT 2"
+            )
+        ) {
+            assertThat(getValuesList(fallback), equalTo(List.of(List.of(42, "us-east"))));
+        }
+
+        // Full drain + warm cross-path cache parity (snapshot-only external_paged_reducers).
+        if (Build.current().isSnapshot()) {
+            RegisteredDataset eofDs = registerHiveRegionCsvDataset(
+                "region_rewrite_eof",
+                List.of("eu-west", "us-east"),
+                12,
+                2,
+                "/region=*/*.csv",
+                Map.of("partition_sample_size", 2)
+            );
+            query(coordinator, "FROM " + eofDs.name() + " | LIMIT 0").close();
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(3);
+            try (
+                EsqlQueryResponse paged = query(
+                    coordinator,
+                    "FROM " + eofDs.name() + " | WHERE region == \"us-east\" | STATS c = COUNT(*)",
+                    reducerPragmas(true)
+                )
+            ) {
+                assertThat(getValuesList(paged), equalTo(List.of(List.of(24L))));
+            }
+            assertThat("full drain over 12 files / pageSize=3 issues 4 pages", CountingStorageProvider.listingPages(), equalTo(4L));
+            assertThat(CountingStorageProvider.childListings(), equalTo(0L));
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(3);
+            try (
+                EsqlQueryResponse warmPaged = query(
+                    coordinator,
+                    "FROM " + eofDs.name() + " | WHERE region == \"us-east\" | STATS c = COUNT(*)",
+                    reducerPragmas(true)
+                )
+            ) {
+                assertThat(getValuesList(warmPaged), equalTo(List.of(List.of(24L))));
+            }
+            assertThat("warm paged repeat after EOF promotion must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+            assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+            assertThat(CountingStorageProvider.backendListingPages(), equalTo(0L));
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(3);
+            try (
+                EsqlQueryResponse warmEager = query(
+                    coordinator,
+                    "FROM " + eofDs.name() + " | WHERE region == \"us-east\" | STATS c = COUNT(*)",
+                    reducerPragmas(false)
+                )
+            ) {
+                assertThat(getValuesList(warmEager), equalTo(List.of(List.of(24L))));
+            }
+            assertThat(
+                "warm eager repeat after paged EOF promotion must pay 0 LISTs",
+                CountingStorageProvider.listingPasses(),
+                equalTo(0L)
+            );
+            assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+            assertThat(CountingStorageProvider.backendListingPages(), equalTo(0L));
+        }
+    }
+
+    public void testSinglePrefixRewrittenGlobExclusionGuardsStayEager() throws Exception {
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // 1. Multi-axis partial rewrite (month >= 6 still needs walk) stays eager.
+        Path multiDir = createTempDir();
+        for (String region : List.of("eu-west", "us-east")) {
+            for (int month : List.of(1, 6)) {
+                Path folder = multiDir.resolve("region=" + region).resolve("month=" + month);
+                Files.createDirectories(folder);
+                for (int f = 0; f < 4; f++) {
+                    Files.writeString(folder.resolve("part-" + f + ".csv"), "id\n" + f + "\n", StandardCharsets.UTF_8);
+                }
+            }
+        }
+        String multiDs = registerDataset(
+            "region_month_guard",
+            CountingStorageProvider.location(multiDir) + "/region=*/month=*/*.csv",
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
+        );
+        query(coordinator, "FROM " + multiDs + " | LIMIT 0").close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, "FROM " + multiDs + " | WHERE region == \"us-east\" AND month >= 6 | LIMIT 2")) {
+            assertThat(getValuesList(r).size(), equalTo(2));
+        }
+        assertThat("partial multi-axis rewrite must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+    }
+
+    private RegisteredDataset registerHiveRegionCsvDataset(
+        String name,
+        List<String> regions,
+        int filesPerRegion,
+        int rowsPerFile,
+        String globSuffix,
+        Map<String, Object> extraSettings
+    ) throws IOException {
+        Path dir = createTempDir();
+        int fileIndex = 0;
+        for (String region : regions) {
+            Path folder = dir.resolve("region=" + region);
+            Files.createDirectories(folder);
+            for (int f = 0; f < filesPerRegion; f++) {
+                StringBuilder sb = new StringBuilder("id,name\n");
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = fileIndex * rowsPerFile + r;
+                    sb.append(id).append(",row_").append(id).append('\n');
+                }
+                Files.writeString(folder.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+                fileIndex++;
+            }
+        }
+        String location = CountingStorageProvider.location(dir);
+        Map<String, Object> opts = new HashMap<>(extraSettings);
+        opts.put("format", "csv");
+        opts.put("schema_resolution", "first_file_wins");
+        String registered = registerDataset(name, location + globSuffix, opts);
+        return new RegisteredDataset(registered, location);
     }
 }

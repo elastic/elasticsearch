@@ -276,7 +276,6 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -2221,8 +2220,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
-            collectElementFields(element, "", leaves);
+            SortedMap<String, List<DatasetField>> leaves = element.leaves();
             List<Attribute> expanded = new ArrayList<>();
             for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
                 String childName = name + "." + leaf.getKey();
@@ -2239,18 +2237,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
             return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
-        }
-
-        /** Adds the fields below {@code struct} by dotted path, walking into structs but not into lists and maps. */
-        private static void collectElementFields(DatasetField struct, String prefix, Map<String, List<DatasetField>> leaves) {
-            for (DatasetField field : struct.children().values()) {
-                String path = prefix + field.name();
-                if (field.kind() == DatasetField.Kind.STRUCT) {
-                    collectElementFields(field, path + ".", leaves);
-                } else {
-                    leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(field);
-                }
-            }
         }
 
         /**

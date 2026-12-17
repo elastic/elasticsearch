@@ -141,6 +141,13 @@ public class OpenJobPersistentTasksExecutor extends AbstractJobPersistentTasksEx
         ClusterState clusterState,
         @Nullable ProjectId projectId
     ) {
+        final String jobId = params.getJobId();
+        var tasks = PersistentTasksCustomMetadata.get(clusterState.metadata().getProject(projectId));
+        if (MlTasks.getJobStateModifiedForReassignments(jobId, tasks) == JobState.FAILED) {
+            auditedJobCapacity.invalidate(getUniqueId(jobId));
+            return new Assignment(null, "Job is in the failed state. Force close and reopen the job.");
+        }
+
         Job job = params.getJob();
         // If the task parameters do not have a job field then the job
         // was first opened on a pre v6.6 node and has not been migrated
@@ -156,7 +163,7 @@ public class OpenJobPersistentTasksExecutor extends AbstractJobPersistentTasksEx
         JobNodeSelector jobNodeSelector = new JobNodeSelector(
             clusterState,
             candidateNodes,
-            params.getJobId(),
+            jobId,
             MlTasks.JOB_TASK_NAME,
             memoryTracker,
             JobNodeSelector.effectiveMaxLazyNodes(maxLazyMLNodes, job.allowLazyOpen()),
@@ -169,7 +176,7 @@ public class OpenJobPersistentTasksExecutor extends AbstractJobPersistentTasksEx
             maxNodeMemory,
             useAutoMemoryPercentage
         );
-        auditRequireMemoryIfNecessary(params.getJobId(), auditor, assignment, jobNodeSelector, isMemoryTrackerRecentlyRefreshed);
+        auditRequireMemoryIfNecessary(jobId, auditor, assignment, jobNodeSelector, isMemoryTrackerRecentlyRefreshed);
         return assignment;
     }
 

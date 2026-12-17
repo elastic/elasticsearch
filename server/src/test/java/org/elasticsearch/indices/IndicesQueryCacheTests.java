@@ -311,15 +311,14 @@ public class IndicesQueryCacheTests extends ESTestCase {
 
         // the one population made it to the cache and nothing is in flight anymore
         assertThat(cache.inFlightPopulationCount(), equalTo(0));
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): restore these asserts, they pass on Lucene 11.
-        // QueryCacheStats stats = cache.getStats(shard, () -> 0L);
-        // assertEquals(1L, stats.getCacheCount());
-        // assertEquals(1L, stats.getCacheSize());
+        QueryCacheStats stats = cache.getStats(shard, () -> 0L);
+        assertEquals(1L, stats.getCacheCount());
+        assertEquals(1L, stats.getCacheSize());
         // a later search is answered from the cache without building anything
-        // assertEquals(docs, searcher.count(query));
-        // assertThat(query.populatingScorers.get(), equalTo(1));
-        // assertThat(query.uncachedScorers.get(), equalTo(searches - 1));
-        // assertEquals(1L, cache.getStats(shard, () -> 0L).getHitCount());
+        assertEquals(docs, searcher.count(query));
+        assertThat(query.populatingScorers.get(), equalTo(1));
+        assertThat(query.uncachedScorers.get(), equalTo(searches - 1));
+        assertEquals(1L, cache.getStats(shard, () -> 0L).getHitCount());
 
         IOUtils.close(r, dir);
         cache.onClose(shard);
@@ -991,7 +990,6 @@ public class IndicesQueryCacheTests extends ESTestCase {
         return indicesService;
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): hard-codes Lucene 10's memory overhead per cached entry.
     public void testGetStatsMemory() throws Exception {
         /*
          * This test creates 2 shards, one with two segments and one with one. It makes unique queries against all 3 segments (so that each
@@ -1132,7 +1130,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
      * segment, and query is querySize bytes in size. It assumes that the shard contains numDocs documents.
      */
     private long calculateActualCacheMemoryForSegment(long queryCount, long querySize, long numDocs) {
-        return (queryCount * (querySize + 24)) + calculateOverheadForSegment(queryCount, numDocs);
+        return (queryCount * querySize) + calculateOverheadForSegment(queryCount, numDocs);
     }
 
     /*
@@ -1140,7 +1138,7 @@ public class IndicesQueryCacheTests extends ESTestCase {
      * when the cache reports the memory usage of each shard.
      */
     private long calculateOverheadForSegment(long queryCount, long numDocs) {
-        return queryCount * (112 + (8 * ((numDocs - 1) / 64)));
+        return queryCount * (160 + (8 * ((numDocs - 1) / 64)));
     }
 
     /*

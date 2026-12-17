@@ -449,9 +449,6 @@ public class IndicesQueryCache implements QueryCache, Closeable {
 
         // LRUQueryCache calls the cache and eviction callbacks under the write lock of one partition, and onHit and onMiss under its
         // read lock, so callbacks run at the same time and the state they update must be thread-safe.
-        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
-        // these hooks now fire per (segment, query); shard QueryCacheStats and sharedRam
-        // can over/undercount.
         @Override
         protected void onQueryCache(Query filter, long ramBytesUsed) {
             super.onQueryCache(filter, ramBytesUsed);

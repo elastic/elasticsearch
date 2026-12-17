@@ -346,6 +346,7 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
 
         expectThrows(IOException.class, () -> drain(stream));
         expectThrows(IOException.class, () -> drain(ranged));
+        expectThrows(IOException.class, () -> source.getBytesByRange(0, source.length(), new ByteArrayOutputStream()));
         assertTrue("the streams released their references", source.decRef());
     }
 

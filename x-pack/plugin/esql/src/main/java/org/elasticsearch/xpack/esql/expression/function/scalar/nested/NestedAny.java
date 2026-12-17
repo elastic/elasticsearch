@@ -48,6 +48,8 @@ public final class NestedAny extends Function implements OptionalArgument {
         .unaryVariadic(NestedAny::new)
         .capabilities("partial_pushdown", "three_valued")
         .capabilities("full_text")
+        // The reader answers the predicate over a dataset's list of structs, and refuses what it cannot answer whole.
+        .capabilities("over_dataset")
         .name("nested_any");
 
     @FunctionInfo(

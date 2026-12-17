@@ -77,7 +77,7 @@ import static org.hamcrest.Matchers.startsWith;
 public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     private static final String S3_PATH = "s3://bucket/dns.parquet";
     private static final String DATASET = "dns";
-    private static final String REFUSAL = "NESTED_ANY is not supported over a dataset";
+    private static final String REFUSAL = "NESTED_ANY over a dataset is only supported in WHERE; move it into a WHERE command";
 
     @Before
     public void requireCapabilities() {
@@ -511,43 +511,51 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         error("FROM dns | DROP answers | WHERE NESTED_ANY(answers.ttl < 60)", containsString("Unknown column [answers.ttl]"));
     }
 
-    public void testBoundPredicateIsRefusedAfterAnalysis() {
-        error("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)", containsString(REFUSAL));
-        error("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
-        error("FROM dns | WHERE NOT NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
+    public void testBoundPredicateInAWhereReachesThePlanner() {
+        for (String query : List.of(
+            "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)",
+            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)",
+            "FROM dns | WHERE NOT NESTED_ANY(answers.ttl < 60)",
+            "FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers.ttl < 60)",
+            "FROM dns | WHERE COALESCE(NESTED_ANY(answers.ttl < 60), false)",
+            "FROM dns | SORT question | LIMIT 10 | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question",
+            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | STATS c = COUNT(*)"
+        )) {
+            assertThat(query, predicate(analyze(query)).path(), equalTo("answers"));
+        }
+    }
+
+    public void testPredicateOutsideAWhereIsRefused() {
         error("FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit", containsString(REFUSAL));
-    }
-
-    public void testRefusalDoesNotDependOnWhereThePredicateSits() {
-        error("FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
-        error("FROM dns | WHERE COALESCE(NESTED_ANY(answers.ttl < 60), false)", containsString(REFUSAL));
         error("FROM dns | EVAL hit = NESTED_ANY(answers.ttl < 60) AND question == \"x\"", containsString(REFUSAL));
-        error("FROM dns | SORT question | LIMIT 10 | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question", containsString(REFUSAL));
-        error("FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | STATS c = COUNT(*)", containsString(REFUSAL));
     }
 
-    public void testRefusalReportsEachPredicate() {
+    public void testRefusalReportsEachPredicateOutsideAWhere() {
         String message = error(
-            "FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL hit = NESTED_ANY(answers.type == \"A\")",
+            "FROM dns | EVAL a = NESTED_ANY(answers.ttl < 60) | EVAL b = NESTED_ANY(answers.type == \"A\")",
             containsString(REFUSAL)
         );
         assertThat(message, startsWith("Found 2 problems"));
+    }
+
+    public void testAWhereOfASubqueryReachesThePlanner() {
+        assertThat(anyNestedAny(analyze("FROM dns, (FROM dns | WHERE NESTED_ANY(answers.ttl < 60))")), equalTo(false));
+        assertThat(
+            anyNestedAny(analyze("FROM (FROM dns | WHERE NESTED_ANY(answers.ttl < 60)), (FROM dns | WHERE ttl_cap > 1)")),
+            equalTo(false)
+        );
     }
 
     public void testRefusalReachesPredicatesInSubqueries() {
-        error("FROM dns, (FROM dns | WHERE NESTED_ANY(answers.ttl < 60))", containsString(REFUSAL));
-        error("FROM (FROM dns | WHERE NESTED_ANY(answers.ttl < 60)), (FROM dns | WHERE ttl_cap > 1)", containsString(REFUSAL));
         error("FROM dns, (FROM dns | EVAL hit = NESTED_ANY(answers.ttl < 60) | KEEP question, hit)", containsString(REFUSAL));
     }
 
+    public void testAWhereOfAForkBranchReachesThePlanner() {
+        assertThat(anyNestedAny(analyze("FROM dns | FORK (WHERE NESTED_ANY(answers.ttl < 60)) (WHERE ttl_cap > 1)")), equalTo(false));
+    }
+
     public void testRefusalReachesPredicatesInForkBranches() {
-        error("FROM dns | FORK (WHERE NESTED_ANY(answers.ttl < 60)) (WHERE ttl_cap > 1)", containsString(REFUSAL));
         error("FROM dns | FORK (WHERE ttl_cap > 1) (EVAL hit = NESTED_ANY(answers.ttl < 60))", containsString(REFUSAL));
-        String message = error(
-            "FROM dns | FORK (WHERE NESTED_ANY(answers.ttl < 60)) (WHERE NESTED_ANY(answers.type == \"A\"))",
-            containsString(REFUSAL)
-        );
-        assertThat(message, startsWith("Found 2 problems"));
     }
 
     public void testPredicateOverAnIndexInAnInSubqueryOfADatasetIsNotRefused() {
@@ -566,12 +574,12 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
-    public void testPredicateOverADatasetInAnInSubqueryOfAnIndexIsRefused() {
-        error(
+    public void testPredicateOverADatasetInAnInSubqueryOfAnIndexReachesThePlanner() {
+        LogicalPlan plan = analyze(
             datasetAndIndexAnalyzer(),
-            "FROM ne | WHERE id IN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question)",
-            containsString(REFUSAL)
+            "FROM ne | WHERE id IN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | KEEP question)"
         );
+        assertThat(predicate(plan).path(), equalTo("answers"));
     }
 
     public void testPredicateOverAnIndexNextToAJoinSubqueryOfADatasetIsNotRefused() {
@@ -593,19 +601,18 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate(plan).path(), equalTo("items"));
     }
 
-    public void testPredicateOverADatasetInAJoinSubqueryOfAnIndexIsRefused() {
+    public void testPredicateOverADatasetInAJoinSubqueryOfAnIndexReachesThePlanner() {
         assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
-        error(
+        LogicalPlan plan = analyze(
             datasetAndIndexAnalyzer(),
-            "FROM ne | LEFT OUTER JOIN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL id = question | KEEP id) ON id",
-            containsString(REFUSAL)
+            "FROM ne | LEFT OUTER JOIN (FROM dns | WHERE NESTED_ANY(answers.ttl < 60) | EVAL id = question | KEEP id) ON id"
         );
+        assertThat(predicate(plan).path(), equalTo("answers"));
     }
 
-    public void testRefusalIsTheOnlyCheckOfABoundPredicate() {
-        String message = error("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
-        assertThat(message, startsWith("Found 1 problem"));
-        assertThat(message, not(containsString("must be a whole")));
+    public void testNoOtherCheckRefusesABoundPredicate() {
+        LogicalPlan plan = analyze("FROM dns | WHERE NESTED_ANY(answers.ttl < 60)");
+        assertThat(predicate(plan).path(), equalTo("answers"));
     }
 
     public void testMergedSchemaOfSeveralFilesBinds() {
@@ -619,7 +626,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         LogicalPlan plan = analyze(analyzer, "FROM dns");
         assertNoScope(plan);
         assertThat(names(plan.output()), contains("question", "ttl_cap", "answers"));
-        error(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)", containsString(REFUSAL));
+        assertThat(predicate(analyze(analyzer, "FROM dns | WHERE NESTED_ANY(answers.ttl < 60)")).path(), equalTo("answers"));
     }
 
     public void testPredicateAboveAUnionLeavesItUnbound() {

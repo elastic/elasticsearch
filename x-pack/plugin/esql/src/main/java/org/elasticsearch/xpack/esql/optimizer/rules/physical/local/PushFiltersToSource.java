@@ -295,7 +295,11 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         for (Expression conjunct : nested) {
             if (kept.contains(conjunct)) {
                 throw new IllegalArgumentException(
-                    "NESTED_ANY over [" + pathOf(conjunct) + "] cannot be pushed to the [" + externalExec.sourceType() + "] source"
+                    "NESTED_ANY over ["
+                        + pathOf(conjunct)
+                        + "] cannot be pushed to the ["
+                        + externalExec.sourceType()
+                        + "] source: it runs nowhere else, so the whole predicate has to be one the source answers"
                 );
             }
         }

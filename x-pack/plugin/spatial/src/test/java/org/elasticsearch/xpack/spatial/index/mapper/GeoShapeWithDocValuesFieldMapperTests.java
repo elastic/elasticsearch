@@ -51,6 +51,7 @@ import org.elasticsearch.legacygeo.mapper.LegacyGeoShapeFieldMapper.GeoShapeFiel
 import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
 import org.elasticsearch.lucene.spatial.CentroidCalculator;
 import org.elasticsearch.lucene.spatial.CoordinateEncoder;
+import org.elasticsearch.lucene.spatial.Extent;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 import org.elasticsearch.lucene.spatial.GeometryDocValueReader;
 import org.elasticsearch.lucene.spatial.GeometryDocValueWriter;
@@ -362,6 +363,32 @@ public class GeoShapeWithDocValuesFieldMapperTests extends GeoFieldMapperTests {
                 assertSameCoordinates(message, normalized, reconstructed);
             }
         }
+    }
+
+    /**
+     * An empty point must not add a point at (0, 0) to the indexed triangles or to the doc-value extent, whether it is
+     * the whole value or part of a collection, and whether or not the collection needs normalizing.
+     */
+    public void testEmptyPointIsNotIndexed() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", getFieldName())));
+        ParsedDocument doc = mapper.parse(source(b -> b.field(FIELD_NAME, "POINT EMPTY")));
+        assertThat(doc.rootDoc().getFields(FIELD_NAME), hasSize(0));
+
+        for (String line : List.of("LINESTRING (10 10, 20 20)", "LINESTRING (170 10, 190 20)")) {
+            String collection = "GEOMETRYCOLLECTION (POINT EMPTY, " + line + ")";
+            List<IndexableField> lineFields = mapper.parse(source(b -> b.field(FIELD_NAME, line))).rootDoc().getFields(FIELD_NAME);
+            List<IndexableField> fields = mapper.parse(source(b -> b.field(FIELD_NAME, collection))).rootDoc().getFields(FIELD_NAME);
+            assertThat(collection, fields, hasSize(lineFields.size()));
+            assertThat(collection, docValueExtent(fields), equalTo(docValueExtent(lineFields)));
+        }
+    }
+
+    private Extent docValueExtent(List<IndexableField> fields) throws IOException {
+        List<IndexableField> docValues = fields.stream().filter(f -> f instanceof BinaryShapeDocValuesField).toList();
+        assertThat(docValues, hasSize(1));
+        GeometryDocValueReader reader = new GeometryDocValueReader(GeometryDocValueFormat.V2);
+        reader.reset(docValues.getFirst().binaryValue());
+        return reader.getExtent();
     }
 
     /** Asserts that two geometries have the same structure, and the same coordinates up to quantization. */

@@ -11,11 +11,16 @@ package org.elasticsearch.common.geo;
 
 import org.apache.lucene.index.IndexableField;
 import org.elasticsearch.geometry.Geometry;
+import org.elasticsearch.geometry.GeometryCollection;
+import org.elasticsearch.geometry.Line;
 import org.elasticsearch.geometry.LinearRing;
+import org.elasticsearch.geometry.MultiLine;
 import org.elasticsearch.geometry.MultiPolygon;
+import org.elasticsearch.geometry.Point;
 import org.elasticsearch.geometry.Polygon;
 import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.index.mapper.GeoShapeIndexer;
+import org.elasticsearch.lucene.spatial.CartesianShapeIndexer;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -228,6 +233,40 @@ public class GeometryIndexerTests extends ESTestCase {
         Polygon polygon = new Polygon(new LinearRing(new double[] { 0, 1, -1, 0 }, new double[] { 0, 1, -1, 0 }));
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> indexer.indexShape(polygon));
         assertEquals("at least three non-collinear points required", e.getMessage());
+    }
+
+    /**
+     * {@link Point#EMPTY} holds placeholder coordinates of (0, 0), which must not be indexed as a real point.
+     */
+    public void testEmptyPointIsNotIndexed() {
+        assertEquals(Point.EMPTY, GeometryNormalizer.apply(Orientation.CCW, Point.EMPTY));
+        assertEquals(0, indexer.indexShape(Point.EMPTY).size());
+
+        Line line = new Line(new double[] { 10, 20 }, new double[] { 10, 20 });
+        GeometryCollection<Geometry> collection = new GeometryCollection<>(List.of(Point.EMPTY, line));
+        assertEquals(indexer.indexShape(line).size(), indexer.indexShape(collection).size());
+    }
+
+    /**
+     * When another part of a collection needs normalizing, the empty point must still be dropped, not turned into (0, 0).
+     */
+    public void testEmptyPointInCollectionCrossingDatelineIsDropped() {
+        Line line = new Line(new double[] { 170, 190 }, new double[] { 10, 20 });
+        GeometryCollection<Geometry> collection = new GeometryCollection<>(List.of(Point.EMPTY, line));
+        assertTrue(GeometryNormalizer.needsNormalize(Orientation.CCW, collection));
+        Geometry normalized = GeometryNormalizer.apply(Orientation.CCW, collection);
+        assertEquals(GeometryNormalizer.apply(Orientation.CCW, line), normalized);
+        assertTrue(normalized instanceof MultiLine);
+        assertEquals(indexer.indexShape(line).size(), indexer.indexShape(collection).size());
+    }
+
+    public void testCartesianEmptyPointIsNotIndexed() {
+        CartesianShapeIndexer cartesianIndexer = new CartesianShapeIndexer("test");
+        assertEquals(0, cartesianIndexer.indexShape(Point.EMPTY).size());
+
+        Line line = new Line(new double[] { 10, 20 }, new double[] { 10, 20 });
+        GeometryCollection<Geometry> collection = new GeometryCollection<>(List.of(Point.EMPTY, line));
+        assertEquals(cartesianIndexer.indexShape(line).size(), cartesianIndexer.indexShape(collection).size());
     }
 
     private XContentBuilder polygon(Boolean orientation, double... val) throws IOException {

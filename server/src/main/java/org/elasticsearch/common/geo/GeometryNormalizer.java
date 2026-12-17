@@ -139,6 +139,10 @@ public final class GeometryNormalizer {
 
             @Override
             public Geometry visit(Point point) {
+                if (point.isEmpty()) {
+                    // Point.EMPTY holds placeholder coordinates, which must not become a real point
+                    return Point.EMPTY;
+                }
                 double[] latlon = new double[] { point.getX(), point.getY() };
                 normalizePoint(latlon);
                 return new Point(latlon[0], latlon[1]);

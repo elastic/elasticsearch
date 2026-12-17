@@ -20,6 +20,9 @@ interface ReadAheadPages extends PageReader {
     /** As {@link #readPage}, leaving the bytes of the pages read before as they are. */
     DataPage readPageKeepingEarlier();
 
+    /** The caller is done with the earliest page that {@link #readPageKeepingEarlier} kept. */
+    void releaseEarliest();
+
     /** The caller is done with every page but the last one read. */
     void releaseEarlier();
 
@@ -34,6 +37,9 @@ interface ReadAheadPages extends PageReader {
         public DataPage readPageKeepingEarlier() {
             return pages.readPage();
         }
+
+        @Override
+        public void releaseEarliest() {}
 
         @Override
         public void releaseEarlier() {}

@@ -44,11 +44,12 @@ final class ListExpander implements Releasable {
      * @param children      one block per field of the plan, each with one position per output row
      * @param rows          for each output row, its position among the rows that start in the batch, or 0 when the batch continues a row
      * @param lastRowGoesOn whether the last row may go on in the next batch, so that its other columns are needed again
+     * @param rowsCharge    what {@code rows} is charged to the breaker, released with the batch
      */
-    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn) implements Releasable {
+    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn, Releasable rowsCharge) implements Releasable {
         @Override
         public void close() {
-            Releasables.close(children);
+            Releasables.close(Releasables.wrap(children), rowsCharge);
         }
     }
 
@@ -79,6 +80,9 @@ final class ListExpander implements Releasable {
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);
+            }
+            if (starts.size() < enough && pages.allPagesRead() == false) {
+                throw endsEarly(this);
             }
             return starts.size();
         }
@@ -138,7 +142,10 @@ final class ListExpander implements Releasable {
         }
     }
 
+    private static final String ROWS_LABEL = "parquet list rows";
+
     private final ExpansionPlan plan;
+    private final CircuitBreaker breaker;
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
@@ -181,6 +188,7 @@ final class ListExpander implements Releasable {
         @Nullable Consumer<String> informationalWarningSink
     ) {
         this.plan = plan;
+        this.breaker = breaker;
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
@@ -319,13 +327,16 @@ final class ListExpander implements Releasable {
 
     /** Reads the children of the batch. */
     Expanded read(BlockFactory blockFactory) {
-        int[] rowOf = new int[entries];
-        if (continuesRow == false) {
-            reference.pages.rowStarts().rowOfEach(rowOf, entries);
-        }
+        long rowBytes = (long) entries * Integer.BYTES;
+        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
+        Releasable rowsCharge = () -> breaker.addWithoutBreaking(-rowBytes);
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
+            int[] rowOf = new int[entries];
+            if (continuesRow == false) {
+                reference.pages.rowStarts().rowOfEach(rowOf, entries);
+            }
             for (Child child : children) {
                 blocks[child.slot] = child.read(blockFactory);
                 checkRowStarts(child);
@@ -343,10 +354,10 @@ final class ListExpander implements Releasable {
                 leaf.pages.drop(entries);
             }
             success = true;
-            return new Expanded(blocks, rowOf, rowMayContinue);
+            return new Expanded(blocks, rowOf, rowMayContinue, rowsCharge);
         } finally {
             if (success == false) {
-                Releasables.close(blocks);
+                Releasables.close(Releasables.wrap(blocks), rowsCharge);
             }
         }
     }
@@ -361,7 +372,14 @@ final class ListExpander implements Releasable {
             throw startsInsideRow(child.name);
         }
         // Its values were read for every entry of the batch, and each page read gives its entries their bits.
-        assert starts.size() >= entries : child.name + " has " + starts.size() + " of " + entries + " entries";
+        if (starts.size() < entries) {
+            throw malformed(
+                "the pages of [%s] end before those of [%s] in the row group after row [%d]",
+                child.name,
+                reference.name,
+                rowsBeforeGroup
+            );
+        }
         int same = starts.firstDifference(expected, entries);
         if (same < entries) {
             throw malformed(
@@ -432,6 +450,16 @@ final class ListExpander implements Releasable {
 
     private IllegalArgumentException goesOnWithoutList(long row) {
         return malformed("[%s] has no list in row [%d] and goes on in it", reference.name, row);
+    }
+
+    /** A leaf whose pages hold fewer entries than its column says it has in the row group. */
+    private IllegalArgumentException endsEarly(Leaf leaf) {
+        return malformed(
+            "the pages of [%s] end before the [%d] entries it has in the row group after row [%d]",
+            leaf.name,
+            leaf.pages.getTotalValueCount(),
+            rowsBeforeGroup
+        );
     }
 
     private IllegalArgumentException startsInsideRow(String name) {

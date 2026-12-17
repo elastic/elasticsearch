@@ -110,6 +110,8 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
     private final AtomicLong dictCharge = new AtomicLong();
     /** The buffers of the pages {@link #readPageKeepingEarlier} left as they were, until {@link #releaseEarlier}. */
     private final AtomicLong keptCharge = new AtomicLong();
+    /** What each of those pages is charged, earliest first. Only the thread that reads the pages touches it. */
+    private final ArrayDeque<Long> keptPages = new ArrayDeque<>();
     private final AtomicLong dictionaryCopyCharge = new AtomicLong();
     // AtomicBoolean (rather than a plain volatile flag) so concurrent close() callers race
     // on a single compareAndSet and only one thread actually releases the breaker charge.
@@ -270,24 +272,44 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
 
     /**
      * As {@link #readPage}, for a caller that is not done with the pages read before: this page is not decompressed over
-     * them. Their buffers stay charged until {@link #releaseEarlier}.
+     * them. The buffer of each stays charged until {@link #releaseEarliest} or {@link #releaseEarlier}.
      */
     @Override
     public DataPage readPageKeepingEarlier() {
         if (closed.get()) {
             throw new ParquetDecodingException("PrefetchedPageReader closed");
         }
+        if (compressedPages.isEmpty()) {
+            return null;
+        }
         reusableDecompBuf = null;
-        keptCharge.addAndGet(dataPageCharge.getAndSet(0));
+        long kept = dataPageCharge.getAndSet(0);
+        keptPages.add(kept);
+        keptCharge.addAndGet(kept);
         if (closed.get()) {
             releaseCharge(keptCharge);
         }
         return readPage();
     }
 
-    /** The caller is done with every page but the last one read. */
+    @Override
+    public void releaseEarliest() {
+        Long kept = keptPages.poll();
+        if (kept == null || kept == 0) {
+            return;
+        }
+        // close() may have released everything kept already, from another thread.
+        for (long all = keptCharge.get(); all >= kept; all = keptCharge.get()) {
+            if (keptCharge.compareAndSet(all, all - kept)) {
+                breaker.addWithoutBreaking(-kept);
+                return;
+            }
+        }
+    }
+
     @Override
     public void releaseEarlier() {
+        keptPages.clear();
         releaseCharge(keptCharge);
     }
 
@@ -303,7 +325,7 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
             return null;
         }
         // Previous page dest is overwritten on the reuse path. Consumers must be done with the
-        // current page's bytes before they ask for the next one:
+        // current page's bytes before they ask for the next one, or ask with readPageKeepingEarlier:
         // - PageColumnReader primitives/skip finish the current page before readPage(); BINARY
         // consumers copy into the ESQL block (appendBytesRef / constant deepCopy) before the
         // next ensurePage()/readPage(). The BytesInput returned here aliases reusableDecompBuf.

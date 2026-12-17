@@ -985,6 +985,7 @@ public abstract class ESRestTestCase extends ESTestCase {
             "ml-size-based-ilm-policy",
             "logs",
             "logs@lifecycle",
+            "logs-rum.replay.otel-default-policy",
             "metrics",
             "metrics@lifecycle",
             "profiling-60-days",

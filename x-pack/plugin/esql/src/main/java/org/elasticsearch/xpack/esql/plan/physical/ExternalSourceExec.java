@@ -526,10 +526,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedColumns = List.copyOf(expandedColumns);
         ExpandedColumns.check(this.expandedColumns, attributes, this.declaredReadSpec.renames());
-        ExpandedColumns.checkNoneBelow(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
-        if (this.expandedColumns.isEmpty() == false && matchInitialPage != null) {
-            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
-        }
     }
 
     /**

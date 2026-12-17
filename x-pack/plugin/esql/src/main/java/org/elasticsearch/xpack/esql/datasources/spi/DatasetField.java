@@ -127,16 +127,16 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
      * own path is never tested. A list or a map below this field is one leaf, kept whole or dropped. When this field is a
      * list, its element always stays, even with no leaf left.
      */
-    public DatasetField retainLeaves(Predicate<String> keep) {
-        return retain("", keep);
+    public DatasetField pruneLeaves(Predicate<String> keep) {
+        return prune("", keep);
     }
 
-    private DatasetField retain(String prefix, Predicate<String> keep) {
+    private DatasetField prune(String prefix, Predicate<String> keep) {
         Map<String, DatasetField> kept = new HashMap<>();
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();
             if (child.kind == Kind.STRUCT) {
-                DatasetField narrowed = child.retain(path + ".", keep);
+                DatasetField narrowed = child.prune(path + ".", keep);
                 if (narrowed.children.isEmpty() == false || kind == Kind.LIST) {
                     kept.put(child.name(), narrowed);
                 }

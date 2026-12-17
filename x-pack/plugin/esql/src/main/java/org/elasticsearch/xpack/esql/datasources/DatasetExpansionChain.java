@@ -220,7 +220,7 @@ public final class DatasetExpansionChain {
             .filter(e -> e.getValue().size() == 1 && e.getValue().getFirst().kind() == DatasetField.Kind.VALUE)
             .map(e -> DatasetField.ELEMENT_NAME + "." + e.getKey())
             .toList();
-        return columnInFile.retainLeaves(readable::contains);
+        return columnInFile.pruneLeaves(readable::contains);
     }
 
     /** How many rows below {@code step} are enough for the query, or nothing when the expansion cannot move below it. */

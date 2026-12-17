@@ -70,26 +70,10 @@ public final class ExpandedColumns {
         for (DatasetField expanded : expandedColumns) {
             // A leaf's path starts with the element's name, such as _element.qty, while the column is named items.qty.
             narrowed.add(
-                expanded.retainLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
+                expanded.pruneLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
             );
         }
         return List.copyOf(narrowed);
-    }
-
-    /**
-     * Fails when a filter pushed to the reader reads an element field, such as {@code items.qty}. The reader matches pushed
-     * filters against the file's own columns and statistics. Element fields are not among them.
-     *
-     * @throws IllegalStateException when {@code pushed} has such a filter
-     */
-    public static void checkNoneBelow(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
-        for (Expression filter : pushed) {
-            if (referencesBelow(expandedColumns, filter, renames)) {
-                throw new IllegalStateException(
-                    "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
-                );
-            }
-        }
     }
 
     /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
@@ -144,9 +128,5 @@ public final class ExpandedColumns {
                     + columns.stream().map(Attribute::name).toList()
             );
         }
-    }
-
-    private static List<String> names(List<DatasetField> expandedColumns) {
-        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 }

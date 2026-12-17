@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.capabilities.PostOptimizationPlanVerificatio
 import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.RewriteableAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -49,6 +50,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -80,6 +82,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -238,7 +241,31 @@ public abstract class FullTextFunction extends Function
 
     @Override
     public BiConsumer<LogicalPlan, Failures> postAnalysisPlanVerification() {
-        return FullTextFunction::checkFullTextQueryFunctions;
+        return (plan, failures) -> {
+            checkFullTextQueryFunctions(plan, failures);
+            checkRuntimeSearchAfterFuse(plan, failures);
+        };
+    }
+
+    /**
+     * Rejects a runtime search of the rows {@code FUSE} returns. {@code FUSE} replaces the metadata {@code _score} with
+     * a fused score that a later search does not add to, so the search would only filter the rows, and a {@code KNN}
+     * with no similarity threshold would do nothing at all. Whether a search should add to a fused score is undecided:
+     * a runtime match adds a whole number per term, which would swamp the small scores of a rank-based fusion.
+     * <p>
+     * The score is the problem whatever column is searched, so the rule goes by the position of the search and not by
+     * the column it reads. {@code HIGHLIGHT} is left alone: it marks matches up in the rows it is given and neither
+     * filters nor scores them. The functions without runtime search are already rejected after {@code FUSE} by
+     * {@link #checkCommandsBeforeExpression}.
+     */
+    private void checkRuntimeSearchAfterFuse(LogicalPlan plan, Failures failures) {
+        if (isRuntimeSearch() == false || plan instanceof Highlight || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        // FUSE is replaced when the plan is analyzed, this is the command that is left to tell it was there
+        if (IndependentSubqueryJoin.anyMatchInMainScope(plan, p -> p instanceof FuseScoreEval)) {
+            failures.add(fail(this, "[{}] {} cannot be used after FUSE. Search before FUSE instead.", functionName(), functionType()));
+        }
     }
 
     public boolean isRuntimeSearch() {
@@ -704,17 +731,12 @@ public abstract class FullTextFunction extends Function
             }
             // A Lucene query runs on the document each row was read from, which is the parent of an expanded child. The field is
             // resolved through renames, which the optimizer removes, turning a search of the alias into one of the child.
-            if (isExpandedNestedChild(plan, fieldAttribute)) {
-                failures.add(
-                    fail(
-                        field,
-                        "Full-text matching on expanded nested fields is not supported yet: [{}] {} cannot operate on [{}]",
-                        function.functionName(),
-                        function.functionType(),
-                        field.sourceText()
-                    )
-                );
-                return;
+            if (NestedExpand.isExpandedChild(plan, fieldAttribute)) {
+                Failure failure = NestedChildSearchVerifier.failure(plan, function, field);
+                if (failure != null) {
+                    failures.add(failure);
+                    return;
+                }
             }
             // Fields from the right-hand side of a LOOKUP JOIN are not in the main index. A Lucene query on them
             // runs against the main index shards and silently matches nothing.
@@ -762,14 +784,14 @@ public abstract class FullTextFunction extends Function
         return subqueryColumns.stream().anyMatch(subqueryColumn -> subqueryColumn.id().equals(column.id())) ? join : null;
     }
 
-    private static boolean isExpandedNestedChild(LogicalPlan plan, FieldAttribute field) {
-        Holder<Boolean> expanded = new Holder<>(false);
-        plan.forEachDown(NestedExpand.class, expand -> {
-            if (expand.expanded().stream().anyMatch(child -> child.id().equals(field.id()))) {
-                expanded.set(true);
-            }
-        });
-        return expanded.get();
+    final void verifyExpandedChildReachable(LogicalPlan plan, Expression field, Failures failures) {
+        if (plan instanceof Filter == false || isRuntimeSearch() || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        FieldAttribute child = resolveSearchedColumn(plan, field).field();
+        if (child != null) {
+            NestedChildSearchVerifier.verifyReachable(plan, this, field, child, failures);
+        }
     }
 
     /**

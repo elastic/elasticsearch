@@ -149,7 +149,7 @@ public class EscfObjectColumnsTests extends ESTestCase {
             EscfObjectColumns columns = builder.objectColumns("o");
             columns.row(0);
             columns.longField("a", 1);
-            int nested = builder.object(columns.object(), "n");
+            int nested = columns.object(columns.object(), "n");
             columns.column(nested, "b").addLong(2);
             columns.column(columns.object(), "c").addLong(3);
             builder.commitRows(1);

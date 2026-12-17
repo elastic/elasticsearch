@@ -50,7 +50,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         this.row = row;
     }
 
-    /** The index of the object that holds the fields, for {@link EscfColumnBatchBuilder#object} and {@link #column(int, String)}. */
+    /** The index of the object that holds the fields, for {@link #object(int, String)} and {@link #column(int, String)}. */
     public int object() {
         if (object < 0) {
             object = batch.object(EscfColumnBatchBuilder.ROOT, name);
@@ -58,8 +58,13 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         return object;
     }
 
+    /** Returns the index of the object {@code name} under {@code parent}, which is {@link #object()} or an object below it. */
+    public int object(int parent, String name) {
+        return batch.object(parent, name);
+    }
+
     /** The column of the field {@code field} of the object, at the row that is written. */
-    public EscfColumnBuilder column(String field) {
+    private EscfColumnBuilder column(String field) {
         EscfColumnBuilder column = columns.get(field);
         if (column == null) {
             column = batch.sparseColumn(object(), field);
@@ -68,7 +73,10 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         return at(column);
     }
 
-    /** The column of the field {@code field} of {@code parent}, an object below {@link #object()}, at the row that is written. */
+    /**
+     * The column of the field {@code field} of {@code parent}, which is {@link #object()} or an object below it, at the row that
+     * is written. For a field whose value is none of those that the sink takes, such as a boolean.
+     */
     public EscfColumnBuilder column(int parent, String field) {
         return parent == object() ? column(field) : at(batch.sparseColumn(parent, field));
     }

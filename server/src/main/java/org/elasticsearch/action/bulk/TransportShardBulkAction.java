@@ -681,8 +681,11 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
      * Marks the failure of the wait for a mapping update that the master has accepted. It only
      * tells the primary that it timed out, so that it can say so in its log. It is never sent
      * anywhere: the item that fails because of it gets a plain {@link MapperException}.
+     * <p>
+     * It is deliberately not an {@code ElasticsearchException}. Those have to be registered for the
+     * transport, and this one never leaves the primary.
      */
-    static final class MappingUpdateTimeoutException extends MapperException {
+    static final class MappingUpdateTimeoutException extends RuntimeException {
         MappingUpdateTimeoutException() {
             super("timed out while waiting for a dynamic mapping update");
         }

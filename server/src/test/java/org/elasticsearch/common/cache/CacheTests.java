@@ -1558,4 +1558,96 @@ public class CacheTests extends ESTestCase {
             Thread.onSpinWait();
         }
     }
+
+    public void testWeightDoesNotObserveTransientDropDuringReplacement() throws Exception {
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch inReplacementGap = new CountDownLatch(1);
+        CountDownLatch releaseReplacementGap = new CountDownLatch(1);
+        Cache<String, Long> cache = CacheBuilder.<String, Long>builder().setMaximumWeight(1024).weigher((k, v) -> {
+            if (weigherCalls.incrementAndGet() == 3) {
+                inReplacementGap.countDown();
+                try {
+                    if (releaseReplacementGap.await(5, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out waiting to release replacement");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            return v;
+        }).build();
+
+        cache.put("k", 100L);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                cache.put("k", 250L);
+            } catch (Throwable t) {
+                writerFailure.set(t);
+            }
+        });
+        writer.start();
+
+        assertTrue("writer did not enter replacement gap", inReplacementGap.await(5, TimeUnit.SECONDS));
+
+        AtomicLong midReplacement = new AtomicLong(-1L);
+        Thread reader = new Thread(() -> midReplacement.set(cache.weight()));
+        reader.start();
+        reader.join(5000);
+        assertFalse("weight() must not block on lruLock during replacement", reader.isAlive());
+        assertEquals(100L, midReplacement.get());
+
+        releaseReplacementGap.countDown();
+        writer.join(5000);
+        assertNull(writerFailure.get());
+
+        AtomicLong afterReplacement = new AtomicLong(-1L);
+        Thread afterReader = new Thread(() -> afterReplacement.set(cache.weight()));
+        afterReader.start();
+        afterReader.join(5000);
+        assertEquals(250L, afterReplacement.get());
+    }
+
+    public void testWeightInsideForEachWhileLruLockHeld() throws Exception {
+        AtomicInteger weigherCalls = new AtomicInteger();
+        CountDownLatch inLruLock = new CountDownLatch(1);
+        CountDownLatch releaseLruLock = new CountDownLatch(1);
+        Cache<String, Long> cache = CacheBuilder.<String, Long>builder().setMaximumWeight(1024).weigher((k, v) -> {
+            if (weigherCalls.incrementAndGet() == 3) {
+                inLruLock.countDown();
+                try {
+                    if (releaseLruLock.await(5, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out waiting to release lruLock");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            return v;
+        }).build();
+
+        cache.put("k", 100L);
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        Thread writer = new Thread(() -> {
+            try {
+                cache.put("k", 150L);
+            } catch (Throwable t) {
+                writerFailure.set(t);
+            }
+        });
+        writer.start();
+
+        assertTrue("writer did not acquire lruLock", inLruLock.await(5, TimeUnit.SECONDS));
+
+        AtomicLong insideForEach = new AtomicLong(-1L);
+        cache.forEach((k, v) -> insideForEach.set(cache.weight()));
+        assertEquals(100L, insideForEach.get());
+
+        releaseLruLock.countDown();
+        writer.join(5000);
+        assertNull(writerFailure.get());
+        assertEquals(150L, cache.weight());
+    }
 }

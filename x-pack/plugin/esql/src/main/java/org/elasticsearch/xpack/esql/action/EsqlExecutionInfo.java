@@ -29,6 +29,7 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -142,6 +143,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     // Project routing telemetry — coordinator-only, not serialized
     private transient ProjectRoutingRequestInfo projectRoutingInfo;
+    // coordinator only, not serialized
+    private transient volatile QuerySnapshot querySnapshot;
     /**
      * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient
      * fields on this class: {@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does
@@ -371,6 +374,18 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public DriverCompletionInfo failedWork() {
         DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
         return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
+    }
+
+    /**
+     * The snapshot every execution of the query reads, or {@code null} if each reads the latest version of its indices.
+     */
+    @Nullable
+    public QuerySnapshot querySnapshot() {
+        return querySnapshot;
+    }
+
+    public void querySnapshot(QuerySnapshot querySnapshot) {
+        this.querySnapshot = querySnapshot;
     }
 
     /** Sets the cap on the CPU time of the query, in nanoseconds, or {@code -1} for none. Not serialized. */

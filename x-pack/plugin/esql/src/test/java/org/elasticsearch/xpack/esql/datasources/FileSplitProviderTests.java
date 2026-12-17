@@ -152,6 +152,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
@@ -7715,6 +7716,101 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(2L, ((Number) stats.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
+    /**
+     * Physical INT64 with mixed valid and invalid IPv4 values declared as {@code ip} must publish
+     * unknown counts and numeric bounds across {@code normalizeSplitStats} branches, never zero
+     * non-null values.
+     */
+    public void testDeclaredLongToIpMixedRangeStatsStayUnknownAndNotAllNull() throws Exception {
+        Map<String, Object> rawStats = harvestStats("ip", -1L, 4_294_967_296L);
+        ExternalSchema ipSchema = new ExternalSchema(List.of(datasetColumn("ip", DataType.IP, false)));
+        DeclaredReadSpec declaredSpec = DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("ip"));
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/part-a.parquet"), 2000, Instant.EPOCH);
+        Map<String, DataType> inferred = Map.of("ip", DataType.LONG);
+
+        // 1. Sync range-aware discovery (normalizeSplitStats declared-overlay branch).
+        RangeAwareFormatReader syncReader = createMockRangeReader(
+            List.of(new SplitRange(100, 500, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            false,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        SplitDiscoveryContext syncCtx = new SplitDiscoveryContext(
+            null,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(ipSchema, null, null, inferred)),
+            Map.of("schema_resolution", "first_file_wins"),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            ipSchema,
+            ipSchema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declaredSpec
+        );
+        Map<String, Object> syncStats = ((FileSplit) splitterFor(syncReader).discoverSplits(syncCtx).splits().get(0)).statistics();
+        assertUnknownColumnStats(syncStats, "ip", 2L);
+        assertNull("sync split must not claim 0 non-null values", syncStats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+
+        // 2. Cached range path (planResultFromCachedRanges -> addRangeAwareSplits -> normalizeSplitStats).
+        RangeAwareFormatReader cachedReader = createMockRangeReader(
+            List.of(new SplitRange(0, 2000, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            true,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        PlainActionFuture<SplitDiscoveryResult> cachedFuture = new PlainActionFuture<>();
+        rangeAwareProvider(cachedReader, EsExecutors.DIRECT_EXECUTOR_SERVICE).discoverSplitsAsync(
+            syncCtx,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            cachedFuture
+        );
+        Map<String, Object> cachedStats = ((FileSplit) cachedFuture.actionGet(30, TimeUnit.SECONDS).splits().get(0)).statistics();
+        assertUnknownColumnStats(cachedStats, "ip", 2L);
+        assertNull("cached split must not claim 0 non-null values", cachedStats.get(SourceStatisticsSerializer.columnValueCountKey("ip")));
+
+        // 3. Unreconciled early-return branch (readSchema != null, reconciledSchema == null) with poisoned fold metadata.
+        Map<String, Object> poisonedFold = SourceStatisticsSerializer.overlayDeclaredSchemaOnStats(rawStats, Map.of(), Set.of("ip"));
+        SourceMetadata foldedMeta = new SimpleSourceMetadata(
+            ipSchema.attributes(),
+            "parquet",
+            "s3://b/*.parquet",
+            null,
+            null,
+            poisonedFold,
+            Map.of()
+        );
+        SplitDiscoveryContext noReconciledCtx = new SplitDiscoveryContext(
+            foldedMeta,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(ipSchema, null, null, inferred)),
+            Map.of("schema_resolution", "first_file_wins"),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            ipSchema,
+            null,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declaredSpec
+        );
+        RangeAwareFormatReader noReconciledReader = createMockRangeReader(
+            List.of(new SplitRange(100, 500, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            false,
+            (from, to) -> from == DataType.LONG && to == DataType.IP
+        );
+        Map<String, Object> earlyStats = ((FileSplit) splitterFor(noReconciledReader).discoverSplits(noReconciledCtx).splits().get(0))
+            .statistics();
+        assertUnknownColumnStats(earlyStats, "ip", 2L);
+        assertNull(
+            "early-branch split must not claim 0 non-null values",
+            earlyStats.get(SourceStatisticsSerializer.columnValueCountKey("ip"))
+        );
+    }
+
     private static Map<String, Object> harvestStats(String column, long min, long max) {
         Map<String, Object> rawStats = new HashMap<>();
         rawStats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
@@ -10199,7 +10295,23 @@ public class FileSplitProviderTests extends ESTestCase {
         AtomicInteger discoverCalls,
         boolean serveCachedRanges
     ) {
+        return createMockRangeReader(ranges, onDiscover, discoverCalls, serveCachedRanges, null);
+    }
+
+    private static RangeAwareFormatReader createMockRangeReader(
+        List<SplitRange> ranges,
+        Runnable onDiscover,
+        AtomicInteger discoverCalls,
+        boolean serveCachedRanges,
+        @Nullable BiPredicate<DataType, DataType> extraDeclaredCoercions
+    ) {
         return new RangeAwareFormatReader() {
+
+            @Override
+            public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+                return (extraDeclaredCoercions != null && extraDeclaredCoercions.test(from, to))
+                    || RangeAwareFormatReader.super.supportsDeclaredCoercion(from, to);
+            }
 
             @Override
             public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {

@@ -16,6 +16,7 @@ import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongValues;
 import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ChunkIndexMetadata;
@@ -177,12 +178,21 @@ public final class ValueStream {
         private int[] runReps = new int[0];
         private int pendingCount = 0;
         private int pendingLength = 0;
+        private int lastBlockChunk = -1;
 
-        public Writer(ChunkCodec codec, int compressionLevel, ChunkBounds chunkBounds, int valuesPerBlock, ColumnOutputs outputs) {
+        public Writer(ChunkCodec codec, ChunkBounds chunkBounds, BlockWindows windows, int valuesPerBlock, ColumnOutputs outputs) {
             this.valuesPerBlock = valuesPerBlock;
             this.pending = new int[valuesPerBlock];
-            this.chunks = new ChunkedBytesWriter(codec, compressionLevel, chunkBounds, outputs.data(), outputs.navigation());
+            this.chunks = new ChunkedBytesWriter(codec, chunkBounds, windows, outputs.data(), outputs.navigation());
             this.offsets = new MonotonicWriter(outputs.navigation());
+        }
+
+        /**
+         * Marks the start of document {@code doc}, in a stream written in document order. Chunks close only between
+         * blocks, so the cut for a new window lands at the start of the block holding it.
+         */
+        public void startDoc(int doc) {
+            chunks.startDoc(doc);
         }
 
         public void add(BytesRef value) throws IOException {
@@ -197,6 +207,11 @@ public final class ValueStream {
             if (pendingCount == valuesPerBlock) {
                 flushBlock();
             }
+        }
+
+        /** The chunk that holds the first byte of the block emitted last, which is all of it unless a value outgrows a chunk. */
+        int lastBlockChunk() {
+            return lastBlockChunk;
         }
 
         /**
@@ -215,6 +230,7 @@ public final class ValueStream {
          */
         private void flushBlock() throws IOException {
             chunks.boundary(pendingCount);
+            lastBlockChunk = chunks.chunkBeingFilled();
             offsets.add(chunks.uncompressedLength());
             // A run of equal values is stored once with a repeat, which is what a column sorted on this
             // field is made of. Worth it only where the runs are long enough to pay for the repeats, so the

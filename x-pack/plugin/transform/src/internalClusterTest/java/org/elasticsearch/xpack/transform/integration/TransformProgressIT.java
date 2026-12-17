@@ -13,6 +13,9 @@ import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
@@ -20,21 +23,28 @@ import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.transform.TransformConfigVersion;
+import org.elasticsearch.xpack.core.transform.action.GetTransformStatsAction;
+import org.elasticsearch.xpack.core.transform.action.StartTransformAction;
 import org.elasticsearch.xpack.core.transform.transforms.DestConfig;
 import org.elasticsearch.xpack.core.transform.transforms.SettingsConfig;
 import org.elasticsearch.xpack.core.transform.transforms.SourceConfig;
 import org.elasticsearch.xpack.core.transform.transforms.TransformConfig;
+import org.elasticsearch.xpack.core.transform.transforms.TransformParsingContext;
 import org.elasticsearch.xpack.core.transform.transforms.TransformProgress;
+import org.elasticsearch.xpack.core.transform.transforms.TransformStats;
 import org.elasticsearch.xpack.core.transform.transforms.pivot.AggregationConfig;
 import org.elasticsearch.xpack.core.transform.transforms.pivot.GroupConfig;
 import org.elasticsearch.xpack.core.transform.transforms.pivot.HistogramGroupSource;
 import org.elasticsearch.xpack.core.transform.transforms.pivot.PivotConfig;
 import org.elasticsearch.xpack.transform.TransformSingleNodeTestCase;
 import org.elasticsearch.xpack.transform.transforms.Function;
+import org.elasticsearch.xpack.transform.transforms.FunctionFactory;
 import org.elasticsearch.xpack.transform.transforms.pivot.Pivot;
 
 import java.util.Collections;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -46,6 +56,11 @@ import static org.hamcrest.Matchers.is;
 
 public class TransformProgressIT extends TransformSingleNodeTestCase {
     private static final String REVIEWS_INDEX_NAME = "reviews";
+
+    @Override
+    protected Settings nodeSettings() {
+        return Settings.builder().put(super.nodeSettings()).put(XPackSettings.SECURITY_ENABLED.getKey(), false).build();
+    }
 
     protected void createReviewsIndex(int userWithMissingBuckets) throws Exception {
         final int numDocs = 1000;
@@ -127,6 +142,77 @@ public class TransformProgressIT extends TransformSingleNodeTestCase {
 
     public void testGetProgressMissingBucket() throws Exception {
         assertGetProgress(randomIntBetween(1, 25));
+    }
+
+    public void testSparsePivotGroupsShouldCountQualifyingDocuments() throws Exception {
+        // The user is mandatory and the business is optional.
+        assertSparseTransformProgress("sparse-pivot", """
+            "pivot": {
+              "group_by": {
+                "user": { "terms": { "field": "user_id" } },
+                "business": { "terms": { "field": "business_id", "missing_bucket": true } }
+              },
+              "aggregations": { "last_review": { "max": { "field": "time" } } }
+            }
+            """, 2L);
+    }
+
+    public void testSparseLatestKeysShouldCountQualifyingDocuments() throws Exception {
+        // Both keys are optional, so only the source query excludes a document.
+        assertSparseTransformProgress("sparse-latest", """
+            "latest": { "unique_key": ["user_id", "business_id"], "sort": "time" }
+            """, 4L);
+    }
+
+    private void indexSparseGroups(String sourceIndex) {
+        assertTrue(client().admin().indices().prepareCreate(sourceIndex).setMapping("""
+            {"properties": {"user_id": {"type": "keyword"}, "business_id": {"type": "keyword"}, "time": {"type": "date"}}}
+            """).get().isAcknowledged());
+        BulkRequest bulk = new BulkRequest(sourceIndex);
+        bulk.add(new IndexRequest().source(Map.of("time", 1, "user_id", "alice", "business_id", "store")));
+        bulk.add(new IndexRequest().source(Map.of("time", 2, "user_id", "alice")));
+        bulk.add(new IndexRequest().source(Map.of("time", 3, "business_id", "store")));
+        bulk.add(new IndexRequest().source(Map.of("time", 4)));
+        bulk.add(new IndexRequest().source(Map.of("time", 5, "user_id", "bob", "business_id", "cafe")));
+        var response = client().bulk(bulk).actionGet();
+        assertFalse(response.buildFailureMessage(), response.hasFailures());
+        client().admin().indices().prepareRefresh(sourceIndex).get();
+    }
+
+    private void assertSparseTransformProgress(String transformId, String functionConfig, long qualifyingDocs) throws Exception {
+        String sourceIndex = transformId + "-source";
+        indexSparseGroups(sourceIndex);
+        try (var parser = createParser(XContentType.JSON.xContent(), Strings.format("""
+            {
+              "source": { "index": "%s", "query": { "range": { "time": { "lt": 5 } } } },
+              "dest": { "index": "%s-dest" },
+              %s
+            }
+            """, sourceIndex, transformId, functionConfig))) {
+            createTransform(TransformConfig.fromXContent(parser, transformId, false, new TransformParsingContext(false)));
+        }
+        var config = getTransform(transformId);
+        var function = FunctionFactory.create(config);
+        var source = config.getSource();
+        var initialProgress = getProgress(function, getProgressQuery(function, source.getIndex(), source.getQueryConfig().getQuery()));
+
+        var timeout = TimeValue.THIRTY_SECONDS;
+        var start = client().execute(StartTransformAction.INSTANCE, new StartTransformAction.Request(config.getId(), null, timeout));
+        assertTrue(start.actionGet(timeout).isAcknowledged());
+        assertBusy(() -> {
+            var request = new GetTransformStatsAction.Request(config.getId(), timeout, false);
+            var stats = client().execute(GetTransformStatsAction.INSTANCE, request).actionGet(timeout).getTransformsStats().getFirst();
+            assertEquals(1L, stats.getCheckpointingInfo().getLast().getCheckpoint());
+            assertEquals(TransformStats.State.STOPPED, stats.getState());
+            assertEquals(qualifyingDocs, stats.getIndexerStats().getNumDocuments());
+            var completedProgress = stats.getCheckpointingInfo().getNext().getCheckpointProgress();
+            assertNotNull(completedProgress);
+            assertEquals(qualifyingDocs, completedProgress.getDocumentsProcessed());
+            assertEquals(100.0, completedProgress.getPercentComplete(), 0.0);
+        });
+        assertThat("initial progress total for " + config.getId(), initialProgress.getTotalDocs(), equalTo(qualifyingDocs));
+        assertEquals(0L, initialProgress.getDocumentsProcessed());
+        assertEquals(0.0, initialProgress.getPercentComplete(), 0.0);
     }
 
     public void assertGetProgress(int userWithMissingBuckets) throws Exception {

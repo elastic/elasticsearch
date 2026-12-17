@@ -11,7 +11,6 @@ import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.bucket.composite.CompositeAggregation;
@@ -128,9 +127,8 @@ public class Latest extends AbstractCompositeAggFunction {
 
     @Override
     public SearchSourceBuilder buildSearchQueryForInitialProgress(SearchSourceBuilder searchSourceBuilder) {
-        BoolQueryBuilder existsClauses = QueryBuilders.boolQuery();
-        config.getUniqueKey().forEach(field -> existsClauses.must(QueryBuilders.existsQuery(field)));
-        return searchSourceBuilder.query(existsClauses).size(0).trackTotalHits(true);
+        // Every key uses a missing bucket, so a missing key does not exclude a source document.
+        return searchSourceBuilder.query(QueryBuilders.matchAllQuery()).size(0).trackTotalHits(true);
     }
 
     @Override

@@ -167,7 +167,8 @@ public class ListExpanderTests extends ListReadTestCase {
             }
             warnings.clear();
             String reading = schema + " reading " + read.stream().map(DatasetField::name).toList();
-            assertEquals(reading, expected, expand(file, randomFrom(1, 7, 64, 5000), read.toArray(DatasetField[]::new)));
+            DatasetField[] children = read.toArray(DatasetField[]::new);
+            assertEquals(reading, expected, expand(file, randomFrom(1, 7, 64, 5000), row -> true, children));
             assertEquals(reading, List.of(), warnings);
         }
     }

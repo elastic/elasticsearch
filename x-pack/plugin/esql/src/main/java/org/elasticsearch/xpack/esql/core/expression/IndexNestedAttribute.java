@@ -24,18 +24,10 @@ import java.util.TreeMap;
  */
 public final class IndexNestedAttribute extends NestedAttribute {
 
-    public IndexNestedAttribute(
-        Source source,
-        @Nullable String qualifier,
-        String name,
-        EsField field,
-        Nullability nullability,
-        @Nullable NameId id,
-        boolean synthetic
-    ) {
-        this(source, qualifier, name, field, field.getName(), nullability, id, synthetic);
-    }
-
+    /**
+     * @param sourcePath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
+     *                   named by its last part only, so the path is not read from the field
+     */
     public IndexNestedAttribute(
         Source source,
         @Nullable String qualifier,
@@ -51,7 +43,8 @@ public final class IndexNestedAttribute extends NestedAttribute {
 
     /**
      * One field attribute for each field of a nested object, holding that field as the shards load it. An object is walked
-     * into, and a nested object below another is not told apart from the other fields.
+     * into, a field indexed in more than one way gives its other forms too, as {@code note.keyword} below {@code note}, and a
+     * nested object below another is not told apart from the other fields.
      * <p>
      * Each is named by where it is in the index, {@code items.qty}, and not after this column: the name of a field attribute
      * is the field a shard loads, so a column the query renamed to {@code i} still gives {@code items.qty}. Naming the
@@ -74,6 +67,8 @@ public final class IndexNestedAttribute extends NestedAttribute {
             String childName = sourcePath() + "." + path;
             String parentName = childName.substring(0, childName.lastIndexOf('.'));
             children.put(path, List.of(new FieldAttribute(source, parentName, null, childName, child)));
+            // A field indexed in more than one way has its other forms below it, as a text field has its keyword
+            collect(source, path + ".", child.children(), children);
         }
     }
 

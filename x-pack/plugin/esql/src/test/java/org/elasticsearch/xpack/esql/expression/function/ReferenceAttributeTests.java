@@ -12,11 +12,13 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
@@ -24,6 +26,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -123,6 +126,24 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
             assertEquals(wireBytes(reference, version), wireBytes(column, version));
             assertEquals(reference, copyInstance(column, version));
         }
+    }
+
+    /** The column of an index's nested parent is written the same way, so a peer reads a reference without the field. */
+    public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
+        EsField field = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+        NameId id = new NameId();
+        ReferenceAttribute column = new IndexNestedAttribute(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);
+        ReferenceAttribute reference = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            field.getDataType(),
+            Nullability.TRUE,
+            id,
+            false
+        );
+        assertEquals(wireBytes(reference, TransportVersion.current()), wireBytes(column, TransportVersion.current()));
+        assertEquals(reference, copyInstance(column, TransportVersion.current()));
     }
 
     private BytesReference wireBytes(ReferenceAttribute attribute, TransportVersion version) throws IOException {

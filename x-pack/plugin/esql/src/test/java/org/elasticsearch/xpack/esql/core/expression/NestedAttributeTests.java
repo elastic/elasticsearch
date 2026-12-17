@@ -37,7 +37,15 @@ public class NestedAttributeTests extends ESTestCase {
             "qty",
             leaf("qty", DataType.LONG),
             "dims",
-            new EsField("dims", DataType.OBJECT, Map.of("w", leaf("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE)
+            new EsField("dims", DataType.OBJECT, Map.of("w", leaf("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE),
+            "note",
+            new EsField(
+                "note",
+                DataType.TEXT,
+                Map.of("keyword", leaf("keyword", DataType.KEYWORD)),
+                false,
+                EsField.TimeSeriesFieldType.NONE
+            )
         ),
         false,
         EsField.TimeSeriesFieldType.NONE
@@ -48,7 +56,7 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     private static NestedAttribute attribute(EsField field) {
-        return new IndexNestedAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, null, false);
+        return new IndexNestedAttribute(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
     }
 
     public void testHoldsTheFieldOfItsSource() {
@@ -99,7 +107,12 @@ public class NestedAttributeTests extends ESTestCase {
         NestedAttribute items = attribute(ITEMS);
         EsField other = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
         assertEquals(items, items.withId(items.id()));
-        assertNotEquals(items, new IndexNestedAttribute(Source.EMPTY, null, "items", other, Nullability.TRUE, items.id(), false));
+        assertNotEquals(items, new IndexNestedAttribute(Source.EMPTY, null, "items", other, "items", Nullability.TRUE, items.id(), false));
+        // the same field at another place in the source is another column
+        assertNotEquals(
+            items,
+            new IndexNestedAttribute(Source.EMPTY, null, "items", ITEMS, "orders.items", Nullability.TRUE, items.id(), false)
+        );
     }
 
     public void testWithDataTypeIsRefused() {
@@ -116,7 +129,7 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(renamed.sourcePath(), equalTo("items"));
 
         SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
-        assertThat(children.keySet(), contains("dims.w", "qty", "sku"));
+        assertThat(children.keySet(), contains("dims.w", "note", "note.keyword", "qty", "sku"));
         FieldAttribute qty = (FieldAttribute) children.get("qty").getFirst();
         assertThat(qty.name(), equalTo("items.qty"));
         assertThat(qty.fieldName().string(), equalTo("items.qty"));
@@ -125,5 +138,26 @@ public class NestedAttributeTests extends ESTestCase {
         FieldAttribute w = (FieldAttribute) children.get("dims.w").getFirst();
         assertThat(w.fieldName().string(), equalTo("items.dims.w"));
         assertThat(w.parentName(), equalTo("items.dims"));
+        // a text field gives its keyword too
+        FieldAttribute keyword = (FieldAttribute) children.get("note.keyword").getFirst();
+        assertThat(keyword.fieldName().string(), equalTo("items.note.keyword"));
+        assertThat(keyword.dataType(), equalTo(DataType.KEYWORD));
+    }
+
+    /** A nested object below an object is read at its full name in the index, which its field does not hold. */
+    public void testChildrenOfANestedObjectBelowAnObject() {
+        NestedAttribute items = new IndexNestedAttribute(
+            Source.EMPTY,
+            null,
+            "orders.items",
+            ITEMS,
+            "orders.items",
+            Nullability.TRUE,
+            null,
+            false
+        );
+        FieldAttribute qty = (FieldAttribute) items.children(Source.EMPTY).get("qty").getFirst();
+        assertThat(qty.fieldName().string(), equalTo("orders.items.qty"));
+        assertThat(qty.parentName(), equalTo("orders.items"));
     }
 }

@@ -123,6 +123,13 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         DatasetFieldAttribute inner = (DatasetFieldAttribute) children.get("parts").getFirst();
         assertThat(inner.name(), equalTo("i.parts"));
         assertThat(inner.sourcePath(), equalTo("items.parts"));
+        // a copy of the list below keeps where it is in the source
+        DatasetFieldAttribute copy = (DatasetFieldAttribute) new Alias(Source.EMPTY, "p", inner).toAttribute();
+        assertThat(copy.sourcePath(), equalTo("items.parts"));
+        assertNotEquals(
+            inner,
+            new DatasetFieldAttribute(Source.EMPTY, null, "i.parts", inner.field(), Nullability.TRUE, inner.id(), false)
+        );
         Attribute below = inner.children(Source.EMPTY).get("pn").getFirst();
         assertThat(below.name(), equalTo("i.parts.pn"));
         assertThat(below.dataType(), equalTo(DataType.KEYWORD));

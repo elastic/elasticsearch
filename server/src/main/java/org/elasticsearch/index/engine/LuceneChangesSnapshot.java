@@ -16,9 +16,10 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Assertions;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.FieldsVisitor;
@@ -42,12 +43,6 @@ import java.util.List;
  * A {@link Translog.Snapshot} from changes in a Lucene index
  */
 public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
-    /**
-     * Stops reading the stored fields of a whole window ahead of time once the sources read so far
-     * reach this many bytes. The remaining documents of the window are read one by one when needed.
-     */
-    private static final long DEFAULT_MAX_PRELOADED_SOURCE_BYTES = ByteSizeValue.ofMb(8).getBytes();
-
     private long lastSeenSeqNo;
     private int skippedOperations;
     private final boolean singleConsumer;
@@ -57,6 +52,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private ParallelArray parallelArray;
     private FieldsVisitor[] preloadedFields = new FieldsVisitor[0];
     private final long maxPreloadedSourceBytes;
+    private final CircuitBreaker breaker;
+    private long reservedBreakerBytes;
 
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
@@ -78,6 +75,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
      * @param requiredFullRange if true, the snapshot will strictly check for the existence of operations between fromSeqNo and toSeqNo
      * @param singleConsumer    true if the snapshot is accessed by a single thread that creates the snapshot
      * @param accessStats       true if the stats of the snapshot can be accessed via {@link #totalOperations()}
+     * @param maxPreloadedSourceBytes the most bytes of source to read ahead of time; zero turns the read-ahead off
+     * @param breaker           the circuit breaker that accounts for the sources read ahead of time
      */
     public LuceneChangesSnapshot(
         MapperService mapperService,
@@ -87,41 +86,17 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         long toSeqNo,
         boolean requiredFullRange,
         boolean singleConsumer,
-        boolean accessStats
-    ) throws IOException {
-        this(
-            mapperService,
-            engineSearcher,
-            searchBatchSize,
-            fromSeqNo,
-            toSeqNo,
-            requiredFullRange,
-            singleConsumer,
-            accessStats,
-            DEFAULT_MAX_PRELOADED_SOURCE_BYTES
-        );
-    }
-
-    /**
-     * As the public constructor, with an explicit limit for the sources that are read ahead of
-     * time.
-     */
-    LuceneChangesSnapshot(
-        MapperService mapperService,
-        Engine.Searcher engineSearcher,
-        int searchBatchSize,
-        long fromSeqNo,
-        long toSeqNo,
-        boolean requiredFullRange,
-        boolean singleConsumer,
         boolean accessStats,
-        long maxPreloadedSourceBytes
+        long maxPreloadedSourceBytes,
+        CircuitBreaker breaker
     ) throws IOException {
         super(mapperService, engineSearcher, searchBatchSize, fromSeqNo, toSeqNo, requiredFullRange, accessStats);
         this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
+        this.breaker = breaker;
         this.creationThread = Assertions.ENABLED ? Thread.currentThread() : null;
         this.singleConsumer = singleConsumer;
-        this.parallelArray = new ParallelArray(this.searchBatchSize, columnarId);
+        // sized for the first window when it is filled
+        this.parallelArray = new ParallelArray(0, columnarId);
         this.lastSeenSeqNo = fromSeqNo - 1;
         final SeqNoBatchCollector.SeqNoBatch window = nextWindow();
         this.maxDocIndex = window.size();
@@ -129,13 +104,22 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         boolean routingStoredAsDocValues = routingMapper != null && routingMapper.docValues();
         this.ordinalToRoutingLookup = routingStoredAsDocValues ? new DocValuesOrdinalToRoutingLookup() : null;
-        fillParallelArray(window);
+        try {
+            fillParallelArray(window);
+        } catch (Exception e) {
+            releasePreloadedSources();
+            throw e;
+        }
     }
 
     @Override
     public void close() throws IOException {
         assert assertAccessingThread();
-        super.close();
+        try {
+            releasePreloadedSources();
+        } finally {
+            super.close();
+        }
     }
 
     @Override
@@ -187,6 +171,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     }
 
     private void fillParallelArray(SeqNoBatchCollector.SeqNoBatch batch) throws IOException {
+        releasePreloadedSources();
         final int size = batch.size();
         if (size > 0) {
             // repeated sequence numbers can make a window larger than the arrays we have
@@ -206,7 +191,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             // Documents are visited in docID order, and so all leaves are visited in order. When the documents of
             // a window are scattered over the segments, the stored fields are read in this same pass, so that each
             // stored fields block is decompressed once for the whole window instead of once for every batch.
-            boolean preloadStoredFields = parallelArray.useSequentialStoredFieldsReader == false;
+            boolean preloadStoredFields = parallelArray.useSequentialStoredFieldsReader == false && maxPreloadedSourceBytes > 0;
             long preloadedSourceBytes = 0;
             final int[] positionsInDocOrder = parallelArray.useSequentialStoredFieldsReader ? null : batch.positionsInDocOrder();
             int docBase = -1;
@@ -269,13 +254,34 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
                     }
                     final FieldsVisitor fields = new FieldsVisitor(true, sourceFieldName(parallelArray.hasRecoverySource[index]));
                     leafStoredFields.document(segmentDocID, fields);
-                    preloadedFields[index] = fields;
-                    if (fields.source() != null) {
-                        preloadedSourceBytes += fields.source().length();
+                    final int sourceLength = fields.source() == null ? 0 : fields.source().length();
+                    if (reserveBreakerBytes(sourceLength)) {
+                        preloadedFields[index] = fields;
+                        preloadedSourceBytes += sourceLength;
+                        preloadStoredFields = preloadedSourceBytes < maxPreloadedSourceBytes;
+                    } else {
+                        preloadStoredFields = false;
                     }
-                    preloadStoredFields = preloadedSourceBytes < maxPreloadedSourceBytes;
                 }
             }
+        }
+    }
+
+    // the breaker is only a guard, so when it trips the window is read lazily instead of failing
+    private boolean reserveBreakerBytes(int bytes) {
+        try {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, "changes_snapshot_preloaded_source");
+        } catch (CircuitBreakingException e) {
+            return false;
+        }
+        reservedBreakerBytes += bytes;
+        return true;
+    }
+
+    private void releasePreloadedSources() {
+        if (reservedBreakerBytes > 0) {
+            breaker.addWithoutBreaking(-reservedBreakerBytes);
+            reservedBreakerBytes = 0;
         }
     }
 

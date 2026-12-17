@@ -137,6 +137,7 @@ import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.RecoveryCancelledException;
 import org.elasticsearch.indices.recovery.RecoveryFailedException;
 import org.elasticsearch.indices.recovery.RecoveryListener;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.indices.recovery.RecoveryTarget;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
@@ -2176,7 +2177,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         assertThat(shard.getShardFieldStats(), sameInstance(stats));
@@ -2209,7 +2211,8 @@ public class IndexShardTests extends IndexShardTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             ).close();
         }
         stats = shard.getShardFieldStats();

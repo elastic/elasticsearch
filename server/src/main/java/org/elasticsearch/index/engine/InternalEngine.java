@@ -57,6 +57,8 @@ import org.elasticsearch.cluster.service.ClusterApplierService;
 import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.lucene.LoggerInfoStream;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.index.ElasticsearchDirectoryReader;
@@ -114,6 +116,7 @@ import org.elasticsearch.index.translog.TranslogConfig;
 import org.elasticsearch.index.translog.TranslogCorruptedException;
 import org.elasticsearch.index.translog.TranslogDeletionPolicy;
 import org.elasticsearch.index.translog.TranslogStats;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
@@ -4231,6 +4234,11 @@ public class InternalEngine extends Engine {
         }
     }
 
+    private CircuitBreaker requestBreaker() {
+        final CircuitBreakerService service = engineConfig.getCircuitBreakerService();
+        return service == null ? NoopCircuitBreaker.INSTANCE : service.getBreaker(CircuitBreaker.REQUEST);
+    }
+
     @Override
     public Translog.Snapshot newChangesSnapshot(
         String source,
@@ -4239,7 +4247,8 @@ public class InternalEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         if (enableRecoverySource == false) {
             throw new IllegalStateException(
@@ -4273,7 +4282,9 @@ public class InternalEngine extends Engine {
                     toSeqNo,
                     requiredFullRange,
                     singleConsumer,
-                    accessStats
+                    accessStats,
+                    maxPreloadedSourceBytes,
+                    requestBreaker()
                 );
             }
             searcher = null;

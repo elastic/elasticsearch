@@ -3113,7 +3113,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
      * @param source    the source of the request
      * @param fromSeqNo the start sequence number (inclusive)
      * @param toSeqNo   the end sequence number (inclusive)
-     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long)
+     * @see #newChangesSnapshot(String, long, long, boolean, boolean, boolean, long, long)
      */
     public int countChanges(String source, long fromSeqNo, long toSeqNo) throws IOException {
         return getEngine().countChanges(source, fromSeqNo, toSeqNo);
@@ -3133,6 +3133,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
      *                          snapshot can enable some optimizations to improve the performance.
      * @param accessStats       true if the stats of the snapshot is accessed via {@link Translog.Snapshot#totalOperations()}
      * @param maxChunkSize      The maximum allowable size, in bytes, for buffering source documents during recovery.
+     * @param maxPreloadedSourceBytes the most bytes of source that the snapshot may read ahead of time.
+     *                          Zero turns the read-ahead off.
      */
     public Translog.Snapshot newChangesSnapshot(
         String source,
@@ -3141,9 +3143,19 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
-        return getEngine().newChangesSnapshot(source, fromSeqNo, toSeqNo, requiredFullRange, singleConsumer, accessStats, maxChunkSize);
+        return getEngine().newChangesSnapshot(
+            source,
+            fromSeqNo,
+            toSeqNo,
+            requiredFullRange,
+            singleConsumer,
+            accessStats,
+            maxChunkSize,
+            maxPreloadedSourceBytes
+        );
     }
 
     public List<Segment> segments() {

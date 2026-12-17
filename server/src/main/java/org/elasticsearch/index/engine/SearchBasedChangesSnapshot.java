@@ -239,7 +239,7 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
      */
     protected SeqNoBatchCollector.SeqNoBatch nextBatch() throws IOException {
         if (scanWindow == null || scanWindowPosition == scanWindow.size()) {
-            scanWindow = nextWindow();
+            scanWindow = scanNextWindow();
             scanWindowPosition = 0;
         }
         int length = Math.min(searchBatchSize, scanWindow.size() - scanWindowPosition);
@@ -249,17 +249,25 @@ public abstract class SearchBasedChangesSnapshot implements Translog.Snapshot, C
     }
 
     /**
-     * Collects all documents in the next tight range of sequence numbers, ordered by sequence
-     * number and then by doc id. When a range holds no documents, because of a gap in the history,
-     * the scan jumps to the next sequence number that exists instead of stepping through the gap.
+     * Retrieves the next whole window of documents, ordered by sequence number and then by doc id.
      * A window holds every copy of the sequence numbers it covers, so repeated sequence numbers
-     * are never split across two windows. Use either this method or {@link #nextBatch()}, not
-     * both.
+     * are never split across two windows. A snapshot must use either this method or
+     * {@link #nextBatch()}, not both.
      *
      * @return the next window, which is empty when there are no more documents in the requested
      *         range.
      */
     protected SeqNoBatchCollector.SeqNoBatch nextWindow() throws IOException {
+        assert scanWindow == null : "nextWindow() must not be mixed with nextBatch()";
+        return scanNextWindow();
+    }
+
+    /**
+     * Collects all documents in the next tight range of sequence numbers, ordered by sequence
+     * number and then by doc id. When a range holds no documents, because of a gap in the history,
+     * the scan jumps to the next sequence number that exists instead of stepping through the gap.
+     */
+    private SeqNoBatchCollector.SeqNoBatch scanNextWindow() throws IOException {
         while (windowsExhausted == false && nextWindowStart <= maxSeqNoToScan) {
             long windowEnd = maxSeqNoToScan - nextWindowStart < scanWindowSize ? maxSeqNoToScan : nextWindowStart + scanWindowSize - 1;
             Query rangeQuery = rangeQuery(indexSettings, nextWindowStart, windowEnd);

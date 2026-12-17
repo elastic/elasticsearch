@@ -398,6 +398,23 @@ public class RecoverySettings {
 
     public static final ByteSizeValue DEFAULT_CHUNK_SIZE = ByteSizeValue.of(512, ByteSizeUnit.KB);
 
+    public static final ByteSizeValue DEFAULT_MAX_PRELOADED_SOURCE_SIZE = ByteSizeValue.ofMb(2);
+
+    /**
+     * The most bytes of document source that the changes snapshot of a recovery may buffer while it
+     * reads the stored fields of a whole window of operations in a single pass. A value of zero
+     * turns the read-ahead off. The buffered bytes are also counted in the request circuit
+     * breaker.
+     */
+    public static final Setting<ByteSizeValue> INDICES_RECOVERY_MAX_PRELOADED_SOURCE_SIZE_SETTING = Setting.byteSizeSetting(
+        "indices.recovery.max_preloaded_source_size",
+        DEFAULT_MAX_PRELOADED_SOURCE_SIZE,
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     /**
      * The maximum allowable size, in bytes, for buffering source documents during recovery.
      */
@@ -428,6 +445,7 @@ public class RecoverySettings {
     private final AdjustableSemaphore maxSnapshotFileDownloadsPerNodeSemaphore;
 
     private volatile ByteSizeValue chunkSize;
+    private volatile ByteSizeValue maxPreloadedSourceSize;
 
     private final ByteSizeValue availableNetworkBandwidth;
     private final ByteSizeValue availableDiskReadBandwidth;
@@ -454,6 +472,7 @@ public class RecoverySettings {
         this.availableDiskReadBandwidth = NODE_BANDWIDTH_RECOVERY_DISK_READ_SETTING.get(settings);
         this.availableDiskWriteBandwidth = NODE_BANDWIDTH_RECOVERY_DISK_WRITE_SETTING.get(settings);
         this.chunkSize = INDICES_RECOVERY_CHUNK_SIZE.get(settings);
+        this.maxPreloadedSourceSize = INDICES_RECOVERY_MAX_PRELOADED_SOURCE_SIZE_SETTING.get(settings);
         validateNodeBandwidthRecoverySettings(settings);
         this.nodeBandwidthSettingsExist = hasNodeBandwidthRecoverySettings(settings);
         computeMaxBytesPerSec(settings);
@@ -503,6 +522,10 @@ public class RecoverySettings {
             this::setMaxConcurrentIncomingRecoveries
         );
         clusterSettings.addSettingsUpdateConsumer(INDICES_RECOVERY_CHUNK_SIZE, this::setChunkSize);
+        clusterSettings.addSettingsUpdateConsumer(
+            INDICES_RECOVERY_MAX_PRELOADED_SOURCE_SIZE_SETTING,
+            value -> this.maxPreloadedSourceSize = value
+        );
     }
 
     private void computeMaxBytesPerSec(Settings settings) {
@@ -601,6 +624,10 @@ public class RecoverySettings {
 
     public ByteSizeValue getChunkSize() {
         return chunkSize;
+    }
+
+    public ByteSizeValue getMaxPreloadedSourceSize() {
+        return maxPreloadedSourceSize;
     }
 
     public void setChunkSize(ByteSizeValue chunkSize) {

@@ -22,6 +22,7 @@ import org.apache.lucene.search.SortField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
 import org.elasticsearch.benchmark.index.mapper.MapperServiceFactory;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.IndexSettings;
@@ -36,6 +37,7 @@ import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.mapper.VersionFieldMapper;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -99,11 +101,11 @@ public class ChangesSnapshotBenchmark {
     @Param({ "1024" })
     public int searchBatchSize;
 
-    /** The number of unused sequence numbers left after every {@code gapEveryDocs} documents. */
     /** The approximate size of the stored {@code _source} of each document. */
     @Param({ "40" })
     public int sourceBytes;
 
+    /** The number of unused sequence numbers left after every {@code gapEveryDocs} documents. */
     @Param({ "0" })
     public long gapSize;
 
@@ -187,7 +189,20 @@ public class ChangesSnapshotBenchmark {
         );
         long fromSeqNo = seqNoOfDoc(numDocs - replayedOps);
         long toSeqNo = seqNoOfDoc(numDocs - 1);
-        try (var snapshot = new LuceneChangesSnapshot(mapperService, searcher, searchBatchSize, fromSeqNo, toSeqNo, false, true, false)) {
+        try (
+            var snapshot = new LuceneChangesSnapshot(
+                mapperService,
+                searcher,
+                searchBatchSize,
+                fromSeqNo,
+                toSeqNo,
+                false,
+                true,
+                false,
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+                NoopCircuitBreaker.INSTANCE
+            )
+        ) {
             Translog.Operation op;
             while ((op = snapshot.next()) != null) {
                 blackhole.consume(op);

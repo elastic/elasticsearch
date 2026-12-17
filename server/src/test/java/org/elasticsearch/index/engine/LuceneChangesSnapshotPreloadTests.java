@@ -13,6 +13,9 @@ import org.apache.lucene.document.NumericDocValuesField;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
@@ -27,6 +30,8 @@ import org.elasticsearch.test.IndexSettingsModule;
 import java.io.IOException;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * {@link LuceneChangesSnapshot} reads the stored fields of a whole window of documents ahead of
@@ -43,10 +48,44 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
     public void testOperationsAreCorrectWhateverIsReadAheadOfTime() throws Exception {
         indexScatteredHistory();
         long unlimited = Long.MAX_VALUE;
-        // a limit of zero or one byte stops the read-ahead after the first document of every window
+        // a limit of zero turns the read-ahead off; a limit of one byte stops it after the first document of every window
         for (long maxPreloadedSourceBytes : new long[] { 0, 1, 500, 5_000, 50_000, 500_000, unlimited }) {
-            assertEveryOperationIsCorrect(maxPreloadedSourceBytes, randomIntBetween(1, 2048));
+            assertEveryOperationIsCorrect(maxPreloadedSourceBytes, randomIntBetween(1, 2048), new CountingBreaker(Long.MAX_VALUE));
         }
+    }
+
+    public void testBreakerBytesAreReleasedWhenTheSnapshotCloses() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(Long.MAX_VALUE);
+        assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
+        assertThat(breaker.getUsed(), equalTo(0L));
+        assertTrue("the read-ahead must be accounted", breaker.peakUsed > 0);
+    }
+
+    public void testBreakerBytesAreReleasedWhenTheSnapshotClosesEarly() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(Long.MAX_VALUE);
+        try (var snapshot = newSnapshot(Long.MAX_VALUE, 1024, breaker)) {
+            assertNotNull(snapshot.next());
+            assertThat(breaker.getUsed(), greaterThan(0L));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testTrippedBreakerFallsBackToReadingWhenNeeded() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(2_000);
+        assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
+        assertTrue("the breaker must have tripped", breaker.trips > 0);
+        assertThat(breaker.peakUsed, lessThanOrEqualTo(2_000L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testNothingIsAccountedWhenReadAheadIsOff() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(Long.MAX_VALUE);
+        assertEveryOperationIsCorrect(0, 1024, breaker);
+        assertThat(breaker.peakUsed, equalTo(0L));
     }
 
     private void indexScatteredHistory() throws IOException {
@@ -86,21 +125,26 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         return "{ \"value\" : \"" + "x".repeat((int) (seqNo * 31 % 400)) + seqNo + "\" }";
     }
 
-    private void assertEveryOperationIsCorrect(long maxPreloadedSourceBytes, int searchBatchSize) throws IOException {
+    private LuceneChangesSnapshot newSnapshot(long maxPreloadedSourceBytes, int searchBatchSize, CircuitBreaker breaker)
+        throws IOException {
+        return new LuceneChangesSnapshot(
+            engine.config().getMapperService(),
+            engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL),
+            searchBatchSize,
+            0,
+            NUM_DOCS - 1,
+            true,
+            true,
+            false,
+            maxPreloadedSourceBytes,
+            breaker
+        );
+    }
+
+    private void assertEveryOperationIsCorrect(long maxPreloadedSourceBytes, int searchBatchSize, CircuitBreaker breaker)
+        throws IOException {
         long expectedSeqNo = 0;
-        try (
-            var snapshot = new LuceneChangesSnapshot(
-                engine.config().getMapperService(),
-                engine.acquireSearcher("test", Engine.SearcherScope.INTERNAL),
-                searchBatchSize,
-                0,
-                NUM_DOCS - 1,
-                true,
-                true,
-                false,
-                maxPreloadedSourceBytes
-            )
-        ) {
+        try (var snapshot = newSnapshot(maxPreloadedSourceBytes, searchBatchSize, breaker)) {
             Translog.Operation op;
             while ((op = snapshot.next()) != null) {
                 assertThat("limit [" + maxPreloadedSourceBytes + "]", op.seqNo(), equalTo(expectedSeqNo));
@@ -112,5 +156,38 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
             assertFalse("the documents must be scattered, so that the read-ahead is used", snapshot.useSequentialStoredFieldsReader());
         }
         assertThat("limit [" + maxPreloadedSourceBytes + "]", expectedSeqNo, equalTo((long) NUM_DOCS));
+    }
+
+    /** Counts the bytes like a breaker does, and trips above its limit. */
+    private static class CountingBreaker extends NoopCircuitBreaker {
+        private final long limit;
+        long used;
+        long peakUsed;
+        int trips;
+
+        CountingBreaker(long limit) {
+            super("counting");
+            this.limit = limit;
+        }
+
+        @Override
+        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+            if (used + bytes > limit) {
+                trips++;
+                throw new CircuitBreakingException("too much", bytes, limit, Durability.TRANSIENT);
+            }
+            addWithoutBreaking(bytes);
+        }
+
+        @Override
+        public void addWithoutBreaking(long bytes) {
+            used += bytes;
+            peakUsed = Math.max(peakUsed, used);
+        }
+
+        @Override
+        public long getUsed() {
+            return used;
+        }
     }
 }

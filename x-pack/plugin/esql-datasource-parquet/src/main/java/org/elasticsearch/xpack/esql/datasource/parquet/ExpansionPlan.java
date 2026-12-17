@@ -169,7 +169,10 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
                     childrenInFile.addAll(list.allChildren().keySet());
                 }
                 int found = steps.size() - 1;
-                list.allChildren().keySet().forEach(name -> fields.add(new Field(name, found, null)));
+                // In the order of a file that has every list: the children of each list, the outer one's first.
+                for (ExpansionRequest rest : list.chain()) {
+                    rest.children().keySet().forEach(name -> fields.add(new Field(name, found, null)));
+                }
                 break;
             }
             Type repeated = fileSchema.getType(repeatedPath);

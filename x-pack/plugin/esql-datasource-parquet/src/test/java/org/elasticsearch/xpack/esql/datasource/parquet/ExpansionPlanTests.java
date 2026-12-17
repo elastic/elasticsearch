@@ -889,6 +889,24 @@ public class ExpansionPlanTests extends ESTestCase {
         assertNullReasons(resolved);
     }
 
+    /** The fields are in the same order for every file, whichever lists of the chain a file has. */
+    public void testFieldsOfAChainThatEndsEarlyKeepTheirOrder() {
+        DatasetField z = value("z", DataType.LONG);
+        DatasetField subs = structs("subs", value("k", DataType.LONG));
+        String inner = list("optional", "subs", "standard", "optional int64 k;");
+        List<String> names = List.of("items.x", "items.parts.z", "items.parts.subs.k");
+        for (String partFields : new String[] {
+            "optional int64 z; " + inner,
+            "optional int64 z;",
+            "optional int64 z; optional int64 subs;" }) {
+            Resolved resolved = resolveItems(listInList(partFields), value("x", DataType.LONG), parts(z, subs));
+            assertEquals(partFields, names, resolved.plan().fields().stream().map(ExpansionPlan.Field::name).toList());
+        }
+        // Without the first inner list, what is left is two lists: the children of each, the outer one's first.
+        Resolved resolved = resolveItems(collection("standard", "optional int64 x;", false), value("x", DataType.LONG), parts(z, subs));
+        assertEquals(names, resolved.plan().fields().stream().map(ExpansionPlan.Field::name).toList());
+    }
+
     public void testChainEndsAtAListOfAnotherShape() {
         String text = collection("standard", "optional int64 x; optional group parts { optional int64 n; }", false);
         Resolved resolved = resolveItems(text, value("x", DataType.LONG), parts(value("n", DataType.LONG)));

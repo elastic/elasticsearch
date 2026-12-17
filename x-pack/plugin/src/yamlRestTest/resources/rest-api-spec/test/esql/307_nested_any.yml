@@ -333,7 +333,7 @@ setup:
   - match: { values: [["a", true], ["b", true], ["c", false], ["d", false]] }
 
 ---
-"NESTED_ANY rejects full-text functions other than MATCH, MATCH_PHRASE and the match operator":
+"NESTED_ANY rejects full-text functions other than MATCH, MATCH_PHRASE, QSTR and the match operator":
   - requires:
       test_runner_features: [capabilities, allowed_warnings_regex]
       capabilities:
@@ -346,14 +346,116 @@ setup:
       catch: bad_request
       esql.query:
         body:
-          query: 'FROM nested_any | WHERE NESTED_ANY(QSTR("items.sku:a")) | KEEP id'
+          query: 'FROM nested_any | WHERE NESTED_ANY(KQL("items.sku:a")) | KEEP id'
   - match: { error.reason: "/(?s).*NESTED_ANY\\sallows\\sMATCH,\\sMATCH_PHRASE.*/" }
+
+---
+"NESTED_ANY searches the children of a named collection with QSTR":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_query_string]
+      reason: "QSTR in NESTED_ANY"
+  - do:
+      indices.create:
+        index: nested_any_qstr
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+                  tag:
+                    type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_qstr", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world", "tag": "x1" }, { "note": "goodbye", "tag": "y" } ] }
+          - { "index": { "_index": "nested_any_qstr", "_id": "b" } }
+          - { "id": "b", "items": [ { "note": "say Hello there", "tag": "x2" } ] }
+          - { "index": { "_index": "nested_any_qstr", "_id": "c" } }
+          - { "id": "c" }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr | WHERE NESTED_ANY(items, QSTR("items.note:hello")) | KEEP id | SORT id'
+  - match: { values: [["a"], ["b"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr | WHERE NESTED_ANY(QSTR("items.note:hello") AND items.tag == "x2") | KEEP id | SORT id'
+  - match: { values: [["b"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr | WHERE NESTED_ANY(items, QSTR("items.note:hello AND items.tag:y")) | KEEP id | SORT id'
+  - match: { values: [] }
   - do:
       catch: bad_request
       esql.query:
         body:
-          query: 'FROM nested_any | WHERE NESTED_ANY(KQL("items.sku:a")) | KEEP id'
-  - match: { error.reason: "/(?s).*NESTED_ANY\\sallows\\sMATCH,\\sMATCH_PHRASE.*/" }
+          query: 'FROM nested_any_qstr | WHERE NESTED_ANY(QSTR("items.note:hello")) | KEEP id'
+  - match: { error.reason: "/(?s).*NESTED_ANY\\srequires\\sa\\smapped\\snested\\sfield.*/" }
+  - do:
+      indices.create:
+        index: nested_any_qstr_runtime
+        body:
+          mappings:
+            runtime:
+              items.calc:
+                type: keyword
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  note:
+                    type: text
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_qstr_runtime", "_id": "a" } }
+          - { "id": "a", "items": [ { "note": "hello world", "calc": "x" } ] }
+  - match: { errors: false }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("items.note:hello")) | KEEP id'
+  - match: { values: [["a"]] }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("items.calc:x")) | KEEP id'
+  - match: { error.reason: "/(?s).*Field\\s\\[items\\.calc\\]\\sis\\soutside\\sthe\\snested\\sscope.*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM nested_any_qstr_runtime | WHERE NESTED_ANY(items, QSTR("id:a")) | KEEP id'
+  - match: { error.reason: "/(?s).*Field\\s\\[id\\]\\sis\\soutside\\sthe\\snested\\sscope.*/" }
 
 ---
 "NESTED_ANY searches a numeric child and a text child with an index-local analyzer as their mappings do":
@@ -411,3 +513,76 @@ setup:
         body:
           query: 'FROM nested_any_local_analyzer | WHERE NESTED_ANY(MATCH(items.qty, 2)) | KEEP id | SORT id'
   - match: { values: [["b"]] }
+
+---
+"NESTED_ANY refuses to search a flattened key whose column has another type":
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [fn_nested_any_query_string, flattened_keys]
+      reason: "NESTED_ANY searching a converted key of a flattened field"
+  - do:
+      indices.create:
+        index: nested_any_key_long
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    properties:
+                      score:
+                        type: long
+  - do:
+      indices.create:
+        index: nested_any_key_flattened
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id:
+                type: keyword
+              items:
+                type: nested
+                properties:
+                  attrs:
+                    type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "nested_any_key_long", "_id": "l" } }
+          - { "id": "l", "items": [ { "attrs": { "score": 42 } } ] }
+          - { "index": { "_index": "nested_any_key_flattened", "_id": "f" } }
+          - { "id": "f", "items": [ { "attrs": { "score": "not-a-number" } } ] }
+  - match: { errors: false }
+  - do:
+      catch: bad_request
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM nested_any_key_* | WHERE NESTED_ANY(MATCH(items.attrs.score, "not-a-number")) | KEEP id'
+  - match: { error.reason: "/(?s).*NESTED_ANY\\scannot\\ssearch\\s\\[items\\.attrs\\.score\\]\\swith\\s\\[MATCH\\]:\\sit\\sis\\sa\\skey\\sof\\sa\\sflattened\\sfield.*/" }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_key_flattened | WHERE NESTED_ANY(MATCH(items.attrs.score, "not-a-number")) | KEEP id'
+  - match: { values: [["f"]] }
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM nested_any_key_flattened | WHERE NESTED_ANY(items, QSTR("items.attrs.score:not-a-number")) | KEEP id'
+  - match: { values: [["f"]] }

@@ -850,3 +850,85 @@ id:keyword
 1
 3
 ;
+
+queryStringOverANamedCollection
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(items, QSTR("items.note:hello"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+queryStringWithAFoldableQuery
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(items, QSTR(CONCAT("items.note:", "hello")))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+b
+;
+
+queryStringOnAKeywordChild
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(items, QSTR("items.tag:x1"))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+d
+;
+
+queryStringAndAComparisonHoldForTheSameChild
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(QSTR("items.note:hello") AND items.tag == "x1")
+| KEEP id
+| SORT id
+;
+
+id:keyword
+a
+;
+
+queryStringDoesNotSpanChildren
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| WHERE NESTED_ANY(items, QSTR("items.note:hello AND items.tag:y"))
+| KEEP id
+;
+
+id:keyword
+;
+
+queryStringInEval
+required_capability: fn_nested_any_query_string
+
+FROM nested_notes
+| EVAL hit = NESTED_ANY(items, QSTR("items.note:goodbye"))
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+a          | true
+b          | false
+c          | false
+d          | false
+;

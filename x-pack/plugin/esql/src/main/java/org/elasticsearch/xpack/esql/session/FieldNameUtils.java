@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -31,6 +35,7 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
@@ -96,12 +101,39 @@ public class FieldNameUtils {
     private static final String HIGHLIGHT_MATCH_PHRASE = "match_phrase";
 
     /**
-     * The names the query uses as fields, which a {@code flattened} field may hold as keys.
+     * The names the query uses as fields, which a {@code flattened} field may hold as keys. A {@code QSTR} in a
+     * {@code NESTED_ANY} names the fields it searches in its query string, which {@code NESTED_ANY} reads them from.
      */
     public static Set<String> namedFields(LogicalPlan parsed) {
         Set<String> names = new HashSet<>();
         parsed.forEachExpressionDown(UnresolvedAttribute.class, ua -> names.add(ua.name()));
+        parsed.forEachExpressionDown(UnresolvedFunction.class, function -> {
+            if (function.name().equalsIgnoreCase("nested_any")) {
+                function.forEachDown(UnresolvedFunction.class, qstr -> names.addAll(namesInQueryString(qstr)));
+            }
+        });
         return names;
+    }
+
+    /**
+     * The names a {@code QSTR} with a literal query searches, or none when it is not one. A query that is not a literal, even one
+     * that folds, is not resolved yet, so a key of a {@code flattened} field it searches is not asked for and {@code NESTED_ANY}
+     * refuses it as outside the nested scope. {@code NESTED_ANY} reports a query it cannot read once the plan is analyzed.
+     */
+    private static Set<String> namesInQueryString(UnresolvedFunction function) {
+        List<Expression> arguments = function.children();
+        if (function.name().equalsIgnoreCase("qstr") == false || arguments.isEmpty()) {
+            return Set.of();
+        }
+        if (arguments.getFirst() instanceof Literal query && query.value() != null) {
+            MapExpression options = arguments.size() > 1 && arguments.get(1) instanceof MapExpression map ? map : null;
+            try {
+                return NestedPredicate.namesInQueryString(function.source(), BytesRefs.toString(query.value()), options);
+            } catch (IllegalArgumentException | InvalidArgumentException e) {
+                return Set.of();
+            }
+        }
+        return Set.of();
     }
 
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {

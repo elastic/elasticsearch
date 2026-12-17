@@ -129,7 +129,7 @@ public class NestedPredicateSerializationTests extends AbstractExpressionSeriali
     public static NestedPredicate analyzedPredicate(String query) {
         assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedPredicate> found = new ArrayList<>();
-        nestedAnalyzer(NestedPredicate.FULL_TEXT).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
+        nestedAnalyzer(NestedPredicate.QUERY_STRING).query(query).forEachExpressionDown(NestedPredicate.class, found::add);
         return found.getFirst();
     }
 

@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentType;
@@ -15,6 +17,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -29,6 +32,11 @@ import static org.hamcrest.Matchers.equalTo;
  */
 @ESIntegTestCase.ClusterScope(numDataNodes = 1)
 public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return CollectionUtils.appendToCopy(super.nodePlugins(), EsqlActionRuntimeFieldIT.TestRuntimeFieldPlugin.class);
+    }
+
     @Before
     public void createNotes() {
         assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
@@ -170,6 +178,148 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         )) {
             Exception e = expectThrows(Exception.class, () -> run(query).close());
             assertThat(query, e.getMessage(), containsString("Field [items.calc] is outside the nested scope"));
+        }
+    }
+
+    public void testQueryStringOverANamedCollection() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.note:hello\"))", "a", "b", "f", "g");
+    }
+
+    public void testQueryStringWithAFoldableQuerySearchesTheChildren() {
+        assertSameParents("NESTED_ANY(items, QSTR(CONCAT(\"items.note:\", \"hello\")))", "a", "b", "f", "g");
+    }
+
+    public void testQueryStringOnAKeywordChildIsExact() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"items.tag:x1\"))", "a", "d");
+    }
+
+    public void testQueryStringAndAComparisonHoldForTheSameChild() {
+        assertSameParents("NESTED_ANY(QSTR(\"items.note:hello\") AND items.tag == \"x1\")", "a");
+    }
+
+    public void testQueryStringOnAFieldOutsideTheNestedObjectsIsRejected() {
+        assertRejected("NESTED_ANY(items, QSTR(\"id:a\"))", "Field [id] is outside the nested scope");
+    }
+
+    public void testQueryStringWithoutAFieldIsRejected() {
+        assertRejected("NESTED_ANY(items, QSTR(\"goodbye\"))", "NESTED_ANY requires QSTR to name each nested field it searches");
+    }
+
+    public void testQueryStringWithADefaultFieldOfTheNestedObjectsSearchesIt() {
+        assertSameParents("NESTED_ANY(items, QSTR(\"goodbye\", {\"default_field\": \"items.note\"}))", "a");
+    }
+
+    public void testQueryStringOnARuntimeFieldIsRejected() {
+        createRuntimeNotes();
+        assertRejected("runtime_notes", "NESTED_ANY(items, QSTR(\"flag:const\"))", "Field [flag] is outside the nested scope");
+        assertRejected("runtime_notes", "NESTED_ANY(items, QSTR(\"items.calc:x\"))", "Field [items.calc] is outside the nested scope");
+    }
+
+    public void testQueryStringBesideRuntimeFieldsItDoesNotSearchGivesTheSameParents() {
+        createRuntimeNotes();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows("FROM runtime_notes | WHERE NESTED_ANY(items, QSTR(\"items.qty:1\")) | KEEP id | SORT id", List.of(List.of("a")));
+        }
+    }
+
+    public void testMatchOnAFlattenedKeyConvertedToAnotherTypeIsRefused() {
+        createScores();
+        String message =
+            "NESTED_ANY cannot search [items.attrs.score] with [MATCH]: it is a key of a flattened field in [scores_flattened:";
+        assertRejected("scores_*", "NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\"))", message);
+        String eval = "FROM scores_* | EVAL h = NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id, h";
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            Exception e = expectThrows(Exception.class, () -> run(eval).close());
+            assertThat(eval, e.getMessage(), containsString(message));
+        }
+    }
+
+    public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        assumeTrue(
+            "a key of a flattened field is a column only with the flattened keys feature flag",
+            EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()
+        );
+        createScores();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows(
+                "FROM scores_flattened | WHERE NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id",
+                List.of(List.of("f"))
+            );
+        }
+    }
+
+    public void testQueryStringOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        assumeTrue(
+            "a key of a flattened field is a column only with the flattened keys feature flag",
+            EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()
+        );
+        createScores();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows(
+                "FROM scores_flattened | WHERE NESTED_ANY(items, QSTR(\"items.attrs.score:not-a-number\")) | KEEP id",
+                List.of(List.of("f"))
+            );
+        }
+    }
+
+    public void testQueryStringOnAFlattenedKeyOutsideTheNestedObjectsIsRejected() {
+        assertAcked(prepareCreate("labeled_notes").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "labels": {"type": "flattened"}, "items": {"type": "nested", "properties": {
+              "note": {"type": "text"}}}}}
+            """));
+        prepareIndex("labeled_notes").setId("a").setSource("""
+            {"id": "a", "labels": {"k": "v"}, "items": [{"note": "hello"}]}""", XContentType.JSON).get();
+        refresh("labeled_notes");
+        assertRejected("labeled_notes", "NESTED_ANY(items, QSTR(\"labels.k:v\"))", "Field [labels.k] is outside the nested scope");
+    }
+
+    /** {@code items.attrs.score} is a {@code long} in one index and a key of a {@code flattened} field in the other. */
+    private void createScores() {
+        assertAcked(prepareCreate("scores_long").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"properties": {"score": {"type": "long"}}}}}}}
+            """));
+        assertAcked(prepareCreate("scores_flattened").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"type": "flattened"}}}}}
+            """));
+        prepareIndex("scores_long").setId("l").setSource("""
+            {"id": "l", "items": [{"attrs": {"score": 42}}]}""", XContentType.JSON).get();
+        prepareIndex("scores_flattened").setId("f").setSource("""
+            {"id": "f", "items": [{"attrs": {"score": "not-a-number"}}]}""", XContentType.JSON).get();
+        refresh("scores_long", "scores_flattened");
+    }
+
+    /** {@code flag} is a runtime field whose script emits the same value for every document it runs on. */
+    private void createRuntimeNotes() {
+        assertAcked(prepareCreate("runtime_notes").setMapping("""
+            {"runtime": {
+               "flag": {"type": "keyword", "script": {"source": "", "lang": "dummy"}},
+               "items.calc": {"type": "keyword"}
+             },
+             "properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {"qty": {"type": "long"}}}}}
+            """));
+        prepareIndex("runtime_notes").setId("a").setSource("""
+            {"id": "a", "items": [{"calc": "x", "qty": 1}]}""", XContentType.JSON).get();
+        prepareIndex("runtime_notes").setId("b").setSource("""
+            {"id": "b", "items": [{"calc": "x", "qty": 2}]}""", XContentType.JSON).get();
+        refresh("runtime_notes");
+    }
+
+    private void assertRejected(String condition, String message) {
+        assertRejected("notes", condition, message);
+    }
+
+    private void assertRejected(String index, String condition, String message) {
+        String query = "FROM " + index + " | WHERE " + condition + " | KEEP id";
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            Exception e = expectThrows(Exception.class, () -> run(query).close());
+            assertThat(query, e.getMessage(), containsString(message));
         }
     }
 

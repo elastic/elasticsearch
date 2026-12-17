@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -24,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryString;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
@@ -98,6 +100,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                     }
                 });
             }
+            if (context.minimumVersion().supports(NestedPredicate.QUERY_STRING) == false) {
+                p.forEachExpression(NestedAny.class, any -> {
+                    if (any.body().anyMatch(QueryString.class::isInstance)) {
+                        throw error(any, "NESTED_ANY requires all nodes to support QSTR in its predicate");
+                    }
+                });
+            }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
             }
@@ -131,6 +140,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
         rejectRuntimeFields(nested, reads, schema, input);
+        checkQueryStringFields(nested, body, reads.path(), schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         checkSearchesChildren(nested, body);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
@@ -163,15 +173,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
-            String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
-            if (isRuntimeFieldOfTheRows(input, name)) {
-                throw error(
-                    nested,
-                    "NESTED_ANY cannot read ["
-                        + name
-                        + "]: it is a runtime field in some indices; exclude those indices to read the nested field"
-                );
-            }
+            checkNotARuntimeField(nested, input, publicName(schemaOf((FieldAttribute) attribute, schema.byName())));
         }
     }
 
@@ -224,6 +226,31 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return false;
     }
 
+    /**
+     * The fields a {@code QSTR} of the body searches are named in its query string rather than read as attributes, so they are
+     * held here to the rules the attributes of the body are: each must be a field of the nested objects of {@code path}, and a
+     * field of them in every index.
+     */
+    private static void checkQueryStringFields(NestedAny nested, Expression body, String path, Schema schema, LogicalPlan input) {
+        body.forEachDown(QueryString.class, queryString -> {
+            Set<String> fields;
+            try {
+                fields = NestedPredicate.queryStringFields(queryString);
+            } catch (IllegalArgumentException e) {
+                throw error(nested, e.getMessage());
+            }
+            for (String name : fields) {
+                FieldAttribute read = schema.byName().get(NestedScopeField.PREFIX + name);
+                if (read == null || read.field() instanceof NestedScopeField == false) {
+                    throw outsideScopeError(nested, name);
+                }
+                checkReadable(nested, read, path);
+                checkValue(nested, read);
+                checkNotARuntimeField(nested, input, name);
+            }
+        });
+    }
+
     /** The private nested schema in the plan's output, by name, and the paths of the nested objects it describes. */
     private record Schema(Map<String, FieldAttribute> byName, Set<String> paths) {
         static Schema of(List<Attribute> output) {
@@ -258,16 +285,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (field.hasTypeConflicts()) {
                     throw error(field, ((UnsupportedAttribute) field.flagTypeConflicts()).unresolvedMessage());
                 }
-                if (scope.conflict() != null) {
-                    throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
-                }
-                if (path != null && path.equals(scope.path()) == false) {
-                    throw error(nested, "NESTED_ANY requires one nested path");
-                }
+                checkReadable(nested, read, path);
                 path = scope.path();
                 children.put(attribute.id(), attribute);
             } else {
-                throw error(nested, "Field [" + attribute.name() + "] is outside the nested scope");
+                throw outsideScopeError(nested, attribute.name());
             }
         }
         if (path == null) {
@@ -287,9 +309,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             FieldAttribute field = (FieldAttribute) attribute;
             FieldAttribute read = schemaOf(field, schema.byName());
             NestedScopeField scope = (NestedScopeField) read.field();
-            if (scope.kind() != NestedScopeField.Kind.VALUE) {
-                throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [" + publicName(read) + "]");
-            }
+            checkValue(nested, read);
             if (NestedRowChecks.fromLookupIndex(input, read.id())) {
                 throw lookupError(nested, publicName(read));
             }
@@ -319,10 +339,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             && field.field() instanceof NestedScopeField scope
             && scope.kind() == NestedScopeField.Kind.COLLECTION) {
             if (scope.conflict() != null) {
-                throw error(nested, "NESTED_ANY cannot read [" + scope.path() + "]: " + scope.conflict());
+                throw conflictError(nested, scope.path(), scope.conflict());
             }
             if (replacedByColumn(input.output(), scope.path())) {
-                throw error(nested, "NESTED_ANY cannot use [" + scope.path() + "]: a column of that name replaces it here");
+                throw replacedByColumnError(nested, scope.path());
             }
             if (NestedRowChecks.fromLookupIndex(input, field.id())) {
                 throw lookupError(nested, scope.path());
@@ -344,7 +364,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 && field.name().equals(scopedName)
                 && field.field() instanceof NestedScopeField scope) {
                 if (assigned.contains(attribute.name()) || queryColumnReplaces(output, attribute.name())) {
-                    throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
+                    throw replacedByColumnError(attribute, attribute.name());
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {
                     return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
@@ -401,18 +421,58 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return field.field() instanceof NestedScopeField ? field : null;
     }
 
+    /** Refuses {@code read}, a field of the nested schema, when its indices disagree on it or it is not under {@code path}. */
+    private static void checkReadable(NestedAny nested, FieldAttribute read, @Nullable String path) {
+        NestedScopeField scope = (NestedScopeField) read.field();
+        if (scope.conflict() != null) {
+            throw conflictError(nested, publicName(read), scope.conflict());
+        }
+        if (path != null && path.equals(scope.path()) == false) {
+            throw error(nested, "NESTED_ANY requires one nested path");
+        }
+    }
+
+    private static void checkValue(NestedAny nested, FieldAttribute read) {
+        if (((NestedScopeField) read.field()).kind() != NestedScopeField.Kind.VALUE) {
+            throw error(nested, "NESTED_ANY requires a predicate over nested fields, not [{}]", publicName(read));
+        }
+    }
+
     private static String publicName(FieldAttribute field) {
         return field.name().substring(NestedScopeField.PREFIX.length());
+    }
+
+    private static void checkNotARuntimeField(NestedAny nested, LogicalPlan input, String name) {
+        if (isRuntimeFieldOfTheRows(input, name)) {
+            throw error(
+                nested,
+                "NESTED_ANY cannot read [{}]: it is a runtime field in some indices; exclude those indices to read the nested field",
+                name
+            );
+        }
+    }
+
+    private static VerificationException outsideScopeError(NestedAny nested, String name) {
+        return error(nested, "Field [{}] is outside the nested scope", name);
+    }
+
+    private static VerificationException conflictError(NestedAny nested, String name, String conflict) {
+        return error(nested, "NESTED_ANY cannot read [{}]: {}", name, conflict);
+    }
+
+    private static VerificationException replacedByColumnError(Expression expression, String name) {
+        return error(expression, "NESTED_ANY cannot use [{}]: a column of that name replaces it here", name);
     }
 
     private static VerificationException lookupError(NestedAny nested, String name) {
         return error(
             nested,
-            "NESTED_ANY cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
+            "NESTED_ANY cannot read [{}] from a LOOKUP JOIN index; that index's documents are not the rows being read",
+            name
         );
     }
 
-    private static VerificationException error(Expression expression, String message) {
-        return new VerificationException(List.of(Failure.fail(expression, message)));
+    private static VerificationException error(Expression expression, String message, Object... args) {
+        return new VerificationException(List.of(Failure.fail(expression, message, args)));
     }
 }

@@ -129,6 +129,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -201,7 +202,7 @@ public final class InternalTestCluster extends TestCluster {
 
     /**
      * Temporarily adds node paths based entitlements based on a node's {@code settings} and {@code configPath}
-     * until the returned handle is closed.
+     * until the returned handle is closed. The cluster closes the handles of all its nodes when it closes.
      */
     public interface EntitledNodePathsProvider {
         Closeable addEntitledNodePaths(Settings settings, Path configPath);
@@ -309,6 +310,9 @@ public final class InternalTestCluster extends TestCluster {
     private int bootstrapMasterNodeIndex = BOOTSTRAP_MASTER_NODE_INDEX_AUTO;
 
     private final EntitledNodePathsProvider entitledNodePathsProvider;
+
+    // handles of the entitled paths of all nodes ever started by this cluster, closed when the cluster closes
+    private final List<Closeable> entitledNodePaths = new CopyOnWriteArrayList<>();
 
     public InternalTestCluster(
         final long clusterSeed,
@@ -831,13 +835,7 @@ public final class InternalTestCluster extends TestCluster {
             secureSettings = ((MockSecureSettings) secureSettings).clone();
         }
         Path configPath = nodeConfigurationSource.nodeConfigPath(nodeId);
-        MockNode node = new MockNode(
-            settings,
-            plugins,
-            configPath,
-            forbidPrivateIndexSettings,
-            entitledNodePathsProvider.addEntitledNodePaths(settings, configPath)
-        );
+        MockNode node = new MockNode(settings, plugins, configPath, forbidPrivateIndexSettings, addEntitledNodePaths(settings, configPath));
         node.injector().getInstance(TransportService.class).addLifecycleListener(new LifecycleListener() {
             @Override
             public void afterStart() {
@@ -997,8 +995,22 @@ public final class InternalTestCluster extends TestCluster {
             } finally {
                 nodes = Collections.emptyNavigableMap();
                 Loggers.setLevel(nodeConnectionLogger, initialLogLevel);
+                // all nodes are closed and nothing accesses their paths any longer
+                IOUtils.closeWhileHandlingException(entitledNodePaths);
+                entitledNodePaths.clear();
             }
         }
+    }
+
+    /**
+     * Adds the entitled paths of a node, keeping them until this cluster closes rather than until the node closes.
+     * The cluster can still access the paths of a closed node, e.g. to wipe its data directories in
+     * {@link #wipePendingDataDirectories()} using server's {@code FileSystemUtils}, which is subject to entitlement checks
+     * (ES-10920). Returns a no-op handle for the node to close.
+     */
+    private Closeable addEntitledNodePaths(Settings settings, Path configPath) {
+        entitledNodePaths.add(entitledNodePathsProvider.addEntitledNodePaths(settings, configPath));
+        return () -> {};
     }
 
     private final class NodeAndClient implements Closeable {
@@ -1126,12 +1138,7 @@ public final class InternalTestCluster extends TestCluster {
                 .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey(), newIdSeed)
                 .build();
             Collection<Class<? extends Plugin>> plugins = node.getClasspathPlugins();
-            node = new MockNode(
-                finalSettings,
-                plugins,
-                forbidPrivateIndexSettings,
-                entitledNodePathsProvider.addEntitledNodePaths(finalSettings, null)
-            );
+            node = new MockNode(finalSettings, plugins, forbidPrivateIndexSettings, addEntitledNodePaths(finalSettings, null));
             node.injector().getInstance(TransportService.class).addLifecycleListener(new LifecycleListener() {
                 @Override
                 public void afterStart() {

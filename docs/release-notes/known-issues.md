@@ -8,7 +8,19 @@ mapped_pages:
 
 Known issues are significant defects or limitations that may impact your implementation. These issues are actively being worked on and will be addressed in a future release. Review the Elasticsearch known issues to help you make informed decisions, such as upgrading to a new version.
 
+## Redact processor timeout in earlier 9.x versions [redact-watchdog-known-issue]
+
+In {{es}} 9.0.0 through 9.5.8 and in 9.6.0, the [Redact processor](/reference/ingest-processor/redact-processor.md#grok-watchdog-redact) does not enforce `ingest.grok.watchdog.max_execution_time`, despite the documented behavior. Expensive patterns can run without the configured execution-time limit and occupy a write thread pool (`write` in 9.0.x, `write_coordination` in 9.1 or later). Increasing or decreasing the watchdog timeout does not limit Redact pattern matching in these versions.
+
+The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enforces the timeout starting with 9.5.9, 9.6.1, and 9.7.0. Before upgrading, review the [impact and mitigation for your deployment type](/release-notes/breaking-changes/redact-watchdog.md), because slow patterns that completed in earlier versions can time out. Refer to [#162787](https://github.com/elastic/elasticsearch/issues/162787) for further details.
+
 ## 9.6.0 [elasticsearch-9.6.0-known-issues]
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.6.0. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards.
 
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
 
@@ -47,7 +59,100 @@ Known issues are significant defects or limitations that may impact your impleme
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
+## 9.5.8 [elasticsearch-9.5.8-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170434](https://github.com/elastic/elasticsearch/pull/170434) and [#170447](https://github.com/elastic/elasticsearch/pull/170447), released in {{es}} 9.5.9. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+## 9.5.7 [elasticsearch-9.5.7-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170434](https://github.com/elastic/elasticsearch/pull/170434) and [#170447](https://github.com/elastic/elasticsearch/pull/170447), released in {{es}} 9.5.9. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.7. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
+## 9.5.6 [elasticsearch-9.5.6-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170434](https://github.com/elastic/elasticsearch/pull/170434) and [#170447](https://github.com/elastic/elasticsearch/pull/170447), released in {{es}} 9.5.9. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.6. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
+## 9.5.5 [elasticsearch-9.5.5-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170434](https://github.com/elastic/elasticsearch/pull/170434) and [#170447](https://github.com/elastic/elasticsearch/pull/170447), released in {{es}} 9.5.9. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.5. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.5. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
+## 9.5.4 [elasticsearch-9.5.4-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170434](https://github.com/elastic/elasticsearch/pull/170434) and [#170447](https://github.com/elastic/elasticsearch/pull/170447), released in {{es}} 9.5.9. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.4. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.4. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
+## 9.5.3 [elasticsearch-9.5.3-known-issues]
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.3. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.3. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
 ## 9.5.2 [elasticsearch-9.5.2-known-issues]
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.2. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.2. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
 
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
 
@@ -85,6 +190,19 @@ Known issues are significant defects or limitations that may impact your impleme
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
 
 ## 9.5.1 [elasticsearch-9.5.1-known-issues]
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.1. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.1. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
 
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
 
@@ -134,6 +252,19 @@ Known issues are significant defects or limitations that may impact your impleme
 
 ## 9.5.0 [elasticsearch-9.5.0-known-issues]
 
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `Missing required header for this request: Content-MD5` on `DeleteObjects` requests after upgrading to Elasticsearch 9.5.0. This may prevent [creating or updating a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-create-repository), [verifying a repository](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-verify-repository), [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze), and may leave unreferenced objects in place after [deleting a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#delete-snapshot).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.5.6 and set [`s3.client.CLIENT_NAME.legacy_content_md5`](/reference/elasticsearch/configuration-reference/s3-repository-settings.md) to `true` for the affected client.
+
+* Clusters which use the `s3` repository type with storage that is not fully compatible with Amazon S3 may report errors such as `The Content-SHA256 you specified did not match what we received` or `The provided 'x-amz-content-sha256' header does not match what was computed` on upload requests after upgrading to Elasticsearch 9.5.0. This may prevent [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) and [repository analysis](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-snapshot-repository-analyze).
+
+  Amazon S3 and third-party storage products that are fully compatible with Amazon S3 are not impacted. Using storage which is not fully compatible with Amazon S3 with the `s3` repository type puts your snapshot data at risk. Review [S3-compatible services](docs-content://deploy-manage/tools/snapshot-and-restore/s3-repository.md#repository-s3-compatible-services) for further guidance about third-party S3-compatible services.
+
+  If you are using an affected third-party storage product, seek a fix for this incompatibility with Amazon S3 from its supplier. As a temporary workaround, upgrade to at least Elasticsearch 9.6.1 or a 9.5.x version which is at least 9.5.8 and set [`s3.client.CLIENT_NAME.unsafely_omit_request_body_checksums`](https://www.elastic.co/docs/reference/elasticsearch/configuration-reference/s3-repository-settings#repository-s3-client-settings) to `true` for the affected client. Do not set the `AWS_REQUEST_CHECKSUM_CALCULATION` environment variable or the `-Daws.requestChecksumCalculation` system property as these have no effect from Elasticsearch 9.6.1 onwards and in 9.5.x versions starting at 9.5.8.
+
+
 * A node that doesn't have the [cluster state encryption](/reference/elasticsearch/cluster-state-encryption-key.md) password (`cluster.state.encryption.active_password_id` and the matching `cluster.state.encryption.password.<id>`) can't save cluster state to disk once the cluster state encryption key exists. The elected master creates the key as soon as it has a password, even if no feature uses encryption. A node can be missing the password when, for example:
 
   * Secure settings are reloaded before every node's keystore has the password. `POST /_nodes/reload_secure_settings` reloads every node.
@@ -178,6 +309,30 @@ Known issues are significant defects or limitations that may impact your impleme
   * Fields with `element_type: bfloat16` in indices created on {{es}} 9.3.0 through 9.3.2. In indices created on 9.3.3 or later, `bfloat16` fields get default `index_options` and aren't affected.
 
   This issue is fixed in [#169433](https://github.com/elastic/elasticsearch/pull/169433), released in {{es}} 9.5.9, 9.6.1, and 9.7.0. To avoid the issue on an affected version, set `index_options` explicitly, for example `"index_options": { "type": "hnsw" }`, and reindex existing data.
+
+## 9.4.10 [elasticsearch-9.4.10-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+
+## 9.4.9 [elasticsearch-9.4.9-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+
+## 9.4.8 [elasticsearch-9.4.8-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+
+## 9.4.7 [elasticsearch-9.4.7-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
 
 ## 9.4.0 [elasticsearch-9.4.0-known-issues]
 
@@ -505,3 +660,34 @@ This issue will be fixed in a future patch release (see [PR #126990](https://git
 * In a `bool` query, a `term` filter on a value that is missing from a segment, but sorts between values that are present, no longer lets {{es}} skip the other required clauses for that segment. A sibling clause that is expensive to evaluate, such as a `query_string` or `wildcard` query with a leading wildcard, still builds its scorer, which scans the segment's terms dictionary, even though the `term` filter cannot match. Searches of this shape that were fast in 8.19 can be significantly slower. As a workaround, replace the `term` filter with a [`terms`](/reference/query-languages/query-dsl/query-dsl-terms-query.md) query that has a single value, for example `{ "terms": { "type": [ "error" ] } }` instead of `{ "term": { "type": "error" } }`. The `terms` query skips the segment as it did in 8.19. This defect was introduced by the Lucene 10 upgrade in Elasticsearch 9.0.0.
 
   Refer to [#167875](https://github.com/elastic/elasticsearch/issues/167875) for further details.
+
+## 8.19.26 [elasticsearch-8.19.26-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170437](https://github.com/elastic/elasticsearch/pull/170437) and [#170450](https://github.com/elastic/elasticsearch/pull/170450), released in {{es}} 8.19.27. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+## 8.19.25 [elasticsearch-8.19.25-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170437](https://github.com/elastic/elasticsearch/pull/170437) and [#170450](https://github.com/elastic/elasticsearch/pull/170450), released in {{es}} 8.19.27. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+## 8.19.24 [elasticsearch-8.19.24-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170437](https://github.com/elastic/elasticsearch/pull/170437) and [#170450](https://github.com/elastic/elasticsearch/pull/170450), released in {{es}} 8.19.27. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+## 8.19.23 [elasticsearch-8.19.23-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170437](https://github.com/elastic/elasticsearch/pull/170437) and [#170450](https://github.com/elastic/elasticsearch/pull/170450), released in {{es}} 8.19.27. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+
+## 8.19.22 [elasticsearch-8.19.22-known-issues]
+
+* Clusters that use the `azure` repository type can, under certain conditions, store snapshot data incorrectly even though snapshot creation reports success. The problem might only surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot), causing the restore to fail. Other repository types are not affected.
+
+  This issue is fixed in [#170437](https://github.com/elastic/elasticsearch/pull/170437) and [#170450](https://github.com/elastic/elasticsearch/pull/170450), released in {{es}} 8.19.27. Upgrading stops new corrupt uploads but does not repair snapshots that were already written incorrectly.
+

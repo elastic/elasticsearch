@@ -113,7 +113,7 @@ public class HistogramMergeTests extends AbstractAggregationTestCase {
         return equalToWithLenientZeroBucket(expected);
     }
 
-    private static Matcher<?> equalToWithLenientZeroBucket(ExponentialHistogram expected) {
+    static Matcher<?> equalToWithLenientZeroBucket(ExponentialHistogram expected) {
         return new BaseMatcher<ExponentialHistogram>() {
             @Override
             public boolean matches(Object actualObj) {

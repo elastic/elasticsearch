@@ -7611,6 +7611,15 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         var plan = planMetrics("TS k8s | STATS x = absent(events_received) BY event_log | DROP x");
 
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("event_log")));
+        assertThat(plan.output().getFirst().dataType(), equalTo(TEXT));
+    }
+
+    public void testMetricsTextGroupingKeepsTypeWithNullCountOverTime() {
+        // Replacing COUNT_OVER_TIME(null) with its surrogate introduces a projection between the two passes.
+        var plan = planMetrics("TS k8s | STATS x = MIN(COUNT_OVER_TIME(null)) BY event_log");
+
+        assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("x", "event_log")));
+        assertThat(plan.output().stream().map(Attribute::dataType).toList(), equalTo(List.of(DataType.LONG, TEXT)));
     }
 
     public void testMetricsAggregateAliasCollidesWithGroupingKey() {

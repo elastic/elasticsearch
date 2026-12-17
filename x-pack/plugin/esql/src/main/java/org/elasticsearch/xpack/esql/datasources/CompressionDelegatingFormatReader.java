@@ -118,6 +118,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     }
 
     @Override
+    public FormatReader withExpansion(List<DatasetField> columns) {
+        FormatReader configured = inner.withExpansion(columns);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
     public FormatReader withSchema(List<DatasetField> schema) {
         FormatReader configured = inner.withSchema(schema);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
@@ -136,12 +142,6 @@ final class CompressionDelegatingFormatReader implements FormatReader {
         // Forward for symmetry with the other declared withers; the wrapped text readers no-op on it (they gate per-field
         // via ErrorPolicy, not on a whole-column type check), so this is inert today but keeps the wrapper transparent.
         FormatReader configured = inner.withDeclaredTypeColumns(physicalDeclaredColumns);
-        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
-    }
-
-    @Override
-    public FormatReader withExpansion(DatasetField column) {
-        FormatReader configured = inner.withExpansion(column);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 

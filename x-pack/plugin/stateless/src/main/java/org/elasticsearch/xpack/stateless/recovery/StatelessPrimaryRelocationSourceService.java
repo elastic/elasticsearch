@@ -528,13 +528,16 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         finalFlushDumpListener.onResponse(null);
         final long afterFinalFlushNanos = System.nanoTime();
         diagnostics.endFinalFlushWindow(TimeValue.timeValueNanos(afterFinalFlushNanos - beforeFinalFlushNanos));
-        relocationMetricsCollectorProvider.get()
-            .recordRelocationSourceFinalFlush(
-                diagnostics.finalFlushOnlyDuration().millis(),
-                diagnostics.indexBufferBytesAtPermits(),
-                diagnostics.finalFlushCloses().onThreadCount(),
-                diagnostics.finalFlushCloses().onThreadNanos()
-            );
+        // a hollowed shard was not flushed; keep the flush histograms to flushes so their distribution means what it says
+        if (flushOutcome.relocatedAsHollow() == false) {
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourceFinalFlush(
+                    diagnostics.finalFlushOnlyDuration().millis(),
+                    diagnostics.indexBufferBytesAtPermits(),
+                    diagnostics.finalFlushCloses().onThreadCount(),
+                    diagnostics.finalFlushCloses().onThreadNanos()
+                );
+        }
         logger.debug("[{}] {}", request.shardId(), diagnostics);
 
         final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
@@ -619,8 +622,13 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             logger.debug("[{}] flush complete, handing off primary context", request.shardId());
             beforeSendingContext.set(threadPool.relativeTimeInMillis());
             diagnostics.endUploadWaitWindow(TimeValue.timeValueNanos(System.nanoTime() - afterFinalFlushNanos));
-            relocationMetricsCollectorProvider.get()
-                .recordRelocationSourceUploadWait(diagnostics.uploadWaitDuration().millis(), diagnostics.uploadWaitCloses().totalNanos());
+            if (flushOutcome.relocatedAsHollow() == false) {
+                relocationMetricsCollectorProvider.get()
+                    .recordRelocationSourceUploadWait(
+                        diagnostics.uploadWaitDuration().millis(),
+                        diagnostics.uploadWaitCloses().totalNanos()
+                    );
+            }
             logger.debug("[{}] {}", request.shardId(), diagnostics);
 
             assert assertLastCommitSequenceNumberConsistency(indexShard, sourceCheckpoints, false);

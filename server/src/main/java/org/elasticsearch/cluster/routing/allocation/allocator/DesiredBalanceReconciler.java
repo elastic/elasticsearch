@@ -49,6 +49,7 @@ import java.util.stream.StreamSupport;
 
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.REPLACE;
 import static org.elasticsearch.cluster.routing.ExpectedShardSizeEstimator.getExpectedShardSize;
+import static org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY;
 
 /**
  * Given the current allocation of shards and the desired balance, performs the next (legal) shard movements towards the goal.
@@ -658,6 +659,27 @@ public class DesiredBalanceReconciler {
                 }
             }
 
+            final ObjectLongMap<ShardRouting.Role> retriesExhaustedShardsByRole = new ObjectLongHashMap<>();
+            final ObjectLongMap<ShardRouting.Role> oldestRetriesExhaustedUnassignedTimeMillisByRole = new ObjectLongHashMap<>();
+            for (final var shardRouting : routingNodes.unassigned().ignored()) {
+                final var unassignedInfo = shardRouting.unassignedInfo();
+                final int failedAllocations = unassignedInfo.failedAllocations();
+                if (failedAllocations == 0) {
+                    continue;
+                }
+                final var index = shardRouting.index();
+                if (failedAllocations >= SETTING_ALLOCATION_MAX_RETRY.get(allocation.metadata().indexMetadata(index).getSettings())) {
+                    final var role = shardRouting.role();
+                    retriesExhaustedShardsByRole.addTo(role, 1);
+                    final long currentOldest = oldestRetriesExhaustedUnassignedTimeMillisByRole.getOrDefault(role, Long.MAX_VALUE);
+                    if (unassignedInfo.unassignedTimeMillis() < currentOldest) {
+                        oldestRetriesExhaustedUnassignedTimeMillisByRole.put(role, unassignedInfo.unassignedTimeMillis());
+                    }
+                    // report the role even if none of its copies are assigned
+                    totalAllocationsByRole.addTo(role, 0);
+                }
+            }
+
             undesiredAllocationsTracker.maybeLogUndesiredShardsWarning(routingNodes, allocation, desiredBalance);
             maybeLogUndesiredAllocationsWarning(totalAllocations, undesiredAllocationsExcludingShuttingDownNodes, routingNodes.size());
             return new DesiredBalanceMetrics.AllocationStats(
@@ -668,7 +690,9 @@ public class DesiredBalanceReconciler {
                             lc -> lc.key,
                             lc -> new DesiredBalanceMetrics.RoleAllocationStats(
                                 totalAllocationsByRole.get(lc.key),
-                                undesiredAllocationsExcludingShuttingDownNodesByRole.get(lc.key)
+                                undesiredAllocationsExcludingShuttingDownNodesByRole.get(lc.key),
+                                retriesExhaustedShardsByRole.get(lc.key),
+                                oldestRetriesExhaustedUnassignedTimeMillisByRole.get(lc.key)
                             )
                         )
                     )

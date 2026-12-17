@@ -43,11 +43,13 @@ import org.elasticsearch.cluster.routing.allocation.FailedShard;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
 import org.elasticsearch.cluster.routing.allocation.TestRoutingAllocationFactory;
+import org.elasticsearch.cluster.routing.allocation.command.AllocationCommands;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.cluster.routing.allocation.decider.FilterAllocationDecider;
+import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.NodeReplacementAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.NodeShutdownAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ReplicaAfterPrimaryActiveAllocationDecider;
@@ -89,6 +91,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -831,6 +834,87 @@ public class DesiredBalanceReconcilerTests extends ESAllocationTestCase {
             assertTrue(shard1RoutingTable.primaryShard().initializing());
             assertThat(shard1RoutingTable.primaryShard().currentNodeId(), equalTo("node-1"));
         }
+    }
+
+    public void testReportsShardsWithRetriesExhausted() {
+        // either the replica keeps failing, or the primary is the only copy and never starts
+        final boolean failPrimary = randomBoolean();
+        final int maxRetries = between(1, 3);
+        final var indexMetadata = IndexMetadata.builder("index-0")
+            .settings(
+                indexSettings(IndexVersion.current(), 1, failPrimary ? 0 : 1).put(
+                    MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY.getKey(),
+                    maxRetries
+                )
+            )
+            .build();
+        final var clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(discoveryNodes(2))
+            .metadata(Metadata.builder().put(indexMetadata, true))
+            .routingTable(RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY).addAsNew(indexMetadata))
+            .build();
+
+        final var clusterSettings = createBuiltInClusterSettings();
+        final var desiredBalance = desiredBalance(clusterState, (shardId, nodeId) -> true);
+        final var allocationStats = new AtomicReference<DesiredBalanceMetrics.AllocationStats>();
+        final var allocationService = createTestAllocationService(
+            routingAllocation -> reconcile(routingAllocation, desiredBalance, allocationStats),
+            new SameShardAllocationDecider(clusterSettings),
+            new ReplicaAfterPrimaryActiveAllocationDecider(),
+            new MaxRetryAllocationDecider()
+        );
+        final Function<ClusterState, ShardRouting> failingCopy = state -> {
+            final var shardRoutingTable = state.routingTable().shardRoutingTable("index-0", 0);
+            return failPrimary ? shardRoutingTable.primaryShard() : shardRoutingTable.replicaShards().getFirst();
+        };
+
+        // initialize the primary, and if the replica is the copy to fail then start the primary, to initialize the replica
+        var state = startInitializingShardsAndReroute(allocationService, clusterState);
+        if (failPrimary == false) {
+            state = startInitializingShardsAndReroute(allocationService, state);
+        }
+        for (int failures = 1; failures <= maxRetries; failures++) {
+            if (failures > 1) {
+                // reassign the copy that failed
+                state = allocationService.reroute(state, "test", ActionListener.noop());
+            }
+            final var copy = failingCopy.apply(state);
+            assertTrue(copy.initializing());
+            assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(0L));
+            state = allocationService.applyFailedShards(
+                state,
+                List.of(new FailedShard(copy, "test", new RuntimeException("test"), randomBoolean())),
+                List.of()
+            );
+        }
+
+        final var stuckCopy = failingCopy.apply(state);
+        assertTrue(stuckCopy.unassigned());
+        assertThat(stuckCopy.unassignedInfo().failedAllocations(), equalTo(maxRetries));
+        assertThat(
+            allocationStats.get().allocationStatsByRole(),
+            equalTo(
+                Map.of(
+                    ShardRouting.Role.DEFAULT,
+                    new DesiredBalanceMetrics.RoleAllocationStats(
+                        failPrimary ? 0 : 1,
+                        0,
+                        1,
+                        stuckCopy.unassignedInfo().unassignedTimeMillis()
+                    )
+                )
+            )
+        );
+
+        // a further reroute does not try the copy again and still reports it
+        state = allocationService.reroute(state, "test", ActionListener.noop());
+        assertTrue(failingCopy.apply(state).unassigned());
+        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(1L));
+
+        // retry_failed resets the counter, so the copy is tried again and no longer reported
+        state = allocationService.reroute(state, new AllocationCommands(), false, true, false, ActionListener.noop()).clusterState();
+        assertTrue(failingCopy.apply(state).initializing());
+        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(0L));
     }
 
     public void testMoveShards() {

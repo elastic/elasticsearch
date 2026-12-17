@@ -13,7 +13,7 @@ import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -30,12 +30,12 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * into the dataset's scan. On the coordinator, {@link #checkCanMoveIntoScan} refuses a plan where that rule could not move it.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
-    private final DatasetFieldAttribute column;
+    private final DatasetNestedAttribute column;
 
     public DatasetNestedExpand(
         Source source,
         LogicalPlan child,
-        DatasetFieldAttribute column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths
     ) {
@@ -44,7 +44,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /** The column to expand, a list of structs whose elements become the rows. */
-    public DatasetFieldAttribute column() {
+    public DatasetNestedAttribute column() {
         return column;
     }
 

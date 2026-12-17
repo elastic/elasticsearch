@@ -11,7 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -171,7 +171,7 @@ public final class DatasetExpansionChain {
     @Nullable
     public static <P extends QueryPlan<P>> Failure check(
         Node<?> expansion,
-        DatasetFieldAttribute column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths,
         P below,
@@ -224,14 +224,13 @@ public final class DatasetExpansionChain {
      * either. {@code PushNestedExpandToExternalSource} makes such a column null on every element row, above the scan.
      */
     public static DatasetField readableFields(DatasetField columnInFile) {
-        DatasetField element = columnInFile.element();
-        List<String> readable = element.leaves()
+        List<String> readable = columnInFile.childFields()
             .entrySet()
             .stream()
             .filter(e -> e.getValue().size() == 1 && e.getValue().getFirst().kind() == DatasetField.Kind.VALUE)
-            .map(e -> DatasetField.ELEMENT_NAME + "." + e.getKey())
+            .map(Map.Entry::getKey)
             .toList();
-        return columnInFile.pruneLeaves(readable::contains);
+        return columnInFile.withChildFields(readable::contains);
     }
 
     /** How many rows below {@code step} are enough for the query, or nothing when the expansion cannot move below it. */
@@ -296,7 +295,7 @@ public final class DatasetExpansionChain {
     @Nullable
     private static Failure checkSource(
         Node<?> expansion,
-        DatasetFieldAttribute column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths,
         Step.Dataset dataset

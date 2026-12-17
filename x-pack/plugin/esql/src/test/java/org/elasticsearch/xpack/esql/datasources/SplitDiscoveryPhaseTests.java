@@ -14,7 +14,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -441,7 +441,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
      */
     public void testGuardedRelationsStopAtADatasetExpansion() {
         ExternalRelation plain = externalRelation();
-        DatasetFieldAttribute items = DatasetExpansionFixtures.itemsColumn();
+        DatasetNestedAttribute items = DatasetExpansionFixtures.itemsColumn();
         List<Attribute> output = new ArrayList<>(plain.output());
         output.add(items);
         ExternalRelation relation = plain.withAttributes(output);
@@ -457,7 +457,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(5, SplitDiscoveryPhase.guardedRelations(copied).getFirst().rowLimit());
     }
 
-    private static DatasetNestedExpand expand(LogicalPlan child, DatasetFieldAttribute items) {
+    private static DatasetNestedExpand expand(LogicalPlan child, DatasetNestedAttribute items) {
         return new DatasetNestedExpand(SRC, child, items, List.of(), List.of());
     }
 

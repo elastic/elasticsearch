@@ -5492,6 +5492,13 @@ public class EsqlCapabilities {
          */
         FIX_SCORE_FILTER_PUSHDOWN,
 
+        /**
+         * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
+         * "optimized incorrectly due to missing references [{@code <no-fields>}]".
+         * See https://github.com/elastic/elasticsearch/issues/111545.
+         */
+        NO_FIELDS_ON_DATA_NODE,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

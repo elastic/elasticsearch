@@ -19,7 +19,6 @@ import java.util.Set;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
@@ -244,8 +243,8 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
     }
 
-    /** A struct stays only for the leaves kept below it, never for its own name. A list or a map is one leaf. */
-    public void testPruneLeaves() {
+    /** A struct stays only for the children kept below it, never for its own name. A list or a map is one child. */
+    public void testWithChildFields() {
         DatasetField code = LONG_VALUE.withName("code");
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code, "at", LONG_VALUE.withName("at")));
         DatasetField tags = DatasetField.list("tags", true, LONG_VALUE.withName("e"));
@@ -256,21 +255,18 @@ public class DatasetFieldTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("meta", meta, "tags", tags, "attrs", attrs, "sku", LONG_VALUE.withName("sku")))
         );
 
-        DatasetField narrowed = items.pruneLeaves(Set.of("_element.meta.code", "_element.tags", "_element.sku")::contains);
+        DatasetField narrowed = items.withChildFields(Set.of("meta.code", "tags", "sku")::contains);
         assertThat(narrowed.element().children().keySet(), containsInAnyOrder("meta", "tags", "sku"));
         assertThat(narrowed.element().children().get("meta").children().keySet(), contains("code"));
         assertEquals(tags, narrowed.element().children().get("tags"));
-        // keep sees the same paths that leaves() returns
-        assertEquals(Set.of("_element.meta.code", "_element.tags", "_element.sku"), narrowed.leaves().keySet());
-        // A struct's own path keeps nothing. Neither does a path into a list or a map, such as _element.attrs._key
-        assertThat(
-            items.pruneLeaves(Set.of("_element.meta", "_element.tags._element", "_element.attrs._key")::contains).element().children(),
-            anEmptyMap()
-        );
+        // keep sees the same paths that childFields() returns
+        assertEquals(Set.of("meta.code", "tags", "sku"), narrowed.childFields().keySet());
+        // A struct's own path keeps nothing. Neither does a path into a list or a map, such as attrs._key
+        assertThat(items.withChildFields(Set.of("meta", "tags._element", "attrs._key")::contains).element().children(), anEmptyMap());
     }
 
-    /** A struct with no leaf left is dropped, however deep the accepted path pointed into it. */
-    public void testPruneLeavesKeepsNoEmptyStruct() {
+    /** A struct with no child left is dropped, however deep the accepted path pointed into it. */
+    public void testWithChildFieldsKeepsNoEmptyStruct() {
         DatasetField inner = DatasetField.struct("b", true, Map.of("c", LONG_VALUE.withName("c")));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
         DatasetField outer = DatasetField.struct("a", true, Map.of("m", map, "b", inner));
@@ -279,71 +275,101 @@ public class DatasetFieldTests extends ESTestCase {
             true,
             DatasetField.struct("e", true, Map.of("a", outer, "qty", LONG_VALUE.withName("qty")))
         );
-        for (String name : List.of("_element.a.m._key", "_element.a.b", "_element.a")) {
-            DatasetField narrowed = items.pruneLeaves(Set.of("_element.qty", name)::contains);
+        for (String name : List.of("a.m._key", "a.b", "a")) {
+            DatasetField narrowed = items.withChildFields(Set.of("qty", name)::contains);
             assertThat(name, narrowed.element().children().keySet(), contains("qty"));
-            assertEquals(name, narrowed, narrowed.pruneLeaves(Set.of("_element.qty", name)::contains));
+            assertEquals(name, narrowed, narrowed.withChildFields(Set.of("qty", name)::contains));
         }
     }
 
-    public void testPruneLeavesAlwaysKeepsAListsElement() {
+    public void testWithChildFieldsAlwaysKeepsTheElementAndLeavesOtherFieldsAlone() {
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku"))));
-        DatasetField none = items.pruneLeaves(path -> false);
+        DatasetField none = items.withChildFields(path -> false);
         assertEquals(DatasetField.Kind.STRUCT, none.element().kind());
         assertThat(none.element().children(), anEmptyMap());
         DatasetField numbers = DatasetField.list("numbers", true, LONG_VALUE.withName("e"));
-        assertEquals(numbers, numbers.pruneLeaves(path -> false));
+        assertSame(numbers, numbers.withChildFields(path -> false));
+        DatasetField struct = DatasetField.struct("s", true, Map.of("sku", LONG_VALUE.withName("sku")));
+        assertSame(struct, struct.withChildFields(path -> false));
     }
 
     /** A field named {@code a.b} and the field {@code b} in the struct {@code a} share a path. Both stay or neither does. */
-    public void testPruneLeavesWhenANameHoldsADot() {
+    public void testWithChildFieldsWhenANameHoldsADot() {
         DatasetField inA = LONG_VALUE.withName("b");
         DatasetField dotted = LONG_VALUE.withName("a.b");
-        DatasetField field = DatasetField.struct(
-            "s",
+        DatasetField items = DatasetField.list(
+            "items",
             true,
-            Map.of("a", DatasetField.struct("a", true, Map.of("b", inA)), "a.b", dotted, "c", LONG_VALUE.withName("c"))
+            DatasetField.struct(
+                "e",
+                true,
+                Map.of("a", DatasetField.struct("a", true, Map.of("b", inA)), "a.b", dotted, "c", LONG_VALUE.withName("c"))
+            )
         );
-        assertThat(field.pruneLeaves("a.b"::equals).children().keySet(), containsInAnyOrder("a", "a.b"));
-        assertThat(field.pruneLeaves("c"::equals).children().keySet(), contains("c"));
+        assertThat(items.withChildFields("a.b"::equals).element().children().keySet(), containsInAnyOrder("a", "a.b"));
+        assertThat(items.withChildFields("c"::equals).element().children().keySet(), contains("c"));
     }
 
-    /** A child is named by its path below the field, through structs; a value keeps its own name. */
-    public void testLeaves() {
+    /** A value is named by its type, and a struct, a list or a map by its kind. */
+    public void testTypeName() {
+        DatasetField struct = DatasetField.struct("s", true, Map.of("n", LONG_VALUE));
+        assertEquals("long", LONG_VALUE.typeName());
+        assertEquals("unsupported", DatasetField.value("raw", DataType.UNSUPPORTED, true).typeName());
+        assertEquals("struct", struct.typeName());
+        assertEquals("list", DatasetField.list("l", true, struct).typeName());
+        assertEquals("map", DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE).typeName());
+    }
+
+    /** A child field is named by its path below the element, through structs; a value keeps its own name. */
+    public void testChildFields() {
         DatasetField code = DatasetField.value("code", DataType.KEYWORD, true);
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code));
         DatasetField sku = LONG_VALUE.withName("sku");
         DatasetField element = DatasetField.struct("e", true, Map.of("sku", sku, "meta", meta));
         DatasetField items = DatasetField.list("items", true, element);
-        assertThat(items.leaves(), equalTo(Map.of("_element.meta.code", List.of(code), "_element.sku", List.of(sku))));
-        assertThat(items.leaves().keySet(), contains("_element.meta.code", "_element.sku"));
-        assertThat(element.leaves().keySet(), contains("meta.code", "sku"));
+        assertThat(items.childFields(), equalTo(Map.of("meta.code", List.of(code), "sku", List.of(sku))));
+        assertThat(items.childFields().keySet(), contains("meta.code", "sku"));
+    }
 
-        DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), meta);
-        assertThat(attrs.leaves().keySet(), contains("_key", "_value.code"));
-        assertThat(DatasetField.list("tags", true, LONG_VALUE).leaves().keySet(), contains("_element"));
-        assertTrue(LONG_VALUE.leaves().isEmpty());
+    /** Only a list of structs has child fields: its element, a map, a list of values and a value have none. */
+    public void testOnlyAListOfStructsHasChildFields() {
+        DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.KEYWORD, true)));
+        DatasetField items = DatasetField.list("items", true, meta);
+        assertTrue(items.isListOfStructs());
+        assertFalse(items.childFields().isEmpty());
+        for (DatasetField other : List.of(
+            items.element(),
+            DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), meta),
+            DatasetField.list("tags", true, LONG_VALUE),
+            DatasetField.list("lists", true, items),
+            LONG_VALUE
+        )) {
+            assertFalse(other.name(), other.isListOfStructs());
+            assertTrue(other.name(), other.childFields().isEmpty());
+            assertNull(other.name(), other.childType("code"));
+        }
     }
 
     /** A field with a dot in its name can have the path of another. Both are there, for the caller to decide. */
-    public void testLeavesWithOnePath() {
+    public void testChildFieldsWithOnePath() {
         DatasetField b = DatasetField.value("b", DataType.LONG, true);
         DatasetField dotted = DatasetField.value("a.b", DataType.KEYWORD, true);
         DatasetField a = DatasetField.struct("a", true, Map.of("b", b));
         DatasetField element = DatasetField.struct("e", true, Map.of("a", a, "a.b", dotted, "c", LONG_VALUE.withName("c")));
-        assertThat(element.leaves().keySet(), contains("a.b", "c"));
-        assertThat(element.leaves().get("a.b"), containsInAnyOrder(b, dotted));
+        DatasetField items = DatasetField.list("items", true, element);
+        assertThat(items.childFields().keySet(), contains("a.b", "c"));
+        assertThat(items.childFields().get("a.b"), containsInAnyOrder(b, dotted));
     }
 
-    public void testLeavesStopAtAnInnerList() {
+    public void testChildFieldsStopAtAnInnerList() {
         DatasetField tags = DatasetField.list("tags", true, DatasetField.struct("t", true, Map.of("x", LONG_VALUE.withName("x"))));
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("tags", tags)));
-        assertThat(items.leaves(), equalTo(Map.of("_element.tags", List.of(tags))));
+        assertThat(items.childFields(), equalTo(Map.of("tags", List.of(tags))));
     }
 
-    public void testLeavesStopAtAnInnerMap() {
+    public void testChildFieldsStopAtAnInnerMap() {
         DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
-        assertThat(items.leaves(), equalTo(Map.of("_element.attrs", List.of(attrs))));
+        assertThat(items.childFields(), equalTo(Map.of("attrs", List.of(attrs))));
     }
 }

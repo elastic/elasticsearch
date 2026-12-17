@@ -15,7 +15,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -430,7 +430,7 @@ public class CountPushdownWiringTests extends ESTestCase {
     public void testCannotSkipSplitDiscoveryOverADatasetExpansion() {
         Aggregate agg = countStarAggregate();
         ExternalRelation relation = (ExternalRelation) agg.child();
-        DatasetFieldAttribute items = DatasetExpansionFixtures.itemsColumn();
+        DatasetNestedAttribute items = DatasetExpansionFixtures.itemsColumn();
         List<Attribute> output = new ArrayList<>(relation.output());
         output.add(items);
         ExternalRelation withItems = relation.withAttributes(output);

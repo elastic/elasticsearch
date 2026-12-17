@@ -74,10 +74,7 @@ public final class ExpandedColumns {
         }
         List<DatasetField> narrowed = new ArrayList<>(expandedColumns.size());
         for (DatasetField expanded : expandedColumns) {
-            // A leaf's path starts with the element's name, such as _element.qty, while the column is named items.qty.
-            narrowed.add(
-                expanded.pruneLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
-            );
+            narrowed.add(expanded.withChildFields(path -> namesInFile.contains(expanded.name() + "." + path)));
         }
         return List.copyOf(narrowed);
     }

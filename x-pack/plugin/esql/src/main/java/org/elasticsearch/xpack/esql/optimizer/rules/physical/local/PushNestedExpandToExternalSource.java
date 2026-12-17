@@ -160,7 +160,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         }
         DatasetField readable = DatasetExpansionChain.readableFields(inFile);
         Set<String> readableNames = new HashSet<>();
-        for (String path : readable.element().leaves().keySet()) {
+        for (String path : readable.childFields().keySet()) {
             readableNames.add(inFile.name() + "." + path);
         }
         List<NamedExpression> projections = new ArrayList<>(columns);

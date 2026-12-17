@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.esql.plan.physical;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
@@ -27,14 +27,14 @@ import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutp
  * that assume file rows act on that scan as on any other. It is made on the node that reads the dataset and never sent.
  */
 public final class DatasetNestedExpandExec extends UnaryExec {
-    private final DatasetFieldAttribute column;
+    private final DatasetNestedAttribute column;
     private final List<Attribute> expanded;
     private final List<String> paths;
 
     public DatasetNestedExpandExec(
         Source source,
         PhysicalPlan child,
-        DatasetFieldAttribute column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths
     ) {
@@ -45,7 +45,7 @@ public final class DatasetNestedExpandExec extends UnaryExec {
     }
 
     /** The column to expand, as the child outputs it; its field describes it under its name in the dataset. */
-    public DatasetFieldAttribute column() {
+    public DatasetNestedAttribute column() {
         return column;
     }
 

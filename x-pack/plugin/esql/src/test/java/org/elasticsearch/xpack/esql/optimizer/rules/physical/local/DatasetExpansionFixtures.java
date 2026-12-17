@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -34,13 +34,13 @@ public final class DatasetExpansionFixtures {
     private DatasetExpansionFixtures() {}
 
     /** A new attribute for the column to expand, as a dataset's scan outputs it. */
-    public static DatasetFieldAttribute itemsColumn() {
-        return new DatasetFieldAttribute(Source.EMPTY, null, "items", ITEMS, "items", Nullability.TRUE, null, false);
+    public static DatasetNestedAttribute itemsColumn() {
+        return new DatasetNestedAttribute(Source.EMPTY, null, "items", ITEMS, "items", Nullability.TRUE, null, false);
     }
 
     /** {@code NESTED_EXPAND items} above {@code child}, which must output {@code items}. The expansion adds {@code items.qty}. */
     public static DatasetNestedExpandExec expandItems(PhysicalPlan child) {
-        DatasetFieldAttribute items = (DatasetFieldAttribute) child.output()
+        DatasetNestedAttribute items = (DatasetNestedAttribute) child.output()
             .stream()
             .filter(a -> a.name().equals("items"))
             .findFirst()

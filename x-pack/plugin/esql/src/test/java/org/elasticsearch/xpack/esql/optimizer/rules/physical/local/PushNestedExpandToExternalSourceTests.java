@@ -123,7 +123,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertMoved(plan);
         ExternalSourceExec scan = scan(plan);
         assertThat(names(scan.output()), contains("id", "items.sku"));
-        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).pruneLeaves(p -> p.equals("_element.sku")))));
+        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).withChildFields(p -> p.equals("sku")))));
         assertThat(scan.pushedLimit(), equalTo(5));
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
@@ -420,7 +420,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(local.limit().fold(FoldContext.small()), equalTo(7));
         assertThat(copy.limit().fold(FoldContext.small()), equalTo(7));
         ExternalSourceExec scan = as(copy.child(), ExternalSourceExec.class);
-        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).pruneLeaves(p -> p.equals("_element.sku")))));
+        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).withChildFields(p -> p.equals("sku")))));
         assertThat(names(scan.output()), contains("id", "items.sku"));
         assertThat(scan.pushedExpressions(), hasSize(1));
         assertThat(names(scan.pushedExpressions().getFirst().references().stream().toList()), contains("id"));

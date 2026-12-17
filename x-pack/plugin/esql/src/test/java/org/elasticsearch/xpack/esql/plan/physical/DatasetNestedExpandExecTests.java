@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.esql.plan.physical;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -30,7 +30,7 @@ public class DatasetNestedExpandExecTests extends ESTestCase {
     /** The element columns replace the column to expand and come after the child's other columns. */
     public void testOutputReplacesTheColumn() {
         Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
-        DatasetFieldAttribute items = DatasetExpansionFixtures.itemsColumn();
+        DatasetNestedAttribute items = DatasetExpansionFixtures.itemsColumn();
         ExternalSourceExec scan = scan(List.of(items, id));
         DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(scan);
 

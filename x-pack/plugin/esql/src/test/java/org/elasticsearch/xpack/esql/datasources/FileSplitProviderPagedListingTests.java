@@ -6058,6 +6058,144 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testDemandBreakerTripPromotesErrorOverEarlierRuntimeExceptionDuringShed() throws Exception {
+        long onePagePhase2Bytes = Phase2Reservation.bytesForDiscovered(ExternalSchema.EMPTY, Set.of(), FileList.EMPTY, 1);
+        String wildcardPattern = "s3://bucket/part=*/*.csv";
+        List<StorageEntry> fanOutFiles = new ArrayList<>();
+        fanOutFiles.add(entry("s3://bucket/part=0/f0.csv"));
+        fanOutFiles.add(entry("s3://bucket/part=1/f1.csv"));
+        for (int i = 0; i < 6; i++) {
+            fanOutFiles.add(entry("s3://bucket/part=2/f2_" + i + ".csv"));
+        }
+        for (int i = 0; i < 5; i++) {
+            fanOutFiles.add(entry("s3://bucket/part=3/f3_" + i + ".csv"));
+        }
+        PartitionMetadata pMeta = HivePartitionDetector.INSTANCE.detect(List.of(fanOutFiles.get(0)), w -> {});
+        long breakerCapBytes = 4L * FileList.LISTING_BYTES_PER_ENTRY + 6L * FileList.LISTING_BYTES_PER_ENTRY + 5L
+            * FileList.LISTING_BYTES_PER_ENTRY + FileList.LISTING_BYTES_PER_ENTRY + onePagePhase2Bytes - 1L;
+        ListingWalkHarness harness = new ListingWalkHarness(fanOutFiles, 10);
+        CountDownLatch allowSlot1 = new CountDownLatch(1);
+        CountDownLatch allowSlot2 = new CountDownLatch(1);
+        CountDownLatch allowSlot3 = new CountDownLatch(1);
+        harness.setOnListObjectsPageExit(prefix -> {
+            if (prefix.contains("part=1")) {
+                awaitQuietly(allowSlot1);
+            } else if (prefix.contains("part=2")) {
+                awaitQuietly(allowSlot2);
+            } else if (prefix.contains("part=3")) {
+                awaitQuietly(allowSlot3);
+            }
+        });
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofBytes(breakerCapBytes));
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);
+        ExternalPlanningReservation.Run run = reservation.openRun();
+        AtomicInteger trips = new AtomicInteger();
+        PlanningMemory baseTracking = trackingPageMemory(run, Collections.synchronizedList(new ArrayList<>()), trips);
+        PlanningMemory throwingBufferedCloseMemory = new PlanningMemory() {
+            @Override
+            public void reserve(long bytes) {
+                baseTracking.reserve(bytes);
+            }
+
+            @Override
+            public Releasable reservePage(long bytes) {
+                Releasable r = baseTracking.reservePage(bytes);
+                if (bytes == 6L * FileList.LISTING_BYTES_PER_ENTRY) {
+                    return () -> {
+                        r.close();
+                        throw new IllegalStateException("first runtime boom");
+                    };
+                }
+                if (bytes == 5L * FileList.LISTING_BYTES_PER_ENTRY) {
+                    return () -> {
+                        r.close();
+                        throw new AssertionError("second error boom");
+                    };
+                }
+                return r;
+            }
+        };
+        ExecutorService io = Executors.newFixedThreadPool(3);
+        try (StorageProviderRegistry reg = registry(harness)) {
+            FileSourceFactory factory = new FileSourceFactory(
+                reg,
+                csvFormats(),
+                new DecompressionCodecRegistry(),
+                Settings.builder().put(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS.getKey(), 3).build(),
+                null,
+                LocalFileAccess.UNRESTRICTED,
+                ExternalSourceMetrics.NOOP
+            );
+            FileSplitProvider fsp = (FileSplitProvider) factory.splitProvider();
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "csv", wildcardPattern),
+                GlobExpander.truncatedFileListOf(List.of(fanOutFiles.get(0)), wildcardPattern),
+                Map.of(),
+                FFW,
+                pMeta,
+                List.of(),
+                ExternalSchema.EMPTY
+            ).withPagedListing(true).withReducingScan(true).withLive(() -> false, throwingBufferedCloseMemory);
+
+            SplitDiscoveryResult p1 = discoverAsync(fsp, ctx, io);
+            assertNotNull(p1.resume());
+            assertTrue(p1.resume().hasFanOut());
+            FileSplitProvider.SlotListingCoordinator coord = (FileSplitProvider.SlotListingCoordinator) p1.resume().fanOut();
+            p1.planningReservation().close();
+            assertBusy(() -> assertEquals(4L * FileList.LISTING_BYTES_PER_ENTRY, run.held()));
+
+            allowSlot2.countDown();
+            allowSlot3.countDown();
+            assertBusy(() -> {
+                assertTrue(coord.hasBufferedSpeculativePages());
+                assertEquals(2, coord.bufferedSpeculativePageCount());
+                assertEquals(15L * FileList.LISTING_BYTES_PER_ENTRY, run.held());
+            });
+
+            allowSlot1.countDown();
+            assertBusy(() -> {
+                assertEquals(3, coord.bufferedSpeculativePageCount());
+                assertEquals(16L * FileList.LISTING_BYTES_PER_ENTRY, run.held());
+            });
+
+            AtomicReference<Exception> listenerFailure = new AtomicReference<>();
+            ActionListener<SplitDiscoveryResult> listener = new ActionListener<>() {
+                @Override
+                public void onResponse(SplitDiscoveryResult result) {
+                    fail("unexpected response");
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    listenerFailure.set(e);
+                }
+            };
+            AssertionError err = expectThrows(
+                AssertionError.class,
+                () -> fsp.discoverSplitsAsync(ctx.withResume(p1.resume()), Runnable::run, listener)
+            );
+            assertEquals("second error boom", err.getMessage());
+            assertTrue(
+                List.of(err.getSuppressed())
+                    .stream()
+                    .anyMatch(t -> t instanceof IllegalStateException && "first runtime boom".equals(t.getMessage()))
+            );
+            assertNotNull(listenerFailure.get());
+            assertTrue(listenerFailure.get().getMessage(), listenerFailure.get().getMessage().contains("second error boom"));
+            assertEquals(1, trips.get());
+            assertEquals(4L * FileList.LISTING_BYTES_PER_ENTRY, run.held());
+            Releasables.close(coord);
+            assertEquals(0L, run.held());
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            allowSlot1.countDown();
+            allowSlot2.countDown();
+            allowSlot3.countDown();
+            Releasables.close(run, reservation);
+            terminate(io);
+        }
+    }
+
     public void testSyncPlanFailureWithCoordinatorCloseErrorNotifiesListenerOnce() throws Exception {
         String wildcardPattern = "s3://bucket/part=*/*.csv";
         List<StorageEntry> fanOutFiles = List.of(entry("s3://bucket/part=0/f0.csv"), entry("s3://bucket/part=1/f1.csv"));

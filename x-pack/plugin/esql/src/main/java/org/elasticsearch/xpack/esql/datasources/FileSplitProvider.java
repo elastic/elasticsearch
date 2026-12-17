@@ -2387,7 +2387,7 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         private static void closeAll(List<Releasable> toClose) {
-            Throwable failure = null;
+            Throwable first = null;
             for (Releasable releasable : toClose) {
                 if (releasable == null) {
                     continue;
@@ -2395,21 +2395,24 @@ public class FileSplitProvider implements SplitProvider {
                 try {
                     releasable.close();
                 } catch (Throwable t) {
-                    if (failure == null) {
-                        failure = t;
-                    } else if (failure != t) {
-                        failure.addSuppressed(t);
+                    if (first == null) {
+                        first = t;
+                    } else if (t instanceof Error && (first instanceof Error) == false) {
+                        t.addSuppressed(first);
+                        first = t;
+                    } else if (first != t) {
+                        first.addSuppressed(t);
                     }
                 }
             }
-            if (failure != null) {
-                if (failure instanceof Error err) {
+            if (first != null) {
+                if (first instanceof Error err) {
                     throw err;
                 }
-                if (failure instanceof RuntimeException re) {
+                if (first instanceof RuntimeException re) {
                     throw re;
                 }
-                throw new RuntimeException(failure);
+                throw new RuntimeException(first);
             }
         }
 

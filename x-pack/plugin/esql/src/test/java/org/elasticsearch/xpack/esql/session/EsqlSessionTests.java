@@ -2271,6 +2271,7 @@ public class EsqlSessionTests extends ESTestCase {
                     new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
                     new PlannerSettings.Holder(clusterService),
                     CrossProjectModeDecider.NOOP,
+                    null,
                     null
                 );
                 EsqlSession session = new EsqlSession(

@@ -470,7 +470,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
     private void warmSchema(String coordinator, String dataset) {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
-        query(coordinator, "FROM " + dataset + " | LIMIT 1", eagerPragmas()).close();
+        query(coordinator, "FROM " + dataset + " | LIMIT 0", eagerPragmas()).close();
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
     }

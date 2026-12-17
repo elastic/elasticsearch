@@ -367,6 +367,67 @@ public class ListExpanderTests extends ListReadTestCase {
         assertThat(e.getMessage(), containsString("definition levels: level [5] is outside [0, 4]"));
     }
 
+    /** A null or empty list is the one entry of its row. An entry that goes on in that row is no list any writer makes. */
+    public void testListWithoutElementsThatGoesOnFails() {
+        for (int def : new int[] { NULL_LIST, EMPTY_LIST }) {
+            String expected = "[items.x] has no list in row [102] and goes on in it";
+            // In one page, of either version.
+            for (boolean first : new boolean[] { true, false }) {
+                int[] reps = reps(0, 0, 1, 0);
+                int[] defs = defs(VALUE, def, VALUE, VALUE);
+                Map<String, PageReader> pages = Map.of(
+                    "x",
+                    pages(first ? v1(reps, defs, 1) : v2(reps, defs, 1)),
+                    "y",
+                    pages(first ? v1(reps, defs, 1) : v2(reps, defs, 1))
+                );
+                assertMalformed(expected, pages, 3, 64);
+                // The same entries, a batch each.
+                pages = Map.of("x", pages(v1(reps, defs, 1)), "y", pages(v1(reps, defs, 1)));
+                assertMalformed(expected, pages, 3, 1);
+            }
+            // The row goes on in the next page.
+            for (int batch : new int[] { 1, 64 }) {
+                Map<String, PageReader> pages = Map.of(
+                    "x",
+                    pages(v1(reps(0, 0), defs(VALUE, def), 1), v1(reps(1, 0), defs(VALUE, VALUE), 2)),
+                    "y",
+                    pages(v1(reps(0, 0), defs(VALUE, def), 1), v1(reps(1, 0), defs(VALUE, VALUE), 2))
+                );
+                assertMalformed(expected, pages, 3, batch);
+            }
+            // Only one of the two says so: the children disagree before anything else.
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                pages(page(reps(0, 0, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1)),
+                "y",
+                pages(page(reps(0, 0, 1), defs(VALUE, def, VALUE), 1))
+            );
+            assertEquals(List.of("0: [1, 1]", "1: [null, null]", "1: [2, 2]"), expandFake(pages, 2, 64));
+        }
+        // A list of only the reference's entries, after a word of bits.
+        int agreed = between(64, 200);
+        int[] reps = new int[agreed + 2];
+        int[] defs = new int[agreed + 2];
+        Arrays.fill(defs, VALUE);
+        defs[agreed] = EMPTY_LIST;
+        reps[agreed + 1] = 1;
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps, defs, 1)), "y", pages(page(reps, defs, 1)));
+        assertMalformed("[items.x] has no list in row [" + (101 + agreed) + "] and goes on in it", pages, agreed + 1, 64);
+    }
+
+    /** A reader that asks whether there is more, and stops when there is not, still learns of a row group that is short. */
+    public void testRowCountIsCheckedWithoutAnotherBatch() {
+        Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), 3, 100, blockFactory)) {
+            assertTrue(expander.hasMore());
+            assertTrue(expander.nextBatch(64));
+            expander.read(blockFactory).close();
+            Exception e = expectThrows(IllegalArgumentException.class, expander::hasMore);
+            assertThat(e.getMessage(), containsString("[items.x] has [2] rows in the row group after row [100], which has [3]"));
+        }
+    }
+
     public void testRowGroupStartingInsideARowFails() {
         Map<String, PageReader> pages = Map.of("x", pages(page(reps(1, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
         assertMalformed("[items.x] starts the row group after row [100] inside a row", pages, 2);
@@ -670,9 +731,13 @@ public class ListExpanderTests extends ListReadTestCase {
     }
 
     private void assertMalformed(String expected, Map<String, PageReader> pages, int rows) {
+        assertMalformed(expected, pages, rows, 64);
+    }
+
+    private void assertMalformed(String expected, Map<String, PageReader> pages, int rows, int maxEntries) {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> expand(plan(), pages::get, rows, 100, 64, blockFactory)
+            () -> expand(plan(), pages::get, rows, 100, maxEntries, blockFactory)
         );
         assertThat(
             e.getMessage(),

@@ -347,17 +347,17 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
     }
 
     // visible for tests only
-    public boolean hasQueuedCommitsToDelete() {
+    boolean hasQueuedCommitsToDelete() {
         return pendingCommitsToDelete.isEmpty() == false;
     }
 
     // visible for tests only
-    public boolean isValidatingCommitsToDelete() {
+    boolean isValidatingCommitsToDelete() {
         return consistencyCheckPermit.availablePermits() == 0;
     }
 
     // visible for tests only
-    public int getDelayedDeletesOfDeletedIndices() {
+    int getDelayedDeletesOfDeletedIndices() {
         return delayedDeletesOfDeletedIndices.get();
     }
 

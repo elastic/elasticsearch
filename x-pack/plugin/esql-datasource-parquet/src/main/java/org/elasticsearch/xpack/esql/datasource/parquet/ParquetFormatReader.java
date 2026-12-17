@@ -4519,6 +4519,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (projectedColumns == null || projectedColumns.contains(list)) {
             throw new IllegalStateException("[" + list + "] is expanded, so it cannot be read as a column");
         }
+        for (String name : projectedColumns) {
+            if (expansion.covers(name) && expansion.produces(name) == false) {
+                throw new IllegalStateException(
+                    "[" + name + "] is a field of [" + list + "], which is expanded, and is not one of the fields to read"
+                );
+            }
+        }
         if (pushedExpressions != null || FilterCompat.isFilteringRequired(pushedFilter) || dynamicThreshold != null) {
             throw new IllegalStateException("a filter cannot be pushed to a read that expands [" + list + "]");
         }

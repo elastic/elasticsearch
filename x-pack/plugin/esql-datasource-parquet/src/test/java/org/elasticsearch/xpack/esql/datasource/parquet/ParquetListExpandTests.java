@@ -183,10 +183,16 @@ public class ParquetListExpandTests extends ESTestCase {
         byte[] file = write("standard", rows, 5, 5, i -> "c");
         List<String> perRow = List.of("c,1", "c,null", "c,2");
         List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
-        FormatReader reader = reader(X).withPruningConditions(List.of())
-            .withDeclaredTypeColumns(Set.of())
-            .withReadConfig("config")
-            .withBlockFactory(blockFactory);
+        ParquetFormatReader base = reader(X);
+        Expression all = new GreaterThanOrEqual(Source.EMPTY, id(), new Literal(Source.EMPTY, 0, DataType.INTEGER), null);
+        // Each of these makes a copy; a setting that returned the same reader would show nothing.
+        FormatReader pruning = base.withPruningConditions(List.of(all));
+        assertNotSame(base, pruning);
+        FormatReader declared = pruning.withDeclaredTypeColumns(Set.of("code"));
+        assertNotSame(pruning, declared);
+        FormatReader reader = declared.withReadConfig("config")
+            .withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build());
+        assertNotSame(declared, reader);
         assertEquals(expected, read(reader, storage(file), context(List.of("code", "items.x"), 7)));
     }
 
@@ -369,6 +375,8 @@ public class ParquetListExpandTests extends ESTestCase {
                 );
                 Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
+                // The row is counted in the file; the row group among those this read covers, as for a list column.
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("row group [" + (start == 0 ? 2 : 1) + "]: "));
             }
         }
     }
@@ -522,6 +530,28 @@ public class ParquetListExpandTests extends ESTestCase {
                 () -> extractor.extract(new String[] { name }, null, new long[0], blockFactory)
             );
             assertEquals("cannot extract [" + name + "]: it is read when its list is expanded", extract.getMessage());
+        }
+    }
+
+    /**
+     * A projected field of the element that the request leaves out is refused: it is not read as null, and not as a column of
+     * the file that happens to have its name.
+     */
+    public void testFieldOfTheElementThatIsNotRequestedIsRefused() throws IOException {
+        String message = "[items.s] is a field of [items], which is expanded, and is not one of the fields to read";
+        byte[] standard = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        String schema = "message m { optional int64 items.s; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; optional int64 s; } } } }";
+        byte[] twin = writeSchema(schema, 10, 10, (g, i) -> {
+            g.add("items.s", 1000L);
+            g.addGroup("items").addGroup("list").addGroup("element").append("x", (long) i).append("s", 1L);
+        });
+        for (byte[] file : List.of(standard, twin)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> reader(X).read(storage(file), context(List.of("items.x", "items.s"), 4))
+            );
+            assertEquals(message, e.getMessage());
         }
     }
 

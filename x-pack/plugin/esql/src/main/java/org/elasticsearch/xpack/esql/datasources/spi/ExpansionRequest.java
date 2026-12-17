@@ -57,7 +57,11 @@ public final class ExpansionRequest {
         return children;
     }
 
-    /** Whether {@code name} is the list or a child to read, which only an expanding read can produce. */
+    /**
+     * Whether {@code name} is the list or a child to read, which only an expanding read can produce. Narrower than
+     * {@link #covers}: a name that one covers and this does not produce is a field of an element that was not asked for, which
+     * a read refuses.
+     */
     public boolean produces(String name) {
         return name.equals(column) || children.containsKey(name);
     }

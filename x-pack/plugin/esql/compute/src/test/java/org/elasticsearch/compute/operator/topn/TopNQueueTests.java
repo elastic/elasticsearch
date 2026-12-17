@@ -77,12 +77,16 @@ public class TopNQueueTests extends ESTestCase {
                 TopNRow row = row(randomLong());
                 rowBytes += row.ramBytesUsed();
                 queue.add(row);
-                assertThat(queue.ramBytesUsed(), equalTo(queueBreaker.getUsed() + rowBytes));
                 assertThat(queueBreaker.getUsed(), lessThanOrEqualTo(queueBytes(topCount)));
-                if (queueBreaker.getUsed() != reserved) {
+                boolean grew = queueBreaker.getUsed() != reserved;
+                if (grew) {
                     assertThat("grows only when full", i % INITIAL_CAPACITY, equalTo(0));
                     assertThat(queueBreaker.getUsed(), greaterThan(reserved));
                     reserved = queueBreaker.getUsed();
+                }
+                // ramBytesUsed walks every row, so checking it after each add would make the test quadratic.
+                if (grew || i % 1000 == 0) {
+                    assertThat(queue.ramBytesUsed(), equalTo(queueBreaker.getUsed() + rowBytes));
                 }
             }
             assertThat(queue.size(), equalTo(topCount));

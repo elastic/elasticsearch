@@ -58,19 +58,18 @@ public class SearchLoadUtilizationMetrics {
     private final ClusterService clusterService;
     private final DoubleHistogram copyShareHistogram;
     private final int[] trackedPercentiles;
-    private final AtomicReference<List<DoubleWithAttributes>> lastCpuUtilization = new AtomicReference<>(List.of());
-    private final AtomicReference<List<DoubleWithAttributes>> lastThreadUtilization = new AtomicReference<>(List.of());
-    private final AtomicReferenceArray<List<DoubleWithAttributes>> lastCopyShareDistribution;
-    private volatile boolean lastMetricsCollected = true;
+    private final AtomicReference<ClusterInfo> latestClusterInfo = new AtomicReference<>();
+    private final AtomicReference<List<DoubleWithAttributes>> pendingCpuUtilization = new AtomicReference<>();
+    private final AtomicReference<List<DoubleWithAttributes>> pendingThreadUtilization = new AtomicReference<>();
+    private final AtomicReferenceArray<List<DoubleWithAttributes>> pendingCopyShareDistribution;
 
     public SearchLoadUtilizationMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
         this.trackedPercentiles = new int[] { 50, 90, 95, 99, 100 };
         // 2 significant digits means error < 1% of any value in the range
         this.copyShareHistogram = new DoubleHistogram(2, IntCountsHistogram.class);
-        this.lastCopyShareDistribution = new AtomicReferenceArray<>(trackedPercentiles.length);
+        this.pendingCopyShareDistribution = new AtomicReferenceArray<>(trackedPercentiles.length);
         for (int i = 0; i < trackedPercentiles.length; i++) {
-            lastCopyShareDistribution.set(i, List.of());
             final int percentileIndex = i;
             meterRegistry.registerDoubleAsyncGauge(
                 Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, trackedPercentiles[i]),
@@ -97,10 +96,29 @@ public class SearchLoadUtilizationMetrics {
     }
 
     /**
-     * Keeps this update once the node has started, unless the previous update has not been recorded yet.
+     * Keeps the latest update once the node has started. An update that arrives before then is ignored.
      */
     public void onNewInfo(ClusterInfo clusterInfo) {
-        if (clusterService.lifecycleState() != Lifecycle.State.STARTED || lastMetricsCollected == false) {
+        if (clusterService.lifecycleState() != Lifecycle.State.STARTED) {
+            return;
+        }
+        latestClusterInfo.set(clusterInfo);
+    }
+
+    /**
+     * Gives every gauge the latest update once none of them still holds the previous one.
+     */
+    private void assignReading() {
+        if (pendingCpuUtilization.get() != null || pendingThreadUtilization.get() != null) {
+            return;
+        }
+        for (int i = 0; i < trackedPercentiles.length; i++) {
+            if (pendingCopyShareDistribution.get(i) != null) {
+                return;
+            }
+        }
+        final ClusterInfo clusterInfo = latestClusterInfo.getAndSet(null);
+        if (clusterInfo == null) {
             return;
         }
 
@@ -137,15 +155,10 @@ public class SearchLoadUtilizationMetrics {
             }
             recordNode(allocation, routingNode, load, cpuUtilization, threadUtilization, copyShare);
         }
-        if (cpuUtilization.isEmpty()) {
-            return;
-        }
-
-        lastMetricsCollected = false;
-        lastCpuUtilization.set(cpuUtilization);
-        lastThreadUtilization.set(threadUtilization);
+        pendingCpuUtilization.set(cpuUtilization);
+        pendingThreadUtilization.set(threadUtilization);
         for (int i = 0; i < trackedPercentiles.length; i++) {
-            lastCopyShareDistribution.set(i, copyShare[i]);
+            pendingCopyShareDistribution.set(i, copyShare[i]);
         }
     }
 
@@ -202,19 +215,24 @@ public class SearchLoadUtilizationMetrics {
     }
 
     private void recordCpuUtilization(DoubleAsyncMeasurement measurement) {
-        record(lastCpuUtilization.getAndSet(List.of()), measurement);
+        assignReading();
+        record(pendingCpuUtilization.getAndSet(null), measurement);
     }
 
     private void recordThreadUtilization(DoubleAsyncMeasurement measurement) {
-        record(lastThreadUtilization.getAndSet(List.of()), measurement);
+        assignReading();
+        record(pendingThreadUtilization.getAndSet(null), measurement);
     }
 
     private void recordCopyShare(int percentileIndex, DoubleAsyncMeasurement measurement) {
-        record(lastCopyShareDistribution.getAndSet(percentileIndex, List.of()), measurement);
+        assignReading();
+        record(pendingCopyShareDistribution.getAndSet(percentileIndex, null), measurement);
     }
 
-    private void record(List<DoubleWithAttributes> observations, DoubleAsyncMeasurement measurement) {
-        lastMetricsCollected = true;
+    private static void record(List<DoubleWithAttributes> observations, DoubleAsyncMeasurement measurement) {
+        if (observations == null) {
+            return;
+        }
         for (DoubleWithAttributes observation : observations) {
             measurement.record(observation.value(), observation.attributes());
         }

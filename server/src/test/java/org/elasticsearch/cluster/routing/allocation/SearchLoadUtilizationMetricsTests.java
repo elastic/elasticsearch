@@ -332,7 +332,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
     }
 
     /**
-     * A newer update that arrives before the first reading has been recorded should wait.
+     * A newer update that arrives before any metric is read replaces the one that was waiting.
      */
     public void testNewerUpdateArrivesBeforeTheFirstReadingIsRecorded() {
         final Reading first = oneMeasuredCopy();
@@ -349,8 +349,62 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         registry.getRecorder().collect();
 
         assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
-        assertUtilization(first.node(), first.cpuUtilization(), first.threadUtilization());
+        assertUtilization(second.node(), second.cpuUtilization(), second.threadUtilization());
+        assertAbsent(first.node().id);
+    }
+
+    /**
+     * One gauge reads the current snapshot. A newer update that arrives before the other gauges have read still leaves
+     * them with that snapshot. A node that has left is absent from the next snapshot, once every gauge has read.
+     */
+    public void testReadingStaysUntilEveryGaugeHasRead() {
+        final Reading first = oneMeasuredCopy();
+        final Reading second = oneMeasuredCopy();
+        final AtomicReference<ClusterState> state = new AtomicReference<>(first.state());
+        final ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.lifecycleState()).thenReturn(Lifecycle.State.STARTED);
+        when(clusterService.state()).thenAnswer(invocation -> state.get());
+        final SearchLoadUtilizationMetrics metrics = new SearchLoadUtilizationMetrics(registry, clusterService);
+
+        metrics.onNewInfo(first.info());
+        runGauge(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME);
+        assertThat(
+            measurementForNode(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), first.node().id).getDouble(),
+            equalTo(first.cpuUtilization())
+        );
+
+        registry.getRecorder().resetCalls();
+        state.set(second.state());
+        metrics.onNewInfo(second.info());
+        runGauge(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME);
+        for (int percentile : PERCENTILES) {
+            runGauge(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile));
+        }
+
+        final Measurement threads = measurementForNode(
+            measurements(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME),
+            first.node().id
+        );
+        assertThat(threads.getDouble(), equalTo(first.threadUtilization()));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), empty());
+        final double firstShare = Math.max(first.cpuUtilization(), first.threadUtilization());
+        for (int percentile : PERCENTILES) {
+            assertClose(
+                measurementForNode(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)), first.node().id)
+                    .getDouble(),
+                firstShare
+            );
+        }
         assertAbsent(second.node().id);
+
+        registry.getRecorder().resetCalls();
+        registry.getRecorder().collect();
+        assertUtilization(second.node(), second.cpuUtilization(), second.threadUtilization());
+        assertAbsent(first.node().id);
+    }
+
+    private void runGauge(String name) {
+        ((Runnable) registry.getDoubleGauge(name)).run();
     }
 
     private void publish(ClusterState state, ClusterInfo info) {

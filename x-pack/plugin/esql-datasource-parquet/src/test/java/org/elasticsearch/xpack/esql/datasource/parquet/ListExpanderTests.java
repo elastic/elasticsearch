@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
@@ -657,6 +658,28 @@ public class ListExpanderTests extends ListReadTestCase {
         ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
         Exception e = expectThrows(Exception.class, () -> expand(count, x -> pages(unreadable), 1, 0, 64, blockFactory));
         assertThat(e.getMessage(), containsString("Failed to read Parquet column [items] in file [" + FILE + "]"));
+    }
+
+    /** A page that says it has two values and holds the bytes of one: the failure still names the child and the file. */
+    public void testTruncatedValuesNameTheChildAndTheFile() throws IOException {
+        BytesInput reps = levels(reps(0, 0), 1);
+        BytesInput defs = levels(defs(VALUE, VALUE), 3);
+        BytesInput bytes = BytesInput.copy(
+            BytesInput.concat(
+                BytesInput.fromInt((int) reps.size()),
+                reps,
+                BytesInput.fromInt((int) defs.size()),
+                defs,
+                values(defs(VALUE), 1)
+            )
+        );
+        for (String bad : List.of("x", "y")) {
+            DataPage cut = new DataPageV1(bytes, 2, (int) bytes.size(), statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+            PageReader good = pages(page(reps(0, 0), defs(VALUE, VALUE), 1));
+            Map<String, PageReader> pages = Map.of(bad, pages(cut), bad.equals("x") ? "y" : "x", good);
+            Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(pages, 2, 64));
+            assertThat(e.getMessage(), containsString("Failed to read Parquet column [items." + bad + "] in file [" + FILE + "]"));
+        }
     }
 
     // ---- Reading, as the iterator does ----

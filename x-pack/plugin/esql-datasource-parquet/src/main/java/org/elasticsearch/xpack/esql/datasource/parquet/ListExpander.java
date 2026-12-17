@@ -19,6 +19,7 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
+import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -85,7 +86,11 @@ final class ListExpander implements Releasable {
         }
 
         RuntimeException readFailure(RuntimeException e) {
-            return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+            // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
+            RuntimeException cause = e instanceof BufferUnderflowException
+                ? new IllegalArgumentException("the page ends before its values", e)
+                : e;
+            return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
         }
 
         @Override

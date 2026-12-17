@@ -78,11 +78,11 @@ public final class IndexNestedAttribute extends ReferenceAttribute implements Ne
      * attribute an index's column of that field is, which says why. A field whose type conflicts across indices stays a
      * {@link FieldAttribute} that holds the conflicting field, as an index's column of it does, so that a use without a cast
      * is reported with the types, see {@link FieldAttribute#flagTypeConflicts}. It is given the name of what holds the
-     * field in the index, which is where the attribute a cast makes of it takes the field to load from, whatever the query
-     * renamed the column to. A nested object below this one is an {@link IndexNestedAttribute}.
+     * field in the index, which the attribute a cast makes of a conflicting field takes its field name from, whatever the
+     * query renamed the column to. A nested object below this one is an {@link IndexNestedAttribute}.
      * <p>
-     * What a shard loads for a child, also for one a cast resolved, is for the planning of the read, from
-     * {@link #childField} and {@link #fieldPath}.
+     * No command builds the children of an index's nested parent from here yet. What a shard loads for a child is for the
+     * planning of that read, from {@link #childField} and {@link #fieldPath}.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, EsField child) {

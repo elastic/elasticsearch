@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -332,8 +333,9 @@ public class NestedAttributeTests extends ESTestCase {
 
     /**
      * A child whose type conflicts across indices stays a field attribute that holds the conflicting field, as an index's
-     * column of it does. Used without a cast, it is reported with the types. It knows what holds its field in the index, so
-     * the attribute a cast makes of it loads that field, whatever the column was renamed to.
+     * column of it does. Used without a cast, it is reported with the types. It has the name of what holds its field in the
+     * index, for a column the query renamed and for one it did not. That name and the field's own are what a synthetic
+     * attribute takes its field name from, and the attribute a cast makes is one, with the same parent name.
      */
     public void testAChildWithConflictingTypesKeepsItsFieldAndWhereItIs() {
         InvalidMappedField conflict = new InvalidMappedField("v", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
@@ -359,7 +361,21 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(field.childType("v"), equalTo(child.dataType()));
         assertThat(child.parentName(), equalTo("orders.items"));
         assertThat(((FieldAttribute) items.children(Source.EMPTY).get("dims.w")).parentName(), equalTo("orders.items.dims"));
-        // a cast makes a synthetic attribute with the same parent name, and that is what names the field to load
+        // the same child of the column under its own name in the index
+        IndexNestedAttribute unrenamed = new IndexNestedAttribute(
+            Source.EMPTY,
+            null,
+            "orders.items",
+            field,
+            "orders.items",
+            Nullability.TRUE,
+            null,
+            false
+        );
+        FieldAttribute sameChild = (FieldAttribute) unrenamed.children(Source.EMPTY).get("v");
+        assertThat(sameChild.name(), equalTo("orders.items.v"));
+        assertThat(sameChild.parentName(), equalTo("orders.items"));
+        // a synthetic attribute with that parent name, as a cast makes, names the field by it
         FieldAttribute converted = new FieldAttribute(Source.EMPTY, child.parentName(), null, "$$i.v$converted", conflict, true);
         assertThat(converted.fieldName().string(), equalTo("orders.items.v"));
 
@@ -389,5 +405,19 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(dropped.nullable(), equalTo(Nullability.FALSE));
         assertThat(dropped.id(), equalTo(id));
         assertTrue(dropped.synthetic());
+    }
+
+    /**
+     * The columns of an index come from the properties of its fields. The nested fields of the parent of nested objects are
+     * its children and not its properties, so they are no columns of the index.
+     */
+    public void testTheColumnsOfAnIndexDoNotIncludeNestedFields() {
+        NestedEsField items = new NestedEsField(
+            new EsField("items", DataType.OBJECT, Map.of("count", value("count", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
+            Map.of("qty", value("qty", DataType.LONG))
+        );
+        List<String> columns = new ArrayList<>();
+        FieldAttribute.forEachMappedField(Source.EMPTY, null, Map.of("items", items), column -> columns.add(column.name()));
+        assertThat(columns, contains("items.count"));
     }
 }

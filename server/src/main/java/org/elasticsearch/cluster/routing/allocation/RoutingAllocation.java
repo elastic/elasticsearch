@@ -268,9 +268,7 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
         if (cached != null) {
             return cached;
         }
-        final SearchCopyDemand searchCopyDemand = perReplicaDemand(metadata(), clusterInfo.getPerShardDemands(), shardId);
-        final SearchCopyDemand raced = perReplicaDemandCache.putIfAbsent(shardId, searchCopyDemand);
-        return raced == null ? searchCopyDemand : raced;
+        return perReplicaDemandCache.computeIfAbsent(shardId, id -> perReplicaDemand(metadata(), clusterInfo.getPerShardDemands(), id));
     }
 
     /**

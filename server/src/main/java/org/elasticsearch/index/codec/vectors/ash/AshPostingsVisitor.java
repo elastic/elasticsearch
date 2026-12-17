@@ -16,17 +16,14 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.common.CheckedIntFunction;
-import org.elasticsearch.index.codec.vectors.diskbbq.DocIdsWriter;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.PostingMetadata;
 import org.elasticsearch.index.codec.vectors.diskbbq.SlicedBlockRange;
-import org.elasticsearch.search.vectors.BulkKnnCollector;
 import org.elasticsearch.search.vectors.QueryTransformCache;
 import org.elasticsearch.simdvec.AshBlockScorer;
 import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.AshFastScan;
 import org.elasticsearch.simdvec.AshPreparedQuery;
-import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.simdvec.ScoringQuery;
 
@@ -58,7 +55,7 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
  *   ‖q - x‖² = ‖q - μ*‖² + ‖x - μ*‖² - 2·(⟨q,x⟩ - ⟨μ*,x⟩ - ⟨q,μ*⟩ + ‖μ*‖²)
  * </pre>
  */
-public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
+public class AshPostingsVisitor extends IVFVectorsReader.BulkPostingVisitor {
 
     /** Bytes of correction data per vector: scale and offset, plus vecCentroidDot and vecCentroidSqDist for EUCLIDEAN. */
     private static int correctionBytes(VectorSimilarityFunction similarityFunction) {
@@ -168,8 +165,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     }
 
     // package-private: accessed by SlicedAshPostingsVisitor
-    final IndexInput indexInput;
-    final Bits acceptDocs;
     final int packedCodeBytes;
     // bytes of a vector's codes and corrections
     final int bytesPerVector;
@@ -185,10 +180,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     final AshBlockScorer scorer;
     final AshPreparedQuery preparedQuery;
 
-    // Scratch buffers for bulk I/O
-    final DocIdsWriter idsWriter = new DocIdsWriter();
-    final int[] docIdsScratch = new int[BULK_SIZE];
-    private final float[] scores = new float[BULK_SIZE];
     // Per-vector corrections of a block, read field by field
     private final float[] scales = new float[BULK_SIZE];
     private final float[] offsets = new float[BULK_SIZE];
@@ -197,8 +188,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
 
     // Per-posting-list state
     int vectors;
-    byte docEncoding;
-    private int docBase;
     private float currentQueryDotCentroid;
     // EUCLIDEAN per-posting-list state (Appendix A, Eq. A.2)
     private float currentQueryCentroidSqDist;
@@ -224,8 +213,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         int packedCodeBytes,
         CheckedIntFunction<float[], IOException> centroidReader
     ) {
-        this.indexInput = indexInput;
-        this.acceptDocs = acceptDocs;
+        super(indexInput, acceptDocs, BULK_SIZE);
         this.packedCodeBytes = packedCodeBytes;
         this.bytesPerVector = packedCodeBytes + correctionBytes(similarityFunction);
         this.similarityFunction = similarityFunction;
@@ -278,8 +266,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     }
 
     private int processBlock(KnnCollector knnCollector, int blockSize) throws IOException {
-        readDocIds(blockSize);
-        int mask = filterAcceptedDocsMask(blockSize);
+        int mask = readDocsToScore(blockSize);
         int docsToScore = Integer.bitCount(mask);
         if (docsToScore == 0) {
             // Skip the entire block: codes + corrections
@@ -337,58 +324,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         };
     }
 
-    // package-private so SlicedAshPostingsVisitor can override
-    void readDocIds(int count) throws IOException {
-        idsWriter.readInts(indexInput, count, docEncoding, docIdsScratch);
-        for (int j = 0; j < count; j++) {
-            docBase += docIdsScratch[j];
-            docIdsScratch[j] = docBase;
-        }
-    }
-
-    // package-private so SlicedAshPostingsVisitor can override
-    int filterAcceptedDocsMask(int bulkSize) {
-        assert bulkSize <= Integer.SIZE
-            : "bulk size "
-                + bulkSize
-                + " exceeds the mask width; split the block into Integer.SIZE-sized parts and call scoreBulkMasked once per part";
-        if (acceptDocs == null) {
-            return BulkMask.all(bulkSize);
-        }
-        int mask = 0;
-        for (int ii = 0; ii < bulkSize; ii++) {
-            if (docIdsScratch[ii] == -1 || acceptDocs.get(docIdsScratch[ii]) == false) {
-                docIdsScratch[ii] = -1;
-            } else {
-                mask = BulkMask.select(mask, ii);
-            }
-        }
-        return mask;
-    }
-
-    private void collectBulk(KnnCollector knnCollector, int bulkSize, int mask, int docsToScore, float maxScore) {
-        if (knnCollector instanceof BulkKnnCollector bulkCollector) {
-            if (docsToScore == bulkSize) {
-                bulkCollector.bulkCollect(docIdsScratch, scores, bulkSize, maxScore);
-                return;
-            }
-            int ii = 0;
-            for (int m = mask; m != 0; m = BulkMask.deselectFirst(m), ii++) {
-                int offset = BulkMask.first(m);
-                docIdsScratch[ii] = docIdsScratch[offset];
-                scores[ii] = scores[offset];
-            }
-            bulkCollector.bulkCollect(docIdsScratch, scores, docsToScore, maxScore);
-            return;
-        }
-        for (int ii = 0; ii < bulkSize; ii++) {
-            final int doc = docIdsScratch[ii];
-            if (doc != -1) {
-                knnCollector.collect(doc, scores[ii]);
-            }
-        }
-    }
-
     /**
      * A sliced variant of {@link AshPostingsVisitor} for flushed sliced segments ({@code numSlices == 0}).
      * <p>
@@ -405,7 +340,6 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         private final int startDocId;
         private final int endDocId;
         private final KnnVectorValues vectorValues;
-        private int docBase;
 
         SlicedAshPostingsVisitor(AshPostingsVisitor delegate, KnnVectorValues vectorValues, int startDocId, int endDocId) {
             super(
@@ -436,32 +370,8 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         }
 
         @Override
-        void readDocIds(int count) {
-            // No doc IDs on disk -- the sliced flush writer omits them.
-            // Translate ordinals to doc IDs and filter by the slice range.
-            for (int j = 0; j < count; j++) {
-                int doc = vectorValues.ordToDoc(docBase++);
-                docIdsScratch[j] = (doc >= startDocId && doc < endDocId) ? doc : -1;
-            }
-        }
-
-        @Override
-        int filterAcceptedDocsMask(int bulkSize) {
-            assert bulkSize <= Integer.SIZE
-                : "bulk size "
-                    + bulkSize
-                    + " exceeds the mask width; split the block into Integer.SIZE-sized parts and call scoreBulkMasked once per part";
-            // Combined slice range filtering (already applied in readDocIds via -1 sentinel)
-            // plus acceptDocs filtering.
-            int mask = 0;
-            for (int i = 0; i < bulkSize; i++) {
-                if (docIdsScratch[i] == -1 || (acceptDocs != null && acceptDocs.get(docIdsScratch[i]) == false)) {
-                    docIdsScratch[i] = -1;
-                } else {
-                    mask = BulkMask.select(mask, i);
-                }
-            }
-            return mask;
+        protected int readDocsToScore(int count) {
+            return readSlicedDocsToScore(count, vectorValues, startDocId, endDocId);
         }
     }
 }

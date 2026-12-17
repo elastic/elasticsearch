@@ -168,7 +168,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
     private final ColumnInfo[] columnInfos;
-    /** One per {@code NESTED_ANY} the pushdown took; each says which rows of the row group being read it keeps. */
+    /** One per list a pushed {@code NESTED_ANY} reads; each says which rows of the row group being read its predicates keep. */
     private final List<NestedQueryFilter> nestedFilters;
     private final PreloadedRowGroupMetadata preloadedMetadata;
     private final StorageObject storageObject;

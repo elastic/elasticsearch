@@ -49,7 +49,6 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
     private final DocValuesProducer docValuesProducer;
     private final FieldInfos fieldInfos;
     private final int maxDocs;
-    /** Shared by all the terms enums of the segment, as the skipper of the _tsid ordinals never changes. */
     private final TsIdSkipIndex.Lazy tsIdSkipIndex;
 
     public TSDBSyntheticIdFieldsProducer(SegmentReadState state, DocValuesProducer docValuesProducer) {
@@ -298,7 +297,6 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
             // Use doc values skipper on timestamp to early exit or skip to the first document matching the timestamp
             int nextDocID;
-            // Start of the next _tsid, resolved at most once as both the skipper and the bisection below need it.
             int nextTsIdStartDocID = -1;
             var skipper = docValues.docValuesSkipperForTimestamp();
             if (skipper != null) {

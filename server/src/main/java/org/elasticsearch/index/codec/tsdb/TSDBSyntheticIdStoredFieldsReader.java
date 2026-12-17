@@ -95,7 +95,7 @@ public class TSDBSyntheticIdStoredFieldsReader extends StoredFieldsReader {
             fieldInfos,
             docValuesProducer,
             segmentInfo.maxDoc(),
-            // This reader only reads documents by ID and never seeks _tsid ordinals, so the index is never built.
+            // never built: this reader does not seek ordinals
             new TsIdSkipIndex.Lazy(docValuesProducer, fieldInfos, segmentInfo.maxDoc())
         );
         this.ownsDocValuesProducer = ownsDocValuesProducer;

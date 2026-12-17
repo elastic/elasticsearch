@@ -231,11 +231,7 @@ class TSDBSyntheticIdDocValuesHolder {
         return skipper.minDocID(0);
     }
 
-    /**
-     * Returns an exclusive upper bound for the first document whose _tsid ordinal is at least the provided one: the end of the skipper
-     * interval that {@link #findStartDocIDForTsIdOrd} starts from, as that interval holds such a document. Returns the number of
-     * documents of the segment when the bound is not known.
-     */
+    /** Exclusive upper bound for the first document with an ordinal of at least {@code tsIdOrd}; {@code maxDocs} if unknown. */
     private int findEndDocIDForTsIdOrd(int tsIdOrd) throws IOException {
         if (hasTsIdSkipper) {
             final TsIdSkipIndex index = tsIdSkipIndex.get();
@@ -399,7 +395,7 @@ class TSDBSyntheticIdDocValuesHolder {
         final int endDocID = Math.max(startDocID, findEndDocIDForTsIdOrd(tsIdOrd));
         int lo = bisectOrdinals(ords, startDocID, endDocID, tsIdOrd);
         if (lo == endDocID && endDocID < maxDocs) {
-            // The skipper interval should always hold the document; if its statistics are off, search the rest of the segment.
+            // Not expected; the interval holds the document.
             lo = bisectOrdinals(ords, endDocID, maxDocs, tsIdOrd);
         }
         return lo == maxDocs ? DocIdSetIterator.NO_MORE_DOCS : lo;

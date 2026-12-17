@@ -20,10 +20,6 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class TsIdSkipIndexTests extends ESTestCase {
 
-    /**
-     * Mirrors what the _tsid skipper of a time series segment holds: one document per entry, ordinals that never decrease, and
-     * fixed size level 0 intervals that start where the previous one ended.
-     */
     public void testIntervalForMatchesSkipperAdvance() throws IOException {
         final int intervalSize = randomFrom(1, 7, 64, 4096);
         final int maxDocs = randomIntBetween(1, 50_000);
@@ -66,7 +62,7 @@ public class TsIdSkipIndexTests extends ESTestCase {
         assertThat(TsIdSkipIndex.build(new FixedIntervalSkipper(ords, 10), ords.length), nullValue());
     }
 
-    /** A level 0 only skipper over an array of values, with the same {@code advance} contract as the real ones. */
+    // level 0 only skipper over an array of values
     private static final class FixedIntervalSkipper extends DocValuesSkipper {
         private final int[] values;
         private final int intervalSize;

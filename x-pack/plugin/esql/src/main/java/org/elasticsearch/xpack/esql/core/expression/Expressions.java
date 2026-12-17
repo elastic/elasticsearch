@@ -93,7 +93,8 @@ public final class Expressions {
                     ua.name(),
                     ua.field(),
                     ua.hasCustomMessage() ? ua.unresolvedMessage() : null,
-                    id
+                    id,
+                    ua.isAlwaysNull()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(
@@ -115,15 +116,26 @@ public final class Expressions {
      * Keep {@link UnsupportedAttribute}s already on {@code existingOutput}. LOAD_ALL UnionAll type conflicts put that
      * attribute on the union output while the children hold null-keyword aliases so they can still execute; rebuilding
      * from the children would report {@code keyword} and drop {@code original_types}.
+     * <p>
+     * A kept attribute loses {@link UnsupportedAttribute#isAlwaysNull() always null} when the rebuilt column is an unsupported
+     * column that is not always null, so a column that may now hold values is not ignored as always null. A rebuilt column of a
+     * supported type does not clear it: it can be the null keyword those branches hold in place of the unsupported column.
      */
     public static List<Attribute> keepExistingUnsupportedAttributes(List<Attribute> converted, List<Attribute> existingOutput) {
-        Map<String, Attribute> existing = existingOutput.stream()
+        Map<String, UnsupportedAttribute> existing = existingOutput.stream()
             .filter(attr -> attr instanceof UnsupportedAttribute)
             .map(attr -> (UnsupportedAttribute) attr)
             .collect(Collectors.toMap(FieldAttribute::name, e -> e));
-        return existing.isEmpty()
-            ? converted
-            : new ArrayList<>(converted.stream().map(attr -> existing.getOrDefault(attr.name(), attr)).toList());
+        if (existing.isEmpty()) {
+            return converted;
+        }
+        return new ArrayList<>(converted.stream().map(attr -> {
+            UnsupportedAttribute kept = existing.get(attr.name());
+            if (kept == null) {
+                return attr;
+            }
+            return attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false ? kept.withAlwaysNull(false) : kept;
+        }).toList());
     }
 
     public static boolean anyMatch(List<? extends Expression> exps, Predicate<? super Expression> predicate) {

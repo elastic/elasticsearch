@@ -2067,3 +2067,21 @@ warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
 c:long | unmapped_message:null
 7      | null
 ;
+
+nullifyForkInSubqueryUnmappedFieldDoesNotLeak
+required_capability: optional_fields_nullify_tech_preview
+required_capability: fork_v9
+required_capability: where_in_subquery_without_view
+required_capability: optional_fields_fork_skip_subquery_scope
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+       (WHERE message == "Connected to 10.1.0.1!")
+| SORT _fork, @timestamp
+;
+
+@timestamp:datetime      | client_ip:ip | event_duration:long | message:keyword        | _fork:keyword
+2024-10-23T13:33:34.937Z | 173.21.0.5   | 1232381             | 42                     | fork1
+2024-10-23T13:55:01.543Z | 173.21.3.15  | 1756466             | Connected to 10.1.0.1! | fork2
+;

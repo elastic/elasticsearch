@@ -304,6 +304,11 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
         return fields.get(fieldInfo.number).ashBitsPerDim();
     }
 
+    /** Returns the number of slices recorded for the given field in this segment, for tests. */
+    int getNumSlicesForTest(FieldInfo fieldInfo) {
+        return fields.get(fieldInfo.number).numSlices();
+    }
+
     @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,

@@ -8,12 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.util.ArrayList;
@@ -22,6 +19,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentMap;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 
 /**
  * Byte-range-cover GEOMETRY tests for the shared {@link StripeStatsHarvester}, driven DIRECTLY at the
@@ -40,9 +39,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
     // A fixed record width so byte offsets are predictable; mirrors the NDJSON fixture's 8-byte record.
     private static final int RECORD_BYTES = 8;
 
-    private static final List<Attribute> SCHEMA = List.of(
-        new ReferenceAttribute(Source.EMPTY, null, "a", DataType.LONG, Nullability.TRUE, null, false)
-    );
+    private static final List<DatasetField> SCHEMA = List.of(datasetColumn("a", DataType.LONG, true));
 
     /** A parsed view of one emitted stripe fragment. */
     private record Frag(long ordinal, long rows, long start, long end, boolean atStart, boolean atEnd, boolean eof) {}
@@ -134,7 +131,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
         // harvested extreme must match bit-for-bit regardless of arrival order. A primitive `<`/`>` compares
         // -0.0 == +0.0 and cannot cross them, so it would leave whichever arrived first -- a served MIN/MAX
         // that diverges from a full scan.
-        Attribute[] cols = { new ReferenceAttribute(Source.EMPTY, null, "d", DataType.DOUBLE, Nullability.TRUE, null, false) };
+        DatasetField[] cols = { datasetColumn("d", DataType.DOUBLE, true) };
         for (boolean positiveFirst : new boolean[] { true, false }) {
             ColumnStatsAccumulator acc = ColumnStatsAccumulator.forProjectedAttributes(cols);
             acc.acceptValueAt(0, positiveFirst ? 0.0 : -0.0);
@@ -224,7 +221,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
         // would publish a stripe whose column set is missing the unprojected columns — a later COUNT(col) on
         // such a column then safe-misses forever instead of warming, and worse, a merge that kept only the
         // projected snapshot would let the ALL scope silently degrade to PROJECTED.
-        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { longAttr("a") });
+        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { longAttr("a") });
         projected.acceptLongAt(0, 5L);
         projected.acceptLongAt(0, 9L);
         ColumnStatsAccumulator all = ColumnStatsAccumulator.forSchema(List.of(longAttr("a"), longAttr("b")));
@@ -254,7 +251,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
      * full-schema (ALL) side, exactly as the {@code merged.putAll(allSnapshot)} comment warns.
      */
     public void testMergeColumnStatsAllWinsOnOverlap() {
-        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { longAttr("a") });
+        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { longAttr("a") });
         projected.acceptLongAt(0, 5L);
         ColumnStatsAccumulator all = ColumnStatsAccumulator.forSchema(List.of(longAttr("a")));
         all.acceptValueAt(0, 7L);
@@ -266,7 +263,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
     public void testMergeColumnStatsEmptySidesPassThrough() {
         // COUNT scope commits neither accumulator, PROJECTED scope only its own: an empty side must not erase
         // the populated one.
-        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new Attribute[] { longAttr("a") });
+        ColumnStatsAccumulator projected = ColumnStatsAccumulator.forProjectedAttributes(new DatasetField[] { longAttr("a") });
         projected.acceptLongAt(0, 5L);
         assertEquals(
             "null ALL side keeps the projected snapshot",
@@ -283,7 +280,7 @@ public class StripeStatsHarvesterTests extends ESTestCase {
         assertEquals("both sides null -> empty", Map.of(), StripeStatsHarvester.mergeColumnStats(null, null));
     }
 
-    private static Attribute longAttr(String name) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, DataType.LONG, Nullability.TRUE, null, false);
+    private static DatasetField longAttr(String name) {
+        return datasetColumn(name, DataType.LONG, true);
     }
 }

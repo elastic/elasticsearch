@@ -16,6 +16,14 @@ x-pack/plugin/core/template-resources/src/main/resources/monitoring-logstash.jso
 x-pack/plugin/core/template-resources/src/main/resources/monitoring-mb-ilm-policy.json @elastic/stack-monitoring
 x-pack/plugin/monitoring/src/main/java/org/elasticsearch/xpack/monitoring/MonitoringTemplateRegistry.java @elastic/stack-monitoring
 
+# Query log field emission (ActivityLogProducer path and language producers).
+# Domain teams remain owners; stack-monitoring is notified on field-emission changes.
+server/src/main/java/org/elasticsearch/common/logging/activity/ @elastic/es-search-relevance @elastic/stack-monitoring
+server/src/main/java/org/elasticsearch/action/search/SearchLogProducer.java @elastic/es-search-relevance @elastic/stack-monitoring
+x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/querylog/ @elastic/es-analytical-engine @elastic/stack-monitoring
+x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/logging/ @elastic/es-analytical-engine @elastic/stack-monitoring
+x-pack/plugin/eql/src/main/java/org/elasticsearch/xpack/eql/logging/ @elastic/es-analytical-engine @elastic/stack-monitoring
+
 # Fleet
 x-pack/plugin/fleet/src/main/java/org/elasticsearch/xpack/fleet @elastic/fleet
 x-pack/plugin/core/src/main/resources/fleet-* @elastic/fleet

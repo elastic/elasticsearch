@@ -23,6 +23,8 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
 
+import java.util.function.UnaryOperator;
+
 final class MutableRoutingAllocation extends RoutingAllocation {
 
     private final IndexMetadataUpdater indexMetadataUpdater = new IndexMetadataUpdater();
@@ -35,6 +37,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     private final boolean isSimulating;
     private boolean isReconciling;
     private boolean ignoreDisable;
+    private UnaryOperator<ShardRouting> inlineShardStarter;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -115,6 +118,17 @@ final class MutableRoutingAllocation extends RoutingAllocation {
             currentNanoTime,
             preserveDecisionLabels
         );
+    }
+
+    @Override
+    public void setInlineShardStarter(UnaryOperator<ShardRouting> inlineShardStarter) {
+        assert isSimulating : "Should be called only while simulating";
+        this.inlineShardStarter = inlineShardStarter;
+    }
+
+    @Override
+    public UnaryOperator<ShardRouting> inlineShardStarter() {
+        return inlineShardStarter;
     }
 
     @Override

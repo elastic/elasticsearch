@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.versionfield;
 
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.IndexOptions;
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.IndexableFieldType;
 import org.elasticsearch.common.Strings;
@@ -33,6 +34,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class VersionStringFieldMapperTests extends MapperTestCase {
@@ -212,5 +214,12 @@ public class VersionStringFieldMapperTests extends MapperTestCase {
     @Override
     protected Object[] getThreeSampleValues() {
         return new Object[] { "1.0.0", "2.0.0", "3.0.0" };
+    }
+
+    public void testImmenseInvalidVersionIsRejected() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        String value = "not-a-version-" + randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH);
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.field("field", value))));
+        assertThat(e.getCause().getMessage(), containsString("immense term in field=\"field\""));
     }
 }

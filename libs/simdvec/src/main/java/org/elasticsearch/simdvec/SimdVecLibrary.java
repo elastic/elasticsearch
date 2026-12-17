@@ -1046,6 +1046,29 @@ public abstract class SimdVecLibrary {
         dotProductD4Q4BulkMasked_raw(dataset, query, documentBytes, pitch, mask, count, scores);
     }
 
+    // --- ASH FastScan ---
+    //
+    // A block of codes in the AshFastScan layout, with a full block's stride of 32 bytes per pair, scored against the 32
+    // bytes of tables per pair. The raw scores of all 32 vectors are written, however many the block holds, so `scores`
+    // must hold 32 floats.
+
+    @Function("vec_ash_fastscan_bulk")
+    protected abstract void ashFastScanBulk_raw(
+        @RawAddress @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment codes,
+        @VectorSegment(countParam = "pairs", elementBits = 32 * Byte.SIZE) MemorySegment tables,
+        int pairs,
+        MemorySegment scores
+    );
+
+    public void ashFastScanBulk(MemorySegment codes, MemorySegment tables, int pairs, MemorySegment scores) {
+        if (scores.byteSize() < (long) AshFastScan.BLOCK_SIZE * Float.BYTES) {
+            throw new IllegalArgumentException(
+                "scores must hold " + AshFastScan.BLOCK_SIZE + " floats, got " + scores.byteSize() + " bytes"
+            );
+        }
+        ashFastScanBulk_raw(codes, tables, pairs, scores);
+    }
+
     // --- Corrections (DiskBBQ) ---
     //
     // The corrections kernels read a caller-described layout rather than a plain vector, so they carry

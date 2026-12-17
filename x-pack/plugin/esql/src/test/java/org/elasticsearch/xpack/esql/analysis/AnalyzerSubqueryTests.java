@@ -37,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
@@ -73,9 +74,9 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.externalResolutionFor;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.loadMapping;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.BOOLEAN;
@@ -2067,10 +2068,10 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
 
     /** A resolved external source named {@code emp_no}/{@code name}/{@code salary} with the given salary type. */
     private static ExternalSourceResolution.ResolvedSource externalSource(String path, DataType salaryType) {
-        List<Attribute> schema = List.of(
-            referenceAttribute("emp_no", INTEGER),
-            referenceAttribute("name", KEYWORD),
-            referenceAttribute("salary", salaryType)
+        List<DatasetField> schema = List.of(
+            datasetColumn("emp_no", INTEGER, false),
+            datasetColumn("name", KEYWORD, false),
+            datasetColumn("salary", salaryType, false)
         );
         ExternalSourceMetadata metadata = new ExternalSourceMetadata() {
             @Override
@@ -2079,7 +2080,7 @@ public class AnalyzerSubqueryTests extends AnalyzerTestCase {
             }
 
             @Override
-            public List<Attribute> schema() {
+            public List<DatasetField> schema() {
                 return schema;
             }
 

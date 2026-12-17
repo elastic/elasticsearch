@@ -34,6 +34,7 @@ public final class LoadAllFromLoad {
         "flattened-keys.keyInSubqueryUnderLoadNotNamedByMainBranch",
         "flattened-keys.keyUnderLoadNotNamedBySubquery",
         "unmapped-load.fillNullAllColumnsInSubqueryBranchWithDifferentColumnsUnderLoad",
+        "unmapped-load.loadForkEvalSameNameAsInSubqueryUnmappedField",
         "unmapped-load.loadSubquerySortRefInOneBranchTrailingWildcardKeepSurfacesUnmapped",
         "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep"
     );
@@ -68,6 +69,9 @@ public final class LoadAllFromLoad {
         }
         if (UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
             return "LOAD_ALL doesn't support DESCRIBE yet";
+        }
+        if (testId.startsWith("eql.")) {
+            return "LOAD_ALL doesn't support EQL yet";
         }
         return null;
     }

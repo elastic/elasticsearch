@@ -34,6 +34,7 @@ public final class ChunkedBytesWriter {
         int numChunks,
         long uncompressedLength,
         long dataOffset,
+        long dataLength,
         MonotonicWriter.Table starts,
         MonotonicWriter.Table fileOffsets
     ) {}
@@ -120,11 +121,12 @@ public final class ChunkedBytesWriter {
         }
         if (numChunks == 0) {
             // Nothing was written, so there is no chunk for a table to locate.
-            return new Chunks(codec.id(), 0, 0, dataOffset, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
+            return new Chunks(codec.id(), 0, 0, dataOffset, 0, MonotonicWriter.Table.NONE, MonotonicWriter.Table.NONE);
         }
         // Past-the-end markers, so a chunk's extent is the gap to the next entry.
-        record(uncompressedLength, data.getFilePointer() - dataOffset);
-        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, starts.finish(), fileOffsets.finish());
+        final long dataLength = data.getFilePointer() - dataOffset;
+        record(uncompressedLength, dataLength);
+        return new Chunks(codec.id(), numChunks, uncompressedLength, dataOffset, dataLength, starts.finish(), fileOffsets.finish());
     }
 
     private void flushChunk() throws IOException {

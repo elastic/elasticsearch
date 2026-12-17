@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -30,6 +31,9 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -37,16 +41,17 @@ import org.elasticsearch.xpack.esql.planner.Layout;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
 /**
- * A {@link NestedAny} lowered to one boolean per parent. Its only child is the predicate body, whose child fields are loaded
- * from the child documents. The parent {@code _doc} stays on the page through
- * {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column the
- * query names.
+ * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
+ * only child is the predicate body, whose child fields are loaded from the child documents. The parent {@code _doc} stays on the
+ * page through {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column
+ * the query names.
  */
 public final class NestedPredicate extends EsqlConfigurationFunction {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_any");
@@ -64,7 +69,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * The nested query this predicate is exactly equivalent to on the shards of the node that plans it, or {@code null}.
      * With it the predicate is evaluated by Lucene, which stops at a parent's first matching child, instead of reading the
-     * children. It is not serialized: each node decides from its own shards.
+     * children. Lucene cannot tell a parent whose children are all {@code false} from one with a {@code null} child, so it is only
+     * set where that makes no difference to the result. It is not serialized: each node decides from its own shards.
      */
     @Nullable
     private final QueryBuilder queryBuilder;
@@ -157,25 +163,36 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     }
 
     /**
-     * The predicate over the child fields themselves, for Lucene to match within each child document. {@code null} when
-     * it reads more than child fields or a child that a cast reads per index.
+     * Conjuncts of the predicate over the child fields themselves.
+     *
+     * @param complete whether no conjunct was left out, so matching all of {@code conjuncts} is matching the predicate
      */
-    @Nullable
-    public Expression childPredicate() {
+    public record ChildConjuncts(List<Expression> conjuncts, boolean complete) {}
+
+    /**
+     * The top-level conjuncts of the predicate that read only child fields, each rewritten over the child fields themselves
+     * for Lucene to match within each child document. A conjunct that reads anything else, or a child that a cast reads per
+     * index, is left out.
+     */
+    public ChildConjuncts childConjuncts() {
         Map<NameId, FieldAttribute> fields = new HashMap<>();
         List<String> names = fieldNames();
         for (int i = 0; i < inputs.size(); i++) {
             Attribute input = inputs.get(i);
             if (EsPhysicalOperationProviders.findUnionTypes(input) != null) {
-                return null;
+                continue;
             }
             EsField field = new EsField(names.get(i), input.dataType(), Map.of(), true, EsField.TimeSeriesFieldType.NONE);
             fields.put(input.id(), new FieldAttribute(input.source(), names.get(i), field));
         }
-        if (body.references().stream().anyMatch(attribute -> fields.containsKey(attribute.id()) == false)) {
-            return null;
+        List<Expression> all = Predicates.splitAnd(body);
+        List<Expression> conjuncts = new ArrayList<>();
+        for (Expression conjunct : all) {
+            if (conjunct.references().stream().allMatch(attribute -> fields.containsKey(attribute.id()))) {
+                conjuncts.add(conjunct.transformUp(Attribute.class, attribute -> fields.get(attribute.id())));
+            }
         }
-        return body.transformUp(Attribute.class, attribute -> fields.get(attribute.id()));
+        return new ChildConjuncts(conjuncts, conjuncts.size() == all.size());
     }
 
     @Override
@@ -183,9 +200,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return DataType.BOOLEAN;
     }
 
+    /**
+     * Never {@code null} only for a body that gives every child exactly one non-{@code null} boolean. A body that is never
+     * {@code null} can still give a child several values, as a boolean list or {@code COALESCE} over a multivalued field does,
+     * and the reduction makes that child unknown.
+     */
     @Override
     public Nullability nullable() {
-        return Nullability.FALSE;
+        boolean oneValuePerChild = body instanceof IsNull
+            || body instanceof IsNotNull
+            || (body instanceof Literal literal && literal.value() instanceof Boolean);
+        return oneValuePerChild ? Nullability.FALSE : Nullability.TRUE;
     }
 
     @Override

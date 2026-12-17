@@ -93,6 +93,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -1164,6 +1165,72 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     assertThat(centroidData.centroids().size(), equalTo(1));
                     assertThat(centroidData.clusterSizes(), equalTo(new int[] { slices }));
                 }
+            }
+        }
+    }
+
+    /**
+     * A merged segment that is clustered per slice keeps its doc ids, even when the clustering ends up with a single
+     * centroid. Only segments without per-slice structure skip them, and the reader relies on exactly that split. A
+     * disabled flat threshold forces the per-slice clustering, and a slice smaller than a cluster gives one centroid.
+     */
+    public void testSlicedMergeWithSingleCentroidKeepsDocIds() throws IOException {
+        String sliceField = "_slice";
+        String vectorField = "vector";
+        String slice = "s";
+        int dimensions = random().nextInt(12, 128);
+        int numDocs = random().nextInt(2, MIN_VECTORS_PER_CLUSTER);
+        ESNextDiskASHVectorsFormat localFormat = new ESNextDiskASHVectorsFormat(
+            AshConfigResolver.fixed(IvfSegmentConfig.AshConfig.defaults()),
+            MIN_VECTORS_PER_CLUSTER,
+            ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+            DenseVectorFieldMapper.ElementType.FLOAT,
+            false,
+            null,
+            1,
+            null,
+            0,
+            sliceField,
+            IvfFlushConfigSource.empty(),
+            IvfMergeConfigResolver.useCodecDefault(),
+            false
+        );
+        IndexWriterConfig iwc = segmentPerCommitConfig(localFormat);
+        iwc.setIndexSort(new Sort(new SortField(sliceField, SortField.Type.STRING, false, SortField.STRING_LAST)));
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, iwc)) {
+            for (int i = 0; i < numDocs; i++) {
+                Document doc = new Document();
+                doc.add(SortedDocValuesField.indexedField(sliceField, new BytesRef(slice)));
+                doc.add(new StoredField("id", i));
+                doc.add(new KnnFloatVectorField(vectorField, randomUnitRangeVector(dimensions), VectorSimilarityFunction.EUCLIDEAN));
+                w.addDocument(doc);
+                if (i == numDocs / 2 - 1) {
+                    // two segments, so that forceMerge runs the sliced merge
+                    w.commit();
+                }
+            }
+            w.commit();
+            w.forceMerge(1);
+            try (IndexReader reader = DirectoryReader.open(w)) {
+                assertEquals(1, reader.leaves().size());
+                LeafReader leafReader = reader.leaves().get(0).reader();
+                ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, vectorField);
+                assertThat(ashReader.getNumSlicesForTest(leafReader.getFieldInfos().fieldInfo(vectorField)), equalTo(1));
+                try (IVFVectorsReader.CentroidData<?> centroidData = ashReader.readCentroidData(vectorField)) {
+                    assertThat(centroidData.numCentroids(), equalTo(1));
+                }
+
+                int ord = leafReader.getSortedDocValues(sliceField).lookupTerm(new BytesRef(slice));
+                assertThat(ord, equalTo(0));
+                ESAcceptDocs acceptDocs = new ESAcceptDocs.ESAcceptDocsAll(ord, () -> new SliceAcceptDocs(0, leafReader.maxDoc()));
+                KnnCollector collector = new TopKnnCollector(2 * numDocs, Integer.MAX_VALUE);
+                leafReader.searchNearestVectors(vectorField, randomUnitRangeVector(dimensions), collector, acceptDocs);
+                Set<Integer> ids = new HashSet<>();
+                for (ScoreDoc scoreDoc : collector.topDocs().scoreDocs) {
+                    assertThat(scoreDoc.doc, lessThan(leafReader.maxDoc()));
+                    ids.add(leafReader.storedFields().document(scoreDoc.doc).getField("id").numericValue().intValue());
+                }
+                assertThat(ids, hasSize(numDocs));
             }
         }
     }

@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -745,8 +746,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         }
     }
 
-    private static void collectCastColumns(List<Attribute> fileSchema, Map<String, DataType> queryTypes, Set<String> cast) {
-        for (Attribute fileAttribute : fileSchema) {
+    private static void collectCastColumns(List<DatasetField> fileSchema, Map<String, DataType> queryTypes, Set<String> cast) {
+        for (DatasetField fileAttribute : fileSchema) {
             DataType queryType = queryTypes.get(fileAttribute.name());
             if (queryType != null && queryType != fileAttribute.dataType()) {
                 cast.add(fileAttribute.name());

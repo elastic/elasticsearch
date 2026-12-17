@@ -729,7 +729,9 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         MessageType schema = threeColumnInt64Schema();
         // Unique uncompressed values so the object exceeds DEFAULT_WINDOW_SIZE. Dictionary-encoded
         // low-cardinality files fit in the window; one GET of [0, length) then overlaps page indexes
-        // and looks like a dedicated index fetch.
+        // and looks like a dedicated index fetch. Cold sync footer loading also reads a single
+        // FOOTER_TAIL_PREFETCH_BYTES suffix [length - FOOTER_TAIL_PREFETCH_BYTES, length), which
+        // overlaps page indexes adjacent to the footer, so exclude that exact EOF tail GET below.
         int rows = 200_000;
         byte[] parquetData = writeUniqueUncompressedThreeColumnInt64Parquet(schema, rows);
         assertTrue(
@@ -749,8 +751,14 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             assertTrue("Test file must contain page indexes for the gating assertion to be meaningful", indexRanges.length > 0);
         }
 
+        long expectedTailStart = Math.max(0L, (long) parquetData.length - ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES);
+        AtomicInteger footerTailReads = new AtomicInteger();
         AtomicInteger indexRangeReads = new AtomicInteger();
         StorageObject countingStorage = createRangeReadCountingStorageObject(parquetData, (pos, len) -> {
+            if (pos == expectedTailStart && pos + len == parquetData.length) {
+                footerTailReads.incrementAndGet();
+                return;
+            }
             for (long[] r : indexRanges) {
                 if (pos < r[1] && pos + len > r[0]) {
                     indexRangeReads.incrementAndGet();
@@ -759,7 +767,9 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             }
         });
 
-        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true);
+        // Use NO_FOOTER_BYTE_CACHE so the cold footer tail read cannot satisfy a regressive
+        // OffsetIndex preload from FooterByteCache without a storage GET.
+        ParquetFormatReader reader = new ParquetFormatReader(NO_FOOTER_BYTE_CACHE, blockFactory);
         int totalRows = 0;
         try (CloseableIterator<Page> iterator = reader.read(countingStorage, FormatReadContext.of(List.of("a", "b", "c"), 1024))) {
             while (iterator.hasNext()) {
@@ -770,6 +780,7 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
         }
 
         assertEquals("Full scan must return every row", rows, totalRows);
+        assertEquals("Cold sync footer load must issue a single tail GET", 1, footerTailReads.get());
         assertEquals("Optimized full-scan read must not fetch any page-index byte ranges", 0, indexRangeReads.get());
     }
 

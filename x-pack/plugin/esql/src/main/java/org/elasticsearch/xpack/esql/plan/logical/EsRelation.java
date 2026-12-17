@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
@@ -166,6 +167,17 @@ public class EsRelation extends LeafPlan implements ClassifiedAs.Index {
 
     public Map<String, List<String>> concreteIndices() {
         return concreteIndices;
+    }
+
+    /**
+     * Whether this relation resolves to any index on a remote cluster or a linked project.
+     */
+    public boolean hasRemoteIndices() {
+        return switch (concreteIndices.size()) {
+            case 0 -> false;
+            case 1 -> concreteIndices.containsKey(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY) == false;
+            default -> true;
+        };
     }
 
     public Map<String, IndexProperties> indexProperties() {

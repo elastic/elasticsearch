@@ -22,6 +22,7 @@ import org.elasticsearch.search.aggregations.Aggregation;
 import org.elasticsearch.search.aggregations.bucket.composite.InternalComposite;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleCriterion;
 import org.elasticsearch.xpack.eql.execution.assembler.SampleQueryRequest;
@@ -43,6 +44,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Stack;
+import java.util.function.Function;
 
 import static org.elasticsearch.action.ActionListener.runAfter;
 import static org.elasticsearch.common.Strings.EMPTY_ARRAY;
@@ -243,10 +245,10 @@ public class SampleIterator implements Executable {
                     sample.add(Arrays.asList(hits.getHits()));
                 }
                 if (docGroupsCounter == maxCriteria) {
-                    List<List<SearchHit>> matches = matchSamples(sample, maxCriteria, maxSamplesPerKey);
+                    List<List<SearchHit>> matches = matchSamples(sample, maxCriteria, maxSamplesPerKey, client.usesExternalPointInTime());
                     for (List<SearchHit> match : matches) {
                         if (samples.size() < limit.limit()) {
-                            samples.add(new Sample(sampleKeys.get(responseIndex / maxCriteria), match));
+                            samples.add(new Sample(sampleKeys.get(responseIndex / maxCriteria), match, client.usesExternalPointInTime()));
                         }
                         if (samples.size() == limit.limit()) {
                             payload(delegate);
@@ -308,6 +310,19 @@ public class SampleIterator implements Executable {
             return;
         }
 
+        if (client.usesExternalPointInTime()) {
+            List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+            listener.onResponse(
+                new SamplePayload(
+                    samples,
+                    false,
+                    timeTook(),
+                    failures,
+                    EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+                )
+            );
+            return;
+        }
         // get results through search (to keep using PIT)
         client.fetchHits(hits(samples), ActionListeners.map(listener, listOfHits -> samplesFromFetch(samples, listOfHits)));
     }
@@ -367,12 +382,14 @@ public class SampleIterator implements Executable {
      * [doc1, doc1, doc3]
      * there is no solution.
      */
-    static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey) {
+    static List<List<SearchHit>> matchSamples(List<List<SearchHit>> hits, int hitsCount, int maxSamplesPerKey, boolean withDocReferences) {
         if (hits.size() < hitsCount) {
             return List.of();
         }
+        // a document served by two nodes gives two unequal hits; its reference, which only hits sorted by _shard_doc carry, identifies it
+        Function<SearchHit, Object> identity = withDocReferences ? EventDocReference::of : hit -> hit;
         List<List<SearchHit>> result = new ArrayList<>(maxSamplesPerKey);
-        match(0, hits, result, new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey);
+        match(0, hits, result, new ArrayList<>(hitsCount), new ArrayList<>(hitsCount), hitsCount, maxSamplesPerKey, identity);
         return result;
     }
 
@@ -381,24 +398,29 @@ public class SampleIterator implements Executable {
         List<List<SearchHit>> hits,
         List<List<SearchHit>> result,
         List<SearchHit> partial,
+        List<Object> partialIdentities,
         int hitsCount,
-        int maxSamplesPerKey
+        int maxSamplesPerKey,
+        Function<SearchHit, Object> identity
     ) {
         for (SearchHit o : hits.get(currentCriterion)) {
-            if (partial.contains(o) == false) {
+            Object oIdentity = identity.apply(o);
+            if (partialIdentities.contains(oIdentity) == false) {
                 partial.add(o);
+                partialIdentities.add(oIdentity);
                 if (currentCriterion == hitsCount - 1) {
                     result.add(new ArrayList<>(partial));
                     if (maxSamplesPerKey == result.size()) {
                         return;
                     }
                 } else {
-                    match(currentCriterion + 1, hits, result, partial, hitsCount, maxSamplesPerKey);
+                    match(currentCriterion + 1, hits, result, partial, partialIdentities, hitsCount, maxSamplesPerKey, identity);
                     if (maxSamplesPerKey == result.size()) {
                         return;
                     }
                 }
                 partial.remove(partial.size() - 1);
+                partialIdentities.remove(partialIdentities.size() - 1);
             }
         }
     }

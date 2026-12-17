@@ -875,10 +875,17 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             appendToPage(slot, scratch);
         }
         startPageSlots(escapedInPage);
+        // If an ordinal is the same as the last one, its slot is the same, so the lookup can be skipped.
+        int previousOrdinal = -1;
+        int curSlot = -1;
         for (int i = 0; i < values; i++) {
             final int ordinal = pageOrdinals[i];
             if (ordinal < escapeOrdinal) {
-                pageOrdinals[i] = pageTerms.slotOf(ordinal);
+                if (ordinal != previousOrdinal) {
+                    previousOrdinal = ordinal;
+                    curSlot = pageTerms.slotOf(ordinal);
+                }
+                pageOrdinals[i] = curSlot;
             } else {
                 // Nothing names an escaped value but its bytes, so two documents holding the same ones are
                 // found to share a slot by those bytes. They cannot be found among the terms: a value
@@ -945,10 +952,14 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
                 generation = 1;
             }
             int distinct = 0;
+            int previousOrdinal = -1;
             for (int i = 0; i < count; i++) {
                 final int ordinal = pageOrdinals[i];
-                if (ordinal < escapeOrdinal && mark(ordinal)) {
-                    ordinals[distinct++] = ordinal;
+                if (ordinal != previousOrdinal && ordinal < escapeOrdinal) {
+                    previousOrdinal = ordinal;
+                    if (mark(ordinal)) {
+                        ordinals[distinct++] = ordinal;
+                    }
                 }
             }
             Arrays.sort(ordinals, 0, distinct);

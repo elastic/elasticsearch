@@ -36,6 +36,15 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
         assertTrue(new EsqlStreamQueryRequest(base, ActionListener.noop(), true).dropNullColumns());
     }
 
+    public void testUnlimitedResultsStoredOnRequest() {
+        EsqlQueryRequest base = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
+        assertFalse(base.unlimitedResults());
+        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false).unlimitedResults());
+        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, footer -> {}).unlimitedResults());
+        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, false, footer -> {}).unlimitedResults());
+        assertTrue(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, true, footer -> {}).unlimitedResults());
+    }
+
     public void testCreateTaskHoldsStreamId() {
         EsqlStreamQueryRequest request = new EsqlStreamQueryRequest(
             EsqlQueryRequest.syncEsqlQueryRequest("FROM test"),

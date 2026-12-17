@@ -25,6 +25,7 @@ import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.compress.CompressedXContent;
 import org.elasticsearch.common.settings.Setting;
@@ -50,6 +51,7 @@ import org.elasticsearch.index.codec.tsdb.pipeline.StaticPipelineConfigResolver;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
+import org.elasticsearch.index.mapper.SliceIdFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.index.mapper.TimeSeriesRoutingHashFieldMapper;
@@ -812,6 +814,40 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertFalse(supplier.getDocValuesFormatForField("category") instanceof ColumNARDocValuesFormat);
     }
 
+    private static final StringColumnOptions ID_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
+        DictionaryPolicy.NONE,
+        SummaryPolicy.NONE
+    ).withSingleValued(true);
+
+    public void testColumnarUsedForIdInColumnarMode() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
+            final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
+            final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version);
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("_id"), instanceOf(ColumNARDocValuesFormat.class));
+            assertEquals(ID_OPTIONS, supplier.columnarFields().stringOptionsOf("_id"));
+        }
+    }
+
+    public void testColumnarNotUsedForIdBeforeColumnarIdFieldVersion() throws IOException {
+        final IndexVersion oldVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_ID_FIELD)
+        );
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), oldVersion);
+        assertFalse(supplier.getDocValuesFormatForField("_id") instanceof ColumNARDocValuesFormat);
+    }
+
+    public void testColumnarNotUsedForIdInNonColumnarMode() throws IOException {
+        final IndexMode nonColumnarMode = randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB);
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(nonColumnarMode, IndexVersion.current());
+        assertFalse(supplier.getDocValuesFormatForField("_id") instanceof ColumNARDocValuesFormat);
+    }
+
+    public void testSliceIdColumnarStringOptions() {
+        assertEquals(ID_OPTIONS, SliceIdFieldMapper.COLUMNAR.columnarStringOptions());
+        assertNull(SliceIdFieldMapper.DOCUMENT.columnarStringOptions());
+    }
+
     public void testColumnarUsedForIpInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
@@ -907,17 +943,28 @@ public class PerFieldMapperCodecTests extends ESTestCase {
      * columns around it are written in.
      */
     public void testVectorDbColumnarIdDocValuesFormat() throws IOException {
-        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(
-            IndexMode.VECTORDB_COLUMNAR,
-            randomColumnarEligibleIndexVersion()
+        final IndexVersion beforeColumnarId = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_ID_FIELD)
         );
-        final DocValuesFormat idFormat = supplier.getDocValuesFormatForField(IdFieldMapper.NAME);
-        final DocValuesFormat otherFormat = supplier.getDocValuesFormatForField("size");
+        final PerFieldFormatSupplier oldSupplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, beforeColumnarId);
+        final DocValuesFormat oldIdFormat = oldSupplier.getDocValuesFormatForField(IdFieldMapper.NAME);
+        final DocValuesFormat oldOtherFormat = oldSupplier.getDocValuesFormatForField("size");
 
-        assertNotSame("_id is written by its own instance", idFormat, otherFormat);
-        assertThat("but by the same format, so one reader serves both", idFormat.getName(), equalTo(otherFormat.getName()));
-        assertThat(((ES819TSDBDocValuesFormat) idFormat).binaryBlockCountThreshold(), equalTo(128));
-        assertThat(((ES819TSDBDocValuesFormat) otherFormat).binaryBlockCountThreshold(), equalTo(8096));
+        assertNotSame("_id is written by its own instance", oldIdFormat, oldOtherFormat);
+        assertThat("but by the same format, so one reader serves both", oldIdFormat.getName(), equalTo(oldOtherFormat.getName()));
+        assertThat(((ES819TSDBDocValuesFormat) oldIdFormat).binaryBlockCountThreshold(), equalTo(128));
+        assertThat(((ES819TSDBDocValuesFormat) oldOtherFormat).binaryBlockCountThreshold(), equalTo(8096));
+    }
+
+    public void testVectorDbColumnarIdUsesSmallChunks() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_ID_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(IndexMode.VECTORDB_COLUMNAR, version);
+        assertThat(supplier.getDocValuesFormatForField(IdFieldMapper.NAME), instanceOf(ColumNARDocValuesFormat.class));
+        final StringColumnOptions options = supplier.columnarFields().stringOptions(IdFieldMapper.NAME, ColumnarFieldType.STRING);
+        assertEquals(DictionaryPolicy.NONE, options.dictionary());
+        assertThat(options.sizes().plainChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
+        assertThat(options.sizes().escapeChunks(), equalTo(new ChunkBounds(32 * 1024, 128)));
     }
 
     /**

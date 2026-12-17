@@ -54,6 +54,8 @@ public class XPackRestIT extends AbstractXPackRestTest {
         .feature(FeatureFlag.TIME_SERIES_MODE)
         // _test connectivity probe is FeatureFlag-gated (release-off); enable so 210_data_source.yml cases run.
         .feature(FeatureFlag.ESQL_DATA_SOURCE_TEST_CONNECTION)
+        // ASH is gated by a feature flag (release-off); enable so 46_knn_search_bbq_ivf_ash.yml runs in release builds.
+        .feature(FeatureFlag.ASH_QUANTIZATION)
         .configFile("testnode.pem", Resource.fromClasspath("org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.pem"))
         .configFile("testnode.crt", Resource.fromClasspath("org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.crt"))
         .configFile("service_tokens", Resource.fromClasspath("service_tokens"))

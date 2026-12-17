@@ -8,9 +8,11 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.Booleans;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
@@ -19,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.ColumnStatTypeSupport;
+import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.MergedSplitStats;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
@@ -36,6 +39,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -183,8 +187,10 @@ public final class ExternalSourceAggregatePushdown {
      * previously diverged on per-column servability, so the gate would skip discovery (leaving a zero-split
      * scan) for an aggregate the fold then safe-missed, and the scan's un-pruned union_by_name mapping tripped
      * {@code SchemaAdaptingIterator}'s width guard (the union_by_name zero-split servability guard). Sharing {@code resolveFromStats}
-     * with the fold guarantees "gate skips" implies "fold serves". The bail conditions here must stay identical
-     * to {@link PushStatsToExternalSource}'s value loop.
+     * with the fold guarantees "gate skips" implies "fold serves". The bail conditions here match
+     * {@link PushStatsToExternalSource}'s value loop, except that the fold also accepts a null
+     * {@code MIN}/{@code MAX} when the matched rows are empty or the column was observed all-null.
+     * That extra accept replaces a scan with SQL null; it never makes this gate skip discovery.
      */
     public static boolean canServeAllFromStats(
         List<? extends NamedExpression> aggregates,
@@ -459,11 +465,31 @@ public final class ExternalSourceAggregatePushdown {
      * MATCH-merged stats plus the AMBIGUOUS splits that still need a scan. {@code matchStats} is
      * {@link SplitStats#EMPTY} when every classified split is MISS. {@code null} from
      * {@link #resolveFilteredStats} means abort: missing stats, one-split AMBIGUOUS, or
-     * multi-split with no MATCH (all AMBIGUOUS, or MISS+AMBIGUOUS).
+     * (when the filter does not reference a partition column) multi-split with no MATCH.
+     * <p>
+     * When the filter does reference a partition column, a MISS split is omitted from both lists.
+     * {@link #scanAmbiguousOnly()} is that case with nothing to fold: scan {@code ambiguous} and
+     * do not read the dropped splits. {@code matchedSplits} is the splits whose stats were folded.
+     * A fully decided coalesced group contributes its MATCH children, not the parent, so SINGLE
+     * mode (which cannot take an INITIAL match page) can scan those children and still drop MISS.
      */
-    record FilteredStats(org.elasticsearch.xpack.esql.datasources.spi.SplitStats matchStats, List<ExternalSplit> ambiguous) {
+    record FilteredStats(
+        org.elasticsearch.xpack.esql.datasources.spi.SplitStats matchStats,
+        List<ExternalSplit> ambiguous,
+        List<ExternalSplit> matchedSplits,
+        boolean partitionScoped
+    ) {
         boolean mixed() {
             return matchStats != null && matchStats != SplitStats.EMPTY && ambiguous.isEmpty() == false;
+        }
+
+        /** Partition MISS splits were dropped and only AMBIGUOUS splits remain. No match page. */
+        boolean scanAmbiguousOnly() {
+            return partitionScoped && matchStats == SplitStats.EMPTY && ambiguous.isEmpty() == false;
+        }
+
+        static FilteredStats of(org.elasticsearch.xpack.esql.datasources.spi.SplitStats matchStats, List<ExternalSplit> ambiguous) {
+            return new FilteredStats(matchStats, ambiguous, List.of(), false);
         }
     }
 
@@ -471,7 +497,8 @@ public final class ExternalSourceAggregatePushdown {
      * Resolves effective stats for splits filtered by the given condition. Evaluates
      * the filter against per-split statistics, classifying each split as MATCH, MISS, or
      * AMBIGUOUS. Returns merged MATCH stats plus the AMBIGUOUS list. Aborts ({@code null})
-     * when a split has no stats, or when a single-split plan is AMBIGUOUS.
+     * when a data-only split has no stats, or when a single non-coalesced split is AMBIGUOUS.
+     * A partition-scoped split that lacks stats is scanned on its own instead.
      * <p>
      * Multi-split coalesced glue is classified per child: MATCH/MISS children fold as before;
      * if any child is AMBIGUOUS the whole {@link CoalescedSplit} is scanned and none of its
@@ -487,21 +514,48 @@ public final class ExternalSourceAggregatePushdown {
     static FilteredStats resolveFilteredStats(
         ExternalSourceExec externalExec,
         Expression filterCondition,
-        boolean implicitNullsForAbsentColumn
+        boolean implicitNullsForAbsentColumn,
+        Set<String> partitionColumns
     ) {
         List<? extends ExternalSplit> splits = externalExec.splits();
-        // Rewrite mixed literals once for all splits — classifyExpression would redo it per call.
-        Expression rewrittenFilter = PushdownLiteralConversion.rewrite(filterCondition);
+        boolean byPartition = PartitionFilterClassification.applies(filterCondition, partitionColumns);
+        // Partition subtrees stay on the original expression: rewrite can change a leaf the listing
+        // pruner evaluates as-is. Data-only filters are rewritten once for every split.
+        Expression rewrittenFilter = byPartition ? filterCondition : PushdownLiteralConversion.rewrite(filterCondition);
+        IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata = byPartition ? new IdentityHashMap<>() : null;
 
-        if (splits.isEmpty() || splits.size() == 1) {
+        // A lone coalesced unit has no partition map of its own. Classify its children, or a MISS
+        // file inside it is scanned and a MATCH file is never folded.
+        boolean loneCoalesced = byPartition && splits.size() == 1 && splits.getFirst() instanceof CoalescedSplit;
+        if (splits.isEmpty() || (splits.size() == 1 && loneCoalesced == false)) {
+            ExternalSplit only = splits.isEmpty() ? null : splits.getFirst();
             org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = null;
             Map<String, Object> sourceMetadata = externalExec.sourceMetadata();
-            if (splits.size() == 1) {
-                stats = splits.getFirst().splitStats();
-                if (stats == null) {
+            if (only != null) {
+                stats = only.splitStats();
+                if (stats == null && byPartition) {
+                    // A partition MISS needs no footer. Anything else still needs numbers, or the
+                    // same listing-metadata refusal as the data-only path.
+                    SplitFilterClassifier.SplitMatch early = classifySplit(
+                        rewrittenFilter,
+                        null,
+                        partitionValues(only),
+                        implicitNullsForAbsentColumn,
+                        partitionColumns,
+                        regexAutomata,
+                        true
+                    );
+                    if (early == SplitFilterClassifier.SplitMatch.MISS) {
+                        return FilteredStats.of(SplitStats.EMPTY, List.of());
+                    }
+                    if (SplitStats.refuseListingFallback(only, sourceMetadata)) {
+                        return null;
+                    }
+                    stats = SplitStats.sourceMetadataStatsIfComplete(sourceMetadata);
+                } else if (stats == null) {
                     // Same grain as resolveEffectiveStats: listing metadata that covers more files
                     // than this assignment must not answer INITIAL COUNT on a data node (#161409).
-                    if (SplitStats.refuseListingFallback(splits.getFirst(), sourceMetadata)) {
+                    if (SplitStats.refuseListingFallback(only, sourceMetadata)) {
                         return null;
                     }
                     stats = SplitStats.sourceMetadataStatsIfComplete(sourceMetadata);
@@ -512,31 +566,51 @@ public final class ExternalSourceAggregatePushdown {
             if (stats == null) {
                 return null;
             }
-            SplitFilterClassifier.SplitMatch result = SplitFilterClassifier.classifyRewritten(
+            SplitFilterClassifier.SplitMatch result = classifySplit(
                 rewrittenFilter,
                 stats,
-                implicitNullsForAbsentColumn
+                partitionValues(only),
+                implicitNullsForAbsentColumn,
+                partitionColumns,
+                regexAutomata,
+                byPartition
             );
+            if (result == null) {
+                return null;
+            }
             return switch (result) {
-                case MATCH -> new FilteredStats(stats, List.of());
-                case MISS -> new FilteredStats(SplitStats.EMPTY, List.of());
+                case MATCH -> FilteredStats.of(stats, List.of());
+                case MISS -> FilteredStats.of(SplitStats.EMPTY, List.of());
                 case AMBIGUOUS -> null;
             };
         }
 
         List<org.elasticsearch.xpack.esql.datasources.spi.SplitStats> matchedStats = new ArrayList<>();
+        List<ExternalSplit> matchedSplits = new ArrayList<>();
         List<ExternalSplit> ambiguous = new ArrayList<>();
         for (ExternalSplit split : splits) {
             if (split instanceof CoalescedSplit coalesced) {
                 List<org.elasticsearch.xpack.esql.datasources.spi.SplitStats> groupMatch = new ArrayList<>();
+                List<ExternalSplit> groupMatchSplits = new ArrayList<>();
                 boolean groupAmbiguous = false;
                 for (ExternalSplit child : coalesced.children()) {
-                    SplitFilterClassifier.SplitMatch childResult = classifySplit(rewrittenFilter, child, implicitNullsForAbsentColumn);
+                    SplitFilterClassifier.SplitMatch childResult = classifySplit(
+                        rewrittenFilter,
+                        child.splitStats(),
+                        partitionValues(child),
+                        implicitNullsForAbsentColumn,
+                        partitionColumns,
+                        regexAutomata,
+                        byPartition
+                    );
                     if (childResult == null) {
                         return null;
                     }
                     switch (childResult) {
-                        case MATCH -> groupMatch.add(child.splitStats());
+                        case MATCH -> {
+                            groupMatch.add(child.splitStats());
+                            groupMatchSplits.add(child);
+                        }
                         case MISS -> {
                         }
                         case AMBIGUOUS -> groupAmbiguous = true;
@@ -548,15 +622,27 @@ public final class ExternalSourceAggregatePushdown {
                     ambiguous.add(coalesced);
                 } else {
                     matchedStats.addAll(groupMatch);
+                    matchedSplits.addAll(groupMatchSplits);
                 }
                 continue;
             }
-            SplitFilterClassifier.SplitMatch result = classifySplit(rewrittenFilter, split, implicitNullsForAbsentColumn);
+            SplitFilterClassifier.SplitMatch result = classifySplit(
+                rewrittenFilter,
+                split.splitStats(),
+                partitionValues(split),
+                implicitNullsForAbsentColumn,
+                partitionColumns,
+                regexAutomata,
+                byPartition
+            );
             if (result == null) {
                 return null;
             }
             switch (result) {
-                case MATCH -> matchedStats.add(split.splitStats());
+                case MATCH -> {
+                    matchedStats.add(split.splitStats());
+                    matchedSplits.add(split);
+                }
                 case MISS -> {
                 }
                 case AMBIGUOUS -> ambiguous.add(split);
@@ -564,25 +650,65 @@ public final class ExternalSourceAggregatePushdown {
         }
 
         if (matchedStats.isEmpty()) {
-            return ambiguous.isEmpty() ? new FilteredStats(SplitStats.EMPTY, List.of()) : null;
+            if (ambiguous.isEmpty()) {
+                return FilteredStats.of(SplitStats.EMPTY, List.of());
+            }
+            // Data-only: leave the plan alone. Partition MISS files are not in this list; scan the rest.
+            return byPartition ? new FilteredStats(SplitStats.EMPTY, List.copyOf(ambiguous), List.of(), true) : null;
         }
         // Pure value-fold: matched splits' stats are already normalized to the reconciled type upstream.
-        return new FilteredStats(new MergedSplitStats(matchedStats), List.copyOf(ambiguous));
+        return new FilteredStats(
+            new MergedSplitStats(matchedStats),
+            List.copyOf(ambiguous),
+            byPartition ? List.copyOf(matchedSplits) : List.of(),
+            byPartition
+        );
     }
 
     /**
-     * {@code null} when {@code split} has no stats (caller aborts). The classifier compares the
-     * rewritten filter against stats already normalized to the reconciled query type.
+     * {@code null} aborts the fold for a data-only filter whose split has no stats. A partition-scoped
+     * filter never returns null from here: a MISS needs no stats, and a split that still needs them is
+     * AMBIGUOUS so only that split is scanned. Partition subtrees are decided on the original expression;
+     * data-only subtrees are rewritten inside {@link PartitionFilterClassification}.
      */
     private static SplitFilterClassifier.SplitMatch classifySplit(
-        Expression rewrittenFilter,
-        ExternalSplit split,
-        boolean implicitNullsForAbsentColumn
+        Expression filter,
+        @Nullable org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats,
+        Map<String, Object> partitionValues,
+        boolean implicitNullsForAbsentColumn,
+        Set<String> partitionColumns,
+        @Nullable IdentityHashMap<Expression, ByteRunAutomaton> regexAutomata,
+        boolean byPartition
     ) {
-        org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats = split.splitStats();
+        // A zero-row footer carries no column stats. Merged as a MATCH, it would make every column look unharvested.
+        if (stats != null && stats.rowCount() == 0) {
+            return SplitFilterClassifier.SplitMatch.MISS;
+        }
+        if (byPartition) {
+            return PartitionFilterClassification.classify(
+                filter,
+                stats,
+                partitionValues,
+                partitionColumns,
+                implicitNullsForAbsentColumn,
+                regexAutomata
+            );
+        }
         if (stats == null) {
             return null;
         }
-        return SplitFilterClassifier.classifyRewritten(rewrittenFilter, stats, implicitNullsForAbsentColumn);
+        return SplitFilterClassifier.classifyRewritten(filter, stats, implicitNullsForAbsentColumn);
+    }
+
+    /**
+     * {@code null} when {@code split} is not a {@link FileSplit}. An empty map is a file whose retained
+     * partition values were all null (explicit nulls are dropped from the serialized map).
+     */
+    @Nullable
+    private static Map<String, Object> partitionValues(@Nullable ExternalSplit split) {
+        if (split instanceof FileSplit file) {
+            return file.partitionValues();
+        }
+        return null;
     }
 }

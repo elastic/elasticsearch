@@ -585,7 +585,6 @@ final class PageColumnReader implements Releasable {
         int cursor = 0;
         int runStart = 0;
 
-        Block joined;
         try {
             while (runStart < survivorCount) {
                 int pos = survivorPositions[runStart];
@@ -612,7 +611,15 @@ final class PageColumnReader implements Releasable {
             if (trailing > 0) {
                 skipRows(trailing);
             }
+        } catch (RuntimeException | Error e) {
+            for (Block chunk : chunks) {
+                ParquetReadFailures.closePreservingCause(e, chunk);
+            }
+            throw e;
+        }
 
+        Block joined;
+        try {
             if (chunks.size() == 1) {
                 joined = chunks.get(0);
             } else {

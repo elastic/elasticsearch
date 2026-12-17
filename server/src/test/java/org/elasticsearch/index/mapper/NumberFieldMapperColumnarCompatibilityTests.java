@@ -790,13 +790,9 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     }
 
     /**
-     * {@link NumberFieldMapper#supportsColumnarParse} accepts {@code ignore_malformed=true} — the
-     * logsdb index modes default it to {@code true}. Per-value error handling
-     * ({@code addIgnoredField} plus the ignored-source stored copy) is not implemented in
-     * {@code mapColumnBatch}, so an unparseable value throws out of {@code NumberColumnTransform}
-     * and the chunk falls back to the row path, which applies {@code ignore_malformed} properly.
+     * {@code ignore_malformed=true} — the logsdb index modes default it to {@code true}. An unparseable
+     * value is skipped, reported in {@code _ignored} and stored for synthetic source, as on the row path.
      */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement ignore_malformed; malformed values fall back to the row path")
     public void testLongField_ignoreMalformed() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
@@ -818,13 +814,279 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
      * type's range — rejected by {@code NumberColumnTransform#validateLongRange} rather than by the
      * string parser.
      */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement ignore_malformed; out-of-range values fall back to the row path")
     public void testByteField_ignoreMalformedOutOfRange() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             batch("byte ignore_malformed out of range", 1L, doc("d1", 1L, "{\"f\":1}"), doc("d2", 2L, "{\"f\":300}"))
         );
+    }
+
+    /** A double that does not fit the integer type is skipped; a fractional one is not, as {@code coerce} defaults to true. */
+    public void testIntegerField_ignoreMalformedDoubles() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "integer").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("integer ignore_malformed doubles", 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":1e30}"))
+        );
+    }
+
+    /** With {@code coerce=false} the row path rejects every string, so each one is malformed. */
+    public void testLongField_ignoreMalformedCoerceFalseStrings() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch("long coerce false", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"x\"}"))
+        );
+    }
+
+    /** Several malformed values among valid ones, with {@code float}. */
+    public void testFloatField_ignoreMalformedStrings() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "float").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "float ignore_malformed",
+                1L,
+                doc("d1", 1L, "{\"f\":\"1.5\"}"),
+                doc("d2", 2L, "{\"f\":\"NaN\"}"),
+                doc("d3", 3L, "{\"f\":\"abc\"}")
+            )
+        );
+    }
+
+    /** A fractional double is malformed for an integer type only when {@code coerce=false}. */
+    public void testIntegerField_ignoreMalformedCoerceFalseFractional() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "integer").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch(
+                "integer coerce false fractional",
+                1L,
+                doc("d1", 1L, "{\"f\":1.0}"),
+                doc("d2", 2L, "{\"f\":1.5}"),
+                doc("d3", 3L, "{\"f\":2.0}")
+            )
+        );
+    }
+
+    /**
+     * Values out of the half precision range, as a double and as an integer, are skipped. The malformed double is kept for synthetic
+     * source as the fallback row path keeps it, as a double, which the reference parses from the rows to show.
+     */
+    public void testHalfFloatField_ignoreMalformedOutOfRange() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("half_float double", 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":70000.5}")),
+            batch("half_float precise double", 2L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":70000.123456789}"))
+        );
+        // The JSON is the reference here: a row holds a malformed integer as a long where the batch, like the JSON, keeps an int that
+        // fits, which synthetic source reads back the same.
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("half_float integer", 3L, doc("d1", 1L, "{\"f\":3}"), doc("d2", 2L, "{\"f\":70000}"))
+        );
+    }
+
+    /**
+     * A number that overflows a {@code float} is kept for synthetic source as the fallback row path keeps it, as a double: the row
+     * carries the type of the value, whatever the mapper reads it as. The JSON path would keep it as a float, which loses the value.
+     */
+    public void testFloatField_ignoreMalformedOverflowingNumber() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesRowPath(
+                mapping(b -> b.startObject(FIELD).field("type", "float").field("ignore_malformed", true).endObject()),
+                columnarSettings(),
+                encoder,
+                batch("float overflow " + encoder, 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":1e50}"))
+            );
+        }
+    }
+
+    /**
+     * A number too large for a long is a string in the column, as is a quoted one, so the batch treats the two alike, as the fallback
+     * row path does. The JSON path would keep the number as a number in synthetic source; the encoder cannot yet tell the two apart
+     * (https://github.com/elastic/elasticsearch/issues/169525).
+     */
+    public void testLongField_ignoreMalformedBigIntegerToken() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "long big integer token",
+                1L,
+                doc("d1", 1L, "{\"f\":\"1\"}"),
+                doc("d2", 2L, "{\"f\":9223372036854775808}"),
+                doc("d3", 3L, "{\"f\":\"x\"}")
+            )
+        );
+    }
+
+    /** With {@code coerce=false} a string is malformed, and so is a number too large for a long, which is a string in the column. */
+    public void testDoubleField_ignoreMalformedCoerceFalseBigIntegerToken() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "double").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch(
+                "double big integer token",
+                1L,
+                doc("d1", 1L, "{\"f\":9223372036854775808}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{\"f\":\"1e30\"}")
+            )
+        );
+    }
+
+    /** Every value is malformed, so no value is left in the column to convert. */
+    public void testLongField_ignoreMalformedAllMalformed() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("long all malformed", 1L, doc("d1", 1L, "{\"f\":\"a\"}"), doc("d2", 2L, "{\"f\":\"b\"}"), doc("d3", 3L, "{}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch("long all malformed coerce false", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"2\"}"))
+        );
+    }
+
+    /** A malformed value next to an empty string, which is a null and takes {@code null_value}. */
+    public void testLongField_ignoreMalformedNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("null_value", 7).endObject()),
+            columnarSettings(),
+            batch("long null_value", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"x\"}"), doc("d3", 3L, "{\"f\":\"\"}"))
+        );
+    }
+
+    /** A number and a string in one column make a UNION; the strings that do not parse are malformed, and the numbers are indexed. */
+    public void testLongField_ignoreMalformedMixedNumberAndString() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "long union",
+                1L,
+                doc("d1", 1L, "{\"f\":1}"),
+                doc("d2", 2L, "{\"f\":\"x\"}"),
+                doc("d3", 3L, "{\"f\":2.5}"),
+                doc("d4", 4L, "{\"f\":\"7\"}"),
+                doc("d5", 5L, "{\"f\":1e30}")
+            )
+        );
+    }
+
+    /** In a UNION with {@code coerce=false} every string is malformed, not only the first. */
+    public void testLongField_ignoreMalformedMixedNumberAndStringCoerceFalse() throws IOException {
+        assertColumnarMatchesRowPath(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch(
+                "long union coerce false",
+                1L,
+                doc("d1", 1L, "{\"f\":1}"),
+                doc("d2", 2L, "{\"f\":\"7\"}"),
+                doc("d3", 3L, "{\"f\":\"x\"}"),
+                doc("d4", 4L, "{\"f\":2.5}")
+            )
+        );
+    }
+
+    /** A UNION of floating point numbers and strings, for the types that narrow a double. */
+    public void testFloatTypes_ignoreMalformedMixedNumberAndString() throws IOException {
+        for (String type : List.of("float", "half_float", "double", "integer")) {
+            assertColumnarMatchesRowPath(
+                mapping(b -> b.startObject(FIELD).field("type", type).field("ignore_malformed", true).endObject()),
+                columnarSettings(),
+                batch(
+                    type + " union",
+                    1L,
+                    doc("d1", 1L, "{\"f\":1.5}"),
+                    doc("d2", 2L, "{\"f\":\"N/A\"}"),
+                    doc("d3", 3L, "{\"f\":70000.5}"),
+                    doc("d4", 4L, "{\"f\":3}")
+                )
+            );
+        }
+    }
+
+    /** A boolean next to a number is not something the batch records, so it still leaves the batch to the row path. */
+    public void testLongField_ignoreMalformedMixedNumberAndBoolean() throws IOException {
+        assertFallsBackToRowPath(
+            UnsupportedOperationException.class,
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            "{\"f\":1}",
+            "{\"f\":true}",
+            "{\"f\":\"x\"}"
+        );
+    }
+
+    /**
+     * With {@code doc_values.multi_value} at its default the field records offsets, and the row path records a malformed value with
+     * them, which the batch does not do, so it leaves the batch to the row path.
+     */
+    public void testLongField_ignoreMalformedWithOffsets() throws IOException {
+        assertFallsBackToRowPath(
+            IllegalArgumentException.class,
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
+            multiValueColumnarSettings(),
+            "{\"f\":\"1\"}",
+            "{\"f\":\"x\"}"
+        );
+    }
+
+    /** The batch refuses the documents with {@code refusal}, which sends them to the row path. */
+    private void assertFallsBackToRowPath(
+        Class<? extends RuntimeException> refusal,
+        XContentBuilder mapping,
+        Settings settings,
+        String... sources
+    ) throws IOException {
+        final MapperService mapperService = createMapperService(settings, mapping);
+        expectThrows(refusal, () -> mapColumnarLeaf(mapperService, FIELD, sources));
+    }
+
+    /**
+     * The row path reads a quoted "NaN" for an integer type as 0, so it is no more malformed in a chunk that holds a value out of range
+     * than in one that does not.
+     */
+    public void testByteField_ignoreMalformedNaNString() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("byte NaN", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"NaN\"}")),
+            batch("byte NaN and out of range", 2L, doc("d1", 1L, "{\"f\":\"NaN\"}"), doc("d2", 2L, "{\"f\":\"300\"}"))
+        );
+    }
+
+    /** The row path reads a byte or a short through an int, so a fraction past the bound is cut before the range is checked. */
+    public void testByteAndShortField_ignoreMalformedFractionPastBound() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("byte", 1L, doc("d1", 1L, "{\"f\":127.5}"), doc("d2", 2L, "{\"f\":-128.9}"), doc("d3", 3L, "{\"f\":128.5}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "short").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("short", 1L, doc("d1", 1L, "{\"f\":32767.5}"), doc("d2", 2L, "{\"f\":-32768.5}"), doc("d3", 3L, "{\"f\":32768.5}"))
+        );
+    }
+
+    /** JSON has no infinity, but a number past the range of a double reads as one. */
+    public void testDoubleField_ignoreMalformedInfinity() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesXContent(
+                mapping(b -> b.startObject(FIELD).field("type", "double").field("ignore_malformed", true).endObject()),
+                columnarSettings(),
+                encoder,
+                batch("double infinity " + encoder, 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":1e400}"))
+            );
+        }
     }
 
     // ---- store=true (TIME_SERIES / TSDB mode) ------------------------------------------------
@@ -1358,6 +1620,46 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
                 doc("d2", 2L, "{\"f\":-7}"),
                 doc("d3", 3L, "{\"f\":9876543210}"),
                 doc("d4", 4L, "{}")
+            )
+        );
+    }
+
+    /** Time-series mode keeps malformed values in the {@code ._ignore_malformed} column, whether or not the field is stored. */
+    public void testLongField_tsdbIgnoreMalformed() throws IOException {
+        final String idA = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
+        final String idB = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B);
+        for (boolean store : new boolean[] { false, true }) {
+            assertColumnarMatchesXContent(mapping(b -> {
+                b.startObject("@timestamp").field("type", "date").endObject();
+                b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+                b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("store", store).endObject();
+            }),
+                tsdbSettings(),
+                batch(
+                    "long tsdb ignore_malformed store=" + store,
+                    1L,
+                    doc(idA, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + ",\"f\":\"x\"}"),
+                    doc(idB, ST_ROUTING, ST_TSID, 2L, "{\"@timestamp\":" + ST_TS_B + ",\"f\":\"5\"}")
+                )
+            );
+        }
+    }
+
+    /** A value malformed for the half_float is left out of the stored float too, though a float would accept it. */
+    public void testHalfFloatField_tsdbStoredIgnoreMalformed() throws IOException {
+        final String idA = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
+        final String idB = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B);
+        assertColumnarMatchesRowPath(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).field("store", true).endObject();
+        }),
+            tsdbSettings(),
+            batch(
+                "half_float tsdb stored ignore_malformed",
+                1L,
+                doc(idA, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + ",\"f\":1.5}"),
+                doc(idB, ST_ROUTING, ST_TSID, 2L, "{\"@timestamp\":" + ST_TS_B + ",\"f\":70000.5}")
             )
         );
     }

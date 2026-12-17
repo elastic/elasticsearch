@@ -83,6 +83,8 @@ import java.util.stream.LongStream;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_FAILURE;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
@@ -214,13 +216,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     public void testALargeResultIsReadInBatches() throws Exception {
         int batches = 3;
-        createStream("large").appendPages(batches, TransportReadStreamPagesAction.MAX_BATCH_ROWS).complete();
+        createStream("large").appendPages(batches, DEFAULT_MAX_BATCH_ROWS).complete();
         awaitStored();
         PageReadCounter.reads.set(0);
 
         Read read = get("large");
 
-        long rows = (long) batches * TransportReadStreamPagesAction.MAX_BATCH_ROWS;
+        long rows = (long) batches * DEFAULT_MAX_BATCH_ROWS;
         assertThat(read.values(), equalTo(range(0, rows)));
         assertEnd(read, true, rows);
         assertThat("one read for each page", PageReadCounter.reads.get(), equalTo(batches));
@@ -389,11 +391,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     public void testAReadBelowTheFirstStoredRowOfAnOverflowStreamIsRejected() throws Exception {
         // As the POST stores a stream with store: overflow when its limit is in the fourth page: the first three pages, 60 rows,
-        // were sent to the client and never stored, and the pages from the fourth on are stored with their own seq and offset.
+        // were sent to the client and never stored, and the pages from the fourth on are stored from seq 0 with their own offset.
         Writer writer = createStream("overflow");
-        writer.pages = 3;
         writer.rows = 60;
-        writer.pagesChecked = 3;
         writer.append(40).complete();
         String id = id("overflow");
         assertThat("from the first stored row", getFrom(readNode, id, "offset", "60").values(), equalTo(range(60, 100)));
@@ -566,9 +566,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
         Read read = read(readStored(readNode, id("deleted-failed"), found, 0, NO_LIMIT, NO_LIMIT, false));
 
-        assertThat(read.values(), equalTo(range(0, 6)));
+        assertThat(read.values(), empty());
         assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
-        assertEnd(read, false, 6);
+        assertEnd(read, false, 0);
     }
 
     public void testAStreamDeletedBetweenTwoReadsEndsAsNotComplete() throws Exception {
@@ -765,7 +765,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             }
             Page page = new Page(pageFactory.newLongArrayVector(values, pageRows).asBlock());
             try {
-                writer.appendPage(pages, rows, page);
+                writer.appendPage(rows, page);
             } finally {
                 page.releaseBlocks();
             }
@@ -782,19 +782,19 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, pages, rows);
+            writer.markComplete(false, 5);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }
 
         Writer cancel() {
-            writer.markCanceled();
+            writer.markCanceled(5);
             status = StreamMetadata.Status.CANCELED;
             return this;
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 5, e);
+            writer.markFailed(5, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }
@@ -808,6 +808,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 }
             });
             pagesChecked = pages;
+            // Wait until every replica has started. A replica refreshes once when its recovery ends, so a write or a delete that a
+            // test makes without a refresh while the replica still recovers would be visible to a search on it.
+            ensureGreen(INDEX);
             indicesAdmin().prepareRefresh(INDEX).get();
         }
     }
@@ -1075,7 +1078,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 StreamQueryTestUtils.readStreamMetadata(client, streamId),
                 reader,
                 pageFactory,
-                ActionListener.wrap(completions::add, completions::add)
+                ActionListener.wrap(completions::add, completions::add),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES
             ).start();
         }
 

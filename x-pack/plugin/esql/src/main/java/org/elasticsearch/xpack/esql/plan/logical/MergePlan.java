@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -451,6 +452,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         Set<String> names = new HashSet<>();
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
+        Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
@@ -467,11 +469,31 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     && attr != NO_FIELDS.getFirst()
                     && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
                     names.add(attr.name());
+                    // The first branch's column stands for all of them, so it is always null only if every branch's column is.
+                    if (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() && notAlwaysNullNames.contains(ua.name())) {
+                        attr = ua.withAlwaysNull(false);
+                    }
                     output.add(attr);
                 }
             }
         }
         return output;
+    }
+
+    /**
+     * The names of the columns that some branch outputs as anything but an {@link UnsupportedAttribute#isAlwaysNull() always null}
+     * unsupported column. A branch without the column supplies {@code null}, so it does not add the name.
+     */
+    private static Set<String> namesNotAlwaysNullInSomeBranch(List<LogicalPlan> subplans) {
+        Set<String> names = new HashSet<>();
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if ((attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    names.add(attr.name());
+                }
+            }
+        }
+        return names;
     }
 
     /**

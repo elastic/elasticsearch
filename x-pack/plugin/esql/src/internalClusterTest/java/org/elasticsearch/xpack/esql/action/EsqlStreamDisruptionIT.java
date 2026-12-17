@@ -584,7 +584,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         }
 
         // Every row of the outer query matches, so the unlimited result is subDocCount rows; the limit must cut it short.
-        String query = "FROM " + STREAM_INDEX + " | WHERE value IN (FROM " + subIndex + " | KEEP value) | SORT value | KEEP value";
+        String query = "FROM " + STREAM_INDEX + " | WHERE value IN (FROM " + subIndex + " | KEEP value) | KEEP value";
         Map<String, Object> limit = randomBoolean() ? Map.of("max_rows", between(1, 10)) : Map.of("max_bytes", between(1, 30));
         StreamOutcome outcome = stream(streamBody(query, 5, limit), null, "allow_partial_results=true");
         assertServerFullyCleanedUp();

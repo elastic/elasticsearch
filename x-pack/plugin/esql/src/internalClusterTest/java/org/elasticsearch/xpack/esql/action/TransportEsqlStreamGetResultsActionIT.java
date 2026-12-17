@@ -45,6 +45,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
@@ -74,6 +75,7 @@ import java.util.function.Supplier;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -292,11 +294,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         int batches = 3;
         Writer writer = createStream("large");
         for (int i = 0; i < batches; i++) {
-            writer.append(TransportReadStreamPagesAction.MAX_BATCH_ROWS);
+            writer.append(DEFAULT_MAX_BATCH_ROWS);
         }
         writer.complete();
         awaitStored();
-        long rows = (long) batches * TransportReadStreamPagesAction.MAX_BATCH_ROWS;
+        long rows = (long) batches * DEFAULT_MAX_BATCH_ROWS;
         PageReads.count.set(0);
 
         Read whole = get("large");
@@ -312,6 +314,86 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(resume("large", () -> new String[] { "max_bytes", bytes + "b" }), equalTo(range(0, rows)));
     }
 
+    public void testBatchSettingsDecideTheNumberOfReads() throws Exception {
+        int pages = 6;
+        Writer writer = createStream("tuned");
+        for (int i = 0; i < pages; i++) {
+            writer.append(10);
+        }
+        writer.complete();
+        awaitStored();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        String bytesKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_BYTES_SETTING.getKey();
+        try {
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("the defaults hold the result in one batch", PageReads.count.get(), equalTo(1));
+
+            updateClusterSettings(Settings.builder().put(rowsKey, 20));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("two pages of 10 rows in a batch of 20 rows", PageReads.count.get(), equalTo(pages / 2));
+
+            // a page is larger than a byte, and the first page of a read is returned whatever its size
+            updateClusterSettings(Settings.builder().putNull(rowsKey).put(bytesKey, "1b"));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("one page in a batch of one byte", PageReads.count.get(), equalTo(pages));
+
+            // the same holds for a row limit below the rows of a page
+            updateClusterSettings(Settings.builder().put(rowsKey, 1).putNull(bytesKey));
+            PageReads.count.set(0);
+            assertThat(get("tuned").values(), equalTo(range(0, pages * 10)));
+            assertThat("one page in a batch of one row", PageReads.count.get(), equalTo(pages));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey).putNull(bytesKey));
+        }
+    }
+
+    public void testLimitsAndOffsetsWithSeveralPagesInABatch() throws Exception {
+        int pages = 6;
+        int rows = pages * 10;
+        Writer writer = createStream("batched");
+        for (int i = 0; i < pages; i++) {
+            writer.append(10);
+        }
+        writer.complete();
+        awaitStored();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(rowsKey, 20));
+        try {
+            // the limit inside a page, at the end of the first page of a batch, and at the end of a batch
+            for (int limit : new int[] { 15, 10, 20, 35, 30, 40 }) {
+                PageReads.count.set(0);
+                Read limited = get("batched", "max_rows", Integer.toString(limit));
+                assertThat(limited.values(), equalTo(range(0, limit)));
+                assertThat("rows are left after " + limit, limited.last().get("complete"), equalTo(false));
+                assertThat(limited.last().get("next_offset"), equalTo(limit));
+                assertThat("no batch is read after the one that reaches " + limit, PageReads.count.get(), equalTo((limit + 19) / 20));
+            }
+            // a limit that is exactly the result ends at the end of the last batch: the response is complete
+            Read exact = get("batched", "max_rows", Integer.toString(rows));
+            assertThat(exact.values(), equalTo(range(0, rows)));
+            assertThat(exact.last().get("complete"), equalTo(true));
+            // the offset inside a page, at the start of the second page of a batch, and at the start of a batch
+            for (int offset : new int[] { 25, 30, 20, 59 }) {
+                Read fromOffset = get("batched", "offset", Integer.toString(offset));
+                assertThat(fromOffset.values(), equalTo(range(offset, rows)));
+                assertThat(fromOffset.last().get("complete"), equalTo(true));
+                assertThat(fromOffset.last().get("next_offset"), equalTo(rows));
+            }
+            Read middle = get("batched", "offset", "15", "max_rows", "30");
+            assertThat(middle.values(), equalTo(range(15, 45)));
+            assertThat(middle.last().get("complete"), equalTo(false));
+
+            assertThat(resume("batched", () -> new String[] { "max_rows", Integer.toString(between(1, 25)) }), equalTo(range(0, rows)));
+            int firstLine = exact.firstLineBytes();
+            assertThat(resume("batched", () -> new String[] { "max_bytes", (firstLine + between(1, 100)) + "b" }), equalTo(range(0, rows)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey));
+        }
+    }
+
     // ---- a stream whose query failed
 
     public void testFailedStream() throws Exception {
@@ -323,6 +405,34 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         Read atTheEnd = get("failed", "offset", "4");
         assertThat(atTheEnd.values(), equalTo(List.of()));
         assertFailure(atTheEnd, 500, 4, "boom");
+    }
+
+    public void testAFailedStreamReadInSeveralBatches() throws Exception {
+        createStream("failed-batches").append(10).append(10).append(10).append(10).fail(new IllegalStateException("boom"));
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(rowsKey, 20));
+        try {
+            PageReads.count.set(0);
+            Read whole = get("failed-batches");
+            assertThat(whole.values(), equalTo(range(0, 40)));
+            assertFailure(whole, 500, 40, "boom");
+            assertThat(PageReads.count.get(), equalTo(2));
+
+            Read firstBatch = get("failed-batches", "max_rows", "20");
+            assertThat(firstBatch.values(), equalTo(range(0, 20)));
+            assertThat("rows are left, so the failure is not reported yet", firstBatch.last(), not(hasKey("error")));
+            assertThat(firstBatch.last().get("next_offset"), equalTo(20));
+
+            Read toTheLastRow = get("failed-batches", "max_rows", "40");
+            assertThat(toTheLastRow.values(), equalTo(range(0, 40)));
+            assertFailure(toTheLastRow, 500, 40, "boom");
+
+            Read secondBatch = get("failed-batches", "offset", "20");
+            assertThat(secondBatch.values(), equalTo(range(20, 40)));
+            assertFailure(secondBatch, 500, 40, "boom");
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(rowsKey));
+        }
     }
 
     // ---- errors and streams that are not found
@@ -519,7 +629,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             }
             Page page = new Page(pageFactory.newLongArrayVector(values, pageRows).asBlock());
             try {
-                writer.appendPage(pages, rows, page);
+                writer.appendPage(rows, page);
             } finally {
                 page.releaseBlocks();
             }
@@ -529,13 +639,13 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, pages, rows);
+            writer.markComplete(false, 5);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 5, e);
+            writer.markFailed(5, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }

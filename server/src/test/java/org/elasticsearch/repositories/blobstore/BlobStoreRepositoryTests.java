@@ -53,6 +53,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenerations;
@@ -198,6 +199,26 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
         repoData = addRandomSnapshotsToRepoData(ESBlobStoreRepositoryIntegTestCase.getRepositoryData(repository), true);
         writeIndexGen(repository, repoData, repoData.getGenId());
         assertEquals(repoData, ESBlobStoreRepositoryIntegTestCase.getRepositoryData(repository));
+    }
+
+    public void testWriteLegacyIndexGenReturnsNoShardGenerations() {
+        final BlobStoreRepository repository = setupRepo();
+        final IndexId indexId = new IndexId("index", UUIDs.randomBase64UUID());
+        final SnapshotId snapshotId = new SnapshotId("snapshot", UUIDs.randomBase64UUID());
+        final IndexVersion version = IndexVersions.V_7_5_0;
+        final var details = new RepositoryData.SnapshotDetails(SnapshotState.SUCCESS, version, 1L, 2L, "");
+        final var updatedShardGenerations = new UpdatedShardGenerations(
+            ShardGenerations.builder().put(indexId, 0, new ShardGeneration(0L)).build(),
+            ShardGenerations.EMPTY
+        );
+        final RepositoryData repositoryData = RepositoryData.EMPTY.addSnapshot(snapshotId, details, updatedShardGenerations, null, null);
+        assertEquals(updatedShardGenerations.liveIndices(), repositoryData.shardGenerations());
+        final RepositoryData written = safeAwait(
+            listener -> repository.writeIndexGen(repositoryData, repositoryData.getGenId(), version, Function.identity(), listener)
+        );
+
+        assertEquals(ShardGenerations.EMPTY, written.shardGenerations());
+        assertEquals(List.of(snapshotId), written.getSnapshots(indexId));
     }
 
     public void testIndexGenerationalFiles() throws Exception {

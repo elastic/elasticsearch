@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.promql.CountValuesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
@@ -344,6 +345,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan plan;
         Expression filter;
         if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
+            // A selector over no concrete indices can already be an empty vector with no aggregate to merge.
+            if (isEmptyVector(left(), left)) {
+                return left;
+            }
+            if (isEmptyVector(right(), right)) {
+                return right;
+            }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
         } else {
@@ -356,6 +364,12 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
         return dropMetricName ? context.withoutMetricName(result) : result;
+    }
+
+    private static boolean isEmptyVector(LogicalPlan operand, IntermediateResult translated) {
+        return getType(operand) == PromqlDataType.INSTANT_VECTOR
+            && translated.plan() instanceof LocalRelation local
+            && local.hasEmptySupplier();
     }
 
     /**

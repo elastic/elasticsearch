@@ -225,6 +225,35 @@ The following search functions are available for datasets:
 | [`KNN`](functions-operators/dense-vector-functions/knn.md) on a `dense_vector` column | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 | `_score` for dataset rows | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 
+## Work with values in CSV and TSV files [csv-tsv-values]
+
+CSV and TSV files store every value as text. Unless you [declare the schema](esql-data-federation-schema.md#declare-a-schema-explicitly), {{es}} infers each column's type from a sample of rows. This affects how you aggregate numbers and how you find missing values.
+
+### Convert numeric columns before you aggregate
+
+A column is inferred as a number only when every sampled value is a number, empty, or `null`. A single other value, such as `-` or `N/A`, makes the whole column `keyword`.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` To check a column's type, run [`DESCRIBE`](commands/describe.md) on the dataset.
+
+Numeric aggregations such as [`SUM`](functions-operators/aggregation-functions/sum.md) and [`AVG`](functions-operators/aggregation-functions/avg.md) don't accept `keyword`, so convert the column first, for example with [`TO_LONG`](functions-operators/type-conversion-functions/to_long.md):
+
+```esql
+FROM my_dataset
+| EVAL bytes = TO_LONG(bytes)
+| STATS total_bytes = SUM(bytes)
+```
+
+Values that can't be converted, such as `-`, become `null` and the response includes a warning. To get the right type in every query, [declare the column's type](esql-data-federation-schema.md#declare-a-schema-explicitly) and set [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) to the placeholder.
+
+### Match placeholders for missing values
+
+A placeholder for a missing value, such as `-` or `N/A`, reads as that text, so [`IS NULL`](functions-operators/operators.md#esql-is_null) doesn't match it. In a `keyword` column, the text `null` also reads as text. To read a placeholder as null, set the dataset's [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) setting to it. Otherwise, match the placeholder in the query:
+
+```esql
+FROM my_dataset
+| WHERE status IS NULL OR status == "-"
+```
+
 ## Limitations
 
 The limitations below include operations that require structures available only in an {{es}} index, such as the inverted index, doc values, or time series metadata, as well as unsupported data shapes. Unsupported operations fail with a clear error; representation limitations are described in the table.
@@ -295,7 +324,11 @@ New files not appearing in query results
 :   {{es}} caches file listings for each dataset. A file added to or removed from the bucket might not show up until the listing cache expires. Lower the listing cache TTL when new or removed files must be visible sooner. Refer to [caching settings](esql-data-federation-cluster-settings.md#caching).
 
 Columns with unexpected types or missing values
-:   When {{es}} infers a dataset's schema from its files, it might infer types differently than you expect. For example, a date column might appear as a keyword if the values do not match the default datetime format. To inspect the inferred field mappings, refer to [check field mappings](esql-data-federation-quickstart.md#check-field-mappings) in the quickstart. [Declare the schema explicitly](esql-data-federation-schema.md#declare-a-schema-explicitly) to control column types, or adjust the `datetime_format` setting for [CSV and TSV](esql-data-federation-dataset-settings.md#csv-datetime-format) or [NDJSON](esql-data-federation-dataset-settings.md#ndjson-datetime-format). If some rows have null values for a column that exists in other files, review [schema inference and resolution](esql-data-federation-schema.md).
+:   When {{es}} infers a dataset's schema from its files, it might infer types differently than you expect. For example, a date column might appear as a keyword if the values do not match the default datetime format. To inspect the inferred types, refer to [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+
+    {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` Run [`DESCRIBE`](commands/describe.md) on the dataset to list each column and its type.
+
+    [Declare the schema explicitly](esql-data-federation-schema.md#declare-a-schema-explicitly) to control column types, or adjust the `datetime_format` setting for [CSV and TSV](esql-data-federation-dataset-settings.md#csv-datetime-format) or [NDJSON](esql-data-federation-dataset-settings.md#ndjson-datetime-format). If some rows have null values for a column that exists in other files, review [schema inference and resolution](esql-data-federation-schema.md).
 
 Access denied or connection errors
 :   Credential and permission errors appear at query time, not when the data source or dataset is created. For each access denied message and the permission it needs, refer to [troubleshoot access errors](esql-data-federation-s3.md#s3-access-errors) for Amazon S3, and verify that the region is correct.

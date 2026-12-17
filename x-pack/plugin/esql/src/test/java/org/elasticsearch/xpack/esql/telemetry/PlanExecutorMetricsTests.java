@@ -39,6 +39,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
@@ -412,6 +413,60 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                 assertEquals(baseline, requestBreaker.getUsed());
                 assertEquals("the query is forgotten once its part closes and its memory is released", 0, scheduler.queries());
             }
+        }
+    }
+
+    /**
+     * Overflowing refill scan tallies must not fail a successful query (even with profiling disabled)
+     * or bypass result delivery and page release.
+     */
+    public void testOverflowingRefillScanStatsDoesNotFailQueryOrLeakPages() throws Exception {
+        CircuitBreaker requestBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        CircuitBreaker blockFactoryBreaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(1));
+        BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(blockFactoryBreaker).build();
+        TransportActionServices services = createTransportActionServices(
+            new UsageService(),
+            CrossProjectModeDecider.NOOP,
+            new BlockFactoryProvider(blockFactory)
+        );
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, requestBreaker);
+        long baseline = requestBreaker.getUsed();
+
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("from test | stats m = max(foo)");
+            request.profile(false);
+            request.allowPartialResults(false);
+
+            TaskId queryId = new TaskId("coordinator", randomNonNegativeLong());
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+            EsqlSession.PlanRunner runPhase = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
+                ExternalPlanningReservation reservation = executionInfo.externalPlanning();
+                reservation.planningIo().addRefillScanStats(Integer.MAX_VALUE, Integer.MAX_VALUE, 1024L);
+                reservation.planningIo().addRefillScanStats(1, 10, 512L);
+                Page page = new Page(blockFactory.newConstantIntBlockWith(1, 10));
+                assertThat(blockFactoryBreaker.getUsed(), org.hamcrest.Matchers.greaterThan(0L));
+                executionInfo.markEndQuery();
+                r.onResponse(new Result(List.of(), List.of(page), null, configuration, DriverCompletionInfo.EMPTY, executionInfo, null));
+            };
+            Versioned<Result> result;
+            try (
+                QueryScheduler.QueryPart coordination = scheduler.part(queryId, randomNonNegativeLong());
+                InMemoryViewService viewService = InMemoryViewService.makeViewService()
+            ) {
+                PlainActionFuture<Versioned<Result>> future = new PlainActionFuture<>();
+                executeEsql(planExecutor, services, viewService, request, executionInfo, runPhase, coordination.breaker(), future);
+                result = future.actionGet();
+            }
+            for (Page page : result.inner().pages()) {
+                page.releaseBlocks();
+            }
+            assertEquals(0L, blockFactoryBreaker.getUsed());
+            assertEquals(baseline, requestBreaker.getUsed());
+            assertEquals(Integer.MAX_VALUE, executionInfo.queryProfile().filesScanned());
+            assertEquals(Integer.MAX_VALUE, executionInfo.queryProfile().splitsScanned());
+            assertEquals(1536L, executionInfo.queryProfile().bytesPlanned());
         }
     }
 

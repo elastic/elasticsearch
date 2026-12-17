@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
@@ -519,7 +520,11 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
     ) throws IOException {
         CountingStorage storage = new CountingStorage(file, asyncIo, tripwire);
         ParquetFormatReader base = new ParquetFormatReader(blockFactory, true).withIoWatermark(new ParquetIoWatermark(1024L * 1024 * 1024));
-        FormatReadContext context = FormatReadContext.builder().projectedColumns(projection).readSchema(schema).batchSize(64).build();
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(projection)
+            .readSchema(ExternalSchema.fieldsOf(schema))
+            .batchSize(64)
+            .build();
         try (CloseableIterator<Page> prime = base.read(storage, context)) {
             drain(prime, null);
         }
@@ -528,7 +533,7 @@ public class ParquetOpenRequestCountTests extends ESTestCase {
         ParquetReaderCounters counters = new ParquetReaderCounters();
         FormatReadContext filteredContext = FormatReadContext.builder()
             .projectedColumns(projection)
-            .readSchema(schema)
+            .readSchema(ExternalSchema.fieldsOf(schema))
             .batchSize(64)
             .readCounters(counters)
             .build();

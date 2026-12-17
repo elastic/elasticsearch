@@ -363,8 +363,7 @@ public class TransportBroadcastByNodeActionTests extends ESTestCase {
 
         assertEquals(
             "blocked by: [SERVICE_UNAVAILABLE/1/test-block];",
-            safeAwaitFailure(ClusterBlockException.class, Response.class, listener -> action.doExecute(null, request, listener))
-                .getMessage()
+            safeAwaitFailure(ClusterBlockException.class, Response.class, listener -> action.execute(null, request, listener)).getMessage()
         );
     }
 
@@ -379,8 +378,7 @@ public class TransportBroadcastByNodeActionTests extends ESTestCase {
         setState(clusterService, ClusterState.builder(clusterService.state()).blocks(block));
         assertEquals(
             "index [" + TEST_INDEX + "] blocked by: [SERVICE_UNAVAILABLE/1/test-block];",
-            safeAwaitFailure(ClusterBlockException.class, Response.class, listener -> action.doExecute(null, request, listener))
-                .getMessage()
+            safeAwaitFailure(ClusterBlockException.class, Response.class, listener -> action.execute(null, request, listener)).getMessage()
         );
     }
 
@@ -388,7 +386,7 @@ public class TransportBroadcastByNodeActionTests extends ESTestCase {
         Request request = new Request(TEST_INDEX);
         PlainActionFuture<Response> listener = new PlainActionFuture<>();
 
-        action.doExecute(null, request, listener);
+        action.execute(null, request, listener);
         request.decRef(); // before the forked tasks complete
         awaitForkedTasks();
         Map<String, List<CapturingTransport.CapturedRequest>> capturedRequests = transport.getCapturedRequestsByTargetNodeAndClear();
@@ -458,7 +456,7 @@ public class TransportBroadcastByNodeActionTests extends ESTestCase {
 
         setState(clusterService, ClusterState.builder(clusterService.state()).nodes(builder));
 
-        action.doExecute(null, request, listener);
+        action.execute(null, request, listener);
         awaitForkedTasks();
         Map<String, List<CapturingTransport.CapturedRequest>> capturedRequests = transport.getCapturedRequestsByTargetNodeAndClear();
 
@@ -547,7 +545,7 @@ public class TransportBroadcastByNodeActionTests extends ESTestCase {
             setState(clusterService, ClusterState.builder(clusterService.state()).nodes(builder));
         }
 
-        action.doExecute(null, request, listener);
+        action.execute(null, request, listener);
         awaitForkedTasks();
         Map<String, List<CapturingTransport.CapturedRequest>> capturedRequests = transport.getCapturedRequestsByTargetNodeAndClear();
 

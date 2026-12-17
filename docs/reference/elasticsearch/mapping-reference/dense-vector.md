@@ -53,7 +53,8 @@ PUT my-index/_doc/2
   "my_vector" : [-0.5, 10, 10]
 }
 ```
-1. (Optional) Controls how vectors are indexed internally for kNN search. In this example, `bbq_disk` enables [disk-based binary quantization](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk), which can significantly reduce memory usage for large vector datasets. If you don’t specify `index_options`, {{es}} automatically selects a default indexing strategy based on the vector type and dimensions. To learn more about the available index options and how they affect vector quantization, refer to [Automatically quantize vectors for kNN search](#dense-vector-quantization).
+
+1. (Optional) Controls how vectors are indexed internally for kNN search. In this example, `bbq_disk` enables [disk-based binary quantization](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk), which can significantly reduce memory usage for large vector datasets. If you don't specify `index_options`, {{es}} automatically selects a default indexing strategy based on the vector type and dimensions. To learn more about the available index options and how they affect vector quantization, refer to [Automatically quantize vectors for kNN search](#dense-vector-quantization).
 
 :::
 :::{tab-item} Base64-encoded string
@@ -298,7 +299,6 @@ Sample response (binary format):
 }
 ```
 
-
 ### Storage behavior and `_source`
 
 By default, `dense_vector` fields are **not stored in `_source`** on disk. This is also controlled by the index setting `index.mapping.exclude_source_vectors`.
@@ -346,6 +346,7 @@ This configuration is appropriate when full source fidelity is required, such as
 ## Automatically quantize vectors for kNN search [dense-vector-quantization]
 
 The `dense_vector` field type supports quantization to reduce the memory footprint required when [searching](docs-content://solutions/search/vector/knn/approximate-knn.md) `float` vectors. The supported vector quantization strategies for `dense_vector` kNN indexing are:
+
 - [`int8`](#dense-vector-quantization-int8)
 - [`int4`](#dense-vector-quantization-int4)
 - [`bbq`](#dense-vector-quantization-bbq), available as:
@@ -382,20 +383,19 @@ Quantization will continue to keep the raw float vector values on disk for reran
 ### Default quantization types
 
 ::::{applies-switch}
-
-:::{applies-item} stack: ga 9.0
-When indexing `float` vectors, the default index type is `int8_hnsw`.
-:::
-
-:::{applies-item} stack: ga 9.1+
-When indexing `float` vectors, the default index type is:
-  - `bbq_hnsw` for vectors with greater than or equal to 384 dimensions
-  - `int8_hnsw` for vectors with less than 384 dimensions
-:::
-
 :::{applies-item} { "stack": "ga 9.4", "serverless": "ga" }
 When indexing `float` or `bfloat16` vectors, the default index type is `bbq_disk`
 when available under the current license.
+:::
+:::{applies-item} stack: ga 9.1+
+When indexing `float` vectors, the default index type is:
+
+- `bbq_hnsw` for vectors with greater than or equal to 384 dimensions
+- `int8_hnsw` for vectors with less than 384 dimensions
+
+:::
+:::{applies-item} stack: ga =9.0
+When indexing `float` vectors, the default index type is `int8_hnsw`.
 :::
 ::::
 
@@ -456,9 +456,10 @@ PUT my-byte-quantized-index
 ### bbq [dense-vector-quantization-bbq]
 
 `bbq` or [Better binary quantization](/reference/elasticsearch/mapping-reference/bbq.md) reduces each dimension to a single bit precision. This reduces the memory footprint by 96% (or 32x) at a larger cost of accuracy. Generally, [oversampling](/reference/elasticsearch/mapping-reference/bbq.md#bbq-oversampling) during query time and reranking can help mitigate the accuracy loss. You can choose one of the following BBQ index types:
-  * [`bbq_hnsw`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-hnsw)
-  * [`bbq_flat`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-flat)
-  * [`bbq_disk`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk)
+
+* [`bbq_hnsw`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-hnsw)
+* [`bbq_flat`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-flat)
+* [`bbq_disk`](/reference/elasticsearch/mapping-reference/bbq.md#bbq-disk)
 
 Here is an example of how to create a binary quantized index:
 
@@ -509,9 +510,9 @@ $$$dense-vector-element-type$$$
 ::::
 
 `dims`
-:   (Optional, integer) Number of vector dimensions. Can’t exceed `4096`. If `dims` is not specified, it will be set to the length of the first vector added to the field.
+:   (Optional, integer) Number of vector dimensions. Can't exceed `4096`. If `dims` is not specified, it will be set to the length of the first vector added to the field.
 
-    {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` For indices created in 9.7 or later, `dims` can only be inferred from a vector provided as an array of numbers.
+    {applies_to}`serverless: ga` {applies_to}`stack: ga 9.7` For indices created in 9.7 or later, `dims` can only be inferred from a vector provided as an array of numbers.
 
 `index`
 :   (Optional, Boolean) If `true`, you can search this field using the [knn query](/reference/query-languages/query-dsl/query-dsl-knn-query.md) or [knn in _search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) . Defaults to `true`.
@@ -519,7 +520,7 @@ $$$dense-vector-element-type$$$
 $$$dense-vector-similarity$$$
 
 `similarity`
-:   (Optional[¹](#footnote-1), string) The vector similarity metric to use in kNN search. Documents are ranked by their vector field’s similarity to the query vector. The `_score` of each document will be derived from the similarity, in a way that ensures scores are positive and that a larger score corresponds to a higher ranking. Defaults to `l2_norm` when `element_type: bit` otherwise defaults to `cosine`.
+:   (Optional[¹](#footnote-1), string) The vector similarity metric to use in kNN search. Documents are ranked by their vector field's similarity to the query vector. The `_score` of each document will be derived from the similarity, in a way that ensures scores are positive and that a larger score corresponds to a higher ranking. Defaults to `l2_norm` when `element_type: bit` otherwise defaults to `cosine`.
 
     ¹ $$$footnote-1$$$ This parameter can only be specified when `index` is `true`.
 
@@ -544,7 +545,7 @@ $$$dense-vector-similarity$$$
 :   Computes the cosine similarity. During indexing {{es}} automatically normalizes vectors with `cosine` similarity to unit length. This allows to internally use `dot_product` for computing similarity, which is more efficient. Original un-normalized vectors can be still accessed through scripts. The document `_score` is computed as `(1 + cosine(query, vector)) / 2`. The `cosine` similarity does not allow vectors with zero magnitude, since cosine is not defined in this case.
 
 `max_inner_product`
-:   Computes the maximum inner product of two vectors. This is similar to `dot_product`, but doesn’t require vectors to be normalized. This means that each vector’s magnitude can significantly effect the score. The document `_score` is adjusted to prevent negative values. For `max_inner_product` values `< 0`, the `_score` is `1 / (1 + -1 * max_inner_product(query, vector))`. For non-negative `max_inner_product` results the `_score` is calculated `max_inner_product(query, vector) + 1`.
+:   Computes the maximum inner product of two vectors. This is similar to `dot_product`, but doesn't require vectors to be normalized. This means that each vector's magnitude can significantly effect the score. The document `_score` is adjusted to prevent negative values. For `max_inner_product` values `< 0`, the `_score` is `1 / (1 + -1 * max_inner_product(query, vector))`. For non-negative `max_inner_product` results the `_score` is calculated `max_inner_product(query, vector) + 1`.
 
 ::::
 
@@ -628,6 +629,7 @@ $$$dense-vector-index-options$$$
 ::::{applies-switch}
 
 :::{applies-item} stack: ga 9.6+
+
 - `auto_calibrate` accepts a boolean or a [valid profile name](/reference/elasticsearch/mapping-reference/bbq.md#bbq-auto-calibration-profiles).
 - Auto-calibration is enabled by default for indices created in 9.6 or later, using [the `iso_sizing` profile](/reference/elasticsearch/mapping-reference/bbq.md#bbq-auto-calibration-profiles).
   Indices created before 9.6 keep the previous default, which is disabled.
@@ -636,6 +638,7 @@ $$$dense-vector-index-options$$$
 :::
 
 :::{applies-item} stack: ga =9.5
+
 - `auto_calibrate` only accepts a boolean.
 - Auto-calibration is disabled by default.
 - The value cannot be changed after the field is created.
@@ -644,14 +647,11 @@ $$$dense-vector-index-options$$$
 ::::
 :::::
 
-
-
 ## Synthetic `_source` [dense-vector-synthetic-source]
 
 `dense_vector` fields support [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source) .
 
 {applies_to}`stack: ga 9.7` When `index.mapping.exclude_source_vectors` is enabled, [`synthetic_source_keep`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-keep) set on a `dense_vector` field is ignored. This means you can no longer avoid [synthetic `_source` modifications](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-modifications) for that field: the vector is [rehydrated](#rehydration-and-precision) from its internal format. To keep the original vector values, set `index.mapping.exclude_source_vectors` to `false` when you create the index.
-
 
 ## Indexing and searching bit vectors [dense-vector-index-bit]
 
@@ -659,7 +659,7 @@ When using `element_type: bit`, this will treat all vectors as bit vectors. Bit 
 
 When using `bit`, the number of dimensions must be a multiple of 8 and must represent the number of bits. Additionally, with `bit` vectors, the typical vector similarity values are effectively all scored the same, e.g. with `hamming` distance.
 
-Let’s compare two `byte[]` arrays, each representing 40 individual bits.
+Let's compare two `byte[]` arrays, each representing 40 individual bits.
 
 `[-127, 0, 1, 42, 127]` in bits `1000000100000000000000010010101001111111` `[127, -127, 0, 1, 42]` in bits `0111111110000001000000000000000100101010`
 
@@ -696,7 +696,6 @@ PUT my-bit-vectors
 
 1. The number of dimensions that represents the number of bits
 
-
 ```console
 POST /my-bit-vectors/_bulk?refresh
 {"index": {"_id" : "1"}}
@@ -708,7 +707,6 @@ POST /my-bit-vectors/_bulk?refresh
 
 1. 5 bytes representing the 40 bit dimensioned vector
 2. A hexadecimal string representing the 40 bit dimensioned vector
-
 
 Then, when searching, you can use the `knn` query to search for similar bit vectors:
 
@@ -756,7 +754,6 @@ POST /my-bit-vectors/_search?filter_path=hits.hits
 }
 ```
 
-
 ## GPU vector indexing
 ```{applies_to}
 stack: preview 9.3, ga 9.4
@@ -764,12 +761,13 @@ stack: preview 9.3, ga 9.4
 
 {{es}} can leverage [GPU acceleration](docs-content://solutions/search/vector/gpu-vector-indexing.md) to speed up the indexing of dense vectors.
 
-
 ## Index modes for vector search [dense-vector-index-modes]
 
 ### `vectordb_document` [dense-vector-vectordb-document-mode]
-
-{applies_to}`stack: ga 9.5` {applies_to}`serverless: ga`
+```{applies_to}
+stack: ga 9.5
+serverless: ga
+```
 
 The `vectordb_document` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting) optimizes an index for vector search workloads.
 
@@ -788,9 +786,8 @@ PUT my-vector-index
 
 :::{tip}
 :applies_to: {"vectordb": "ga"}
-On [Elasticsearch Vector Database](docs-content://solutions/vector-database.md) projects, new indices use `vectordb_document` automatically. It is the only supported index mode. For details, refer to [when to use this project type](docs-content://solutions/vector-database.md#when-to-use-this-project-type).
+On [{{es}} {{vectordb}}](docs-content://solutions/vector-database.md) projects, new indices use `vectordb_document` automatically. It is the only supported index mode. For details, refer to [when to use this project type](docs-content://solutions/vector-database.md#when-to-use-this-project-type).
 :::
-
 
 When `vectordb_document` mode is active, the following settings are applied automatically unless you explicitly configure them:
 
@@ -813,8 +810,9 @@ Dynamic float array mapping
 :   Set to `false`. Disables automatic throttling of merge I/O, allowing merges to proceed at full speed.
 
 ### `vectordb_columnar` [dense-vector-vectordb-columnar-mode]
-
-{applies_to}`stack: preview 9.6+`
+```{applies_to}
+stack: preview 9.6+
+```
 
 The `vectordb_columnar` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting) combines the vector search defaults of [`vectordb_document`](#dense-vector-vectordb-document-mode) with the [columnar](/reference/elasticsearch/columnar/index.md) storage model. Columnar modes store each field once, as doc values, and reconstruct `_source` from them, which reduces the storage footprint of the non-vector fields that accompany your vectors. Unlike the other columnar modes, `vectordb_columnar` is optimized for search rather than analytics, so `dense_vector` and `text` fields are also indexed by default. This makes it suitable for both vector search and hybrid search that combines text with vectors.
 
@@ -858,9 +856,9 @@ For updating all HNSW types (`hnsw`, `int8_hnsw`, `int4_hnsw`, `bbq_hnsw`) the n
 
 Updating `type` in `index_options` will fail in all other scenarios.
 
-Switching `types` won’t re-index vectors that have already been indexed (they will keep using their original `type`), vectors being indexed after the change will use the new `type` instead.
+Switching `types` won't re-index vectors that have already been indexed (they will keep using their original `type`), vectors being indexed after the change will use the new `type` instead.
 
-For example, it’s possible to define a dense vector field that utilizes the `flat` type (raw float32 arrays) for a first batch of data to be indexed.
+For example, it's possible to define a dense vector field that utilizes the `flat` type (raw float32 arrays) for a first batch of data to be indexed.
 
 ```console
 PUT my-index-000001
@@ -901,6 +899,4 @@ Vectors indexed before this change will keep using the `flat` type (raw float32 
 
 In order to have all the vectors updated to the new type, either reindexing or force merging should be used.
 
-For debugging purposes, it’s possible to inspect how many segments (and docs) exist for each `type` with the [Index Segments API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-indices-segments).
-
-
+For debugging purposes, it's possible to inspect how many segments (and docs) exist for each `type` with the [Index Segments API]({{es-apis}}operation/operation-indices-segments).

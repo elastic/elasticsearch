@@ -1026,7 +1026,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
             indexEngineLocalReaderListenerForShard.onLocalReaderClosed(
                 firstCommit.getGeneration(),
-                Set.of(getPrimaryTermAndGenerationForCommit(secondCommit))
+                Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(secondCommit)))
             );
 
             List<String> expectedDeletedFiles = firstCommit.getCommitFiles()
@@ -1410,7 +1410,10 @@ public class StatelessCommitServiceTests extends ESTestCase {
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
                 .onLocalReaderClosed(
                     initialCommits.get(initialCommits.size() - 1).getGeneration(),
-                    Set.of(getPrimaryTermAndGenerationForCommit(firstCommit), getPrimaryTermAndGenerationForCommit(mergedCommit))
+                    Set.of(
+                        new BccBlob(getPrimaryTermAndGenerationForCommit(firstCommit)),
+                        new BccBlob(getPrimaryTermAndGenerationForCommit(mergedCommit))
+                    )
                 );
 
             var expectedDeletedCommits = initialCommits.stream()
@@ -1795,7 +1798,10 @@ public class StatelessCommitServiceTests extends ESTestCase {
             assert recoveryCommit.getGeneration() == indexingShardState.latestCommit().lastCompoundCommit().generation();
             commitService.markCommitDeleted(shardId, recoveryCommit.getGeneration());
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(getPrimaryTermAndGenerationForCommit(mergedCommit)));
+                .onLocalReaderClosed(
+                    recoveryCommit.getGeneration(),
+                    Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(mergedCommit)))
+                );
 
             // The search node is still using commit 9, that contains references to all previous commits;
             // therefore we should retain all commits.
@@ -1967,7 +1973,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
 
             commitService.markCommitDeleted(shardId, recoveryCommit.getGeneration());
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(getPrimaryTermAndGenerationForCommit(newCommit)));
+                .onLocalReaderClosed(recoveryCommit.getGeneration(), Set.of(new BccBlob(getPrimaryTermAndGenerationForCommit(newCommit))));
             HashSet<StaleCompoundCommit> newDeleted = new HashSet<>(expectedDeletedCommits);
             newDeleted.add(staleCommit(shardId, recoveryCommit));
             // markCommitDeleted and onLocalReaderClosed release the recovery commit's local references synchronously, but the commit is
@@ -2851,7 +2857,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 commitService.markCommitDeleted(shardId, initialCommit.getGeneration());
             }
             commitService.getIndexEngineLocalReaderListenerForShard(shardId)
-                .onLocalReaderClosed(commit.getGeneration(), Set.of(mergedCommitPTG));
+                .onLocalReaderClosed(commit.getGeneration(), Set.of(new BccBlob(mergedCommitPTG)));
 
             assertThat(deletedBCCs, is(empty()));
 
@@ -3485,7 +3491,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             );
             indexEngineLocalReaderListenerForShard.onLocalReaderClosed(
                 bccsWithNonMergedCommits.get(bccsWithNonMergedCommits.size() - 1).generation(),
-                Set.of(mergePrimaryTermAndGeneration)
+                Set.of(new BccBlob(mergePrimaryTermAndGeneration))
             );
             fakeSearchNode.respondWithUsedCommitsToUploadNotify(mergePrimaryTermAndGeneration, mergePrimaryTermAndGeneration);
 
@@ -4164,33 +4170,35 @@ public class StatelessCommitServiceTests extends ESTestCase {
         boolean markDeleted
     ) {
         var indexEngineLocalReaderListenerForShard = commitService.getIndexEngineLocalReaderListenerForShard(shardId);
-        Map<Long, Set<PrimaryTermAndGeneration>> openReaders = Stream.concat(usedCommits.stream(), unusedCommits.stream())
+        Map<Long, Set<Blob>> openReaders = Stream.concat(usedCommits.stream(), unusedCommits.stream())
             .collect(
                 Collectors.toMap(
                     FilterIndexCommit::getGeneration,
-                    commit -> resolveBCCDependenciesForCommit(commitService, shardId, getPrimaryTermAndGenerationForCommit(commit))
+                    commit -> resolveBlobDependenciesForCommit(commitService, shardId, getPrimaryTermAndGenerationForCommit(commit))
                 )
             );
 
         for (StatelessCommitRef indexCommit : unusedCommits) {
-            var referencedBCCs = openReaders.remove(indexCommit.getGeneration());
-            assert referencedBCCs.isEmpty() == false;
+            var referencedBlobs = openReaders.remove(indexCommit.getGeneration());
+            assert referencedBlobs.isEmpty() == false;
 
-            Set<PrimaryTermAndGeneration> openLocalBCCs = openReaders.values()
-                .stream()
-                .flatMap(Collection::stream)
-                .collect(Collectors.toSet());
-            long bccHoldingCommit = referencedBCCs.stream().max(PrimaryTermAndGeneration::compareTo).get().generation();
+            Set<Blob> openLocalBlobs = openReaders.values().stream().flatMap(Collection::stream).collect(Collectors.toSet());
+            long bccHoldingCommit = referencedBlobs.stream()
+                .filter(BccBlob.class::isInstance)
+                .map(blob -> ((BccBlob) blob).termAndGeneration())
+                .max(PrimaryTermAndGeneration::compareTo)
+                .get()
+                .generation();
 
             boolean deleteFirst = markDeleted && randomBoolean();
             if (deleteFirst == false) {
-                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBCCs);
+                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBlobs);
             }
             if (markDeleted) {
                 commitService.markCommitDeleted(shardId, indexCommit.getGeneration());
             }
             if (deleteFirst || randomBoolean()) {
-                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBCCs);
+                indexEngineLocalReaderListenerForShard.onLocalReaderClosed(bccHoldingCommit, openLocalBlobs);
             }
         }
     }
@@ -4199,12 +4207,12 @@ public class StatelessCommitServiceTests extends ESTestCase {
         return new PrimaryTermAndGeneration(initialCommit.getPrimaryTerm(), initialCommit.getGeneration());
     }
 
-    private static Set<PrimaryTermAndGeneration> resolveBCCDependenciesForCommit(
+    private static Set<Blob> resolveBlobDependenciesForCommit(
         StatelessCommitService commitService,
         ShardId shardId,
         PrimaryTermAndGeneration commit
     ) {
-        return commitService.getCommitBCCResolverForShard(shardId).resolveReferencedBCCsForCommit(commit.generation());
+        return commitService.getCommitBlobsDependenciesResolverForShard(shardId).resolveReferencedBlobsForCommit(commit.generation());
     }
 
     private void randomlyUseInitializingEmpty(FakeStatelessNode testHarness) {

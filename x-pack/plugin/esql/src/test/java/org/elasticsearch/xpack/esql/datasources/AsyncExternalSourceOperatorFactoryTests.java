@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -111,6 +112,7 @@ import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -1000,7 +1002,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("id", DataType.LONG), ref("value", DataType.INTEGER), ref("year", DataType.INTEGER));
 
         // Non-identity, data-only mapping (cast id INT->LONG) so adaptSchema does not short-circuit.
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("value", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("value", DataType.INTEGER, false))
+        );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { DataType.LONG, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             filePath,
@@ -1082,7 +1086,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("a", DataType.INTEGER), ref("b", DataType.INTEGER), ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("a", DataType.INTEGER), ref("city", DataType.INTEGER), ref("b", DataType.INTEGER))
+            List.of(
+                datasetColumn("a", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("b", DataType.INTEGER, false)
+            )
         );
         // File-natural mapping of data columns [a, b] into physical [a, city, b].
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 2 }, null);
@@ -1159,7 +1167,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("extra", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("extra", DataType.INTEGER, false))
+        );
         // Unified-width non-identity mapping: id, city (missing), extra. Width 3 vs query width 1.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, 1 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1228,7 +1238,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("id", DataType.INTEGER), ref("city", DataType.INTEGER), ref("extra", DataType.INTEGER))
+            List.of(
+                datasetColumn("id", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("extra", DataType.INTEGER, false)
+            )
         );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1, 2 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1406,7 +1420,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * (an unranged GET from byte 0).
      */
     public void testEmptyProjectionNonLeadingSplitWithReadSchemaSkipsMetadata() throws Exception {
-        List<Attribute> pin = List.of(ref("col0", DataType.KEYWORD), ref("col1", DataType.INTEGER), ref("col2", DataType.DOUBLE));
+        List<DatasetField> pin = List.of(
+            datasetColumn("col0", DataType.KEYWORD, false),
+            datasetColumn("col1", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.DOUBLE, false)
+        );
         CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit(pin);
 
         assertEquals("pinned empty-projection split must not re-infer via metadata()", 0, formatReader.metadataCalls());
@@ -1424,7 +1442,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * {@code withSchema} from that inference. Mixed-version coordinators ship {@code readSchema == null}.
      */
     public void testEmptyProjectionNonLeadingSplitWithoutReadSchemaStillBinds() throws Exception {
-        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<Attribute>) null);
+        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<DatasetField>) null);
 
         assertEquals("unpinned empty-projection split still infers via metadata()", 1, formatReader.metadataCalls());
         assertNotNull(formatReader.withSchemaReceived());
@@ -1458,7 +1476,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertEquals("read() still emits a page", 1, formatReader.readCalls());
     }
 
-    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<Attribute> readSchema) throws Exception {
+    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<DatasetField> readSchema) throws Exception {
         StoragePath path = StoragePath.of("s3://bucket/data.csv");
         FileSplit split = FileSplit.withReadSchema(
             "file",
@@ -2670,6 +2688,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             )
         );
+        List<DatasetField> splitSchema = ExternalSchema.fieldsOf(readSchema);
         List<ExternalSplit> splits = List.of(
             FileSplit.withReadSchema(
                 "test",
@@ -2680,9 +2699,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.RANGE_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             ),
-            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, readSchema),
+            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, splitSchema),
             FileSplit.withReadSchema(
                 "test",
                 path,
@@ -2692,7 +2711,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -2754,7 +2773,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                ExternalSchema.fieldsOf(readSchema)
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -3110,8 +3129,18 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         lastCfg.put(FileSplitProvider.FILE_LENGTH_KEY, Long.toString(payload.length));
         lastCfg.put(FileSplitProvider.LAST_SPLIT_KEY, "true");
         List<ExternalSplit> splits = List.of(
-            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, attributes),
-            FileSplit.withReadSchema("test", path, headLen, payload.length - headLen, "csv", lastCfg, Map.of(), null, attributes)
+            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, ExternalSchema.fieldsOf(attributes)),
+            FileSplit.withReadSchema(
+                "test",
+                path,
+                headLen,
+                payload.length - headLen,
+                "csv",
+                lastCfg,
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(attributes)
+            )
         );
         ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
 
@@ -4992,7 +5021,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5049,7 +5078,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5763,7 +5792,10 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * this narrowing, CsvFormatReader.initProjection throws "Column not found".
      */
     public void testPerFileQueryProjectionDropsColumnsMissingFromFile() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.INTEGER));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.INTEGER, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age"), result);
@@ -5775,7 +5807,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * the file's natural schema) lines up with the reader's output.
      */
     public void testPerFileQueryProjectionPreservesFileNaturalOrder() {
-        List<Attribute> fileSchema = List.of(attr("age", DataType.LONG), attr("name", DataType.KEYWORD), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "city"), result);
@@ -5795,7 +5831,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * projection ordered by the file's natural layout. Confirms FFW/STRICT behavior is unchanged.
      */
     public void testPerFileQueryProjectionIdentityWhenFileHasEveryProjectedColumn() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.LONG), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age", "city"), result);
@@ -8449,11 +8489,14 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * is identity; this override is required or the pin would never be observed.
      */
     private static class CountingBindAndSplitReader implements NoConfigFormatReader {
-        static final List<Attribute> INFERRED_SCHEMA = List.of(ref("inferred_a", DataType.KEYWORD), ref("inferred_b", DataType.LONG));
+        static final List<DatasetField> INFERRED_SCHEMA = List.of(
+            datasetColumn("inferred_a", DataType.KEYWORD, false),
+            datasetColumn("inferred_b", DataType.LONG, false)
+        );
 
         private final AtomicInteger metadataCalls;
         private final AtomicInteger readCalls;
-        private volatile List<Attribute> withSchemaReceived;
+        private volatile List<DatasetField> withSchemaReceived;
         private volatile boolean replaced;
 
         CountingBindAndSplitReader() {
@@ -8473,7 +8516,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             return readCalls.get();
         }
 
-        List<Attribute> withSchemaReceived() {
+        List<DatasetField> withSchemaReceived() {
             return withSchemaReceived;
         }
 
@@ -8482,7 +8525,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             metadataCalls.incrementAndGet();
             return new SourceMetadata() {
                 @Override
-                public List<Attribute> schema() {
+                public List<DatasetField> schema() {
                     return INFERRED_SCHEMA;
                 }
 
@@ -8499,7 +8542,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             withSchemaReceived = schema;
             // A distinct instance: production must assign fileReader = withSchema(...). Returning this
             // would let a dropped assignment still pass, because the original would both record and read.
@@ -8972,17 +9015,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             drain(object);
-            return new SimpleSourceMetadata(
-                List.of(
-                    new FieldAttribute(
-                        Source.EMPTY,
-                        "n",
-                        new EsField("n", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
-                    )
-                ),
-                "ndjson",
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("n", DataType.INTEGER, true)), "ndjson", object.path().toString());
         }
 
         @Override

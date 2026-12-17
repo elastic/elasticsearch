@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
@@ -14,6 +15,10 @@ import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.client.Request;
+import org.elasticsearch.client.RequestOptions;
+import org.elasticsearch.client.Response;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -31,6 +36,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.SecurityIntegTestCase;
 import org.elasticsearch.test.SecuritySettingsSource;
 import org.elasticsearch.test.SecuritySettingsSourceField;
+import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.async.AsyncSearchSecurity;
@@ -48,7 +54,6 @@ import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
-import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamSearchSecurity;
@@ -78,7 +83,9 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Stored streams on a cluster with security, with real users that the security plugin authenticates.
@@ -97,6 +104,8 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     private static final String USER_2 = "stream_user2";
     /** May run as {@link #USER_1}. */
     private static final String RUN_AS_USER = "stream_run_as";
+    /** Has the built-in {@code superuser} role. */
+    private static final String SUPERUSER = "stream_superuser";
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -106,7 +115,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
     @Override
     protected String configUsers() {
         StringBuilder users = new StringBuilder(super.configUsers());
-        for (String user : List.of(USER_1, USER_2, RUN_AS_USER)) {
+        for (String user : List.of(USER_1, USER_2, RUN_AS_USER, SUPERUSER)) {
             users.append(user).append(':').append(SecuritySettingsSource.TEST_PASSWORD_HASHED).append('\n');
         }
         return users.toString();
@@ -114,7 +123,18 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
 
     @Override
     protected String configUsersRoles() {
-        return super.configUsersRoles() + "stream_reader:" + USER_1 + "," + USER_2 + "\n" + "stream_run_as:" + RUN_AS_USER + "\n";
+        return super.configUsersRoles()
+            + "stream_reader:"
+            + USER_1
+            + ","
+            + USER_2
+            + "\n"
+            + "stream_run_as:"
+            + RUN_AS_USER
+            + "\n"
+            + "superuser:"
+            + SUPERUSER
+            + "\n";
     }
 
     @Override
@@ -144,6 +164,11 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
             .put(XPackSettings.API_KEY_SERVICE_ENABLED_SETTING.getKey(), true)
             .build();
+    }
+
+    @Override
+    protected boolean addMockHttpTransport() {
+        return false;
     }
 
     @Before
@@ -296,41 +321,159 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         }
     }
 
-    /**
-     * Negative tests until {@code RBACEngine} is wired in.
-     * What the stream GET does today on a cluster with security: it fails for everyone, the owner of the stream included, before the
-     * action runs. The request carries a stream id and no indices, and {@code RBACEngine} does not know the action as one of  those, as
-     * it knows the async GET. So the owner check of the action is never reached.
-     * <p>
-     * TODO (follow-up): add the action to {@code RBACEngine#isAsyncRelatedAction}, and replace this test with the ones of a GET that
-     *  works: the owner reads the stream, and everyone else gets the 404 of {@link #testStreamSearchSecurityChecksTheOwner}.
-     */
-    public void testGetIsRejectedByTheAuthorizationEngine() throws Exception {
-        indexDocs();
-        Map<String, String> owner = Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD));
-        String streamId = storeStream(owner);
+    public void testGetReturnsTheStreamToItsOwnerOnly() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
         // waits until the stream is stored
         storedHeaders(streamId);
-        Client nodeClient = internalCluster().getInstance(Client.class);
 
-        for (String user : List.of(USER_1, USER_2)) {
-            Client client = nodeClient.filterWithHeader(Map.of("Authorization", basicAuthHeaderValue(user, PASSWORD)));
-            GetStreamResultRequest request = new GetStreamResultRequest(
+        // The metadata is read with a realtime get and the pages with a search, which sees them only after the refresh that is made with
+        // the final status. Until then the owner's read finds the stream but not all of its rows.
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        // run-as authorizes with the role of the effective user and checks the owner against the stored headers of that user
+        assertBusy(
+            () -> assertReadsEveryRow(
+                getStream(RUN_AS_USER, Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1), streamId),
                 streamId,
-                0,
-                GetStreamResultRequest.NO_LIMIT,
-                GetStreamResultRequest.NO_LIMIT,
-                null
-            );
-            expectThrows(
-                AssertionError.class,
-                containsString("only scroll and async-search related requests are known indices api"),
-                () -> client.execute(EsqlStreamGetResultAction.INSTANCE, request).actionGet(TimeValue.timeValueSeconds(30))
-            );
+                docCount
+            )
+        );
+
+        // a user with the same role is not the owner: the stream is not found
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, streamId));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+
+        // a user that may read no index is not authorized for the action, whatever the id
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, streamId));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+
+        // a stream that does not exist looks the same, to its would-be owner too
+        String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
+        ResponseException e = expectThrows(ResponseException.class, () -> getStream(USER_1, unknown));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+    }
+
+    public void testGetOfAStreamStartedAsRunAs() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(
+            Map.of("Authorization", basicAuthHeaderValue(RUN_AS_USER, PASSWORD), AuthenticationServiceField.RUN_AS_USER_HEADER, USER_1)
+        );
+        storedHeaders(streamId);
+
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, streamId));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, streamId));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+    }
+
+    public void testDeleteIsDeniedUntilItHasAnOwnerCheck() throws Exception {
+        // the engine denies before any stream is looked up, so the id does not have to exist
+        String streamId = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
+        for (String user : List.of(USER_1, USER_2)) {
+            Request delete = new Request("DELETE", "/_query/stream/" + streamId);
+            delete.setOptions(RequestOptions.DEFAULT.toBuilder().addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD)));
+            ResponseException denied = expectThrows(ResponseException.class, () -> getRestClient().performRequest(delete));
+            assertThat(denied.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+        }
+    }
+
+    public void testStoredStreamsCannotBeReadDirectly() throws Exception {
+        int docCount = indexDocs();
+        String streamId = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
+        storedHeaders(streamId);
+        // The metadata is read with a realtime get, but the pages only show in a search after the refresh made with the final status.
+        // The wildcard assertions below find nothing from this index when it is blocked, so they must not run before the pages are there.
+        assertBusy(() -> assertReadsEveryRow(getStream(USER_1, streamId), streamId, docCount));
+
+        Map<String, String> kibana = Map.of(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "kibana");
+        for (Map<String, String> headers : List.of(Map.<String, String>of(), kibana)) {
+            // The superuser has every privilege, restricted indices included, so it is the net-new index that rejects the request.
+            assertRejected(SUPERUSER, headers, 400, "GET", "/" + INDEX + "/_search", null);
+            assertRejected(SUPERUSER, headers, 400, "GET", "/" + INDEX + "/_doc/" + streamId, null);
+            assertRejected(SUPERUSER, headers, 400, "GET", "/" + INDEX + "/_count", null);
+            assertRejected(SUPERUSER, headers, 400, "POST", "/_query", "{\"query\": \"FROM " + INDEX + "\"}");
+            // A pattern does not match it: the stream is stored, yet no hit or row comes from its index. A system index is hidden, and
+            // "*" and "_all" leave hidden indices out by default, so they are also searched with the hidden ones included, which is
+            // what the net-new filtering has to stop.
+            for (String pattern : List.of("*", "_all", ".esql-stream-*", ".esql-stream-results*")) {
+                assertSearchSkipsStreamIndex(SUPERUSER, headers, "/" + pattern + "/_search?size=1000");
+                assertSearchSkipsStreamIndex(SUPERUSER, headers, "/" + pattern + "/_search?size=1000&expand_wildcards=open,hidden");
+            }
+            // A pattern that only matches the stream index has no index to query: no rows, not an error.
+            assertQuerySkipsStreamIndex(SUPERUSER, headers, ".esql-stream-*", true);
+            assertQuerySkipsStreamIndex(SUPERUSER, headers, "*", false);
+            assertQuerySkipsStreamIndex(USER_1, headers, ".esql-stream-*", true);
+            // A role without allow_restricted_indices is refused by the privilege check, before the net-new check is reached.
+            assertRejected(USER_1, headers, 403, "GET", "/" + INDEX + "/_search", null);
+            assertRejected(USER_1, headers, 403, "GET", "/" + INDEX + "/_doc/" + streamId, null);
+            // ES|QL leaves out the indices the user has no privilege on, so the name is an unknown index to it, not a 403.
+            assertRejected(USER_1, headers, 400, "POST", "/_query", "{\"query\": \"FROM " + INDEX + "\"}");
         }
     }
 
     // helpers
+
+    private static void assertRejected(String user, Map<String, String> headers, int status, String method, String path, String body)
+        throws IOException {
+        Request request = new Request(method, path);
+        if (body != null) {
+            request.setJsonEntity(body);
+        }
+        RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
+            .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
+        headers.forEach(options::addHeader);
+        request.setOptions(options);
+        ResponseException e = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
+        String message = user + " " + method + " " + path + " " + headers + ": " + e.getMessage();
+        assertThat(message, e.getResponse().getStatusLine().getStatusCode(), equalTo(status));
+        assertThat(message, EntityUtils.toString(e.getResponse().getEntity()), containsString(INDEX));
+    }
+
+    private static void assertSearchSkipsStreamIndex(String user, Map<String, String> headers, String path) throws IOException {
+        Map<String, Object> response = performAs(user, headers, "GET", path, null);
+        List<Map<String, Object>> hits = ObjectPath.evaluate(response, "hits.hits");
+        assertThat(path + " " + headers + ": " + response, hits.stream().map(h -> (String) h.get("_index")).toList(), not(hasItem(INDEX)));
+    }
+
+    private static void assertQuerySkipsStreamIndex(
+        String user,
+        Map<String, String> headers,
+        String pattern,
+        boolean patternMatchesOnlyStreamIndex
+    ) throws IOException {
+        Map<String, Object> response = performAs(
+            user,
+            headers,
+            "POST",
+            "/_query",
+            "{\"query\": \"FROM " + pattern + " METADATA _index | KEEP _index | LIMIT 1000\"}"
+        );
+        List<List<Object>> values = ObjectPath.evaluate(response, "values");
+        String message = user + " " + pattern + " " + headers + ": " + response;
+        assertThat(message, values.stream().map(row -> row.get(0)).toList(), not(hasItem(INDEX)));
+        assertThat(message, values.isEmpty(), equalTo(patternMatchesOnlyStreamIndex));
+    }
+
+    private static Map<String, Object> performAs(String user, Map<String, String> headers, String method, String path, String body)
+        throws IOException {
+        Request request = new Request(method, path);
+        if (body != null) {
+            request.setJsonEntity(body);
+        }
+        RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
+            .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
+        headers.forEach(options::addHeader);
+        request.setOptions(options);
+        return XContentHelper.convertToMap(
+            JsonXContent.jsonXContent,
+            EntityUtils.toString(getRestClient().performRequest(request).getEntity()),
+            false
+        );
+    }
 
     /** The authentication the security plugin gives a request with the credentials of this user. */
     private static Authentication authenticate(String user) {
@@ -367,7 +510,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         return security.currentUserHasAccessToTaskWithHeaders(storedHeaders);
     }
 
-    private void indexDocs() {
+    private int indexDocs() {
         assertAcked(prepareCreate(SOURCE_INDEX).setMapping("value", "type=integer"));
         int docCount = between(10, 50);
         List<IndexRequestBuilder> docs = new ArrayList<>(docCount);
@@ -375,6 +518,30 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             docs.add(client().prepareIndex(SOURCE_INDEX).setSource(Map.of("value", i)));
         }
         indexRandom(true, docs);
+        return docCount;
+    }
+
+    private static void assertReadsEveryRow(Response response, String streamId, int docCount) throws IOException {
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+        List<String> lines = EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8).lines().toList();
+        Map<String, Object> first = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getFirst(), false);
+        Map<String, Object> last = XContentHelper.convertToMap(JsonXContent.jsonXContent, lines.getLast(), false);
+        assertThat(first.get(STREAM_ID_FIELD), equalTo(streamId));
+        assertThat("every line between the first and the last is a row", lines.size() - 2, equalTo(docCount));
+        assertThat(last.get("complete"), equalTo(true));
+    }
+
+    private static Response getStream(String user, String streamId) throws IOException {
+        return getStream(user, Map.of(), streamId);
+    }
+
+    private static Response getStream(String user, Map<String, String> extraHeaders, String streamId) throws IOException {
+        Request request = new Request("GET", "/_query/stream/" + streamId);
+        RequestOptions.Builder options = RequestOptions.DEFAULT.toBuilder()
+            .addHeader("Authorization", basicAuthHeaderValue(user, PASSWORD));
+        extraHeaders.forEach(options::addHeader);
+        request.setOptions(options);
+        return getRestClient().performRequest(request);
     }
 
     /**

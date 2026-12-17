@@ -479,6 +479,32 @@ public class SearchExecutionContextTests extends ESTestCase {
         assertEquals("Runtime field [field] was set to null but its removal is not supported in this context", exception.getMessage());
     }
 
+    public void testIsRuntimeField() {
+        MappingLookup mappingLookup = createMappingLookup(
+            List.of(new MockFieldMapper.FakeFieldType("pig"), new MockFieldMapper.FakeFieldType("cat")),
+            List.of(new TestRuntimeField("runtime", "long"), new TestRuntimeField("pig", "keyword"))
+        );
+        SearchExecutionContext context = createSearchExecutionContext(
+            "uuid",
+            null,
+            mappingLookup,
+            Map.of("dog", Map.of("type", "long"), "cat", Map.of("type", "keyword"))
+        );
+        for (String runtime : List.of("runtime", "pig", "dog", "cat")) {
+            assertTrue(runtime, context.isRuntimeField(runtime, context.getFieldType(runtime)));
+        }
+        assertFalse(context.isRuntimeField("cat", mappingLookup.getFieldType("cat")));
+        assertFalse(context.isRuntimeField("runtime", null));
+        assertFalse(context.isRuntimeField("missing", context.getFieldType("missing")));
+        SearchExecutionContext mappedOnly = createSearchExecutionContext(
+            "uuid",
+            null,
+            createMappingLookup(List.of(new MockFieldMapper.FakeFieldType("cat")), List.of()),
+            Map.of()
+        );
+        assertFalse(mappedOnly.isRuntimeField("cat", mappedOnly.getFieldType("cat")));
+    }
+
     public void testSearchRequestRuntimeFieldsAndMultifieldDetection() {
         Map<String, Object> runtimeMappings = Map.ofEntries(
             Map.entry("cat", Map.of("type", "keyword")),

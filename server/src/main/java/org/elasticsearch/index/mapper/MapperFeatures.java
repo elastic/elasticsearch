@@ -226,6 +226,12 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = new NodeFeature(
         "mapper.dense_vector.encoded_vector_requires_dims"
     );
+    /**
+     * A component template without {@code index.mode} is accepted if its mappings are valid in either the standard or the columnar mode.
+     */
+    public static final NodeFeature COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION = new NodeFeature(
+        "mapper.component_template.columnar_fallback_validation"
+    );
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -358,7 +364,8 @@ public class MapperFeatures implements FeatureSpecification {
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
             EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
-            DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS
+            DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS,
+            COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION
         );
     }
 }

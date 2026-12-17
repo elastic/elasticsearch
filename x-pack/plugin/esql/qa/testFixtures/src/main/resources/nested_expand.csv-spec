@@ -110,3 +110,247 @@ id:keyword | items.sku:keyword | events.start:integer
 3          | c                 | 30
 3          | c                 | 31
 ;
+
+renameParentBeforeExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| RENAME id AS order
+| NESTED_EXPAND items
+| KEEP order, items.sku, items.qty
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword | items.qty:long
+1             | a                 | 1
+1             | b                 | 2
+2             | null              | null
+3             | c                 | 5
+;
+
+renameParentAfterExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| NESTED_EXPAND items
+| RENAME id AS order
+| KEEP order, items.sku, items.qty
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword | items.qty:long
+1             | a                 | 1
+1             | b                 | 2
+2             | null              | null
+3             | c                 | 5
+;
+
+dropParentBeforeExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| DROP id
+| NESTED_EXPAND items
+| SORT items.sku NULLS LAST
+;
+
+items.qty:long | items.sku:keyword
+1              | a
+2              | b
+5              | c
+null           | null
+;
+
+dropParentAfterExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| NESTED_EXPAND items
+| DROP id
+| SORT items.sku NULLS LAST
+;
+
+items.qty:long | items.sku:keyword
+1              | a
+2              | b
+5              | c
+null           | null
+;
+
+filterOnParentRenamedBeforeExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| RENAME id AS order
+| NESTED_EXPAND items
+| WHERE order == "1"
+| KEEP order, items.sku
+| SORT items.sku
+;
+
+order:keyword | items.sku:keyword
+1             | a
+1             | b
+;
+
+evalOnParentBeforeExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| EVAL label = CONCAT("order-", id)
+| NESTED_EXPAND items
+| KEEP label, items.sku
+| SORT label, items.sku
+;
+
+label:keyword | items.sku:keyword
+order-1       | a
+order-1       | b
+order-2       | null
+order-3       | c
+;
+
+statsByParentRenamedBeforeExpand
+required_capability: nested_expand
+
+FROM nested_orders
+| RENAME id AS order
+| NESTED_EXPAND items
+| STATS rows = COUNT(*), skus = COUNT(items.sku) BY order
+| SORT order
+;
+
+rows:long | skus:long | order:keyword
+2         | 2         | 1
+1         | 0         | 2
+1         | 1         | 3
+;
+
+twoCollectionsAfterRenamingParent
+required_capability: nested_expand
+
+FROM nested_orders
+| RENAME id AS order
+| NESTED_EXPAND items
+| NESTED_EXPAND events
+| KEEP order, items.sku, events.start
+| SORT order, items.sku, events.start
+;
+
+order:keyword | items.sku:keyword | events.start:integer
+1             | a                 | 10
+1             | b                 | 10
+2             | null              | null
+3             | c                 | 30
+3             | c                 | 31
+;
+
+expandInForkBranches
+required_capability: nested_expand
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (NESTED_EXPAND items | WHERE items.qty > 1) (NESTED_EXPAND items | WHERE items.qty <= 1)
+| KEEP _fork, id, items.sku
+| SORT _fork, id, items.sku
+;
+
+_fork:keyword | id:keyword | items.sku:keyword
+fork1         | 1          | b
+fork1         | 3          | c
+fork2         | 1          | a
+;
+
+expandInForkBranchesAfterRenamingParent
+required_capability: nested_expand
+required_capability: fork_v9
+
+FROM nested_orders
+| RENAME id AS order
+| FORK (NESTED_EXPAND items | WHERE items.qty > 1) (NESTED_EXPAND items | WHERE items.qty <= 1)
+| KEEP _fork, order, items.sku
+| SORT _fork, order, items.sku
+;
+
+_fork:keyword | order:keyword | items.sku:keyword
+fork1         | 1             | b
+fork1         | 3             | c
+fork2         | 1             | a
+;
+
+expandInSubquery
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | NESTED_EXPAND items | KEEP id, items.sku)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+1          | null
+2          | null
+2          | null
+3          | c
+3          | null
+;
+
+expandInSubqueryWithoutKeep
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | NESTED_EXPAND items)
+| STATS rows = COUNT(*), skus = COUNT(items.sku), qty = SUM(items.qty)
+;
+
+rows:long | skus:long | qty:long
+7         | 3         | 8
+;
+
+expandInSubqueryNextToIndexWithoutNested
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM sample_data, (FROM nested_orders | NESTED_EXPAND items)
+| STATS rows = COUNT(*), orders = COUNT(id), skus = COUNT(items.sku), hosts = COUNT(client_ip)
+;
+
+rows:long | orders:long | skus:long | hosts:long
+11        | 4           | 3         | 7
+;
+
+expandInTwoSubqueries
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM (FROM nested_orders | NESTED_EXPAND items), (FROM nested_orders | WHERE id == "3" | NESTED_EXPAND items)
+| KEEP id, items.sku
+| SORT id, items.sku
+;
+
+id:keyword | items.sku:keyword
+1          | a
+1          | b
+2          | null
+3          | c
+3          | c
+;
+
+renameParentBeforeExpandInSubquery
+required_capability: nested_expand
+required_capability: subquery_in_from_command
+
+FROM nested_orders, (FROM nested_orders | RENAME id AS order | NESTED_EXPAND items | KEEP order, items.sku)
+| WHERE order IS NOT NULL
+| KEEP order, items.sku
+| SORT order, items.sku
+;
+
+order:keyword | items.sku:keyword
+1             | a
+1             | b
+2             | null
+3             | c
+;

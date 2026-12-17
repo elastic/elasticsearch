@@ -8,24 +8,21 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.core.Strings;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.index.EsIndex;
-import org.elasticsearch.xpack.esql.index.IndexProperties;
-import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
+import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.junit.Before;
 
 import java.util.List;
-import java.util.Map;
 
+import static org.elasticsearch.xpack.core.enrich.EnrichPolicy.MATCH_TYPE;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -40,6 +37,8 @@ import static org.hamcrest.Matchers.hasSize;
  * {@code LogicalPlanOptimizerSubqueryJoinGoldenTests}.
  */
 public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
+
+    private static final String LEFT_JOIN_LANGUAGES = "LEFT OUTER JOIN (FROM languages) ON language_code";
 
     private static final String JOIN_LANGUAGES = """
         FROM test
@@ -215,6 +214,153 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * A subquery column holds the subquery's result, not a field of the indices the main query reads, so it can't be searched, as a
+     * field of a {@code LOOKUP JOIN} can't.
+     */
+    public void testFullTextFunctionOnSubqueryColumn() {
+        assertSearchOnSubqueryColumnRejected("MATCH(language_name, \"French\")", "[MATCH] function");
+        assertSearchOnSubqueryColumnRejected("MATCH_PHRASE(language_name, \"French\")", "[MATCH_PHRASE] function");
+        assertSearchOnSubqueryColumnRejected("language_name : \"French\"", "[:] operator");
+    }
+
+    private void assertSearchOnSubqueryColumnRejected(String searchPredicate, String expectedOperatorLabel) {
+        for (String joinType : List.of("LEFT OUTER JOIN", "INNER JOIN")) {
+            analyzer().error(
+                Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s (FROM languages) ON language_code
+                    | WHERE %s
+                    """, joinType, searchPredicate),
+                containsString(
+                    Strings.format(
+                        "%s cannot operate on [language_name], supplied by a JOIN on a subquery [%s (FROM languages) ON language_code]",
+                        expectedOperatorLabel,
+                        joinType
+                    )
+                )
+            );
+        }
+    }
+
+    public void testKnnOnSubqueryColumn() {
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (ROW language_code = 1, v = TO_DENSE_VECTOR([1.0, 2.0])) ON language_code
+            | WHERE KNN(v, [1.0, 2.0])
+            """, containsString("[KNN] function cannot operate on [v], supplied by a JOIN on a subquery"));
+    }
+
+    /**
+     * The searched column is followed back to the join through the commands after it, as a field of a {@code LOOKUP JOIN} is,
+     * however the subquery defines the column. A conversion that doesn't change how the values match still searches the column.
+     */
+    public void testFullTextFunctionOnSubqueryColumnThroughCommands() {
+        analyzer().error(JOIN_LANGUAGES + """
+            | RENAME language_name AS l
+            | WHERE MATCH(l, "French")
+            """, containsString(matchOnSubqueryColumnError("l", LEFT_JOIN_LANGUAGES)));
+        analyzer().error(JOIN_LANGUAGES + """
+            | MV_EXPAND language_name
+            | WHERE MATCH(language_name, "French")
+            """, containsString(matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES)));
+        analyzer().error(JOIN_LANGUAGES + """
+            | WHERE MATCH(TO_STRING(language_name), "French")
+            """, containsString(matchOnSubqueryColumnError("TO_STRING(language_name)", LEFT_JOIN_LANGUAGES)));
+        for (String subqueryCommand : List.of("RENAME language_name AS l", "EVAL l = language_name")) {
+            String join = Strings.format("LEFT OUTER JOIN (FROM languages | %s) ON language_code", subqueryCommand);
+            analyzer().error(Strings.format("""
+                FROM test
+                | EVAL language_code = languages
+                | %s
+                | WHERE MATCH(l, "French")
+                """, join), containsString(matchOnSubqueryColumnError("l", join)));
+        }
+    }
+
+    /**
+     * A {@code FORK} or {@code UNION ALL} merges the columns of its branches, so the searched column is followed into each branch, as a
+     * field of a {@code LOOKUP JOIN} is: when every branch outputs a field or a subquery column of that name, the column of the last
+     * branch decides. The {@code LIMIT}s keep the search above the merge.
+     */
+    public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
+        String expectedError = matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES);
+        for (String query : List.of(JOIN_LANGUAGES + """
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+            | SORT emp_no
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """)) {
+            analyzer().error(query, containsString(expectedError));
+        }
+    }
+
+    /**
+     * The subquery's column replaces the left column of the same name, so the search is of the subquery's column.
+     */
+    public void testFullTextFunctionOnSubqueryColumnThatShadowsLeftField() {
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | RENAME language_name AS first_name) ON language_code
+            | WHERE MATCH(first_name, "French")
+            """, containsString("[MATCH] function cannot operate on [first_name], supplied by a JOIN on a subquery"));
+    }
+
+    /**
+     * A search that filters or scores rows can't search a subquery column, wherever it is.
+     */
+    public void testFullTextFunctionOnSubqueryColumnByCommand() {
+        String expectedError = matchOnSubqueryColumnError("language_name", LEFT_JOIN_LANGUAGES);
+        analyzer().error(JOIN_LANGUAGES + "| STATS c = COUNT(*) WHERE MATCH(language_name, \"French\")", containsString(expectedError));
+        analyzer().error(JOIN_LANGUAGES + "| EVAL s = SCORE(MATCH(language_name, \"French\"))", containsString(expectedError));
+        analyzer().addEnrichPolicy(
+            Enrich.Mode.COORDINATOR,
+            MATCH_TYPE,
+            "languages",
+            "language_code",
+            "languages_idx",
+            "mapping-languages.json"
+        ).error(JOIN_LANGUAGES + """
+            | ENRICH _coordinator:languages ON language_code WITH l = language_name
+            | WHERE MATCH(language_name, "French")
+            """, containsString(expectedError));
+    }
+
+    /**
+     * {@code QSTR} and {@code KQL} search the whole index, and the rows after the join aren't only the index's.
+     */
+    public void testQueryStringAfterJoin() {
+        for (String joinType : List.of("LEFT OUTER JOIN", "INNER JOIN")) {
+            for (String function : List.of("QSTR", "KQL")) {
+                analyzer().error(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s (FROM languages) ON language_code
+                    | WHERE %s("first_name: Georgi")
+                    """, joinType, function), containsString(Strings.format("[%s] function cannot be used after %s", function, joinType)));
+            }
+        }
+    }
+
+    private static String matchOnSubqueryColumnError(String searched, String join) {
+        return Strings.format("[MATCH] function cannot operate on [%s], supplied by a JOIN on a subquery [%s]", searched, join);
+    }
+
+    /**
      * The rows come from the left side of the join: a {@code LIMIT} in the subquery limits only the subquery.
      */
     public void testMMRLimitedInput() {
@@ -239,37 +385,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
         }
     }
 
-    public void testRemoteIndicesAreRejected() {
-        TestAnalyzer analyzer = analyzer().addIndex("remote:languages", remoteLanguages());
-        analyzer.error("""
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM remote:languages) ON language_code
-            """, containsString("line 3:3: JOIN subquery does not support remote indices yet, found [remote:languages]"));
-        analyzer.error("""
-            FROM remote:languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            """, containsString("line 2:3: JOIN subquery does not support remote indices yet, found [remote:languages]"));
-    }
-
-    /**
-     * Each join reports the remote indices of its own sides, so a remote index read before two chained joins is reported once.
-     */
-    public void testRemoteIndexIsReportedOnceForChainedJoins() {
-        analyzer().addIndex("remote:languages", remoteLanguages())
-            .error(
-                """
-                    FROM remote:languages
-                    | LEFT OUTER JOIN (FROM languages) ON language_code
-                    | LEFT OUTER JOIN (FROM languages) ON language_code
-                    """,
-                allOf(
-                    containsString("Found 1 problem"),
-                    containsString("line 2:3: JOIN subquery does not support remote indices yet, found [remote:languages]")
-                )
-            );
-    }
-
     /**
      * The first aggregation of a {@code TS} groups the rows of each time series where they are read, and the join runs on the
      * coordinator, so the join can't come before it, as for {@code LOOKUP JOIN}.
@@ -287,19 +402,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
                     containsString("in the time-series before the first aggregation")
                 )
             );
-    }
-
-    /**
-     * An {@code IN} subquery runs on its own, so a remote index it reads says nothing about the {@code JOIN}.
-     */
-    public void testRemoteIndexInInSubqueryIsNotTheJoins() {
-        SubqueryJoin join = findJoin(analyzer().addIndex("remote:languages", remoteLanguages()).query("""
-            FROM test
-            | EVAL language_code = languages
-            | WHERE language_code IN (FROM remote:languages | KEEP language_code)
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            """));
-        assertTrue(join.resolved());
     }
 
     /**
@@ -335,19 +437,4 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
         return (SubqueryJoin) joins.getFirst();
     }
 
-    /**
-     * The {@code languages} mapping, with its only concrete index on the {@code remote} cluster.
-     */
-    private static IndexResolution remoteLanguages() {
-        EsIndex languages = TestAnalyzer.loadMapping("mapping-languages.json", "languages").get();
-        return IndexResolution.valid(
-            new EsIndex(
-                "remote:languages",
-                languages.mapping(),
-                Map.of("languages", new IndexProperties(IndexMode.STANDARD, 0)),
-                Map.of("remote", List.of("languages")),
-                Map.of("remote", List.of("languages"))
-            )
-        );
-    }
 }

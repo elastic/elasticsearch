@@ -949,7 +949,7 @@ public final class RestoreService implements ClusterStateApplier {
      * is validated before anything is deleted, so a conflict on any one target leaves every destination unchanged.
      * <p>
      * Unlike {@link #restoreSnapshot}, this does not resolve indices or data streams by name against a {@link RestoreSnapshotRequest}:
-     * the caller has already completed recovery-point lookup, source expansion, destination mapping, and preflight, and supplies the
+     * the caller has already completed backup lookup, source expansion, destination mapping, and preflight, and supplies the
      * exact resolved {@link DataStream} identity and snapshot metadata for every target directly. Renaming, feature states, global state
      * restore, and partial restore are not supported here.
      * <p>

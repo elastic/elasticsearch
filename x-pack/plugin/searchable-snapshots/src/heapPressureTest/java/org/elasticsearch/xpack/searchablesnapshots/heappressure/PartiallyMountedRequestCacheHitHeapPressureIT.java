@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.searchablesnapshots.heappressure;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.repositories.fs.FsRepository;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.junit.ClassRule;
@@ -33,11 +34,16 @@ public class PartiallyMountedRequestCacheHitHeapPressureIT extends RequestCacheH
 
     private static final ElasticsearchCluster cluster = requestCacheCluster().setting(
         "path.repo",
-        () -> repositoryDirectory.getRoot().getPath()
+        PartiallyMountedRequestCacheHitHeapPressureIT::repositoryPath
     ).build();
 
     @ClassRule
     public static final TestRule ruleChain = RuleChain.outerRule(repositoryDirectory).around(cluster);
+
+    @SuppressForbidden(reason = "TemporaryFolder only has io.File methods, not nio.File")
+    private static String repositoryPath() {
+        return repositoryDirectory.getRoot().getPath();
+    }
 
     @Override
     protected ElasticsearchCluster cluster() {
@@ -46,12 +52,7 @@ public class PartiallyMountedRequestCacheHitHeapPressureIT extends RequestCacheH
 
     @Override
     protected String copySourceIndex() throws IOException {
-        registerRepository(
-            REPOSITORY,
-            FsRepository.TYPE,
-            true,
-            Settings.builder().put("location", repositoryDirectory.getRoot().getPath()).build()
-        );
+        registerRepository(REPOSITORY, FsRepository.TYPE, true, Settings.builder().put("location", repositoryPath()).build());
         createSnapshot(REPOSITORY, SNAPSHOT, true);
         // Only the mounted copies stay, so that no shard has a reader open between searches.
         deleteIndex(SOURCE_INDEX);

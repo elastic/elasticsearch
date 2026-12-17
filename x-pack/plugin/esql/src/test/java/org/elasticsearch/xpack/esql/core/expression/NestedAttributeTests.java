@@ -31,7 +31,7 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * A {@link NestedAttribute} carries the field of its source. {@link DatasetFieldAttributeTests} covers a dataset's; these
+ * A {@link NestedAttribute} carries the field of its source. {@link DatasetNestedReferenceTests} covers a dataset's; these
  * use an index's, and what copies or rebuilds a column, which asks for the interface.
  */
 public class NestedAttributeTests extends ESTestCase {
@@ -40,16 +40,16 @@ public class NestedAttributeTests extends ESTestCase {
     private static final NestedEsField ITEMS = nested(
         Map.of(
             "sku",
-            leaf("sku", DataType.KEYWORD),
+            value("sku", DataType.KEYWORD),
             "qty",
-            leaf("qty", DataType.LONG),
+            value("qty", DataType.LONG),
             "dims",
-            new EsField("dims", DataType.OBJECT, Map.of("w", leaf("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE),
+            new EsField("dims", DataType.OBJECT, Map.of("w", value("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE),
             "note",
             new EsField(
                 "note",
                 DataType.TEXT,
-                Map.of("keyword", leaf("keyword", DataType.KEYWORD)),
+                Map.of("keyword", value("keyword", DataType.KEYWORD)),
                 false,
                 EsField.TimeSeriesFieldType.NONE
             )
@@ -64,7 +64,7 @@ public class NestedAttributeTests extends ESTestCase {
         );
     }
 
-    private static EsField leaf(String name, DataType type) {
+    private static EsField value(String name, DataType type) {
         return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
     }
 
@@ -92,7 +92,7 @@ public class NestedAttributeTests extends ESTestCase {
     /** A copy of a dataset's column stays the attribute of a dataset, so its commands read a {@link DatasetField} from it. */
     public void testACopyStaysTheAttributeOfItsSource() {
         DatasetField answers = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
-        DatasetFieldAttribute column = new DatasetFieldAttribute(
+        DatasetNestedReference column = new DatasetNestedReference(
             Source.EMPTY,
             null,
             "answers",
@@ -103,8 +103,8 @@ public class NestedAttributeTests extends ESTestCase {
             false
         );
         Attribute copy = new Alias(Source.EMPTY, "a", column).toAttribute();
-        assertThat(copy, instanceOf(DatasetFieldAttribute.class));
-        assertSame(answers, ((DatasetFieldAttribute) copy).field());
+        assertThat(copy, instanceOf(DatasetNestedReference.class));
+        assertSame(answers, ((DatasetNestedReference) copy).field());
     }
 
     public void testCloneHelpersKeepTheField() {
@@ -182,7 +182,7 @@ public class NestedAttributeTests extends ESTestCase {
     /** A child is built as a column of an index is: a small number is widened, and an unsupported type says so. */
     public void testChildrenAreWidenedAndUnsupportedOnesSaySo() {
         NestedEsField field = nested(
-            Map.of("n", leaf("n", DataType.SHORT), "shape", new UnsupportedEsField("shape", List.of("some_type")))
+            Map.of("n", value("n", DataType.SHORT), "shape", new UnsupportedEsField("shape", List.of("some_type")))
         );
         SortedMap<String, Attribute> children = attribute(field).children(Source.EMPTY);
         assertThat(children.get("n").dataType(), equalTo(DataType.INTEGER));
@@ -194,7 +194,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** The path of a child is the key it is mapped under, also where the field's own name is something else. */
     public void testChildrenAreNamedByTheKeysOfTheMapping() {
-        NestedEsField field = nested(Map.of("qty", leaf("items.qty", DataType.LONG)));
+        NestedEsField field = nested(Map.of("qty", value("items.qty", DataType.LONG)));
         SortedMap<String, Attribute> children = attribute(field).children(Source.EMPTY);
         assertThat(children.keySet(), contains("qty"));
         assertThat(children.get("qty").name(), equalTo("items.qty"));
@@ -232,7 +232,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     public void testChildTypeOfAnUnsupportedField() {
         NestedEsField field = nested(
-            Map.of("n", leaf("n", DataType.SHORT), "shape", new UnsupportedEsField("shape", List.of("some_type")))
+            Map.of("n", value("n", DataType.SHORT), "shape", new UnsupportedEsField("shape", List.of("some_type")))
         );
         assertThat(field.childType("shape"), equalTo(DataType.UNSUPPORTED));
         assertThat(field.childType("n"), equalTo(DataType.INTEGER));
@@ -269,12 +269,12 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** A column that is no nested column has no nested view, and its children are asked of its type. */
     public void testAColumnThatIsNotNested() {
-        FieldAttribute keyword = new FieldAttribute(Source.EMPTY, "k", leaf("k", DataType.KEYWORD));
+        FieldAttribute keyword = new FieldAttribute(Source.EMPTY, "k", value("k", DataType.KEYWORD));
         assertNull(NestedAttribute.of(keyword));
         assertNull(MapLike.childTypesOf(keyword));
         assertThat(new Alias(Source.EMPTY, "x", keyword).toAttribute().getClass(), equalTo(ReferenceAttribute.class));
 
-        FieldAttribute flattened = new FieldAttribute(Source.EMPTY, "f", leaf("f", DataType.FLATTENED));
+        FieldAttribute flattened = new FieldAttribute(Source.EMPTY, "f", value("f", DataType.FLATTENED));
         assertNull(NestedAttribute.of(flattened));
         assertSame(MapLike.of(DataType.FLATTENED), MapLike.childTypesOf(flattened));
         assertThat(MapLike.childTypesOf(flattened).childType("any.key"), equalTo(DataType.KEYWORD));
@@ -290,10 +290,10 @@ public class NestedAttributeTests extends ESTestCase {
     public void testANestedObjectBelowAnother() {
         for (DataType type : List.of(DataType.UNSUPPORTED, DataType.OBJECT)) {
             NestedEsField parts = new NestedEsField(
-                new EsField("parts", type, Map.of("stray", leaf("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
-                Map.of("id", leaf("id", DataType.KEYWORD))
+                new EsField("parts", type, Map.of("stray", value("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of("id", value("id", DataType.KEYWORD))
             );
-            NestedEsField field = nested(Map.of("qty", leaf("qty", DataType.LONG), "parts", parts));
+            NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "parts", parts));
             IndexNestedReference items = attribute(field);
             assertThat(items.childFields().keySet(), contains("parts", "qty"));
             assertSame(parts, items.childField("parts"));

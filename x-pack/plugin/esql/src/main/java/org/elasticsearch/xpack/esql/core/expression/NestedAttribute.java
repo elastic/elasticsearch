@@ -24,7 +24,7 @@ import java.util.TreeMap;
  * copies it.
  * <p>
  * It is an interface because having children says nothing about what else a column is. A dataset's list or map is a
- * {@link DatasetFieldAttribute}. A rename or a copy of the parent of an index's nested objects is an
+ * {@link DatasetNestedReference}. A rename or a copy of the parent of an index's nested objects is an
  * {@link IndexNestedReference}; that parent as a relation gives it stays a {@link FieldAttribute} whose field is a
  * {@link NestedEsField}, and {@link #of} gives its nested view.
  * <p>
@@ -33,7 +33,7 @@ import java.util.TreeMap;
  *
  * @param <F> the field class of the source
  */
-public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexNestedReference, DatasetFieldAttribute {
+public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexNestedReference, DatasetNestedReference {
 
     /** The name of the column in the query. */
     String name();

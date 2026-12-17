@@ -12,7 +12,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -92,7 +92,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     private static DatasetNestedExpand datasetExpand(LogicalPlan child) {
         DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
-        DatasetFieldAttribute column = new DatasetFieldAttribute(
+        DatasetNestedReference column = new DatasetNestedReference(
             Source.EMPTY,
             null,
             "answers",

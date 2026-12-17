@@ -14,7 +14,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -144,8 +144,8 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(types(expand.expanded()), contains(DOUBLE, UNSUPPORTED, LONG, KEYWORD, UNSUPPORTED));
         assertThat(expand.expanded().stream().map(Attribute::synthetic).toList(), everyItem(is(false)));
         assertThat(expand.expanded().get(0).getClass(), equalTo(ReferenceAttribute.class));
-        assertThat(expand.expanded().get(1), instanceOf(DatasetFieldAttribute.class));
-        assertThat(expand.expanded().get(4), instanceOf(DatasetFieldAttribute.class));
+        assertThat(expand.expanded().get(1), instanceOf(DatasetNestedReference.class));
+        assertThat(expand.expanded().get(4), instanceOf(DatasetNestedReference.class));
         AnalyzerNestedExpandTests.assertConsistent(plan);
     }
 
@@ -337,7 +337,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     public void testListInsideTheElement() {
         Attribute parts = expand(analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i")).expanded().get(1);
         assertThat(parts.name(), equalTo("i.parts"));
-        assertThat(((DatasetFieldAttribute) parts).field(), sameInstance(ITEMS.element().children().get("parts")));
+        assertThat(((DatasetNestedReference) parts).field(), sameInstance(ITEMS.element().children().get("parts")));
 
         assertError("FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts", equalTo("1:47: NESTED_EXPAND supports one nesting level"));
         assertError(

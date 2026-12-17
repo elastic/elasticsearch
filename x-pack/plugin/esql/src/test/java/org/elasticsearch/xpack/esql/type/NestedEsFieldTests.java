@@ -27,7 +27,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class NestedEsFieldTests extends ESTestCase {
 
-    private static EsField leaf(String name, DataType type) {
+    private static EsField value(String name, DataType type) {
         return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
     }
 
@@ -42,30 +42,30 @@ public class NestedEsFieldTests extends ESTestCase {
     /** As a schema field, the fields under the parent of nested objects are those of one nested object, and not its properties. */
     public void testTheChildrenAreTheNestedFields() {
         NestedEsField field = new NestedEsField(
-            parent(Map.of("stray", leaf("stray", DataType.LONG))),
-            Map.of("qty", leaf("qty", DataType.LONG))
+            parent(Map.of("stray", value("stray", DataType.LONG))),
+            Map.of("qty", value("qty", DataType.LONG))
         );
         assertThat(field.children().keySet(), contains("qty"));
         assertThat(field.getProperties().keySet(), contains("stray"));
         assertThat(field.childFields().keySet(), contains("qty"));
         assertNull(field.childType("stray"));
         // any other field gives its properties, and is nullable
-        assertThat(parent(Map.of("stray", leaf("stray", DataType.LONG))).children().keySet(), contains("stray"));
+        assertThat(parent(Map.of("stray", value("stray", DataType.LONG))).children().keySet(), contains("stray"));
         assertTrue(new EsField("f", DataType.LONG, null, true, EsField.TimeSeriesFieldType.NONE).children().isEmpty());
         assertTrue(field.nullable());
     }
 
     /** The type of a child is the type of a column of an index: widened, unsupported where it is, and none for an object. */
     public void testChildType() {
-        NestedEsField inner = nested(Map.of("id", leaf("id", DataType.KEYWORD)));
+        NestedEsField inner = nested(Map.of("id", value("id", DataType.KEYWORD)));
         NestedEsField field = nested(
             Map.of(
                 "n",
-                leaf("n", DataType.SHORT),
+                value("n", DataType.SHORT),
                 "shape",
                 new UnsupportedEsField("shape", List.of("some_type")),
                 "dims",
-                new EsField("dims", DataType.OBJECT, Map.of("w", leaf("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE),
+                new EsField("dims", DataType.OBJECT, Map.of("w", value("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE),
                 "parts",
                 inner
             )
@@ -83,8 +83,8 @@ public class NestedEsFieldTests extends ESTestCase {
 
     /** The field stays the parent of nested objects through what rebuilds a field, and two are equal by their nested fields. */
     public void testCopiesKeepTheNestedFields() {
-        NestedEsField field = nested(Map.of("a", leaf("a", DataType.LONG)));
-        assertThat(field.withProperties(Map.of("x", leaf("x", DataType.LONG))), instanceOf(NestedEsField.class));
+        NestedEsField field = nested(Map.of("a", value("a", DataType.LONG)));
+        assertThat(field.withProperties(Map.of("x", value("x", DataType.LONG))), instanceOf(NestedEsField.class));
         assertThat(field.withProperties(Map.of()).children(), equalTo(field.children()));
         assertThat(field.withDataType(DataType.OBJECT), instanceOf(NestedEsField.class));
         assertThat(field.withDataType(DataType.OBJECT).children(), equalTo(field.children()));
@@ -92,11 +92,11 @@ public class NestedEsFieldTests extends ESTestCase {
     }
 
     public void testEqualsAndHashCode() {
-        NestedEsField field = nested(Map.of("a", leaf("a", DataType.LONG)));
-        NestedEsField same = nested(Map.of("a", leaf("a", DataType.LONG)));
+        NestedEsField field = nested(Map.of("a", value("a", DataType.LONG)));
+        NestedEsField same = nested(Map.of("a", value("a", DataType.LONG)));
         assertEquals(field, same);
         assertEquals(field.hashCode(), same.hashCode());
-        assertNotEquals(field, nested(Map.of("b", leaf("b", DataType.LONG))));
+        assertNotEquals(field, nested(Map.of("b", value("b", DataType.LONG))));
         assertNotEquals(field, parent(Map.of()));
         assertNotEquals(parent(Map.of()), field);
     }
@@ -104,7 +104,7 @@ public class NestedEsFieldTests extends ESTestCase {
     /** It is written as a plain {@link EsField}, so the bytes are those of the field without the nested fields. */
     public void testIsWrittenAsEsField() throws IOException {
         EsField plain = parent(Map.of());
-        assertEquals(wireBytes(plain), wireBytes(new NestedEsField(plain, Map.of("qty", leaf("qty", DataType.LONG)))));
+        assertEquals(wireBytes(plain), wireBytes(new NestedEsField(plain, Map.of("qty", value("qty", DataType.LONG)))));
     }
 
     private static BytesReference wireBytes(EsField field) throws IOException {

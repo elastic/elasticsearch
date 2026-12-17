@@ -11,7 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedReference;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -117,10 +117,19 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
      * A dataset column that carries its field is written as the reference it extends, so a peer reads that reference,
      * without the field.
      */
-    public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
+    public void testDatasetNestedReferenceIsWrittenAsReferenceAttribute() throws IOException {
         DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
         NameId id = new NameId();
-        ReferenceAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, "answers", Nullability.TRUE, id, false);
+        ReferenceAttribute column = new DatasetNestedReference(
+            Source.EMPTY,
+            null,
+            "answers",
+            field,
+            "answers",
+            Nullability.TRUE,
+            id,
+            false
+        );
         ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "answers", field.dataType(), Nullability.TRUE, id, false);
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(ToText.ESQL_TO_TEXT_VALUES_ANALYZER);
         for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {

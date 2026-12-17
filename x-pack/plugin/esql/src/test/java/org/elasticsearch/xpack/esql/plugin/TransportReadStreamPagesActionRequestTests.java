@@ -16,6 +16,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.PageDocument;
@@ -35,22 +36,74 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
 
     public void testValid() {
         assertThat(fromSeq("r", 0).validate(), nullValue());
-        assertThat(fromRow("r", 0).validate(), nullValue());
+        assertThat(fromRow("r", 0, TimeValue.ZERO).validate(), nullValue());
     }
 
     public void testInvalid() {
         // seq -1 is the metadata document, not a page
         assertInvalid(fromSeq("r", -1), "[fromSeq] or [fromRow] must be at least 0");
-        assertInvalid(fromRow("r", -5), "got [-1] and [-5]");
+        assertInvalid(fromRow("r", -5, TimeValue.ZERO), "got [-1] and [-5]");
         assertInvalid(fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
+    }
+
+    public void testWaitTimeoutBounds() {
+        assertThat(fromRow("r", 0, Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
+        assertInvalid(fromRow("r", 0, TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)), "[waitTimeout]");
+        assertInvalid(fromRow("r", 0, TimeValue.MINUS_ONE), "[waitTimeout]");
+    }
+
+    public void testWaitRequiresRefresh() {
+        TimeValue wait = TimeValue.timeValueMillis(randomLongBetween(1, Request.MAX_WAIT_TIMEOUT.millis()));
+        assertInvalid(Request.fromRow("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, wait, false), "[refreshIfEmpty]");
+        assertInvalid(Request.fromSeq("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, wait, false), "[refreshIfEmpty]");
+        assertThat(Request.fromSeq("r", 0, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, false).validate(), nullValue());
     }
 
     public void testRequestRoundTrip() throws IOException {
         String streamId = randomAlphaOfLength(8);
+        TimeValue waitTimeout = TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis()));
+        boolean refreshIfEmpty = randomBoolean();
         Request request = randomBoolean()
-            ? fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
-            : fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE));
+            ? Request.fromSeq(
+                streamId,
+                randomIntBetween(-1, Integer.MAX_VALUE),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES,
+                waitTimeout,
+                refreshIfEmpty
+            )
+            : Request.fromRow(
+                streamId,
+                randomLongBetween(-1, Long.MAX_VALUE),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES,
+                waitTimeout,
+                refreshIfEmpty
+            );
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
+        assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
+        assertThat(copy.refreshIfEmpty(), equalTo(refreshIfEmpty));
+        assertThat(copy.streamId(), equalTo(request.streamId()));
+        assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
+        assertThat(copy.fromRow(), equalTo(request.fromRow()));
+        assertThat(copy.maxRows(), equalTo(request.maxRows()));
+        assertThat(copy.maxBytes(), equalTo(request.maxBytes()));
+    }
+
+    public void testRequestRoundTripWithoutWaitTimeoutSupport() throws IOException {
+        Request request = fromRow(
+            randomAlphaOfLength(8),
+            randomLongBetween(-1, Long.MAX_VALUE),
+            TimeValue.timeValueSeconds(between(1, 60))
+        );
+        Request copy = copyWriteable(
+            request,
+            new NamedWriteableRegistry(List.of()),
+            Request::new,
+            TransportVersionUtils.randomVersionNotSupporting(Request.ESQL_STREAM_READ_WAIT_TIMEOUT)
+        );
+        assertThat(copy.waitTimeout(), equalTo(TimeValue.ZERO));
+        assertThat(copy.refreshIfEmpty(), equalTo(false));
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
         assertThat(copy.fromRow(), equalTo(request.fromRow()));
@@ -136,10 +189,10 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
     ).getBytes();
 
     public static Request fromSeq(String streamId, int fromSeq) {
-        return Request.fromSeq(streamId, fromSeq, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES);
+        return Request.fromSeq(streamId, fromSeq, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, TimeValue.ZERO, true);
     }
 
-    public static Request fromRow(String streamId, long fromRow) {
-        return Request.fromRow(streamId, fromRow, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES);
+    public static Request fromRow(String streamId, long fromRow, TimeValue waitTimeout) {
+        return Request.fromRow(streamId, fromRow, DEFAULT_MAX_BATCH_ROWS, DEFAULT_MAX_BATCH_BYTES, waitTimeout, true);
     }
 }

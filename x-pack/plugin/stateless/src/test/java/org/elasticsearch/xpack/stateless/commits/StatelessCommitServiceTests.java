@@ -4637,14 +4637,38 @@ public class StatelessCommitServiceTests extends ESTestCase {
             commitState.onLocalReaderClosed(bccGeneration, Set.of(reference.blob()));
             assertThat(reference.refCount(), equalTo(3));
 
-            // the closed reader held a more recent commit than the first BCC that references the merge blob
-            commitState.onLocalReaderClosed(bccGeneration + randomIntBetween(0, 5), Set.of());
+            // the closed reader held a commit stored in a more recent BCC than the first BCC that references the merge blob
+            commitState.onLocalReaderClosed(bccGeneration + randomIntBetween(1, 5), Set.of());
             assertThat(reference.refCount(), equalTo(2));
 
             // idempotent
             commitState.onLocalReaderClosed(bccGeneration, Set.of());
             assertThat(reference.refCount(), equalTo(2));
             assertThat(reference.hasReferences(), is(true));
+        }
+    }
+
+    /**
+     * The first BCC that references a merge blob can also store older commits, whose readers do not reference the merge blob. While the
+     * reader of the commit that references it is not opened yet, closing the reader of such an older commit must not release the blob.
+     */
+    public void testClosedLocalReaderOfSameBccDoesNotReleaseMergeBlob() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var merged = uploadCommitReferencingMergeBlob(testHarness, randomSegmentId());
+            final var reference = merged.reference();
+            final long bccGeneration = reference.getPrimaryTermAndGenerationForUpload().generation();
+            assertThat(reference.refCount(), equalTo(3));
+
+            // an older commit stored in the same BCC: its reader does not reference the merge blob, and nothing else holds it yet
+            commitState.onLocalReaderClosed(bccGeneration, Set.of(new BccBlob(reference.getPrimaryTermAndGenerationForUpload())));
+            assertThat(reference.refCount(), equalTo(3));
+
+            // once a reader of a more recent BCC is closed, nothing can hold the merge blob anymore
+            commitState.onLocalReaderClosed(bccGeneration + 1, Set.of());
+            assertThat(reference.refCount(), equalTo(2));
         }
     }
 

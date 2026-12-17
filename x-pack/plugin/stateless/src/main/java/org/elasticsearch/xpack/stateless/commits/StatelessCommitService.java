@@ -3860,12 +3860,18 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     case BccBlob bccBlob -> bccBlob.termAndGeneration().generation() <= bccHoldingClosedCommit;
                     case MergeBlob ignored -> {
                         assert MERGE_BLOBS_ENABLED;
-                        // A merge blob that no BCC references yet is in no commit, so no local reader can hold it: it is retained until a
-                        // BCC references it, or until it is released. Otherwise, like for a BCC, only the readers of commits stored in
-                        // the BCC that first references the merge blob, or in a later one, can have held it.
+                        // A merge blob that no BCC references yet is in no commit and no reader can hold it, so it is kept open.
+                        // Once referenced, it is closed only by a reader of a BCC strictly more recent than the first referencing BCC.
+                        // A reader of that first BCC is not enough: the BCC can also store older commits whose readers hold the BCC
+                        // but never the merge blob, so their closing says nothing about the commit that does reference the merge blob.
+                        //
+                        // Example: BCC 5 stores c1 then c2, and only c2 references the merge blob M. If the reader of c1
+                        // closes before the reader of c2 opens, M must stay open.
+                        //
+                        // The trade-off is that M can stay open until a reader of BCC 6 or later closes.
                         final var primaryTermAndGenerationForUpload = blobReference.getPrimaryTermAndGenerationForUpload();
                         yield primaryTermAndGenerationForUpload != null
-                            && primaryTermAndGenerationForUpload.generation() <= bccHoldingClosedCommit;
+                            && primaryTermAndGenerationForUpload.generation() < bccHoldingClosedCommit;
                     }
                 };
                 if (shouldCloseLocalReaders) {

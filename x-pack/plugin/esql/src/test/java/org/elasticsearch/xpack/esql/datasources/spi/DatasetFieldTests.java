@@ -244,7 +244,7 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(DatasetField.Kind.MAP, map.withName("renamed").withNullability(false).kind());
     }
 
-    /** A struct is kept for the leaves kept below it and never for its own name; a list or a map is one leaf. */
+    /** A struct stays only for the leaves kept below it, never for its own name. A list or a map is one leaf. */
     public void testRetainLeaves() {
         DatasetField code = LONG_VALUE.withName("code");
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code, "at", LONG_VALUE.withName("at")));
@@ -260,16 +260,16 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(narrowed.element().children().keySet(), containsInAnyOrder("meta", "tags", "sku"));
         assertThat(narrowed.element().children().get("meta").children().keySet(), contains("code"));
         assertEquals(tags, narrowed.element().children().get("tags"));
-        // The paths are the ones leaves() gives
+        // keep sees the same paths that leaves() returns
         assertEquals(Set.of("_element.meta.code", "_element.tags", "_element.sku"), narrowed.leaves().keySet());
-        // A struct's own name keeps nothing, and neither does a name that goes through a list or a map
+        // A struct's own path keeps nothing. Neither does a path into a list or a map, such as _element.attrs._key
         assertThat(
             items.retainLeaves(Set.of("_element.meta", "_element.tags._element", "_element.attrs._key")::contains).element().children(),
             anEmptyMap()
         );
     }
 
-    /** A struct that keeps no leaf goes, however deep the name that pointed into it went. */
+    /** A struct with no leaf left is dropped, however deep the accepted path pointed into it. */
     public void testRetainLeavesKeepsNoEmptyStruct() {
         DatasetField inner = DatasetField.struct("b", true, Map.of("c", LONG_VALUE.withName("c")));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
@@ -295,7 +295,7 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(numbers, numbers.retainLeaves(path -> false));
     }
 
-    /** Two fields can have one path when a name has a dot in it; both are kept or neither. */
+    /** A field named {@code a.b} and the field {@code b} in the struct {@code a} share a path. Both stay or neither does. */
     public void testRetainLeavesWhenANameHoldsADot() {
         DatasetField inA = LONG_VALUE.withName("b");
         DatasetField dotted = LONG_VALUE.withName("a.b");

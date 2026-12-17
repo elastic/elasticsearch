@@ -2726,8 +2726,8 @@ public class LocalExecutionPlanner {
         Federation.ensureEnabled(settings);
 
         if (externalSource.expandedColumns().isEmpty() == false) {
-            // No reader learns of the columns to expand yet. Read anyway, the scan would return one row per file row
-            // instead of one row per element.
+            // No reader learns of the columns to expand yet. A read would return one row per file row instead of one row
+            // per element.
             throw new IllegalStateException(
                 "cannot read a scan that expands " + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
             );

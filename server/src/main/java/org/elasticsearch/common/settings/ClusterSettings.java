@@ -283,11 +283,6 @@ public final class ClusterSettings extends AbstractScopedSettings {
         IndicesQueryCache.INDICES_CACHE_QUERY_SIZE_SETTING,
         IndicesQueryCache.INDICES_CACHE_QUERY_COUNT_SETTING,
         IndicesQueryCache.INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING,
-        ColumnarPredicateCacheSettings.ENABLED,
-        ColumnarPredicateCacheSettings.BLOCK_SIZE,
-        ColumnarPredicateCacheSettings.SIZE,
-        ColumnarPredicateCacheSettings.SEGMENT_SIZE,
-        ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT,
         IndicesService.INDICES_ID_FIELD_DATA_ENABLED_SETTING,
         IndicesService.WRITE_DANGLING_INDICES_INFO_SETTING,
         Store.STORE_METRICS_ENABLED_SETTING,
@@ -754,11 +749,17 @@ public final class ClusterSettings extends AbstractScopedSettings {
     );
 
     /**
-     * The escape hatch for the not-yet-released analyzer sharing feature is registered only while its feature flag is on, so it is
-     * not exposed publicly before the feature ships.
+     * The escape hatch for the not-yet-released analyzer sharing feature, and the settings of the not-yet-released columnar
+     * predicate cache, are registered only while their feature flags are on, so they are not exposed publicly before the
+     * features ship.
      */
-    public static final Set<Setting<?>> BUILT_IN_CLUSTER_SETTINGS = AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()
-        ? Stream.concat(RELEASED_CLUSTER_SETTINGS.stream(), Stream.of(AnalysisRegistry.SHARED_ANALYZERS_ENABLED_SETTING))
-            .collect(Collectors.toUnmodifiableSet())
-        : RELEASED_CLUSTER_SETTINGS;
+    public static final Set<Setting<?>> BUILT_IN_CLUSTER_SETTINGS = Stream.of(
+        RELEASED_CLUSTER_SETTINGS.stream(),
+        AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()
+            ? Stream.<Setting<?>>of(AnalysisRegistry.SHARED_ANALYZERS_ENABLED_SETTING)
+            : Stream.<Setting<?>>empty(),
+        ColumnarPredicateCacheSettings.FEATURE_FLAG.isEnabled()
+            ? ColumnarPredicateCacheSettings.settings().stream()
+            : Stream.<Setting<?>>empty()
+    ).flatMap(settings -> settings).collect(Collectors.toUnmodifiableSet());
 }

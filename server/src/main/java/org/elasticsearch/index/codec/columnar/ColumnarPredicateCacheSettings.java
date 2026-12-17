@@ -14,6 +14,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.FeatureFlag;
 
 import java.util.List;
 
@@ -26,6 +27,12 @@ import java.util.List;
  * runs several nodes, as a test cluster does, has the settings of whichever node set them last.
  */
 public final class ColumnarPredicateCacheSettings {
+
+    /**
+     * Gates the cache while it is under development. Without it the settings are not registered and no segment has a cache.
+     * Snapshot builds turn it on; a release build turns it on with {@code -Des.columnar_predicate_cache_feature_flag_enabled=true}.
+     */
+    public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("columnar_predicate_cache");
 
     private static final int MIN_BLOCK_SIZE = 128;
     private static final int MAX_BLOCK_SIZE = 1 << 20;
@@ -114,8 +121,13 @@ public final class ColumnarPredicateCacheSettings {
         return size;
     }
 
-    /** Applies the settings now and as they change. */
+    /** Applies the settings now and as they change, or keeps the cache off when the feature flag is. */
     public static void install(ClusterSettings clusterSettings) {
+        if (FEATURE_FLAG.isEnabled() == false) {
+            // The settings are not registered, so there is nothing to read or watch.
+            BlockPredicateCache.setDefaultBlockShift(0);
+            return;
+        }
         applyBlock(clusterSettings.get(ENABLED), clusterSettings.get(BLOCK_SIZE));
         clusterSettings.addSettingsUpdateConsumer(ENABLED, BLOCK_SIZE, ColumnarPredicateCacheSettings::applyBlock);
         BlockPredicateCache.setMaxTotalBytes(clusterSettings.get(SIZE).getBytes());

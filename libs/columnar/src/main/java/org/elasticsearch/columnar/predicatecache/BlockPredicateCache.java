@@ -86,9 +86,10 @@ public final class BlockPredicateCache implements Releasable {
     /**
      * The block size a segment's cache is built with, as a shift, or 0 for no cache. Process-wide and set by whatever owns the
      * node's settings, since a segment is opened by name and cannot be handed one: it applies to the segments opened after
-     * it is set, and a segment keeps the cache it was opened with.
+     * it is set, and a segment keeps the cache it was opened with. It starts at 0, so a segment opened where nothing has
+     * turned the cache on, as by a tool that reads an index without a node, has no cache.
      */
-    private static volatile int defaultBlockShift = DEFAULT_BLOCK_SHIFT;
+    private static volatile int defaultBlockShift = 0;
 
     private static int checked(int blockShift) {
         if (blockShift != 0 && (blockShift < MIN_BLOCK_SHIFT || blockShift > MAX_BLOCK_SHIFT)) {

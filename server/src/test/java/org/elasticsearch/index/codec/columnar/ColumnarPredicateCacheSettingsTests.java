@@ -29,7 +29,8 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
     @After
     public void restoreDefaults() {
         // What the settings install is process-wide, so what a test sets must not reach the next.
-        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
+        // The library's own default is off: only a node turns the cache on.
+        BlockPredicateCache.setDefaultBlockShift(0);
         BlockPredicateCache.setMaxTotalBytes(BlockPredicateCache.DEFAULT_MAX_TOTAL_BYTES);
         BlockPredicateCache.setDefaultMaxEntries(BlockPredicateCache.DEFAULT_MAX_ENTRIES);
         BlockPredicateCache.setDefaultMaxBytes(BlockPredicateCache.DEFAULT_MAX_BYTES);
@@ -63,7 +64,11 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
     public void testTheSettingsAreRegistered() {
         final Set<?> builtIn = ClusterSettings.BUILT_IN_CLUSTER_SETTINGS;
         for (var setting : ColumnarPredicateCacheSettings.settings()) {
-            assertTrue(setting.getKey() + " is registered", builtIn.contains(setting));
+            assertEquals(
+                setting.getKey() + " is registered exactly when the feature flag is on",
+                ColumnarPredicateCacheSettings.FEATURE_FLAG.isEnabled(),
+                builtIn.contains(setting)
+            );
             assertTrue(setting.getKey() + " is dynamic", setting.isDynamic());
         }
     }

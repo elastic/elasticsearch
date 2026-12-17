@@ -27,6 +27,8 @@ import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.test.ESTestCase;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -48,6 +50,17 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * one under test.
  */
 public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
+
+    /** A segment's cache is off until a node turns it on, and these tests read through the cache a segment opens with. */
+    @Before
+    public void turnTheCacheOn() {
+        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
+    }
+
+    @After
+    public void turnTheCacheOff() {
+        BlockPredicateCache.setDefaultBlockShift(0);
+    }
 
     private static final String FIELD = "kw";
     private static final String[] TERMS = { "alpha", "alpine", "bravo", "charlie", "delta", "hot", "warm" };

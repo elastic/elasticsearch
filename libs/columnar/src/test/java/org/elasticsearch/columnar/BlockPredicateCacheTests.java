@@ -28,6 +28,7 @@ import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,6 +45,17 @@ import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
  * cache and every run is checked against a brute-force answer.
  */
 public class BlockPredicateCacheTests extends ESTestCase {
+
+    /** A segment's cache is off until a node turns it on, and these tests read through the cache a segment opens with. */
+    @Before
+    public void turnTheCacheOn() {
+        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
+    }
+
+    @After
+    public void turnTheCacheOff() {
+        BlockPredicateCache.setDefaultBlockShift(0);
+    }
 
     private static final String FIELD = "kw";
 

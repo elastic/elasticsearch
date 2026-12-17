@@ -35,9 +35,6 @@ import static org.elasticsearch.grok.GrokBuiltinPatterns.ECS_COMPATIBILITY_V1;
 
 public final class TextStructureUtils {
 
-    // The ECS Grok pattern compatibility mode to use when no ecs_compatibility parameter is specified in the request.
-    private static final boolean DEFAULT_ECS_COMPATIBILITY = false;
-
     private static final Logger logger = LogManager.getLogger(TextStructureUtils.class);
     public static final String DEFAULT_TIMESTAMP_FIELD = "@timestamp";
     public static final String MAPPING_TYPE_SETTING = "type";
@@ -268,8 +265,8 @@ public final class TextStructureUtils {
      * @param explanation List of reasons for making decisions.  May contain items when passed and new reasons
      *                    can be appended by this method.
      * @param sampleRecords The sampled records.
+     * @param overrides Settings supplied in the request.
      * @param timeoutChecker Will abort the operation if its timeout is exceeded.
-     * @param timestampFormatOverride The format of the timestamp as given in the request overrides.
      * @param mappingDepthLimit How deep into the nested objects we should look for keys.
      *                          For example, with depth=2 and input:
      *                          {"a": [{"b": {"c": 1}}]}
@@ -280,8 +277,8 @@ public final class TextStructureUtils {
     public static Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> guessMappingsAndCalculateFieldStats(
         List<String> explanation,
         List<Map<String, ?>> sampleRecords,
+        TextStructureOverrides overrides,
         TimeoutChecker timeoutChecker,
-        String timestampFormatOverride,
         int mappingDepthLimit
     ) {
         if (mappingDepthLimit < 1) {
@@ -290,6 +287,7 @@ public final class TextStructureUtils {
 
         SortedMap<String, Object> mappings = new TreeMap<>();
         SortedMap<String, FieldStats> fieldStats = new TreeMap<>();
+        boolean ecsCompatibility = ECS_COMPATIBILITY_V1.equals(overrides.getEcsCompatibility());
 
         Map<String, List<Object>> fieldToValues = sampleRecords.stream()
             .map(record -> flattenRecord(record, timeoutChecker, mappingDepthLimit))
@@ -308,8 +306,8 @@ public final class TextStructureUtils {
                 fieldName,
                 fieldValues,
                 timeoutChecker,
-                DEFAULT_ECS_COMPATIBILITY,
-                timestampFormatOverride
+                ecsCompatibility,
+                overrides.getTimestampFormat()
             );
             if (mappingAndFieldStats != null) {
                 if (mappingAndFieldStats.v1() != null) {
@@ -329,17 +327,33 @@ public final class TextStructureUtils {
      * @param explanation List of reasons for making decisions.  May contain items when passed and new reasons
      *                    can be appended by this method.
      * @param sampleRecords The sampled records.
+     * @param overrides Settings supplied in the request.
      * @param timeoutChecker Will abort the operation if its timeout is exceeded.
-     * @param timestampFormatOverride The format of the timestamp as given in the request overrides.
      * @return A map of field name to mapping settings.
      */
     public static Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> guessMappingsAndCalculateFieldStats(
         List<String> explanation,
         List<Map<String, ?>> sampleRecords,
-        TimeoutChecker timeoutChecker,
-        String timestampFormatOverride
+        TextStructureOverrides overrides,
+        TimeoutChecker timeoutChecker
     ) {
-        return guessMappingsAndCalculateFieldStats(explanation, sampleRecords, timeoutChecker, timestampFormatOverride, 1);
+        return guessMappingsAndCalculateFieldStats(explanation, sampleRecords, overrides, timeoutChecker, 1);
+    }
+
+    static Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> guessMappingsAndCalculateFieldStats(
+        List<String> explanation,
+        List<Map<String, ?>> sampleRecords,
+        TimeoutChecker timeoutChecker,
+        String timestampFormatOverride,
+        int mappingDepthLimit
+    ) {
+        return guessMappingsAndCalculateFieldStats(
+            explanation,
+            sampleRecords,
+            TextStructureOverrides.builder().setTimestampFormat(timestampFormatOverride).build(),
+            timeoutChecker,
+            mappingDepthLimit
+        );
     }
 
     /**

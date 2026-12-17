@@ -1,0 +1,5 @@
+area: Infra/Metrics
+issues: []
+pr: 170756
+summary: Record query metrics by Kibana context
+type: enhancement

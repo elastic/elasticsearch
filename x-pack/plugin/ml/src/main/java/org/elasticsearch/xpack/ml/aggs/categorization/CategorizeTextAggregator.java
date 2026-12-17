@@ -11,6 +11,7 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.util.BytesRefHash;
 import org.elasticsearch.common.util.LongArray;
 import org.elasticsearch.common.util.ObjectArray;
@@ -37,6 +38,7 @@ import org.elasticsearch.xpack.ml.job.categorization.CategorizationAnalyzer;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,7 +50,7 @@ public class CategorizeTextAggregator extends DeferableBucketAggregator {
     private final SourceFilter sourceFilter;
     private final MappedFieldType fieldType;
     private final CategorizationAnalyzer analyzer;
-    private final String[] sourceFieldNames;
+    private final String sourceFieldName;
     private ObjectArray<TokenListCategorizer> categorizers;
     private final int similarityThreshold;
     private final LongKeyedBucketOrds bucketOrds;
@@ -60,6 +62,7 @@ public class CategorizeTextAggregator extends DeferableBucketAggregator {
         AggregatorFactories factories,
         AggregationContext context,
         Aggregator parent,
+        String sourceFieldName,
         MappedFieldType fieldType,
         TermsAggregator.BucketCountThresholds bucketCountThresholds,
         int similarityThreshold,
@@ -68,8 +71,8 @@ public class CategorizeTextAggregator extends DeferableBucketAggregator {
     ) throws IOException {
         super(name, factories, context, parent, metadata);
         this.sourceProvider = context.lookup();
-        this.sourceFieldNames = context.sourcePath(fieldType.name()).toArray(String[]::new);
-        this.sourceFilter = new SourceFilter(sourceFieldNames, Strings.EMPTY_ARRAY);
+        this.sourceFieldName = sourceFieldName;
+        this.sourceFilter = new SourceFilter(new String[] { sourceFieldName }, Strings.EMPTY_ARRAY);
         this.fieldType = fieldType;
         CategorizationAnalyzerConfig analyzerConfig = Optional.ofNullable(categorizationAnalyzerConfig)
             .orElse(CategorizationAnalyzerConfig.buildStandardCategorizationAnalyzer(List.of()));
@@ -165,12 +168,19 @@ public class CategorizeTextAggregator extends DeferableBucketAggregator {
 
             private void collectFromSource(int doc, long owningBucketOrd, TokenListCategorizer categorizer) throws IOException {
                 Source source = sourceProvider.getSource(aggCtx.getLeafReaderContext(), doc).filter(sourceFilter);
-                for (String sourceFieldName : sourceFieldNames) {
-                    for (Object value : XContentMapValues.extractRawValues(sourceFieldName, source.source())) {
-                        String string = (value instanceof BytesRef ? fieldType.valueForDisplay(value) : value).toString();
-                        try (TokenStream ts = analyzer.tokenStream(fieldType.name(), string)) {
-                            processTokenStream(owningBucketOrd, ts, string.length(), doc, categorizer);
+                Iterator<String> itr = Iterators.map(
+                    XContentMapValues.extractRawValues(sourceFieldName, source.source()).iterator(),
+                    obj -> {
+                        if (obj instanceof BytesRef) {
+                            return fieldType.valueForDisplay(obj).toString();
                         }
+                        return (obj == null) ? null : obj.toString();
+                    }
+                );
+                while (itr.hasNext()) {
+                    String string = itr.next();
+                    try (TokenStream ts = analyzer.tokenStream(fieldType.name(), string)) {
+                        processTokenStream(owningBucketOrd, ts, string.length(), doc, categorizer);
                     }
                 }
             }

@@ -317,6 +317,9 @@ public abstract class AggregationContext implements Releasable {
 
     public abstract Set<String> sourcePath(String fullName);
 
+    /** Returns the parent field path for a leaf multi-field, or {@code null} for other fields. */
+    public abstract String parentPath(String fullName);
+
     /**
      * Does this index have a {@code _doc_count} field in any segment?
      */
@@ -628,6 +631,11 @@ public abstract class AggregationContext implements Releasable {
         @Override
         public Set<String> sourcePath(String fullName) {
             return context.sourcePath(fullName);
+        }
+
+        @Override
+        public String parentPath(String fullName) {
+            return context.parentPath(fullName);
         }
 
         @Override

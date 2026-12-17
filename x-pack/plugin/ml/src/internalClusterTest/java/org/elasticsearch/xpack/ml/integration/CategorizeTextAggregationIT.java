@@ -76,7 +76,8 @@ public class CategorizeTextAggregationIT extends BaseMlIntegTestCase {
                     "original": { "type": "keyword", "fields": { "text": { "type": "text" } } }
                   }
                 },
-                "text_control": { "type": "text" }
+                "text_control": { "type": "text" },
+                "copy_source": { "type": "keyword", "copy_to": [ "url.original", "text_control" ] }
               }
             }
             """).get();
@@ -84,7 +85,9 @@ public class CategorizeTextAggregationIT extends BaseMlIntegTestCase {
         String message = "request GET service status";
         var first = new IndexRequest(index).source("url", Map.of("original", message), "text_control", message);
         var second = new IndexRequest(index).source("url", Map.of("original", message), "text_control", message);
-        var bulk = client().prepareBulk().add(first).add(second).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+        // copy_to indexes this message under both targets without adding it to their source paths.
+        var copyOnly = new IndexRequest(index).source("copy_source", message);
+        var bulk = client().prepareBulk().add(first).add(second).add(copyOnly).setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
         assertFalse(bulk.buildFailureMessage(), bulk.hasFailures());
 
         assertResponse(

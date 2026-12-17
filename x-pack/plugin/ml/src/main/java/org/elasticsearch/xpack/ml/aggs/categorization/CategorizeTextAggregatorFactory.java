@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.core.ml.job.config.CategorizationAnalyzerConfig;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Objects;
 
 public class CategorizeTextAggregatorFactory extends AggregatorFactory {
 
@@ -106,6 +107,7 @@ public class CategorizeTextAggregatorFactory extends AggregatorFactory {
             factories,
             context,
             parent,
+            Objects.requireNonNullElse(context.parentPath(fieldType.name()), fieldType.name()),
             fieldType,
             bucketCountThresholds,
             similarityThreshold,

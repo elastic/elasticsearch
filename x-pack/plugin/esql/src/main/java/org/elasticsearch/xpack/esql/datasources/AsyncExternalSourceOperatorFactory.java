@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.VirtualAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.cache.StatsCapturingIterator;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
@@ -92,6 +93,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.esql.datasources.ExternalSourceDrainUtils.drainPagesAsync;
 
@@ -230,6 +232,17 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      */
     @Nullable
     private final List<DatasetField> unifiedReadSchema;
+    /**
+     * The token naming the source this factory reads, stamped on every statistics contribution (see
+     * {@link ExternalStats#SOURCE_IDENTITY_KEY}); {@code null} when unknown, which leaves contributions unstamped.
+     */
+    @Nullable
+    private final Supplier<String> statsProducer;
+    /**
+     * The version the listing reported for each file this factory opened, keyed as contributions are; empty when the
+     * path was opened under two versions, which then stamps none.
+     */
+    private final Map<String, String> listedVersions = new ConcurrentHashMap<>();
     private final ExternalSliceQueue sliceQueue;
     private final ErrorPolicy errorPolicy;
     private final int parsingParallelism;
@@ -442,7 +455,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean deferredExtraction,
         boolean limitBehindPushedFilter,
         int filteredLimitRampStart,
-        ExternalSourceMetrics externalSourceMetrics
+        ExternalSourceMetrics externalSourceMetrics,
+        @Nullable Supplier<String> statsProducer
     ) {
         if (storageProvider == null) {
             throw new IllegalArgumentException("storageProvider cannot be null");
@@ -521,6 +535,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.renames = renames == null ? Map.of() : renames;
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
+        this.statsProducer = statsProducer;
         this.sliceQueue = sliceQueue;
         if (this.sliceQueue != null) {
             this.sliceQueue.setThresholdSkip(split -> {
@@ -611,6 +626,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         private Function<List<DatasetField>, String> readConfigFingerprinter = schema -> "";
         @Nullable
         private List<DatasetField> unifiedReadSchema;
+        @Nullable
+        private Supplier<String> statsProducer;
         private ExternalSliceQueue sliceQueue;
         private ErrorPolicy errorPolicy;
         private int parsingParallelism = 1;
@@ -710,6 +727,12 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
          */
         public Builder unifiedReadSchema(@Nullable List<DatasetField> unifiedReadSchema) {
             this.unifiedReadSchema = unifiedReadSchema;
+            return this;
+        }
+
+        /** The token of the source this factory reads, for its statistics contributions; see the factory field. */
+        public Builder statsProducer(@Nullable Supplier<String> statsProducer) {
+            this.statsProducer = statsProducer;
             return this;
         }
 
@@ -902,7 +925,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 deferredExtraction,
                 limitBehindPushedFilter,
                 filteredLimitRampStart,
-                externalSourceMetrics
+                externalSourceMetrics,
+                statsProducer
             );
         }
     }
@@ -1032,6 +1056,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             ProducerMemory producerMemory = ProducerMemory.open(driverContext);
             long maxBufferBytes = (long) maxBufferSize * Operator.TARGET_PAGE_SIZE;
             AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
+            buffer.statsProvenance(this::statsProvenance);
             liveBuffers.add(buffer);
             operatorHold = Releasables.releaseOnce(() -> {
                 if (buffer.readCancelled()) {
@@ -3456,7 +3481,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 SchemaReconciliation.FileSchemaInfo info = state.schemaInfo.get(filePath);
                 if (info != null) {
                     mapping = info.mapping();
-                    perFileReadSchema = info.fileSchema().attributes();
+                    perFileReadSchema = info.fileSchema().withUnsupported(queryDataSchema.unsupportedNames()).attributes();
                 }
             }
             List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema);
@@ -3566,11 +3591,31 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * (retries/errors/read_stall &le; requests) regardless of when the probe fires relative to this attach.
      */
     private void attachStorageMetrics(StorageObject obj) {
+        // Before any read, so this is the listed version and never a pin the read acquired.
+        String version = obj.version();
+        if (version != null) {
+            listedVersions.merge(obj.path().toString(), version, (prior, next) -> prior.equals(next) ? prior : "");
+        }
         try {
             obj.attachMetrics(externalSourceMetrics, obj.path().scheme());
         } catch (Exception e) {
             logger.trace(() -> "telemetry: attachMetrics failed for " + obj, e);
         }
+    }
+
+    /** The provenance keys a statistics contribution for {@code path} carries; empty when none is known. */
+    private Map<String, Object> statsProvenance(String path) {
+        String producer = statsProducer == null ? null : statsProducer.get();
+        String version = listedVersions.get(path);
+        if (version != null && version.isEmpty()) {
+            version = null;
+        }
+        if (producer == null) {
+            return version == null ? Map.of() : Map.of(ExternalStats.OBJECT_VERSION_KEY, version);
+        }
+        return version == null
+            ? Map.of(ExternalStats.SOURCE_IDENTITY_KEY, producer)
+            : Map.of(ExternalStats.SOURCE_IDENTITY_KEY, producer, ExternalStats.OBJECT_VERSION_KEY, version);
     }
 
     /**

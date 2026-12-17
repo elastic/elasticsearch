@@ -84,6 +84,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     private final int blockSize;
     private final StringColumnOptionsSelector stringSelector;
     private final FormatVersion writeVersion;
+    private final int blockWindowSize;
 
     private boolean closed = false;
 
@@ -95,13 +96,15 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         ColumnarFieldTypeSelector typeSelector,
         int blockSize,
         StringColumnOptionsSelector stringSelector,
-        FormatVersion writeVersion
+        FormatVersion writeVersion,
+        int blockWindowSize
     ) throws IOException {
         this.pipelineSelector = pipelineSelector;
         this.typeSelector = typeSelector;
         this.blockSize = blockSize;
         this.stringSelector = stringSelector;
         this.writeVersion = writeVersion;
+        this.blockWindowSize = blockWindowSize;
         this.maxDoc = state.segmentInfo.maxDoc();
         this.directory = state.directory;
         this.context = state.context;
@@ -133,10 +136,14 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     }
 
     private StringColumnOptions stringOptions(FieldInfo field, ColumnarFieldType type) {
-        final StringColumnOptions options = stringSelector.select(field.name, type);
-        return options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false
-            ? options.withPlainSkipIndex(false)
-            : options;
+        StringColumnOptions options = stringSelector.select(field.name, type);
+        if (options.enablePlainSkipIndex() && writeVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN) == false) {
+            options = options.withPlainSkipIndex(false);
+        }
+        if (options.membershipBitsPerValue() > 0 && writeVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER) == false) {
+            options = options.withMembershipFilter(0);
+        }
+        return options;
     }
 
     private static IndexOutput createOutput(SegmentWriteState state, String extension, String codec, FormatVersion writeVersion)
@@ -806,7 +813,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             directory,
             context,
             outputs,
-            skipIndex
+            skipIndex,
+            blockWindowSize
         );
         fields.add(new FieldEntry(field.number, type, options.singleValued(), metadata));
     }

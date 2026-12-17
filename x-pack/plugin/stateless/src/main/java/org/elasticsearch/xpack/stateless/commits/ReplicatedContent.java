@@ -18,7 +18,6 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.xpack.stateless.cache.Lucene90CompoundEntriesReader;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges.InternalFileReplicatedRange;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit.InternalDataReader;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -268,7 +267,14 @@ class ReplicatedContent {
     /**
      * Internal data range reader for the range of the internal file, that will be replicated in the beginning of a CC
      */
-    record InternalFileRangeReader(String filename, Directory directory, long rangeOffset, long rangeLength) implements InternalDataReader {
+    record InternalFileRangeReader(String filename, Directory directory, long rangeOffset, long rangeLength)
+        implements
+            BlobSliceInputStreamProvider {
+
+        @Override
+        public long length() {
+            return rangeLength;
+        }
 
         private InputStream createInputStream(long offset, long length, IOContext context) throws IOException {
             long fileLength = rangeOffset + rangeLength;

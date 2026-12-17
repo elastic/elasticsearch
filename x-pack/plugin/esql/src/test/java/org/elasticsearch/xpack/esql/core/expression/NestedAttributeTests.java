@@ -108,8 +108,8 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     /**
-     * The children are the fields of one nested object, named after the column and holding the field a shard loads. An
-     * object is walked into. A renamed column still reads from where its field is in the index.
+     * The children are the fields of one nested object, each holding the field a shard loads and named by where that field
+     * is in the index. An object is walked into. A renamed column gives the same names, so its children load the same fields.
      */
     public void testChildrenAreTheFieldsOfOneNestedObject() {
         NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", attribute(ITEMS)).toAttribute();
@@ -118,9 +118,12 @@ public class NestedAttributeTests extends ESTestCase {
         SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
         assertThat(children.keySet(), contains("dims.w", "qty", "sku"));
         FieldAttribute qty = (FieldAttribute) children.get("qty").getFirst();
-        assertThat(qty.name(), equalTo("i.qty"));
+        assertThat(qty.name(), equalTo("items.qty"));
+        assertThat(qty.fieldName().string(), equalTo("items.qty"));
         assertThat(qty.dataType(), equalTo(DataType.LONG));
         assertSame(ITEMS.children().get("qty"), qty.field());
-        assertThat(children.get("dims.w").getFirst().name(), equalTo("i.dims.w"));
+        FieldAttribute w = (FieldAttribute) children.get("dims.w").getFirst();
+        assertThat(w.fieldName().string(), equalTo("items.dims.w"));
+        assertThat(w.parentName(), equalTo("items.dims"));
     }
 }

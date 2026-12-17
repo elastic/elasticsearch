@@ -64,8 +64,9 @@ public abstract sealed class NestedAttribute extends ReferenceAttribute permits 
 
     /**
      * The columns that stand for what is below one element of this column, by their path below it: {@code qty}, and
-     * {@code dims.w} for a value inside the struct {@code dims}. Each is named after this column, as {@code items.qty} is. A
-     * path has more than one column when its fields share a name.
+     * {@code dims.w} for a value inside the struct {@code dims}. A path has more than one column when its fields share a
+     * name. How a column is named is up to the source: a dataset's is named after this column, and an index's by where its
+     * field is in the index, which is the name a shard loads.
      * <p>
      * A list or a map below the element is a {@link NestedAttribute} of the same source, whose {@link #sourcePath} starts
      * with this one's, so it gives its own children the same way. Each call gives new columns.

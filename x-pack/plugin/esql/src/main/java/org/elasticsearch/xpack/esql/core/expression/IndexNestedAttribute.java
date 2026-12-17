@@ -50,8 +50,12 @@ public final class IndexNestedAttribute extends NestedAttribute {
     }
 
     /**
-     * One column for each field of a nested object, holding that field as the shards load it. An object is walked into. An
-     * index has no type yet for a nested object below another, so one is not told apart from its other fields here.
+     * One field attribute for each field of a nested object, holding that field as the shards load it. An object is walked
+     * into, and a nested object below another is not told apart from the other fields.
+     * <p>
+     * Each is named by where it is in the index, {@code items.qty}, and not after this column: the name of a field attribute
+     * is the field a shard loads, so a column the query renamed to {@code i} still gives {@code items.qty}. Naming the
+     * columns of an expansion after the renamed column is for the command, with an alias, as for any renamed field.
      */
     @Override
     public SortedMap<String, List<Attribute>> children(Source source) {
@@ -67,7 +71,7 @@ public final class IndexNestedAttribute extends NestedAttribute {
                 collect(source, path + ".", child.children(), children);
                 continue;
             }
-            String childName = name() + "." + path;
+            String childName = sourcePath() + "." + path;
             String parentName = childName.substring(0, childName.lastIndexOf('.'));
             children.put(path, List.of(new FieldAttribute(source, parentName, null, childName, child)));
         }

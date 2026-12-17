@@ -72,11 +72,12 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    public void testTrippedBreakerFallsBackToReadingWhenNeeded() throws Exception {
+    public void testLackOfBreakerHeadroomFallsBackToReadingWhenNeeded() throws Exception {
         indexScatteredHistory();
         var breaker = new CountingBreaker(2_000);
         assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
-        assertTrue("the breaker must have tripped", breaker.trips > 0);
+        assertThat("the fallback must not be recorded as a trip", breaker.trips, equalTo(0));
+        assertTrue("some sources must have been read ahead", breaker.peakUsed > 0);
         assertThat(breaker.peakUsed, lessThanOrEqualTo(2_000L));
         assertThat(breaker.getUsed(), equalTo(0L));
     }
@@ -188,6 +189,11 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         @Override
         public long getUsed() {
             return used;
+        }
+
+        @Override
+        public long getLimit() {
+            return limit;
         }
     }
 }

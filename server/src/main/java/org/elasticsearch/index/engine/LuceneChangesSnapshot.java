@@ -17,7 +17,6 @@ import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
-import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.core.Assertions;
@@ -267,13 +266,14 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         }
     }
 
-    // the breaker is only a guard, so when it trips the window is read lazily instead of failing
+    // The read-ahead is optional, so a lack of headroom stops it instead of failing the request. The
+    // headroom is checked first so that this routine fallback is not recorded as a breaker trip.
     private boolean reserveBreakerBytes(int bytes) {
-        try {
-            breaker.addEstimateBytesAndMaybeBreak(bytes, "changes_snapshot_preloaded_source");
-        } catch (CircuitBreakingException e) {
+        final long limit = breaker.getLimit();
+        if (limit >= 0 && breaker.getUsed() + bytes > limit) {
             return false;
         }
+        breaker.addWithoutBreaking(bytes);
         reservedBreakerBytes += bytes;
         return true;
     }

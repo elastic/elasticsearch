@@ -401,10 +401,10 @@ public class RecoverySettings {
     public static final ByteSizeValue DEFAULT_MAX_PRELOADED_SOURCE_SIZE = ByteSizeValue.ofMb(2);
 
     /**
-     * The most bytes of document source that the changes snapshot of a recovery may buffer while it
-     * reads the stored fields of a whole window of operations in a single pass. A value of zero
-     * turns the read-ahead off. The buffered bytes are also counted in the request circuit
-     * breaker.
+     * The most bytes of document source that a changes snapshot may buffer while it reads the
+     * stored fields of a whole window of operations in a single pass. It applies to the snapshots
+     * of peer recovery, primary-replica resync and CCR shard changes reads. A value of zero turns
+     * the read-ahead off. The buffered bytes are also counted in the request circuit breaker.
      */
     public static final Setting<ByteSizeValue> INDICES_RECOVERY_MAX_PRELOADED_SOURCE_SIZE_SETTING = Setting.byteSizeSetting(
         "indices.recovery.max_preloaded_source_size",

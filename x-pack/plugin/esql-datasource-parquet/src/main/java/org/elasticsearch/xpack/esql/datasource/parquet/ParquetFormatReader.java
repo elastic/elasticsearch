@@ -1249,7 +1249,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (counters == null) {
             return;
         }
-        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
+        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
         for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -3728,7 +3728,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             FilterCompat.isFilteringRequired(recordFilter),
             pageRangeColumnPaths,
             pushedExpressions != null,
-            predicateColumnPaths,
+            pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : null,
             dynamicThreshold != null ? dynamicThreshold.columnName() : null,
             projectedSchema,
             unfilteredLimit ? rowLimit : NO_LIMIT

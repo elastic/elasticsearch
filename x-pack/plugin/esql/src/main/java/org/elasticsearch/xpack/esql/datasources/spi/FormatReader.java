@@ -283,7 +283,9 @@ public interface FormatReader extends Closeable {
      * <p>
      * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, with the path from
      * {@link DatasetField#leaves()}. It never names the column itself; a read whose projection does is refused with an
-     * {@link IllegalStateException}.
+     * {@link IllegalStateException}. A projected name below the column that {@code columns} does not describe, such as
+     * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
+     * below an expanded column never binds to a top-level file column of the same dotted name.
      * <p>
      * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
      * follows the error mode for its element's row. A bad value in another column is handled as without an expansion. A

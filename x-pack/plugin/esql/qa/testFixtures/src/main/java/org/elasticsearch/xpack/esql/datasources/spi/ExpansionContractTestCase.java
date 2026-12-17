@@ -34,6 +34,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
+import static org.hamcrest.Matchers.containsString;
+
 /**
  * The behaviour of {@link FormatReader#withExpansion} that every format must share. A subclass writes each test's rows as a
  * file of its format and supplies a reader of that format. The planner tests run the same cases against a reader that
@@ -348,25 +350,18 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * A name below the column to expand that the column does not describe reads null on every row, without failing or
-     * warning. Here that is {@code items.tags}, a list inside the element that the file has. The described child
-     * {@code items.qty} beside it reads as usual. A read schema lists such a name with the unsupported type.
+     * A projection that names a field below the column to expand that the column does not describe is refused. Here that is
+     * {@code items.sku}, a field the file's elements have. Reading it as null, or from a file column of that name, would give
+     * a wrong answer without a word. A described field that the file lacks is another case: it reads null.
      */
-    public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldReadsNull() throws IOException {
-        StorageObject file = writeFile(
-            List.of(
-                new Row(1, "a", elements(new Element(10L, "x", List.of("t1", "t2")), new Element(20L, "y", List.of("t3")))),
-                new Row(2, "b", elements(new Element(30L, "z", null)))
-            )
+    public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldIsRefused() throws IOException {
+        StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(10L, "x")))));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> readExpanded(file, items("qty"), List.of("id", "items.qty", "items.sku"), FormatReader.NO_LIMIT)
         );
-        List<String> projection = List.of("id", "items.qty", "items.tags");
-        List<List<Object>> expected = List.of(row(1L, 10L, null), row(1L, 20L, null), row(2L, 30L, null));
-        List<DatasetField> readSchema = List.of(FILE_SCHEMA.get(0), DatasetField.value("items.tags", DataType.UNSUPPORTED, true));
-        try (FormatReader reader = newReader(); FormatReader expanding = reader.withExpansion(List.of(items("qty")))) {
-            assertEquals(expected, read(expanding, file, projection, FormatReader.NO_LIMIT));
-            assertEquals("with a read schema", expected, read(expanding, file, projection, FormatReader.NO_LIMIT, readSchema));
-        }
-        assertEquals(List.of(), warnings);
+        assertThat(e.getMessage(), containsString("items.sku"));
+        assertThat("names the column to expand too", e.getMessage().replace("items.sku", ""), containsString("items"));
     }
 
     public void testNoColumnsReadsTheFileRowsUnchanged() throws IOException {

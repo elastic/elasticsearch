@@ -47,18 +47,33 @@ public final class NestedFieldAttribute extends FieldAttribute implements Nested
 
     @Override
     public SortedMap<String, List<Attribute>> children(Source source) {
-        return children(source, sourcePath(), field());
+        return children(source, name(), sourcePath(), field());
     }
 
     /**
-     * One field attribute for each field of a nested object at {@code sourcePath}, built as the columns of an index are, see
-     * {@link FieldAttribute#forEachMappedField}. Each is named by where it is in the index, {@code items.qty}, because the name
-     * of a field attribute is the field a shard loads. A nested object below another is not told apart from the other fields.
+     * One column for each field of the nested object at {@code sourcePath}, named after the column {@code column} and typed
+     * as the columns of an index are, see {@link FieldAttribute#forEachMappedField}: a small number is widened and an
+     * unsupported type is an unsupported attribute. A nested object below another is not told apart from the other fields.
+     * <p>
+     * A column says what a child is called and what type it has, not how it is read: the field to load for the child at a
+     * path is {@code sourcePath} and that path, whatever the query renamed the column to.
      */
-    static SortedMap<String, List<Attribute>> children(Source source, String sourcePath, EsField field) {
+    static SortedMap<String, List<Attribute>> children(Source source, String column, String sourcePath, EsField field) {
         SortedMap<String, List<Attribute>> children = new TreeMap<>();
         int relative = sourcePath.length() + 1;
-        forEachMappedField(source, sourcePath, field.children(), child -> children.put(child.name().substring(relative), List.of(child)));
+        forEachMappedField(source, sourcePath, field.children(), mapped -> {
+            String path = mapped.name().substring(relative);
+            String name = column + "." + path;
+            Attribute child = mapped instanceof UnsupportedAttribute unsupported
+                ? new UnsupportedAttribute(
+                    source,
+                    name,
+                    unsupported.field(),
+                    unsupported.hasCustomMessage() ? unsupported.unresolvedMessage() : null
+                )
+                : new ReferenceAttribute(source, null, name, mapped.dataType(), Nullability.TRUE, null, false);
+            children.put(path, List.of(child));
+        });
         return children;
     }
 

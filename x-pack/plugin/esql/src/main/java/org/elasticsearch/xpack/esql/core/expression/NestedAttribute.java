@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.List;
@@ -38,13 +39,25 @@ public sealed interface NestedAttribute permits NestedFieldAttribute, NestedRefe
 
     /**
      * The columns that stand for what is below one element of this column, by their path below it: {@code qty}, and
-     * {@code dims.w} for a value inside the struct {@code dims}. A path has more than one column when its fields share a
-     * name. How a column is named is up to the source: a dataset's is named after this column, and an index's by where its
-     * field is in the index, which is the name a shard loads.
+     * {@code dims.w} for a value inside the struct {@code dims}. Each is named after this column, as {@code i.qty} is for a
+     * column a query renamed to {@code i}, and has the type the schema gives it. A path has more than one column when its
+     * fields share a name. What a source reads for a child is {@link #sourcePath} and the child's path, not the column's name.
      * <p>
      * Each call gives new columns.
      */
     SortedMap<String, List<Attribute>> children(Source source);
+
+    /**
+     * The type of the child at {@code path} below one element, as {@code qty} or {@code dims.w}, or {@code null} when the
+     * schema has no child there, when the path names a struct or an object, or when more than one field has that path. It is
+     * the type of the column {@link #children} gives for the path, so the two cannot disagree. A list or a map below the
+     * element, and a field of a type a query cannot use, are {@link DataType#UNSUPPORTED}.
+     */
+    @Nullable
+    default DataType childType(String path) {
+        List<Attribute> columns = children(Source.EMPTY).get(path);
+        return columns == null || columns.size() != 1 ? null : columns.getFirst().dataType();
+    }
 
     /**
      * The column that a rename or a copy of this one gives, which is a reference as for any column, and still carries the

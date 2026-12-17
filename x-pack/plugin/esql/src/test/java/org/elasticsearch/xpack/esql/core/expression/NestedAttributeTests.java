@@ -135,8 +135,8 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     /**
-     * The children are the fields of one nested object, each holding the field a shard loads and named by where that field
-     * is in the index. An object is walked into. A renamed column gives the same names, so its children load the same fields.
+     * The children are the fields of one nested object, named after the column and typed by the mapping. An object is walked
+     * into. A renamed column names its children after its new name, and still knows where its field is in the index.
      */
     public void testChildrenAreTheFieldsOfOneNestedObject() {
         NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", attribute(ITEMS)).toAttribute();
@@ -144,35 +144,31 @@ public class NestedAttributeTests extends ESTestCase {
 
         SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
         assertThat(children.keySet(), contains("dims.w", "note", "note.keyword", "qty", "sku"));
-        FieldAttribute qty = (FieldAttribute) children.get("qty").getFirst();
-        assertThat(qty.name(), equalTo("items.qty"));
-        assertThat(qty.fieldName().string(), equalTo("items.qty"));
+        Attribute qty = children.get("qty").getFirst();
+        assertThat(qty.getClass(), equalTo(ReferenceAttribute.class));
+        assertThat(qty.name(), equalTo("i.qty"));
         assertThat(qty.dataType(), equalTo(DataType.LONG));
-        assertSame(ITEMS.children().get("qty"), qty.field());
-        FieldAttribute w = (FieldAttribute) children.get("dims.w").getFirst();
-        assertThat(w.fieldName().string(), equalTo("items.dims.w"));
-        assertThat(w.parentName(), equalTo("items.dims"));
+        assertThat(children.get("dims.w").getFirst().name(), equalTo("i.dims.w"));
         // a text field gives its keyword too
-        FieldAttribute keyword = (FieldAttribute) children.get("note.keyword").getFirst();
-        assertThat(keyword.fieldName().string(), equalTo("items.note.keyword"));
+        Attribute keyword = children.get("note.keyword").getFirst();
+        assertThat(keyword.name(), equalTo("i.note.keyword"));
         assertThat(keyword.dataType(), equalTo(DataType.KEYWORD));
     }
 
-    /** A nested object below an object is read at its full name in the index, which its field does not hold. */
+    /** The children of a nested object below an object are named after the column, whatever its place in the index. */
     public void testChildrenOfANestedObjectBelowAnObject() {
         NestedReferenceAttribute items = new NestedReferenceAttribute(
             Source.EMPTY,
             null,
-            "orders.items",
+            "o",
             ITEMS,
             "orders.items",
             Nullability.TRUE,
             null,
             false
         );
-        FieldAttribute qty = (FieldAttribute) items.children(Source.EMPTY).get("qty").getFirst();
-        assertThat(qty.fieldName().string(), equalTo("orders.items.qty"));
-        assertThat(qty.parentName(), equalTo("orders.items"));
+        assertThat(items.children(Source.EMPTY).get("qty").getFirst().name(), equalTo("o.qty"));
+        assertThat(items.sourcePath(), equalTo("orders.items"));
     }
 
     /** A child is built as a column of an index is: a small number is widened, and an unsupported type says so. */
@@ -200,7 +196,7 @@ public class NestedAttributeTests extends ESTestCase {
         );
         SortedMap<String, List<Attribute>> children = attribute(field).children(Source.EMPTY);
         assertThat(children.keySet(), contains("qty"));
-        assertThat(((FieldAttribute) children.get("qty").getFirst()).fieldName().string(), equalTo("items.qty"));
+        assertThat(children.get("qty").getFirst().name(), equalTo("items.qty"));
     }
 
     /** A field without properties is a column with nothing below it, and a name the mapping gives no field is skipped. */
@@ -212,7 +208,7 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(attribute(field).children(Source.EMPTY).keySet(), contains("qty"));
     }
 
-    /** The parent as an index gives it is a field attribute, named by where it is in the index, with the same children. */
+    /** The parent as an index gives it is a field attribute, named by where it is in the index, and names its children after itself. */
     public void testTheParentOfAnIndexIsAFieldAttributeWithTheSameChildren() {
         NestedFieldAttribute items = new NestedFieldAttribute(
             Source.EMPTY,
@@ -228,7 +224,7 @@ public class NestedAttributeTests extends ESTestCase {
         assertSame(ITEMS, items.field());
         SortedMap<String, List<Attribute>> children = items.children(Source.EMPTY);
         assertThat(children.keySet(), contains("dims.w", "note", "note.keyword", "qty", "sku"));
-        assertThat(((FieldAttribute) children.get("qty").getFirst()).fieldName().string(), equalTo("orders.items.qty"));
+        assertThat(children.get("qty").getFirst().name(), equalTo("orders.items.qty"));
         assertThat(items.withId(new NameId()), instanceOf(NestedFieldAttribute.class));
     }
 
@@ -250,5 +246,31 @@ public class NestedAttributeTests extends ESTestCase {
         assertSame(ITEMS, ((NestedReferenceAttribute) kept).field());
         Attribute dropped = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(), false).getFirst();
         assertThat(dropped.getClass(), equalTo(ReferenceAttribute.class));
+    }
+
+    /** The type of a child is asked of the column, by the child's path, and is the same before and after a rename. */
+    public void testChildType() {
+        NestedFieldAttribute items = new NestedFieldAttribute(Source.EMPTY, null, null, "items", ITEMS, Nullability.TRUE, null, false);
+        NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", items).toAttribute();
+        for (NestedAttribute column : List.of(items, renamed)) {
+            assertThat(column.childType("qty"), equalTo(DataType.LONG));
+            assertThat(column.childType("sku"), equalTo(DataType.KEYWORD));
+            assertThat(column.childType("dims.w"), equalTo(DataType.DOUBLE));
+            assertThat(column.childType("note.keyword"), equalTo(DataType.KEYWORD));
+            // an object is not a child that can be read, and neither is a name the mapping does not have
+            assertNull(column.childType("dims"));
+            assertNull(column.childType("nope"));
+        }
+    }
+
+    public void testChildTypeOfAnUnsupportedField() {
+        EsField field = new EsField(
+            "items",
+            DataType.UNSUPPORTED,
+            Map.of("shape", new UnsupportedEsField("shape", List.of("some_type"))),
+            false,
+            EsField.TimeSeriesFieldType.NONE
+        );
+        assertThat(attribute(field).childType("shape"), equalTo(DataType.UNSUPPORTED));
     }
 }

@@ -50,7 +50,7 @@ public final class NestedReferenceAttribute extends ReferenceAttribute implement
 
     @Override
     public SortedMap<String, List<Attribute>> children(Source source) {
-        return NestedFieldAttribute.children(source, sourcePath(), field());
+        return NestedFieldAttribute.children(source, name(), sourcePath(), field());
     }
 
     /** The field keeps its own name when the attribute is renamed. */

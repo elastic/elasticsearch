@@ -150,4 +150,27 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertTrue(attribute(ANSWERS).children(Source.EMPTY).isEmpty());
         assertTrue(attribute(DatasetField.map("tags", true, key, value)).children(Source.EMPTY).isEmpty());
     }
+
+    /** A dataset's column answers the type of a child as an index's does: by path, and with nothing for an ambiguous one. */
+    public void testChildType() {
+        DatasetField w = DatasetField.value("w", DataType.DOUBLE, true);
+        DatasetField dims = DatasetField.struct("dims", true, Map.of("w", w));
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("e", true, Map.of("pn", w.withName("pn"))));
+        DatasetField ab = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
+        DatasetField dotted = DatasetField.value("a.b", DataType.KEYWORD, true);
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("dims", dims, "parts", parts, "a", ab, "a.b", dotted))
+        );
+        NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
+        assertThat(renamed.childType("dims.w"), equalTo(DataType.DOUBLE));
+        assertThat(renamed.childType("parts"), equalTo(DataType.UNSUPPORTED));
+        assertNull(renamed.childType("dims"));
+        assertNull(renamed.childType("nope"));
+        // a struct `a` with a field `b`, next to a field named `a.b`
+        assertNull(renamed.childType("a.b"));
+        // a list of values has no children
+        assertNull(attribute(ANSWERS).childType("e"));
+    }
 }

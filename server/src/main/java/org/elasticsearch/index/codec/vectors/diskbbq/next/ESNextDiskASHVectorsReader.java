@@ -68,18 +68,7 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
      */
     private final ConcurrentHashMap<String, CachedSupplier<AshQueryProjection>> queryProjections;
 
-<<<<<<< HEAD
-    private final int queryBitsPerDim;
-
     public ESNextDiskASHVectorsReader(SegmentReadState state, IOFunction<String, FlatVectorsReader> getFormatReader) throws IOException {
-        this(state, getFormatReader, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
-    }
-
-    public ESNextDiskASHVectorsReader(SegmentReadState state, IOFunction<String, FlatVectorsReader> getFormatReader, int queryBitsPerDim)
-=======
-    public ESNextDiskASHVectorsReader(SegmentReadState state, GenericFlatVectorReaders.LoadFlatVectorsReader getFormatReader)
->>>>>>> 8a410a2a6ba8f224403e36fcac86ee3b3bd44762
-        throws IOException {
         super(
             state,
             getFormatReader,

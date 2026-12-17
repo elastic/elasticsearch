@@ -230,13 +230,8 @@ public class ESNextDiskASHVectorsFormat extends KnnVectorsFormat {
         return new ESNextDiskASHVectorsReader(state, f -> {
             var format = supportedFormats.get(f);
             if (format == null) return null;
-<<<<<<< HEAD
             return format.fieldsReader(VectorReadHints.readToRescore(state));
-        }, ashConfigResolver.queryBitsPerDim());
-=======
-            return format.fieldsReader(state, dio, odm);
         });
->>>>>>> 8a410a2a6ba8f224403e36fcac86ee3b3bd44762
     }
 
     @Override

@@ -122,6 +122,33 @@ const pullRequestUsers = (pipelinesDir: string): { where: string; suite: Suite; 
   );
 };
 
+// Buildkite rejects a matrix step with more than 50 jobs, and some matrices grow with the part counts.
+const MAX_MATRIX_JOBS = 50;
+
+/** The jobs a matrix step makes: every combination of its dimensions, plus the adjustments that add one. */
+const matrixJobCount = (step: Step): number => {
+  const matrix = step.matrix;
+  const adjustments = isStep(matrix) && Array.isArray(matrix.adjustments) ? matrix.adjustments : [];
+  return matrixCombinations(step).length + adjustments.filter((a) => isStep(a) && a.skip === undefined).length;
+};
+
+/** Every matrix step, in every pipeline as Buildkite gets it, that makes more jobs than Buildkite allows. */
+const oversizedMatrices = (pipelinesDir: string, testPartsDir: string): string[] => {
+  setTestPartsDir(testPartsDir);
+  const pipelines = [
+    ...fixedPipelineFiles(pipelinesDir).map((file) => ({
+      name: relative(pipelinesDir, file),
+      steps: (fixedPipeline(file, testPartsDir) as { steps?: unknown } | null)?.steps,
+    })),
+    ...pullRequestPipelines(pipelinesDir).map((p) => ({ name: `pull-request/${p.name}`, steps: p.pipeline.steps })),
+  ];
+  return pipelines.flatMap(({ name, steps }) =>
+    leafSteps(steps)
+      .filter((step) => step.matrix !== undefined && matrixJobCount(step) > MAX_MATRIX_JOBS)
+      .map((step) => `${name}: ${String(step.label ?? step.key)} (${matrixJobCount(step)} jobs)`),
+  );
+};
+
 const UPGRADE_SCRIPTS = [".buildkite/scripts/run-pr-upgrade-tests.sh", ".buildkite/scripts/run-bc-upgrade-tests.sh"];
 
 /** Checks that every pipeline runs every part of every suite, as `parts` in testPartsDir gives them. */
@@ -167,6 +194,10 @@ describe("CI parts", () => {
 
   test("every pipeline runs every part of every suite", () => {
     expectAllPartsRun(PIPELINES, DEFAULT_TEST_PARTS_DIR);
+  });
+
+  test("no matrix makes more jobs than Buildkite allows", () => {
+    expect(oversizedMatrices(PIPELINES, DEFAULT_TEST_PARTS_DIR)).toEqual([]);
   });
 
   test("each pull request part pipeline runs its own part", () => {
@@ -238,6 +269,18 @@ describe("CI parts", () => {
         setParts(suite, counts[suite]);
       }
       expectAllPartsRun(PIPELINES, dir);
+      expect(oversizedMatrices(PIPELINES, dir)).toEqual([]);
+    });
+
+    // bwc-snapshots runs every snapshot BWC version against every bwc part in one matrix
+    test("a part count that makes a matrix too large fails", () => {
+      setParts("bwc", 13);
+      expect(oversizedMatrices(PIPELINES, dir)).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/^intake\.yml: .*bwc-snapshots \(\d+ jobs\)$/),
+          expect.stringMatching(/^pull-request\/bwc-snapshots: .*bwc-snapshots \(\d+ jobs\)$/),
+        ]),
+      );
     });
   });
 });

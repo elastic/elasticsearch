@@ -2077,7 +2077,8 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
 
     public void testSemanticMatchUsesNearestLimit() {
         var planner = plannerOptimizer.withAnalyzer(makeAnalyzer("mapping-all-types.json"));
-        for (String predicate : List.of("MATCH(text, \"violins\")", "text : \"violins\"")) {
+        for (String predicate : List.of("MATCH(text, \"violins\")", "text : \"violins\"",
+            "MATCH(semantic_text, \"violins\")", "semantic_text : \"violins\"")) {
             var plan = planner.plan(
                 "FROM test METADATA _score | WHERE " + predicate + " | LIMIT 3 | SORT _score DESC | LIMIT 1",
                 IS_SV_STATS

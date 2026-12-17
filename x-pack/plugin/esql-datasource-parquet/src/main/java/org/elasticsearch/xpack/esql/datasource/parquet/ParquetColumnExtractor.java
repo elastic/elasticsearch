@@ -918,7 +918,7 @@ final class ParquetColumnExtractor implements ColumnExtractor {
      * the physical name.
      */
     private boolean coercionAdmissible(DataType fileType, DataType target, String columnName) {
-        return DeclaredTypeCoercions.supports(fileType, target)
+        return reader.supportsDeclaredCoercion(fileType, target)
             && (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(target, fileType) || reader.isDeclaredTypeColumn(columnName));
     }
 

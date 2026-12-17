@@ -355,16 +355,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsRemoteOnlyMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166258
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166260
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396

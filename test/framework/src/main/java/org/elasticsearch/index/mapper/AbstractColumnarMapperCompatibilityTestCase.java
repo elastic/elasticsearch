@@ -11,6 +11,7 @@ package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
+import org.apache.lucene.codecs.perfield.PerFieldPostingsFormat;
 import org.apache.lucene.document.FieldType;
 import org.apache.lucene.document.KnnByteVectorField;
 import org.apache.lucene.document.KnnFloatVectorField;
@@ -44,6 +45,7 @@ import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.codec.columnar.ColumnarIdPostingsFormat;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.engine.EngineTestCase;
@@ -992,7 +994,28 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
      * acceptable divergences, but should call {@code super} for the unchanged portion.
      */
     protected void assertFieldSetsEqual(List<FieldDescriptor> expected, List<FieldDescriptor> actual, String message) {
-        assertEquals(message, sorted(expected), sorted(actual));
+        assertEquals(
+            message,
+            sorted(expected.stream().map(this::normalizeColumnarId).toList()),
+            sorted(actual.stream().map(this::normalizeColumnarId).toList())
+        );
+    }
+
+    /**
+     * A Bloom filter {@code _id} is a doc-values column plus an empty token stream column on the batch path, and one field with both on
+     * the row path. Both are reduced to the doc-values part.
+     */
+    private FieldDescriptor normalizeColumnarId(FieldDescriptor fd) {
+        if (fd.fieldType().getAttributes() != null
+            && ColumnarIdPostingsFormat.FORMAT_NAME.equals(
+                fd.fieldType().getAttributes().get(PerFieldPostingsFormat.PER_FIELD_FORMAT_KEY)
+            )) {
+            FieldType dvOnly = new FieldType();
+            dvOnly.setDocValuesType(fd.fieldType().docValuesType());
+            dvOnly.freeze();
+            return new FieldDescriptor(fd.name(), dvOnly, fd.longValue(), fd.bytesValue());
+        }
+        return fd;
     }
 
     /**

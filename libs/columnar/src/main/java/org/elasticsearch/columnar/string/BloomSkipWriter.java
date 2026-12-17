@@ -36,6 +36,7 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private final long numValues;
     private final int bitsPerValue;
     private final boolean escapes;
+    private final MembershipFilterBuilder segment;
     private final BytesRefBuilder previous = new BytesRefBuilder();
     private long[] hashes = new long[256];
     private int hashCount;
@@ -56,13 +57,28 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
     private boolean hasPrevious;
     private int direction;
 
-    BloomSkipWriter(Directory directory, IOContext context, String dataName, int bitsPerValue, long numValues, boolean escapes) {
+    BloomSkipWriter(
+        Directory directory,
+        IOContext context,
+        String dataName,
+        int bitsPerValue,
+        long numValues,
+        boolean escapes,
+        boolean segmentFilter
+    ) {
         this.directory = directory;
         this.context = context;
         this.dataName = dataName;
         this.numValues = numValues;
         this.bitsPerValue = bitsPerValue;
         this.escapes = escapes;
+        // Every value goes to the filter as it arrives, so the slots bound its size and none is kept; an unknown count has no bound.
+        this.segment = segmentFilter && escapes == false && numValues > 0
+            ? new MembershipFilterBuilder(
+                MembershipFilterBuilder.filterBytes(numValues, Math.max(8, bitsPerValue / 2), BloomSkip.SEGMENT_MAX_BYTES),
+                numValues
+            )
+            : null;
     }
 
     @Override
@@ -93,6 +109,9 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
         // A repeat that opens an entry still has to be in it, as the value before it was added to the entry before.
         if (lastAdded == false) {
             addHash(lastHash);
+            if (segment != null) {
+                segment.add(lastHash);
+            }
             lastAdded = true;
         }
     }
@@ -126,6 +145,13 @@ final class BloomSkipWriter implements PlainSkipKind.Writer {
             final long offset = skipIndex.getFilePointer();
             append(directoryName, skipIndex);
             append(filtersName, skipIndex);
+            if (segment != null) {
+                final int segmentBytes = segment.filterBytes();
+                segment.writeTo(skipIndex);
+                skipIndex.writeInt(segmentBytes);
+                final long payload = filtersLength + segmentBytes + BloomSkip.SEGMENT_TRAILER_BYTES;
+                return new StringColumnMetadata.Plain.Skipper(BloomSkip.SEGMENT_ID, offset, written, payload);
+            }
             return new StringColumnMetadata.Plain.Skipper(escapes ? BloomSkip.ESCAPES_ID : BloomSkip.ID, offset, written, filtersLength);
         } finally {
             close();

@@ -314,7 +314,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             assertFalse(metadata.hasSummary());
             final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
             final int presence = presenceOffset(written(metadata, FormatVersion.BASELINE));
-            final byte unknown = randomFrom((byte) 4, (byte) 127, (byte) -1);
+            final byte unknown = randomFrom((byte) 5, (byte) 127, (byte) -1);
             current[presence] = unknown;
             final CorruptIndexException e = expectThrows(
                 CorruptIndexException.class,

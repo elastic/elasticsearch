@@ -29,9 +29,13 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
     private final long numValues;
     private final long filtersBase;
     private final long filtersLength;
+    private final long segmentBase;
+    private final int segmentBytes;
     private final boolean escapes;
     private PlainSkipQuery probedQuery;
     private MembershipProbe probe;
+    private PlainSkipQuery segmentQuery;
+    private boolean segmentExcludes;
 
     BloomSkipReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
         this.entryCount = skipper.entryCount();
@@ -39,15 +43,39 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
         this.escapes = skipper.kind() == BloomSkip.ESCAPES_ID;
         final long room = skipIndex.length() - skipper.dataOffset();
         this.filtersBase = (long) entryCount * BloomSkip.ENTRY_BYTES;
-        this.filtersLength = skipper.payloadLength();
-        final long length = filtersBase + filtersLength;
-        if (skipper.dataOffset() < 0 || filtersLength < (long) entryCount * MembershipFilterBuilder.BUCKET_BYTES || length > room) {
-            throw new CorruptIndexException(
-                "plain skip filters at [" + skipper.dataOffset() + "] with [" + entryCount + "] entries are outside the skip index",
-                skipIndex
-            );
+        final long payload = skipper.payloadLength();
+        final long length = filtersBase + payload;
+        final boolean hasSegment = skipper.kind() == BloomSkip.SEGMENT_ID;
+        if (skipper.dataOffset() < 0
+            || length > room
+            || payload < (long) entryCount * MembershipFilterBuilder.BUCKET_BYTES
+            || (hasSegment && payload < BloomSkip.SEGMENT_TRAILER_BYTES + MembershipFilterBuilder.BUCKET_BYTES)) {
+            throw corruptRegion(skipper, entryCount, skipIndex);
         }
         this.region = skipIndex.randomAccessSlice(skipper.dataOffset(), length);
+        if (hasSegment) {
+            final int bytes = region.readInt(length - BloomSkip.SEGMENT_TRAILER_BYTES);
+            final long chunkFilters = payload - BloomSkip.SEGMENT_TRAILER_BYTES - bytes;
+            if (bytes <= 0
+                || bytes % MembershipFilterBuilder.BUCKET_BYTES != 0
+                || chunkFilters < (long) entryCount * MembershipFilterBuilder.BUCKET_BYTES) {
+                throw corruptRegion(skipper, entryCount, skipIndex);
+            }
+            this.segmentBytes = bytes;
+            this.filtersLength = chunkFilters;
+            this.segmentBase = filtersBase + chunkFilters;
+        } else {
+            this.segmentBytes = 0;
+            this.filtersLength = payload;
+            this.segmentBase = 0;
+        }
+    }
+
+    private static CorruptIndexException corruptRegion(StringColumnMetadata.Plain.Skipper skipper, int entryCount, IndexInput skipIndex) {
+        return new CorruptIndexException(
+            "plain skip filters at [" + skipper.dataOffset() + "] with [" + entryCount + "] entries are outside the skip index",
+            skipIndex
+        );
     }
 
     @Override
@@ -163,11 +191,30 @@ final class BloomSkipReader implements PlainSkipKind.Reader {
 
     @Override
     public int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException {
+        if (segmentExcludes(query)) {
+            return entryCount;
+        }
         int entry = Math.max(fromEntry, 0);
         while (entry < entryCount && excludes(entry, query)) {
             entry++;
         }
         return entry;
+    }
+
+    /** Whether the filter of all the values holds none of the terms, which rules out every entry with one probe. */
+    private boolean segmentExcludes(PlainSkipQuery query) throws IOException {
+        if (segmentBytes == 0) {
+            return false;
+        }
+        final MembershipProbe probe = probeOf(query);
+        if (probe == null) {
+            return false;
+        }
+        if (query != segmentQuery) {
+            segmentExcludes = probe.mayContainAny(region, segmentBase, segmentBytes) == false;
+            segmentQuery = query;
+        }
+        return segmentExcludes;
     }
 
     @Override

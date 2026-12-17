@@ -44,6 +44,7 @@ interface PlainSkipKind {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
             case BloomSkip.ID -> BloomSkip.INSTANCE;
             case BloomSkip.ESCAPES_ID -> BloomSkip.ESCAPES;
+            case BloomSkip.SEGMENT_ID -> BloomSkip.SEGMENT;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
         };
     }

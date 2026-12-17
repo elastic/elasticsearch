@@ -13,9 +13,12 @@ import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.codecs.lucene104.Lucene104Codec;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FilterDirectoryReader;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Sort;
@@ -1111,9 +1114,47 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             try (DirectoryReader roundTripReader = wrapInMockESDirectoryReader(DirectoryReader.open(roundTripDirectory))) {
                 String roundTripSyntheticSource = syntheticSource(mapper, roundTripReader, doc.docs().size() - 1);
                 assertThat(roundTripSyntheticSource, equalTo(syntheticSource));
-                validateRoundTripReader(syntheticSource, reader, roundTripReader);
+                validateRoundTripReader(syntheticSource, withoutIdTerms(reader), withoutIdTerms(roundTripReader));
             }
         }
+    }
+
+    /**
+     * A columnar {@code _id} has no real terms, and a test codec without a mapper service, as a merge uses, writes it with the default
+     * postings format. So the terms of {@code _id} are not comparable, and are hidden.
+     */
+    private static DirectoryReader withoutIdTerms(DirectoryReader in) throws IOException {
+        return new FilterDirectoryReader(in, new FilterDirectoryReader.SubReaderWrapper() {
+            @Override
+            public LeafReader wrap(LeafReader reader) {
+                return new FilterLeafReader(reader) {
+                    @Override
+                    public Terms terms(String field) throws IOException {
+                        return IdFieldMapper.NAME.equals(field) ? null : super.terms(field);
+                    }
+
+                    @Override
+                    public CacheHelper getReaderCacheHelper() {
+                        return reader.getReaderCacheHelper();
+                    }
+
+                    @Override
+                    public CacheHelper getCoreCacheHelper() {
+                        return reader.getCoreCacheHelper();
+                    }
+                };
+            }
+        }) {
+            @Override
+            protected DirectoryReader doWrapDirectoryReader(DirectoryReader wrapped) throws IOException {
+                return withoutIdTerms(wrapped);
+            }
+
+            @Override
+            public CacheHelper getReaderCacheHelper() {
+                return in.getReaderCacheHelper();
+            }
+        };
     }
 
     protected static String syntheticSource(DocumentMapper mapper, IndexReader reader, int docId) throws IOException {

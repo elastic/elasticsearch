@@ -28,6 +28,7 @@ public class PlainSkipKindTests extends ESTestCase {
         assertEquals(1, SortedSeparatorsSkip.ID);
         assertEquals(2, BloomSkip.ID);
         assertEquals(3, BloomSkip.ESCAPES_ID);
+        assertEquals(4, BloomSkip.SEGMENT_ID);
         assertSame(SortedSeparatorsSkip.INSTANCE, PlainSkipKind.forId((byte) 1));
         assertSame(BloomSkip.INSTANCE, PlainSkipKind.forId((byte) 2));
         assertSame(BloomSkip.ESCAPES, PlainSkipKind.forId((byte) 3));
@@ -35,7 +36,7 @@ public class PlainSkipKindTests extends ESTestCase {
 
     public void testAnUnknownIdIsRejected() {
         final byte unknown = randomValueOtherThanMany(
-            id -> id == SortedSeparatorsSkip.ID || id == BloomSkip.ID || id == BloomSkip.ESCAPES_ID,
+            id -> id == SortedSeparatorsSkip.ID || id == BloomSkip.ID || id == BloomSkip.ESCAPES_ID || id == BloomSkip.SEGMENT_ID,
             () -> randomByte()
         );
         final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> PlainSkipKind.forId(unknown));

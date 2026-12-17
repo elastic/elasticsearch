@@ -82,9 +82,8 @@ public class GroqUnifiedChatCompletionRequestTests extends ESTestCase {
     private void assertRequestWithUser(Map<String, Object> requestMap, @Nullable String user, String expectedContent, boolean stream) {
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", expectedContent))));
         assertThat(requestMap.get("model"), is("model"));
-        assertThat(requestMap.get("n"), is(1));
         assertThat(requestMap.get("stream"), is(stream));
-        int expectedSize = 4;
+        int expectedSize = 3;
         if (stream) {
             assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
             expectedSize++;

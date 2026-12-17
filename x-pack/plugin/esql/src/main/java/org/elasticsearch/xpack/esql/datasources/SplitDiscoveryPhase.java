@@ -972,10 +972,10 @@ public final class SplitDiscoveryPhase {
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
         ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
 
-        // The fields of an expanded list bind no filter: every file would look as if it lacked them, and be skipped.
-        List<Attribute> bindable = exec.expandedList() == null
+        // The fields of an expanded column bind no filter: every file would look as if it lacked them, and be skipped.
+        List<Attribute> bindable = exec.expandedColumns().isEmpty()
             ? exec.output()
-            : exec.output().stream().filter(a -> exec.isBelowExpandedList(a.name()) == false).toList();
+            : exec.output().stream().filter(a -> exec.isBelowExpandedColumns(a.name()) == false).toList();
 
         // Bind filter hints to the relation's output by NameId, not by name. A downstream EVAL/DISSECT/GROK/ENRICH can
         // introduce an attribute that SHARES A NAME with a partition column (e.g. `EVAL year = ...`) whose filter

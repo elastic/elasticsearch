@@ -18,6 +18,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+
 public class SourceOperatorContextTests extends ESTestCase {
 
     private static final Executor DIRECT = Runnable::run;
@@ -91,11 +93,7 @@ public class SourceOperatorContextTests extends ESTestCase {
             .executor(DIRECT);
         assertEquals(List.of(), builder.build().expandedColumns());
 
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
+        DatasetField items = itemsWithQty(DataType.LONG);
         List<DatasetField> columns = new ArrayList<>(List.of(items));
         SourceOperatorContext ctx = builder.expandedColumns(columns).build();
         columns.clear();

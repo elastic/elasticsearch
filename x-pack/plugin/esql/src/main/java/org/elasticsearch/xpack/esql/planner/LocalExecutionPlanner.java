@@ -169,6 +169,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -1473,10 +1474,10 @@ public class LocalExecutionPlanner {
     /**
      * Whether the reader can compare a Top-N threshold on {@code columnName} with the file's own values. It cannot when
      * {@code ColumnMapping} casts the column above the reader (e.g. DATETIME widened to DATE_NANOS), since the bounds are then
-     * in different units, nor for a field of an expanded list, which is not a column of the file.
+     * in different units, nor for a field of an expanded column, which is not a column of the file.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
-        return externalSource.isBelowExpandedList(columnName) == false
+        return externalSource.isBelowExpandedColumns(columnName) == false
             && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
@@ -2748,9 +2749,12 @@ public class LocalExecutionPlanner {
                         + "]"
                 );
             }
-            if (externalSource.expandedList() != null) {
+            if (externalSource.expandedColumns().isEmpty() == false) {
                 throw new IllegalArgumentException(
-                    "source type [" + externalSource.sourceType() + "] cannot expand [" + externalSource.expandedList().name() + "]"
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
                 );
             }
         }
@@ -2842,7 +2846,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
-            .expandedColumns(externalSource.expandedList() == null ? List.of() : List.of(externalSource.expandedList()))
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

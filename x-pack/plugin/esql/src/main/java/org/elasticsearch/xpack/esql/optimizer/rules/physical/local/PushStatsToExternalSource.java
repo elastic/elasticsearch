@@ -121,7 +121,7 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         Expression filterCondition = info.filterCondition();
 
         // The statistics count file rows and know nothing of the element fields.
-        if (externalExec.expandedList() != null) {
+        if (externalExec.expandedColumns().isEmpty() == false) {
             return aggregateExec;
         }
 

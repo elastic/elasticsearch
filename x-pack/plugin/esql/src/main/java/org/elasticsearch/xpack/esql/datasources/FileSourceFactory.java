@@ -669,7 +669,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 Map<String, String> renames = context.declaredReadSpec().renames();
                 boolean expands = context.expandedColumns().isEmpty() == false;
                 Predicate<String> belowExpandedColumn = expands
-                    ? name -> ExpandedListFields.isBelowAny(context.expandedColumns(), name, renames)
+                    ? name -> ExpandedColumns.isBelow(context.expandedColumns(), name, renames)
                     : name -> false;
                 List<Expression> pruningConditions = physicalPruningConditions(context, belowExpandedColumn);
                 if (pruningConditions.isEmpty() == false) {

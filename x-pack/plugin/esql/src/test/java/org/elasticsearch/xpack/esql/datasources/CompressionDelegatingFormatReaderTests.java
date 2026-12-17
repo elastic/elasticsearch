@@ -66,6 +66,7 @@ import java.util.Set;
 import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -858,11 +859,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     public void testWithExpansionReachesTheInnerReader() {
         ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
         FormatReader delegating = new CompressionDelegatingFormatReader(inner, new GzipDecompressionCodec());
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
+        DatasetField items = itemsWithQty(DataType.LONG);
 
         FormatReader configured = delegating.withExpansion(List.of(items));
 

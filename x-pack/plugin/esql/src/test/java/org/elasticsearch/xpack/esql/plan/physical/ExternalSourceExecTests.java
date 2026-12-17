@@ -34,6 +34,8 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.UnaryOperator;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -137,11 +139,8 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertFalse("EXPLAIN output must not contain the secret value", rendered.contains("PLAINTEXT_DO_NOT_LEAK_String"));
     }
 
-    private static final DatasetField ITEMS = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-    );
+    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
+    private static final DatasetField TAGS = listOfStructs("tags", "code", DataType.KEYWORD);
 
     private static ExternalSourceExec plainScan() {
         return new ExternalSourceExec(
@@ -175,26 +174,39 @@ public class ExternalSourceExecTests extends ESTestCase {
         copies.put("withDeclaredReadSpec", e -> e.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("a", "b"))));
         copies.put("withEstimatedRowSize", e -> e.withEstimatedRowSize(99));
         copies.put("withPruningConditions", e -> e.withPruningConditions(List.of(Literal.TRUE)));
-        copies.put("withExpandedList", e -> e.withExpandedList(e.expandedList()));
+        copies.put("withExpandedColumns", e -> e.withExpandedColumns(e.expandedColumns()));
         return copies;
     }
 
-    /** A copy that lost the list would return one row per file row. */
-    public void testEveryCopyKeepsTheExpandedList() {
-        ExternalSourceExec scan = plainScan().withExpandedList(ITEMS);
+    /** A copy that lost the columns to expand would return one row per file row. */
+    public void testEveryCopyKeepsTheExpandedColumns() {
+        ExternalSourceExec scan = plainScan().withExpandedColumns(List.of(ITEMS));
         copies().forEach((name, copy) -> {
-            DatasetField copied = copy.apply(scan).expandedList();
+            List<DatasetField> copied = copy.apply(scan).expandedColumns();
             if (name.equals("withAttributes")) {
                 // Its field has no column any more
-                assertEquals(name, ITEMS.retainLeaves(path -> false), copied);
+                assertEquals(name, List.of(ITEMS.retainLeaves(path -> false)), copied);
             } else {
-                assertEquals(name, ITEMS, copied);
+                assertEquals(name, List.of(ITEMS), copied);
             }
         });
 
         PhysicalPlan rebuilt = scan.transformPropertiesOnly(Integer.class, size -> size == null ? null : size + 1);
         assertNotSame(scan, rebuilt);
-        assertEquals(ITEMS, ((ExternalSourceExec) rebuilt).expandedList());
+        assertEquals(List.of(ITEMS), ((ExternalSourceExec) rebuilt).expandedColumns());
+    }
+
+    /**
+     * A rebuild through node reflection that drops an element field's column narrows the columns to expand, as
+     * {@link ExternalSourceExec#withAttributes} does, instead of failing the check that each field has a column.
+     */
+    public void testRebuildThatDropsAFieldColumnNarrowsTheExpandedColumns() {
+        ExternalSourceExec scan = plainScan().withExpandedColumns(List.of(ITEMS));
+        List<Attribute> idOnly = List.of(scan.output().getFirst());
+        PhysicalPlan rebuilt = scan.transformPropertiesOnly(Object.class, property -> scan.output().equals(property) ? idOnly : property);
+        ExternalSourceExec narrowed = (ExternalSourceExec) rebuilt;
+        assertEquals(idOnly, narrowed.output());
+        assertEquals(List.of(ITEMS.retainLeaves(path -> false)), narrowed.expandedColumns());
     }
 
     /** A new copy method fails here until it is in {@link #copies()}. Reflection sees only the public ones. */
@@ -210,34 +222,93 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(declared, new TreeSet<>(copies().keySet()));
     }
 
-    /** The list and the columns are kept in step: a field of the list without a column cannot be read. */
-    public void testExpandedListNeedsAColumnForEachField() {
+    /** The columns to expand and the scan's columns are kept in step: an element field without a column cannot be read. */
+    public void testExpandedColumnNeedsAColumnForEachField() {
         ExternalSourceExec idOnly = plainScan().withAttributes(List.of(field("id", DataType.LONG)));
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> idOnly.withExpandedList(ITEMS));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> idOnly.withExpandedColumns(List.of(ITEMS)));
         assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
-        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(ITEMS.element()));
+        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedColumns(List.of(ITEMS.element())));
         assertEquals("a scan cannot expand [_element], which is not a list of structs", e.getMessage());
 
         // A list of values has no fields to read as columns
         DatasetField numbers = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));
-        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedList(numbers));
+        e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedColumns(List.of(numbers)));
         assertEquals("a scan cannot expand [items], which is not a list of structs", e.getMessage());
-        // The list is not read as a column beside its own expansion
-        ExternalSourceExec withTheList = plainScan().withAttributes(
+        // The column to expand is not read as a column beside its own expansion
+        ExternalSourceExec withTheColumn = plainScan().withAttributes(
             List.of(field("items", DataType.UNSUPPORTED), field("items.qty", DataType.LONG))
         );
-        e = expectThrows(IllegalStateException.class, () -> withTheList.withExpandedList(ITEMS));
+        e = expectThrows(IllegalStateException.class, () -> withTheColumn.withExpandedColumns(List.of(ITEMS)));
         assertEquals("a scan that expands [items] cannot also read it as a column", e.getMessage());
 
-        // A column of that name is no field of the list
+        // A column of that name is no field of the column to expand
         ExternalSourceExec other = plainScan().withAttributes(
             List.of(field("items.qty", DataType.LONG), field("items.sku", DataType.LONG))
         );
-        assertEquals(ITEMS, other.withExpandedList(ITEMS).expandedList());
+        assertEquals(List.of(ITEMS), other.withExpandedColumns(List.of(ITEMS)).expandedColumns());
         // A declared rename gives the column its name in the file
         ExternalSourceExec renamed = plainScan().withAttributes(List.of(field("amount", DataType.LONG)))
             .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
-        assertEquals(ITEMS, renamed.withExpandedList(ITEMS).expandedList());
+        assertEquals(List.of(ITEMS), renamed.withExpandedColumns(List.of(ITEMS)).expandedColumns());
+    }
+
+    /** Each column to expand is checked on its own, so the second one fails as the first would. */
+    public void testEveryExpandedColumnIsChecked() {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedColumns(List.of(ITEMS, TAGS)));
+        assertThat(e.getMessage(), containsString("a scan that expands [tags] needs a column for each field it reads there"));
+    }
+
+    public void testNoColumnIsExpandedTwice() {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> plainScan().withExpandedColumns(List.of(ITEMS, ITEMS)));
+        assertEquals("a scan cannot expand [items] twice", e.getMessage());
+    }
+
+    /** A column below another column to expand is one of its element fields, which the reader expands inside that one. */
+    public void testNoExpandedColumnIsBelowAnother() {
+        DatasetField inner = listOfStructs("items.qty", "x", DataType.LONG);
+        ExternalSourceExec scan = plainScan().withAttributes(
+            List.of(field("items.qty", DataType.LONG), field("items.qty.x", DataType.LONG))
+        );
+        for (List<DatasetField> columns : List.of(List.of(ITEMS, inner), List.of(inner, ITEMS))) {
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.withExpandedColumns(columns));
+            assertEquals(
+                columns.toString(),
+                "a scan cannot expand [items.qty], which is below [items] that it also expands",
+                e.getMessage()
+            );
+        }
+        // A shared prefix that is not a path is no nesting
+        DatasetField itemsTotal = listOfStructs("items_total", "x", DataType.LONG);
+        ExternalSourceExec both = plainScan().withAttributes(
+            List.of(field("items.qty", DataType.LONG), field("items_total.x", DataType.LONG))
+        );
+        assertEquals(List.of(ITEMS, itemsTotal), both.withExpandedColumns(List.of(ITEMS, itemsTotal)).expandedColumns());
+    }
+
+    /** Two columns side by side are kept in the order given, and each is narrowed to its own columns. */
+    public void testTwoDisjointExpandedColumns() {
+        ExternalSourceExec scan = plainScan().withAttributes(
+            List.of(field("id", DataType.LONG), field("items.qty", DataType.LONG), field("tags.code", DataType.KEYWORD))
+        );
+        assertEquals(List.of(ITEMS, TAGS), scan.withExpandedColumns(List.of(ITEMS, TAGS)).expandedColumns());
+        ExternalSourceExec expanding = scan.withExpandedColumns(List.of(TAGS, ITEMS));
+        assertEquals(List.of(TAGS, ITEMS), expanding.expandedColumns());
+        assertTrue(expanding.isBelowExpandedColumns("items.qty"));
+        assertTrue(expanding.isBelowExpandedColumns("tags.code"));
+        assertFalse(expanding.isBelowExpandedColumns("id"));
+        assertThat(expanding.nodeString(), containsString("[expand=tags][expand=items]"));
+
+        ExternalSourceExec withoutQty = expanding.withAttributes(List.of(field("id", DataType.LONG), field("tags.code", DataType.KEYWORD)));
+        assertEquals(List.of(TAGS, ITEMS.retainLeaves(path -> false)), withoutQty.expandedColumns());
+        ExternalSourceExec withoutCode = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
+        assertEquals(List.of(TAGS.retainLeaves(path -> false), ITEMS), withoutCode.expandedColumns());
+
+        Expression onCode = new IsNotNull(Source.EMPTY, field("tags.code", DataType.KEYWORD));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> expanding.withPushedFilterAndExpressions("filter", List.of(onCode))
+        );
+        assertThat(e.getMessage(), containsString("a scan that expands [tags, items] cannot give the reader the filter"));
     }
 
     /** A top-level column that has the name of a struct in the element stands for none of the struct's fields. */
@@ -245,13 +316,16 @@ public class ExternalSourceExecTests extends ESTestCase {
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.LONG, true)));
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("meta", meta)));
         ExternalSourceExec structOnly = plainScan().withAttributes(List.of(field("items.meta", DataType.KEYWORD)));
-        expectThrows(IllegalStateException.class, () -> structOnly.withExpandedList(items));
+        expectThrows(IllegalStateException.class, () -> structOnly.withExpandedColumns(List.of(items)));
 
         ExternalSourceExec both = plainScan().withAttributes(
             List.of(field("items.meta", DataType.KEYWORD), field("items.meta.code", DataType.LONG))
-        ).withExpandedList(items);
-        assertEquals(items, both.expandedList());
-        assertEquals(0, both.withAttributes(List.of(field("items.meta", DataType.KEYWORD))).expandedList().element().children().size());
+        ).withExpandedColumns(List.of(items));
+        assertEquals(List.of(items), both.expandedColumns());
+        assertEquals(
+            0,
+            both.withAttributes(List.of(field("items.meta", DataType.KEYWORD))).expandedColumns().getFirst().element().children().size()
+        );
     }
 
     /** A top-level column whose name goes through a map or a list in the element keeps no part of it. */
@@ -262,11 +336,7 @@ public class ExternalSourceExecTests extends ESTestCase {
             DatasetField.value("key", DataType.KEYWORD, false),
             DatasetField.value("value", DataType.LONG, true)
         );
-        DatasetField sub = DatasetField.list(
-            "sub",
-            true,
-            DatasetField.struct("element", true, Map.of("x", DatasetField.value("x", DataType.LONG, true)))
-        );
+        DatasetField sub = listOfStructs("sub", "x", DataType.LONG);
         DatasetField items = DatasetField.list(
             "items",
             true,
@@ -279,8 +349,8 @@ public class ExternalSourceExecTests extends ESTestCase {
             field("items.attrs._key", DataType.KEYWORD),
             field("items.sub._element.x", DataType.LONG)
         );
-        ExternalSourceExec expanding = plainScan().withAttributes(all).withExpandedList(items);
-        assertEquals(items, expanding.expandedList());
+        ExternalSourceExec expanding = plainScan().withAttributes(all).withExpandedColumns(List.of(items));
+        assertEquals(List.of(items), expanding.expandedColumns());
 
         ExternalSourceExec narrowed = expanding.withAttributes(
             List.of(
@@ -289,7 +359,7 @@ public class ExternalSourceExecTests extends ESTestCase {
                 field("items.sub._element.x", DataType.LONG)
             )
         );
-        assertEquals(Set.of("qty"), narrowed.expandedList().element().children().keySet());
+        assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
     }
 
     /** Narrowing the columns gives a scan that can be built, whatever a remaining column's name points into. */
@@ -309,63 +379,65 @@ public class ExternalSourceExecTests extends ESTestCase {
         );
         ExternalSourceExec expanding = plainScan().withAttributes(
             List.of(field("items.qty", DataType.LONG), field("items.a.m", DataType.UNSUPPORTED), field("items.a.b.c", DataType.LONG))
-        ).withExpandedList(items);
+        ).withExpandedColumns(List.of(items));
         for (String name : List.of("items.a.m._key", "items.a.b", "items.a")) {
             ExternalSourceExec narrowed = expanding.withAttributes(
                 List.of(field("items.qty", DataType.LONG), field(name, DataType.KEYWORD))
             );
-            assertEquals(name, Set.of("qty"), narrowed.expandedList().element().children().keySet());
+            assertEquals(name, Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
         }
     }
 
-    /** A list cannot be set on a scan that already gave the reader a filter on one of its fields, or folded an aggregate. */
-    public void testExpandedListRefusesWhatWasPushedBefore() {
+    /** Columns to expand cannot be set on a scan that gave the reader a filter on one of their fields, or folded an aggregate. */
+    public void testExpandedColumnsRefuseWhatWasPushedBefore() {
         Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));
         Expression onId = new IsNotNull(Source.EMPTY, field("id", DataType.LONG));
         ExternalSourceExec filtered = plainScan().withPushedFilterAndExpressions("filter", List.of(onId, onQty));
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> filtered.withExpandedList(ITEMS));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> filtered.withExpandedColumns(List.of(ITEMS)));
         assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
-        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
+        ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onQty)));
         // A filter on a column of the file is the reader's as before
-        assertEquals(ITEMS, expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedList());
+        assertEquals(List.of(ITEMS), expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedColumns());
 
         ExternalSourceExec folded = plainScan().withMatchInitialPage(LocalSupplier.of(new Page(0)));
-        e = expectThrows(IllegalStateException.class, () -> folded.withExpandedList(ITEMS));
+        e = expectThrows(IllegalStateException.class, () -> folded.withExpandedColumns(List.of(ITEMS)));
         assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
     }
 
-    public void testExpandedListInEqualityAndNodeString() {
+    public void testExpandedColumnsInEqualityAndNodeString() {
         ExternalSourceExec plain = plainScan();
-        ExternalSourceExec expanding = plain.withExpandedList(ITEMS);
+        ExternalSourceExec expanding = plain.withExpandedColumns(List.of(ITEMS));
         assertNotEquals(plain, expanding);
-        assertEquals(expanding, plain.withExpandedList(ITEMS));
-        assertEquals(expanding.hashCode(), plain.withExpandedList(ITEMS).hashCode());
+        assertEquals(plain, plain.withExpandedColumns(List.of()));
+        assertEquals(expanding, plain.withExpandedColumns(List.of(ITEMS)));
+        assertEquals(expanding.hashCode(), plain.withExpandedColumns(List.of(ITEMS)).hashCode());
         assertThat(expanding.nodeString(), containsString("[expand=items]"));
         assertThat(plain.nodeString(), not(containsString("[expand=")));
+        assertEquals(List.of(), plain.expandedColumns());
     }
 
-    public void testScanWithExpandedListIsNotSerialized() {
-        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
+    public void testScanWithExpandedColumnsIsNotSerialized() {
+        ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));
         assertEquals("a scan that expands [items] cannot be sent to another node", e.getMessage());
     }
 
-    public void testIsBelowExpandedList() {
-        ExternalSourceExec expanding = plainScan().withExpandedList(ITEMS);
-        assertTrue(expanding.isBelowExpandedList("items.qty"));
-        assertTrue("also when it was not requested", expanding.isBelowExpandedList("items.sku"));
-        assertFalse(expanding.isBelowExpandedList("id"));
-        assertFalse(expanding.isBelowExpandedList("items_total"));
-        assertFalse("the list itself", expanding.isBelowExpandedList("items"));
-        assertTrue(expanding.isBelowExpandedList("items.size.width"));
-        assertFalse(plainScan().isBelowExpandedList("items.qty"));
+    public void testIsBelowExpandedColumns() {
+        ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
+        assertTrue(expanding.isBelowExpandedColumns("items.qty"));
+        assertTrue("also when it was not requested", expanding.isBelowExpandedColumns("items.sku"));
+        assertFalse(expanding.isBelowExpandedColumns("id"));
+        assertFalse(expanding.isBelowExpandedColumns("items_total"));
+        assertFalse("the column itself", expanding.isBelowExpandedColumns("items"));
+        assertTrue(expanding.isBelowExpandedColumns("items.size.width"));
+        assertFalse(plainScan().isBelowExpandedColumns("items.qty"));
 
         ExternalSourceExec insideStruct = plainScan().withAttributes(List.of(field("order.items.qty", DataType.LONG)))
-            .withExpandedList(ITEMS.withName("order.items"));
-        assertTrue(insideStruct.isBelowExpandedList("order.items.qty"));
-        assertFalse(insideStruct.isBelowExpandedList("order.id"));
-        assertFalse(insideStruct.isBelowExpandedList("items.qty"));
+            .withExpandedColumns(List.of(ITEMS.withName("order.items")));
+        assertTrue(insideStruct.isBelowExpandedColumns("order.items.qty"));
+        assertFalse(insideStruct.isBelowExpandedColumns("order.id"));
+        assertFalse(insideStruct.isBelowExpandedColumns("items.qty"));
     }
 
     private static FieldAttribute field(String name, DataType type) {

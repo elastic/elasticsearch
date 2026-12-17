@@ -62,6 +62,7 @@ import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -331,7 +332,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
     }
 
     /** The stub accepts every conjunct, so only the rule keeps these from the reader, which refuses them. */
-    public void testHoldsBackFiltersBelowAnExpandedList() {
+    public void testHoldsBackFiltersBelowAnExpandedColumn() {
         FieldAttribute id = fieldAttr("id");
         FieldAttribute qty = fieldAttr("items.qty");
         // Not requested, but held back as well: the rule goes by the name alone.
@@ -340,12 +341,8 @@ public class PushFiltersToSourceTests extends ESTestCase {
         Expression onQty = new Equals(SRC, qty, intLiteral(2));
         Expression onSku = new Equals(SRC, sku, intLiteral(3));
         Expression onBoth = new Or(SRC, onId, onQty);
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.INTEGER, true)))
-        );
-        ExternalSourceExec source = parquetSourceWithSplits(List.of(id, qty, sku)).withExpandedList(items);
+        DatasetField items = itemsWithQty(DataType.INTEGER);
+        ExternalSourceExec source = parquetSourceWithSplits(List.of(id, qty, sku)).withExpandedColumns(List.of(items));
 
         FilterExec filter = new FilterExec(SRC, source, Predicates.combineAnd(List.of(onId, onQty, onSku, onBoth)));
         FilterExec kept = as(applyRule(filter, registry(true)), FilterExec.class);
@@ -359,7 +356,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
         FieldAttribute amount = fieldAttr("amount");
         ExternalSourceExec renamed = parquetSourceWithSplits(List.of(id, amount)).withDeclaredReadSpec(
             DeclaredReadSpec.of(Map.of("amount", "items.qty"))
-        ).withExpandedList(items);
+        ).withExpandedColumns(List.of(items));
         FilterExec onRenamed = new FilterExec(SRC, renamed, new Equals(SRC, amount, intLiteral(4)));
         assertSame(onRenamed, applyRule(onRenamed, registry(true)));
     }

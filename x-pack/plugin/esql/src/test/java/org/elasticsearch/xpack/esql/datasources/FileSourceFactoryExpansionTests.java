@@ -59,6 +59,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -75,11 +76,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     private static final StoragePath PATH = StoragePath.of("s3://bucket/data.mem");
 
     /** {@code items} with only {@code qty}, as the scan passes it. */
-    private static final DatasetField ITEMS_QTY = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-    );
+    private static final DatasetField ITEMS_QTY = itemsWithQty(DataType.LONG);
     /** {@code items} with no child, as a scan narrowed to no element field passes it. */
     private static final DatasetField ITEMS_NONE = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of()));
 

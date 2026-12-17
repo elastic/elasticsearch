@@ -69,6 +69,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+
 public class SplitDiscoveryPhaseTests extends ESTestCase {
 
     private static final Source SRC = Source.EMPTY;
@@ -1288,7 +1290,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     }
 
     /** No file has a column {@code items.qty}, which for a top-level column would skip every file. */
-    public void testFilterBelowAnExpandedListSkipsNoFiles() {
+    public void testFilterBelowAnExpandedColumnSkipsNoFiles() {
         FileList fileList = createFileList(3);
         Attribute id = fieldAttr("id", DataType.LONG);
         Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
@@ -1302,23 +1304,23 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         Expression equals = new Equals(SRC, qty, new Literal(SRC, 1, DataType.INTEGER));
         for (Expression filter : List.of(equals, new IsNotNull(SRC, qty))) {
-            assertEquals("skipped without the list", 0, splitsUnder(filter, exec, factories));
+            assertEquals("skipped without the column to expand", 0, splitsUnder(filter, exec, factories));
         }
         for (Expression filter : List.of(equals, new IsNotNull(SRC, qty), new IsNull(SRC, qty))) {
-            assertEquals(filter.toString(), 3, splitsUnder(filter, exec.withExpandedList(ITEMS), factories));
+            assertEquals(filter.toString(), 3, splitsUnder(filter, exec.withExpandedColumns(List.of(ITEMS)), factories));
         }
     }
 
     /**
-     * Pins what the rule list relies on, which is the same with or without a list. The row budget counts file rows. That is
-     * enough for a scan that expands a list, which gives at least one row for each,
+     * Pins what the rule list relies on, which is the same with or without a column to expand. The row budget counts file rows.
+     * That is enough for a scan that expands a column, which gives at least one row for each,
      * but not once a filter sits between the limit and the scan: the budget must not reach discovery then.
      */
-    public void testRowBudgetForAScanThatExpandsAList() {
+    public void testRowBudgetForAScanThatExpandsAColumn() {
         Attribute id = fieldAttr("id", DataType.INTEGER);
         Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
         ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "parquet").withAttributes(List.of(id, qty))
-            .withExpandedList(ITEMS);
+            .withExpandedColumns(List.of(ITEMS));
         Literal ten = new Literal(SRC, 10, DataType.INTEGER);
 
         RecordingSplitProvider unfiltered = new RecordingSplitProvider();
@@ -1331,14 +1333,14 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(FormatReader.NO_LIMIT, filtered.lastContext.rowLimit());
     }
 
-    public void testOnlyFileColumnsReachDiscoveryWhenAListIsExpanded() {
+    public void testOnlyFileColumnsReachDiscoveryWhenAColumnIsExpanded() {
         Attribute id = fieldAttr("id", DataType.INTEGER);
         Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
         Expression onId = new Equals(SRC, id, new Literal(SRC, 1, DataType.INTEGER));
         Expression onQty = new Equals(SRC, qty, new Literal(SRC, 2, DataType.INTEGER));
         ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "parquet").withAttributes(List.of(id, qty))
             .withPruningConditions(List.of(onId, onQty))
-            .withExpandedList(ITEMS);
+            .withExpandedColumns(List.of(ITEMS));
 
         RecordingSplitProvider recorder = new RecordingSplitProvider();
         SplitDiscoveryPhase.resolveExternalSplits(
@@ -1352,11 +1354,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
     // -- helpers --
 
-    private static final DatasetField ITEMS = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.INTEGER, true)))
-    );
+    private static final DatasetField ITEMS = itemsWithQty(DataType.INTEGER);
 
     private static int splitsUnder(Expression filter, ExternalSourceExec exec, Map<String, ExternalSourceFactory> factories) {
         FilterExec resolved = (FilterExec) SplitDiscoveryPhase.resolveExternalSplits(new FilterExec(SRC, exec, filter), factories);

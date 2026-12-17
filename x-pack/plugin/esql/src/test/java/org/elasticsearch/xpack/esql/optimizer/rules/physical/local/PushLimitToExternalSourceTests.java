@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class PushLimitToExternalSourceTests extends ESTestCase {
@@ -47,45 +48,37 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * A scan that expands a list still takes the limit, and keeps the list: every file row gives at least one row, so
+     * A scan that expands a column still takes the limit, and keeps the column: every file row gives at least one row, so
      * stopping after that many file rows cannot return too few.
      */
-    public void testLimitPushedToAScanThatExpandsAList() {
+    public void testLimitPushedToAScanThatExpandsAColumn() {
         List<Attribute> attrs = List.of(
             new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER),
             new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
         );
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
+        DatasetField items = itemsWithQty(DataType.LONG);
         ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
-            .withExpandedList(items);
+            .withExpandedColumns(List.of(items));
 
         LimitExec result = (LimitExec) applyRule(new LimitExec(Source.EMPTY, ext, literal(10), null));
 
         ExternalSourceExec resultExt = (ExternalSourceExec) result.child();
         assertEquals(10, resultExt.pushedLimit());
-        assertEquals(items, resultExt.expandedList());
+        assertEquals(List.of(items), resultExt.expandedColumns());
     }
 
     /**
-     * Pins what the rule list relies on, which is the same with or without a list. A filter on a field of an expanded list
+     * Pins what the rule list relies on, which is the same with or without a column to expand. A filter on a field of an expanded column
      * stays above the scan, and can drop any number of the rows the scan gives. The
      * limit must then stay above the filter: pushed into the scan it would stop the read after that many file rows, before
      * the filter has found that many matches.
      */
-    public void testLimitNotPushedPastAFilterAboveAScanThatExpandsAList() {
+    public void testLimitNotPushedPastAFilterAboveAScanThatExpandsAColumn() {
         ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
         List<Attribute> attrs = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER), qty);
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
+        DatasetField items = itemsWithQty(DataType.LONG);
         ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
-            .withExpandedList(items);
+            .withExpandedColumns(List.of(items));
         FilterExec filter = new FilterExec(Source.EMPTY, ext, new IsNotNull(Source.EMPTY, qty));
         LimitExec limit = new LimitExec(Source.EMPTY, filter, literal(10), null);
 

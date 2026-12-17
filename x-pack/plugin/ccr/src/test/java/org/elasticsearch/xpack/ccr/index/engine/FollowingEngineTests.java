@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.ccr.index.engine;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.tests.store.BaseDirectoryWrapper;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -865,7 +864,9 @@ public class FollowingEngineTests extends ESTestCase {
         for (int i = 0; i < numOps; i++) {
             String docId = useSyntheticId
                 ? TsidExtractingIdFieldMapper.createSyntheticId(
-                    new BytesRef(Integer.toString(i)),
+                    // Fixed width, like an actual _tsid: none can be the prefix of another one, which would order the synthetic
+                    // ids differently from the documents
+                    new BytesRef(Strings.format("%03d", i)),
                     Instant.now().toEpochMilli(),
                     randomNonNegativeInt()
                 )
@@ -914,13 +915,7 @@ public class FollowingEngineTests extends ESTestCase {
         Randomness.shuffle(operations);
         final long oldTerm = randomLongBetween(1, Integer.MAX_VALUE);
         primaryTerm.set(oldTerm);
-        final BaseDirectoryWrapper directory = newDirectory();
-        if (useSyntheticId) {
-            // Synthetic _id terms report docFreq/totalTermFreq as 0 (postings are synthesized), which CheckIndex rejects. A merge can
-            // trigger a flush, which commits a segment with synthetic _id terms that CheckIndex then visits when the directory closes.
-            directory.setCheckIndexOnClose(false);
-        }
-        try (Store store = createStore(shardId, indexSettings, directory)) {
+        try (Store store = createStore(shardId, indexSettings, newDirectory())) {
             final EngineConfig engineConfig = engineConfig(shardId, indexSettings, threadPool, threadPoolMergeExecutorService, store);
             try (FollowingEngine followingEngine = createEngine(store, engineConfig)) {
                 followingEngine.advanceMaxSeqNoOfUpdatesOrDeletes(operations.size() - 1L);

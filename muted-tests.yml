@@ -541,11 +541,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -576,8 +571,8 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
   tasks:
-  - :x-pack:plugin:esql:test
-  method: testFirstErrorAbortsHangingSiblingSegmentStreams
-  issue: https://github.com/elastic/elasticsearch/issues/170784
+  - :x-pack:plugin:searchable-snapshots:heapPressureTest
+  method: testHeldRequestCacheHitsDoNotKillTheDataNode
+  issue: https://github.com/elastic/elasticsearch/issues/170726

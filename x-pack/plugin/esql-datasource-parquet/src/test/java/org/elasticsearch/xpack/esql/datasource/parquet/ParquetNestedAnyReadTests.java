@@ -115,6 +115,38 @@ public class ParquetNestedAnyReadTests extends ListReadTestCase {
         assertThat(read(data, filter, NO_LIMIT), equalTo(List.of(0L, 3L)));
     }
 
+    /** Two predicates over the same element column each read it from the start, and each keeps its own existential result. */
+    public void testTwoPredicatesOverTheSameFieldAreIndependent() throws IOException {
+        byte[] data = file(
+            row(0, element("ada", "p"), element("bob", "p")),
+            row(1, element("ada", "p")),
+            row(2, element("bob", "p")),
+            row(3, element("bea", "p"), element("ava", "p"))
+        );
+
+        PushdownResult result = new ParquetFilterPushdownSupport().pushFilters(
+            List.of(predicate(startsWith(NAME, "a"), NAME), predicate(startsWith(NAME, "b"), NAME))
+        );
+        ParquetPushedExpressions filter = (ParquetPushedExpressions) result.pushedFilter();
+        assertEquals(2, filter.nestedQueries().size());
+        assertThat(read(data, filter, NO_LIMIT), equalTo(List.of(0L, 3L)));
+    }
+
+    /** A field in a shape the query cannot read matches nothing, and the response says so rather than only the node log. */
+    public void testUnreadableFieldIsReportedToTheWarningSink() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { optional int64 id; optional binary label (STRING); optional group items (LIST) { repeated group list {"
+                + " optional group element { repeated binary name (STRING); optional binary tag (STRING); } } } }"
+        );
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        Group row = factory.newGroup().append("id", 0L).append("label", "keep");
+        row.addGroup("items").addGroup(0).addGroup("element").append("name", "ada").append("tag", "p");
+        byte[] data = write(schema, WriterVersion.PARQUET_1_0, false, 1 << 20, 1 << 20, List.of(row));
+
+        assertThat(read(data, pushed(startsWith(NAME, "a"), NAME), NO_LIMIT), equalTo(List.of()));
+        assertThat(readWarnings.stream().anyMatch(warning -> warning.contains("items.name")), equalTo(true));
+    }
+
     /** The per-file re-mint of a drifted file re-pushes the expressions alone; the predicates must not be lost with it. */
     public void testReMintedFilterKeepsThePredicates() throws IOException {
         byte[] data = file(row(0, element("ada", "p")), row(1, element("bob", "p")));
@@ -130,12 +162,18 @@ public class ParquetNestedAnyReadTests extends ListReadTestCase {
 
     private static final int NO_LIMIT = -1;
 
+    private final List<String> readWarnings = new ArrayList<>();
+
     private List<Long> read(byte[] data, ParquetPushedExpressions filter, int limit) throws IOException {
         return read(new ParquetFormatReader(blockFactory, true).withPushedFilter(filter), data, limit);
     }
 
     private List<Long> read(ParquetFormatReader reader, byte[] data, int limit) throws IOException {
-        FormatReadContext context = FormatReadContext.of(List.of("id"), between(1, 16));
+        FormatReadContext context = FormatReadContext.builder()
+            .projectedColumns(List.of("id"))
+            .batchSize(between(1, 16))
+            .informationalWarningSink(readWarnings::add)
+            .build();
         if (limit != NO_LIMIT) {
             context = context.withRowLimit(limit);
         }

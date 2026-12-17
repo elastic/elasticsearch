@@ -1164,7 +1164,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * path does not run them, and a predicate they hold is left in no {@code FilterExec}, so a read that takes it refuses the
      * file rather than returning every row of it.
      */
-    private List<NestedQueryFilter> buildNestedFilters(boolean useOptimized, MessageType fileSchema, String fileLocation) {
+    private List<NestedQueryFilter> buildNestedFilters(
+        boolean useOptimized,
+        MessageType fileSchema,
+        String fileLocation,
+        @Nullable Consumer<String> warningSink
+    ) {
         if (pushedExpressions == null || pushedExpressions.nestedQueries().isEmpty()) {
             return List.of();
         }
@@ -1173,10 +1178,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 "Cannot read [" + fileLocation + "]: the row-at-a-time path does not run the pushed NESTED_ANY predicates"
             );
         }
-        List<NestedQueryFilter> filters = new ArrayList<>(pushedExpressions.nestedQueries().size());
+        Map<String, List<ParquetNestedQuery>> byList = new LinkedHashMap<>();
         for (ParquetNestedQuery query : pushedExpressions.nestedQueries()) {
-            NestedQueryFilter filter = NestedQueryFilter.of(query, fileSchema, fileLocation, blockFactory);
-            filter.nullReasons().forEach(reason -> logger.warn("In [{}], {}", fileLocation, reason));
+            byList.computeIfAbsent(query.path(), path -> new ArrayList<>()).add(query);
+        }
+        List<NestedQueryFilter> filters = new ArrayList<>(byList.size());
+        for (List<ParquetNestedQuery> queries : byList.values()) {
+            NestedQueryFilter filter = NestedQueryFilter.of(queries, fileSchema, fileLocation, blockFactory);
+            if (filter.nullReasons().isEmpty() == false) {
+                SkipWarnings nullWarnings = new SkipWarnings(
+                    DeclaredTypeCoercions.uncoercibleColumnsNullSummary(fileLocation),
+                    warningSink
+                );
+                filter.nullReasons().forEach(nullWarnings::add);
+            }
             filters.add(filter);
         }
         return filters;
@@ -3460,7 +3475,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
-            List<NestedQueryFilter> nestedFilters = buildNestedFilters(useOptimized, parquetSchema, safeObjectName(object.path()));
+            List<NestedQueryFilter> nestedFilters = buildNestedFilters(
+                useOptimized,
+                parquetSchema,
+                safeObjectName(object.path()),
+                warningSink
+            );
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
             FilterPredicate filterPredicate = translatedFilter.predicate();
             if (filterPredicate != null) {

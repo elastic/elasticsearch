@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,8 +40,9 @@ final class NestedQueryFilter {
     /** Entries evaluated at a time, so one batch of element values is held however long a row group's lists are. */
     private static final int BATCH = 8192;
 
-    private final ParquetNestedQuery query;
-    private final ParquetPushedExpressions conjuncts;
+    private final String path;
+    private final List<ParquetNestedQuery> queries;
+    private final List<ParquetPushedExpressions> conjuncts;
     @Nullable
     private final ExpansionPlan plan;
     private final List<String> nullReasons;
@@ -48,32 +50,57 @@ final class NestedQueryFilter {
     private final BlockFactory blockFactory;
 
     private final WordMask elementMask = new WordMask();
+    /** One per query: the rows it keeps, before the queries are combined. */
+    private final WordMask[] matched;
     private final WordMask kept = new WordMask();
     private boolean[] hasElement = new boolean[0];
     private long rowsInGroup;
 
-    private NestedQueryFilter(ParquetNestedQuery query, ExpansionPlan.Resolved resolved, String fileLocation, BlockFactory blockFactory) {
-        this.query = query;
-        this.conjuncts = new ParquetPushedExpressions(query.conjuncts());
+    private NestedQueryFilter(
+        List<ParquetNestedQuery> queries,
+        ExpansionPlan.Resolved resolved,
+        String fileLocation,
+        BlockFactory blockFactory
+    ) {
+        this.path = queries.getFirst().path();
+        this.queries = queries;
+        this.conjuncts = queries.stream().map(query -> new ParquetPushedExpressions(query.conjuncts())).toList();
+        this.matched = new WordMask[queries.size()];
+        Arrays.setAll(matched, i -> new WordMask());
         this.plan = resolved.plan();
         this.nullReasons = resolved.nullReasons();
         this.fileLocation = fileLocation;
         this.blockFactory = blockFactory;
     }
 
-    /**
-     * Resolves the query's list in one file. Each element field is named as the conjuncts name it, {@code <list>.<path>},
-     * so the blocks the evaluator is given are keyed by the name of the attribute each conjunct reads.
-     */
     static NestedQueryFilter of(ParquetNestedQuery query, MessageType fileSchema, String fileLocation, BlockFactory blockFactory) {
+        return of(List.of(query), fileSchema, fileLocation, blockFactory);
+    }
+
+    /**
+     * Resolves a list in one file for every query over it. A column chunk has one page reader, so queries over the same list
+     * share one pass over its elements, and each keeps its own result: two predicates are two separate existentials, never one
+     * conjunction. Each element field is named as the conjuncts name it, {@code <list>.<path>}, so the blocks the evaluator is
+     * given are keyed by the name of the attribute each conjunct reads.
+     */
+    static NestedQueryFilter of(List<ParquetNestedQuery> queries, MessageType fileSchema, String fileLocation, BlockFactory blockFactory) {
+        String path = queries.getFirst().path();
         Map<String, DatasetField> fields = new HashMap<>();
-        for (ParquetNestedQuery.Field field : query.fields()) {
-            DatasetField value = DatasetField.value(field.path(), field.attribute().dataType(), true);
-            fields.put(value.name(), value);
+        for (ParquetNestedQuery query : queries) {
+            assert query.path().equals(path) : "[" + query.path() + "] is not [" + path + "]";
+            for (ParquetNestedQuery.Field field : query.fields()) {
+                DatasetField value = DatasetField.value(field.path(), field.attribute().dataType(), true);
+                fields.put(value.name(), value);
+            }
         }
         DatasetField element = DatasetField.struct(DatasetField.ELEMENT_NAME, true, fields);
-        ExpansionRequest request = ExpansionRequest.of(DatasetField.list(query.path(), true, element));
-        return new NestedQueryFilter(query, ExpansionPlan.resolve(fileSchema, request, fileLocation), fileLocation, blockFactory);
+        ExpansionRequest request = ExpansionRequest.of(DatasetField.list(path, true, element));
+        return new NestedQueryFilter(
+            List.copyOf(queries),
+            ExpansionPlan.resolve(fileSchema, request, fileLocation),
+            fileLocation,
+            blockFactory
+        );
     }
 
     /** The columns of the element this filter reads, or {@code null} where the file has no such list of structs. */
@@ -88,7 +115,7 @@ final class NestedQueryFilter {
     }
 
     /**
-     * Reads the row group's elements and records which of its rows the query keeps.
+     * Reads the row group's elements and records which of its rows every query keeps.
      *
      * @param rowsBeforeGroup how many rows the file has before this row group, to name a row in a failure
      */
@@ -103,7 +130,7 @@ final class NestedQueryFilter {
         if (rowsInGroup > Integer.MAX_VALUE) {
             throw new IllegalArgumentException(
                 "Cannot filter ["
-                    + query.path()
+                    + path
                     + "] in ["
                     + fileLocation
                     + "]: row group ["
@@ -114,7 +141,9 @@ final class NestedQueryFilter {
             );
         }
         this.rowsInGroup = rowsInGroup;
-        kept.reset((int) rowsInGroup);
+        for (WordMask mask : matched) {
+            mask.reset((int) rowsInGroup);
+        }
         // Without the list in this file no row has an element, so only a negated query keeps a row.
         if (plan != null) {
             try (
@@ -136,8 +165,12 @@ final class NestedQueryFilter {
                 }
             }
         }
-        if (query.negated()) {
-            kept.negate();
+        kept.setAll((int) rowsInGroup);
+        for (int i = 0; i < matched.length; i++) {
+            if (queries.get(i).negated()) {
+                matched[i].negate();
+            }
+            kept.and(matched[i]);
         }
     }
 
@@ -158,20 +191,22 @@ final class NestedQueryFilter {
             for (int slot = 0; slot < fields.size(); slot++) {
                 blocks.put(fields.get(slot).name(), batch.children()[slot]);
             }
-            WordMask passed = conjuncts.evaluateFilter(blocks, entries, elementMask);
             // A batch that continues a row holds no start of its own, so every entry of it belongs to the row before.
             long firstRow = continuesRow ? rowsSeen - 1 : rowsSeen;
             int[] rowOf = batch.rows();
-            for (int entry = 0; entry < entries; entry++) {
-                if (hasElement[entry] && (passed == null || passed.get(entry))) {
-                    kept.set((int) (firstRow + rowOf[entry]));
+            for (int query = 0; query < matched.length; query++) {
+                WordMask passed = conjuncts.get(query).evaluateFilter(blocks, entries, elementMask);
+                for (int entry = 0; entry < entries; entry++) {
+                    if (hasElement[entry] && (passed == null || passed.get(entry))) {
+                        matched[query].set((int) (firstRow + rowOf[entry]));
+                    }
                 }
             }
         }
         return rowsSeen + rows;
     }
 
-    /** Whether the query keeps the {@code row}th row of the row group last started. */
+    /** Whether every query keeps the {@code row}th row of the row group last started. */
     boolean keeps(int row) {
         assert row >= 0 && row < rowsInGroup : row + " of " + rowsInGroup;
         return kept.get(row);

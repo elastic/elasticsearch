@@ -82,6 +82,26 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
+    public void testBreakerOverheadIsIncludedInTheHeadroom() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(2_000);
+        breaker.overhead = 2.0;
+        assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
+        assertThat(breaker.trips, equalTo(0));
+        assertTrue("some sources must have been read ahead", breaker.peakUsed > 0);
+        assertThat(breaker.peakUsed, lessThanOrEqualTo(1_000L));
+    }
+
+    public void testParentBreakerRefusalFallsBackToReadingWhenNeeded() throws Exception {
+        indexScatteredHistory();
+        var breaker = new CountingBreaker(Long.MAX_VALUE);
+        breaker.parentLimit = 2_000;
+        assertEveryOperationIsCorrect(Long.MAX_VALUE, 1024, breaker);
+        assertTrue("the parent must have been consulted", breaker.trips > 0);
+        assertThat(breaker.peakUsed, lessThanOrEqualTo(2_000L));
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
     public void testNothingIsAccountedWhenReadAheadIsOff() throws Exception {
         indexScatteredHistory();
         var breaker = new CountingBreaker(Long.MAX_VALUE);
@@ -162,6 +182,8 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
     /** Counts the bytes like a breaker does, and trips above its limit. */
     private static class CountingBreaker extends NoopCircuitBreaker {
         private final long limit;
+        double overhead = 1.0;
+        long parentLimit = Long.MAX_VALUE;
         long used;
         long peakUsed;
         int trips;
@@ -173,7 +195,7 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
 
         @Override
         public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-            if (used + bytes > limit) {
+            if ((used + bytes) * overhead > limit || used + bytes > parentLimit) {
                 trips++;
                 throw new CircuitBreakingException("too much", bytes, limit, Durability.TRANSIENT);
             }
@@ -194,6 +216,11 @@ public class LuceneChangesSnapshotPreloadTests extends EngineTestCase {
         @Override
         public long getLimit() {
             return limit;
+        }
+
+        @Override
+        public double getOverhead() {
+            return overhead;
         }
     }
 }

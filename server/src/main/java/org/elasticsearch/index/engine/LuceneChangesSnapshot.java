@@ -17,6 +17,7 @@ import org.apache.lucene.index.SortedDocValues;
 import org.apache.lucene.index.StoredFields;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.lucene.index.SequentialStoredFieldsLeafReader;
 import org.elasticsearch.core.Assertions;
@@ -266,14 +267,20 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         }
     }
 
-    // The read-ahead is optional, so a lack of headroom stops it instead of failing the request. The
-    // headroom is checked first so that this routine fallback is not recorded as a breaker trip.
+    // The read-ahead is optional, so a lack of memory stops it instead of failing the request. The
+    // request breaker is checked first, as it would check itself, so that running out of its own
+    // headroom is not recorded as a trip. The reservation still goes through the breaker, so that the
+    // parent breaker is consulted; it can only refuse when the node is really short of memory.
     private boolean reserveBreakerBytes(int bytes) {
         final long limit = breaker.getLimit();
-        if (limit >= 0 && breaker.getUsed() + bytes > limit) {
+        if (limit >= 0 && (breaker.getUsed() + bytes) * breaker.getOverhead() > limit) {
             return false;
         }
-        breaker.addWithoutBreaking(bytes);
+        try {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, "changes_snapshot_preloaded_source");
+        } catch (CircuitBreakingException e) {
+            return false;
+        }
         reservedBreakerBytes += bytes;
         return true;
     }

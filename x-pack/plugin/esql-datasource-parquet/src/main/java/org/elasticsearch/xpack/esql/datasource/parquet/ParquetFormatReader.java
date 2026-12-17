@@ -3885,26 +3885,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         MessageType projectedSchema,
         int unfilteredLimitBudget
     ) {
-        return computeIndexColumnPaths(
-            filteringRequired,
-            pageRangeFilterActive ? predicateColumnPaths : Set.of(),
-            filteringRequired,
-            predicateColumnPaths,
-            thresholdColumn,
-            projectedSchema,
-            unfilteredLimitBudget
-        );
-    }
-
-    static IndexColumnPaths computeIndexColumnPaths(
-        boolean filteringRequired,
-        @Nullable Set<String> pageRangeColumnPaths,
-        boolean lateMaterializationActive,
-        @Nullable Set<String> predicateColumnPaths,
-        @Nullable String thresholdColumn,
-        MessageType projectedSchema,
-        int unfilteredLimitBudget
-    ) {
         if (filteringRequired && predicateColumnPaths == null) {
             return new IndexColumnPaths(null, null);
         }

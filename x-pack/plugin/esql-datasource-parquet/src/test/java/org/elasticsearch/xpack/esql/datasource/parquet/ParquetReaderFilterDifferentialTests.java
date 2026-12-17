@@ -31,7 +31,6 @@ import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.settings.Settings;
@@ -106,7 +105,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -121,10 +119,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.regex.Pattern;
@@ -3081,7 +3075,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     /**
-     * Acceptance test (PR4b): null-free 3-group dictionary fixture prunes to 1 group with
+     * Acceptance test: null-free 3-group dictionary fixture prunes to 1 group with
      * {@code rowGroupsDictionaryFilterSkipped == 0} for single-block, multi-block, and no-slash
      * {@code CIDR_MATCH} predicates.
      */
@@ -3132,10 +3126,45 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
 
         // Control: single-block matching group 1 only
         assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "192.168.1.0/24"), group1Ids, 3L, 1L, 0L);
+
+        // Compound AND(..., CIDR_MATCH(...)) kept unsplit also prunes groups 1 and 2 via dictionary pruning;
+        // OR and NOT remain conservatively unpushed.
+        Expression nonSelectiveId = new GreaterThanOrEqual(Source.EMPTY, ID, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        Expression cidr = cidrMatch(SRC_IP, "10.0.0.0/24");
+        Expression andCidr = new And(Source.EMPTY, nonSelectiveId, cidr);
+        FilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        FilterPushdownSupport.PushdownResult andPush = support.pushFilters(List.of(andCidr));
+        assertTrue(andPush.hasPushedFilter());
+        ParquetFormatReader andReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        ).withPushedFilter(andPush.pushedFilter());
+        ParquetReaderCounters andCounters = (ParquetReaderCounters) andReader.newReadCounters();
+        FormatReadContext andCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .readCounters(andCounters)
+            .build();
+        List<Long> andIds = collectIds(
+            andReader,
+            parquetBytes,
+            andCtx,
+            andPush.remainder(),
+            (page, rowIndex) -> ipPageRowToMap(page, IP_ONLY_READ_SCHEMA, rowIndex)
+        );
+        assertEquals(group0Ids, andIds);
+        ParquetReaderStatus andStatus = andCounters.snapshot();
+        assertEquals(3L, andStatus.rowGroupsTotal());
+        assertEquals(1L, andStatus.rowGroupsKept());
+        assertEquals(0L, andStatus.rowGroupsDictionaryFilterSkipped());
+
+        assertFalse(support.pushFilters(List.of(new Or(Source.EMPTY, nonSelectiveId, cidr))).hasPushedFilter());
+        assertNull(new ParquetPushedExpressions(List.of(not(cidr))).toFilterPredicate(schema));
     }
 
     /**
-     * <b>Guard test (PR4b)</b>: invalid CIDRs decline pushdown without producing an empty match;
+     * <b>Guard test</b>: invalid CIDRs decline pushdown without producing an empty match;
      * {@code NOT CIDR_MATCH} with nulls and unparseables matches unpushed; {@code FLBA(16)} CIDR
      * declines native dictionary pruning and matches unpushed.
      */
@@ -3172,8 +3201,8 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         // FLBA(16) CIDR declines native predicate translation and matches unpushed
         MessageType flbaSchema = ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip"));
         byte[] flbaBytes = writeIpParquet(flbaSchema, 3, (i, g) -> {
-            String[] vals = { "2001:0db8:0:0::1", "2001:0db8:0:0::2", "not-an-ip-16byte" };
-            byte[] bytes = vals[i].getBytes(StandardCharsets.US_ASCII);
+            String[] vals = { "2001:db8::1", "2001:db8::2", "10.0.0.1" };
+            byte[] bytes = StringUtils.parseIP(vals[i]).bytes;
             assertEquals(16, bytes.length);
             g.add("src_ip", Binary.fromConstantByteArray(bytes));
         });

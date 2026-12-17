@@ -559,7 +559,7 @@ public class ListExpanderTests extends ListReadTestCase {
     /** A row group with no rows has no batch, and that is not a damaged file. */
     public void testRowGroupWithoutRows() {
         Map<String, PageReader> pages = Map.of("x", pages(), "y", pages());
-        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), 0, 100, blockFactory)) {
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), true, 0, 100, blockFactory)) {
             if (randomBoolean()) {
                 assertFalse(expander.hasMore());
             }

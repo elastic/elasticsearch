@@ -2370,6 +2370,49 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
+        boolean hasBufferedSpeculativePages() {
+            return bufferedSpeculativePageCount() > 0;
+        }
+
+        int bufferedSpeculativePageCount() {
+            synchronized (lock) {
+                int count = 0;
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    if (slotStates[i].readyPage != null) {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        private static void closeAll(List<Releasable> toClose) {
+            Throwable failure = null;
+            for (Releasable releasable : toClose) {
+                if (releasable == null) {
+                    continue;
+                }
+                try {
+                    releasable.close();
+                } catch (Throwable t) {
+                    if (failure == null) {
+                        failure = t;
+                    } else if (failure != t) {
+                        failure.addSuppressed(t);
+                    }
+                }
+            }
+            if (failure != null) {
+                if (failure instanceof Error err) {
+                    throw err;
+                }
+                if (failure instanceof RuntimeException re) {
+                    throw re;
+                }
+                throw new RuntimeException(failure);
+            }
+        }
+
         ShedResult tryShedSpeculativeForDemand(@Nullable Runnable onDrained) {
             List<Releasable> toClose = new ArrayList<>();
             boolean shedAnyBuffered = false;
@@ -2398,7 +2441,7 @@ public class FileSplitProvider implements SplitProvider {
             }
             boolean threw = true;
             try {
-                Releasables.close(toClose);
+                closeAll(toClose);
                 threw = false;
             } finally {
                 if (threw) {

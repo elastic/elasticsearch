@@ -141,8 +141,8 @@ public class GcsStorageProvider implements StorageProvider {
         // swapping in ApacheHttpTransport + a PoolingHttpClientConnectionManager — a production dependency that
         // neither this plugin nor repository-gcs carries (apache-httpclient is test-scope only there).
         if (config == null) {
-            // The datasource layer always builds a provider from a validated configuration.
-            throw new IllegalArgumentException("GCS data source requires a configuration");
+            // No settings: default provider, or a data source stored empty.
+            throw new IllegalArgumentException(GcsConfiguration.UNRESOLVED_AUTH_MESSAGE);
         }
         try {
             // Select the client credential from the resolved auth mode. Anonymous uses the unauthenticated

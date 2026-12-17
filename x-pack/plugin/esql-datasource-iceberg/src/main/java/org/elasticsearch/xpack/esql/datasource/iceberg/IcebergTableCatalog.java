@@ -18,6 +18,7 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
 
@@ -187,7 +188,7 @@ public class IcebergTableCatalog implements TableCatalog {
         }
 
         @Override
-        public List<org.elasticsearch.xpack.esql.core.expression.Attribute> schema() {
+        public List<DatasetField> schema() {
             return metadata.attributes();
         }
 

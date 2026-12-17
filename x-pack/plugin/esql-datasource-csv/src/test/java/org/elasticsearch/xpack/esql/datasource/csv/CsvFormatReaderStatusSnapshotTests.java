@@ -142,7 +142,14 @@ public class CsvFormatReaderStatusSnapshotTests extends ESTestCase {
 
             @Override
             public InputStream newStream(long position, long length) {
-                throw new UnsupportedOperationException("Range reads not needed");
+                int pos = (int) position;
+                int n = (int) Math.min(length, Math.max(0, bytes.length - pos));
+                return new ByteArrayInputStream(bytes, Math.min(pos, bytes.length), n);
+            }
+
+            @Override
+            public long knownLength() {
+                return bytes.length;
             }
 
             @Override

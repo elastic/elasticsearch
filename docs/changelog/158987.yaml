@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 158987
-summary: Fix record loss after invalid bare token
-type: bug

@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.expression.function;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.time.DateUtils;
-import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.hamcrest.Matcher;
@@ -261,19 +260,6 @@ public class UnaryTestCaseHelper extends AbstractTestCaseHelper<UnaryTestCaseHel
      */
     public UnaryTestCaseHelper dateNanos(Instant min, Instant max) {
         return testCases(TestCaseSupplier.dateNanosCases(min, max));
-    }
-
-    /**
-     * Add a random {@code tsid} test case.
-     */
-    public UnaryTestCaseHelper tsid() {
-        return testCases(
-            new TestCaseSupplier.TypedDataSupplier(
-                "<tsid>",
-                () -> EsqlTestUtils.randomLiteral(DataType.TSID_DATA_TYPE).value(),
-                DataType.TSID_DATA_TYPE
-            )
-        );
     }
 
     /**

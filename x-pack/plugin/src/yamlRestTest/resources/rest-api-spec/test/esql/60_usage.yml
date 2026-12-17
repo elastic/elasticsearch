@@ -69,7 +69,6 @@ setup:
             - dedup_command
             - highlight_v6
             - dense_vector_command
-            - fillnull
             - join_on_subquery
       reason: "Test that should only be executed on snapshot versions"
 
@@ -307,7 +306,7 @@ setup:
         - method: POST
           path: /_query
           parameters: [ ]
-          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command ]
+          capabilities: [ non_snapshot_test_for_telemetry_v2, fn_contains, promql_command_v0, esql_limit_by, time_series_translation_in_analyzer, dedup_command, fillnull ]
       reason: "Test that should only be executed on release versions"
 
   - do: { xpack.usage: { } }
@@ -505,6 +504,87 @@ setup:
 
   - do: { xpack.usage: { } }
   - gt: { esql.features.dedup: $dedup_counter }
+
+  - set: { esql.features.fillnull: fillnull_counter }
+
+  - do:
+      esql.query:
+        body:
+          query: 'from test
+            | keep message
+            | fillnull "n/a" ON *
+            | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.features.fillnull: $fillnull_counter }
+
+---
+"FILLNULL usage detail":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_contains_fillnull_detail ]
+      reason: "FILLNULL target/value/rejected breakdown is reported under esql.fillnull.* in /_xpack/usage"
+
+  - do: { xpack.usage: { } }
+  - set: { esql.fillnull.target.all_columns: fillnull_all_columns_counter }
+  - set: { esql.fillnull.target.pattern: fillnull_pattern_counter }
+  - set: { esql.fillnull.target.names: fillnull_names_counter }
+  - set: { esql.fillnull.value.default: fillnull_default_counter }
+  - set: { esql.fillnull.value.null: fillnull_null_counter }
+  - set: { esql.fillnull.value.literal: fillnull_literal_counter }
+  - set: { esql.fillnull.rejected: fillnull_rejected_counter }
+
+  # ON * with DEFAULT (type-appropriate, so no incompatible-value warning): target.all_columns + value.default
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON * | limit 100'
+
+  # A named keyword column with a string literal: target.names + value.literal
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull "n/a" ON message | limit 100'
+
+  # A pattern target with an explicit NULL (leaves nulls unchanged, so no incompatible-value warning): target.pattern + value.null
+  - do:
+      esql.query:
+        body:
+          query: 'from test | fillnull null ON co* | limit 100'
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.target.all_columns: $fillnull_all_columns_counter }
+  - gt: { esql.fillnull.target.pattern: $fillnull_pattern_counter }
+  - gt: { esql.fillnull.target.names: $fillnull_names_counter }
+  - gt: { esql.fillnull.value.default: $fillnull_default_counter }
+  - gt: { esql.fillnull.value.null: $fillnull_null_counter }
+  - gt: { esql.fillnull.value.literal: $fillnull_literal_counter }
+
+  # A query the esql.query.max_fillnull_fields cap turns away is counted under fillnull.rejected. The lowered cap is
+  # restored immediately after the rejected query, before the assertion below, so a failing assertion can never leak it
+  # into later tests.
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: 1
+  - do:
+      catch: /FILLNULL would fill .* exceeding/
+      esql.query:
+        body:
+          query: 'from test | fillnull DEFAULT ON *'
+  - do:
+      cluster.put_settings:
+        body:
+          persistent:
+            esql.query.max_fillnull_fields: null
+
+  - do: { xpack.usage: { } }
+  - gt: { esql.fillnull.rejected: $fillnull_rejected_counter }
 
 ---
 took:
@@ -1053,3 +1133,109 @@ took:
   - match: { esql.source_commands.other.failed: $other_failed }
   - gt: { esql.source_commands.unknown.total: $unknown_total }
   - gt: { esql.source_commands.unknown.failed: $unknown_failed }
+
+---
+"Queries by direct client":
+  - requires:
+      test_runner_features: [ capabilities, headers ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ usage_direct_clients ]
+      reason: "direct_clients splits the queries that do not come from Kibana by the User-Agent header"
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - set: { esql.queries.rest.total: rest_total }
+  - set: { esql.queries.rest.failed: rest_failed }
+  - set: { esql.direct_clients.python.total: python_total }
+  - set: { esql.direct_clients.python.failed: python_failed }
+  - set: { esql.direct_clients.javascript.total: javascript_total }
+  - set: { esql.direct_clients.javascript.failed: javascript_failed }
+  - set: { esql.direct_clients.java.total: java_total }
+  - set: { esql.direct_clients.java.failed: java_failed }
+  - set: { esql.direct_clients.go.total: go_total }
+  - set: { esql.direct_clients.go.failed: go_failed }
+  - set: { esql.direct_clients.dotnet.total: dotnet_total }
+  - set: { esql.direct_clients.dotnet.failed: dotnet_failed }
+  - set: { esql.direct_clients.ruby.total: ruby_total }
+  - set: { esql.direct_clients.ruby.failed: ruby_failed }
+  - set: { esql.direct_clients.php.total: php_total }
+  - set: { esql.direct_clients.php.failed: php_failed }
+  - set: { esql.direct_clients.rust.total: rust_total }
+  - set: { esql.direct_clients.rust.failed: rust_failed }
+  - set: { esql.direct_clients.grafana.total: grafana_total }
+  - set: { esql.direct_clients.grafana.failed: grafana_failed }
+  - set: { esql.direct_clients.curl.total: curl_total }
+  - set: { esql.direct_clients.curl.failed: curl_failed }
+  - set: { esql.direct_clients.other.total: other_total }
+  - set: { esql.direct_clients.other.failed: other_failed }
+  - set: { esql.direct_clients.none.total: none_total }
+  - set: { esql.direct_clients.none.failed: none_failed }
+
+  - do:
+      headers:
+        User-Agent: elasticsearch-py/9.5.0 (Python/3.12.16; elastic-transport/9.4.2)
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: Grafana/12.4.9 (linux; amd64) elasticsearch/12.9.5
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM test | STATS m = MAX(does_not_exist)'
+
+  - do:
+      headers:
+        User-Agent: curl/8.7.1
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: fake-client/1.0
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do:
+      headers:
+        User-Agent: elasticsearch-js/8.19.2 (linux 5.15.0-1089-azure-x64; Node.js 24.22.2; Transport 8.11.0)
+        X-elastic-product-origin: kibana
+      esql.query:
+        body:
+          query: 'ROW a = 1 | LIMIT 1'
+
+  - do: { xpack.usage: { } }
+  - length: { esql.queries: 3 }
+  - gt: { esql.queries.rest.total: $rest_total }
+  - gt: { esql.queries.rest.failed: $rest_failed }
+  - gt: { esql.direct_clients.python.total: $python_total }
+  - match: { esql.direct_clients.python.failed: $python_failed }
+  - match: { esql.direct_clients.javascript.total: $javascript_total }
+  - match: { esql.direct_clients.javascript.failed: $javascript_failed }
+  - match: { esql.direct_clients.java.total: $java_total }
+  - match: { esql.direct_clients.java.failed: $java_failed }
+  - match: { esql.direct_clients.go.total: $go_total }
+  - match: { esql.direct_clients.go.failed: $go_failed }
+  - match: { esql.direct_clients.dotnet.total: $dotnet_total }
+  - match: { esql.direct_clients.dotnet.failed: $dotnet_failed }
+  - match: { esql.direct_clients.ruby.total: $ruby_total }
+  - match: { esql.direct_clients.ruby.failed: $ruby_failed }
+  - match: { esql.direct_clients.php.total: $php_total }
+  - match: { esql.direct_clients.php.failed: $php_failed }
+  - match: { esql.direct_clients.rust.total: $rust_total }
+  - match: { esql.direct_clients.rust.failed: $rust_failed }
+  - gt: { esql.direct_clients.grafana.total: $grafana_total }
+  - gt: { esql.direct_clients.grafana.failed: $grafana_failed }
+  - gt: { esql.direct_clients.curl.total: $curl_total }
+  - match: { esql.direct_clients.curl.failed: $curl_failed }
+  - gt: { esql.direct_clients.other.total: $other_total }
+  - match: { esql.direct_clients.other.failed: $other_failed }
+  - match: { esql.direct_clients.none.total: $none_total }
+  - match: { esql.direct_clients.none.failed: $none_failed }

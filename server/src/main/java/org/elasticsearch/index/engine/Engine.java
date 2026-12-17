@@ -1615,6 +1615,15 @@ public abstract class Engine implements Closeable {
     public abstract RefreshResult refresh(String source) throws EngineException;
 
     /**
+     * Returns a lock that {@link IndexShard#postRecovery} must acquire upfront before refreshing, or {@code null} if no extra lock is
+     * needed.
+     */
+    @Nullable
+    public Lock postRecoveryRefreshLock() {
+        return null;
+    }
+
+    /**
      * An async variant of {@link Engine#refresh(String)} that may apply some rate-limiting.
      */
     public void externalRefresh(String source, ActionListener<Engine.RefreshResult> listener) {
@@ -2685,11 +2694,15 @@ public abstract class Engine implements Closeable {
      *              with {@literal seqno(O') < seqno(O) and docID(O') = docID(O)} then the one with the greatest seqno is a delete.</li>
      * </ol>
      * <p>
-     * When a receiving shard (either a replica or a follower) receives an operation O, it must first ensure its own MSU at least MSU(O),
-     * and then compares its MSU to its local checkpoint (LCP). If {@literal LCP < MSU} then there's a gap: there may be some operations
-     * that act on docID(O) about which we do not yet know, so we cannot perform an add. Note this also covers the case where a future
-     * operation O' with {@literal seqNo(O') > seqNo(O) and docId(O') = docID(O)} is processed before O. In that case MSU(O') is at least
-     * seqno(O') and this means {@literal MSU >= seqNo(O') > seqNo(O) > LCP} (because O wasn't processed yet).
+     * When a receiving shard (either a replica or a follower) receives an operation O, it first ensures {@literal MSU >= MSU(O)}
+     * and then compares its MSU to its local checkpoint (LCP). The check {@literal MSU > LCP} rules out an add in both of these
+     * cases involving another operation O' on the same document:
+     * <ul>
+     *     <li>O' is earlier than O and is still unprocessed. I1 applied to O gives {@literal MSU(O) >= seqNo(O')}, so
+     *         {@literal MSU >= MSU(O) >= seqNo(O') > LCP}.</li>
+     *     <li>O' is later than O and was processed before O. I1 applied to O' gives {@literal MSU(O') >= seqNo(O)}. Processing O' ensured
+     *         {@literal MSU >= MSU(O')}, and O is still unprocessed, so {@literal MSU >= MSU(O') >= seqNo(O) > LCP}.</li>
+     * </ul>
      * <p>
      * However, if {@literal MSU <= LCP} then there is no gap: we have processed every {@literal operation <= LCP}, and no operation O'
      * with {@literal seqno(O') > LCP and seqno(O') < seqno(O) also has docID(O') = docID(O)}, because such an operation would have
@@ -2865,30 +2878,43 @@ public abstract class Engine implements Closeable {
         EngineConfig engineConfig
     ) {
         if (Assertions.ENABLED) {
-            referenceManager.addListener(new AssertRefreshListenerHoldsEngineReadLock(engineConfig.getEngineResetLock()));
+            referenceManager.addListener(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
         }
         return referenceManager;
     }
 
+    protected static List<ReferenceManager.RefreshListener> wrapForAssertions(
+        List<ReferenceManager.RefreshListener> listeners,
+        EngineConfig engineConfig
+    ) {
+        if (Assertions.ENABLED) {
+            final var wrapped = new ArrayList<ReferenceManager.RefreshListener>(listeners.size() + 1);
+            wrapped.add(new AssertRefreshListenerHoldsEngineLock(engineConfig.getEngineResetLock()));
+            wrapped.addAll(listeners);
+            return Collections.unmodifiableList(wrapped);
+        }
+        return listeners;
+    }
+
     /**
-     * RefreshListener that asserts that the engine read lock is held by the thread refreshing the reference.
+     * RefreshListener that asserts that the engine reset lock (read or write) is held by the thread refreshing the reference.
      */
-    private static class AssertRefreshListenerHoldsEngineReadLock implements ReferenceManager.RefreshListener {
+    private static class AssertRefreshListenerHoldsEngineLock implements ReferenceManager.RefreshListener {
 
         private final EngineResetLock engineLock;
 
-        private AssertRefreshListenerHoldsEngineReadLock(EngineResetLock engineLock) {
+        private AssertRefreshListenerHoldsEngineLock(EngineResetLock engineLock) {
             this.engineLock = Objects.requireNonNull(engineLock);
         }
 
         @Override
         public void beforeRefresh() throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
 
         @Override
         public void afterRefresh(boolean didRefresh) throws IOException {
-            assert engineLock.isReadLockedByCurrentThread() : Thread.currentThread();
+            assert engineLock.isReadLockedByCurrentThread() || engineLock.isWriteLockedByCurrentThread() : Thread.currentThread();
         }
     }
 }

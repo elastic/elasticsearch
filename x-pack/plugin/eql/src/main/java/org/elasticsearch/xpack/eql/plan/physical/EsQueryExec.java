@@ -10,9 +10,11 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.sort.SortBuilder;
+import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.xpack.eql.execution.payload.EventPayload;
 import org.elasticsearch.xpack.eql.execution.search.BasicQueryClient;
+import org.elasticsearch.xpack.eql.execution.search.PITAwareQueryClient;
 import org.elasticsearch.xpack.eql.execution.search.QueryRequest;
 import org.elasticsearch.xpack.eql.execution.search.SourceGenerator;
 import org.elasticsearch.xpack.eql.querydsl.container.QueryContainer;
@@ -69,12 +71,20 @@ public class EsQueryExec extends LeafExec {
 
     @Override
     public void execute(EqlSession session, ActionListener<Payload> listener) {
-        // endpoint - fetch all source
-        QueryRequest request = () -> source(session, true).fetchSource(FetchSourceContext.FETCH_SOURCE);
-        BasicQueryClient client = new BasicQueryClient(session);
+        boolean externalPit = session.configuration().externalPointInTime() != null;
+        QueryRequest request;
+        BasicQueryClient client;
+        if (externalPit) {
+            request = () -> source(session, false).sort(SortBuilders.pitTiebreaker());
+            client = new PITAwareQueryClient(session);
+        } else {
+            // endpoint - fetch all source, unless the caller reads none
+            request = () -> source(session, true).fetchSource(FetchSourceContext.of(session.configuration().fetchSource()));
+            client = new BasicQueryClient(session);
+        }
         boolean reverse = shouldReverse(request);
         client.query(request, listener.safeMap(r -> {
-            var res = new EventPayload(r, client.searchFailures(r));
+            var res = new EventPayload(r, client.searchFailures(r), externalPit);
             if (reverse) {
                 Collections.reverse(res.values());
             }

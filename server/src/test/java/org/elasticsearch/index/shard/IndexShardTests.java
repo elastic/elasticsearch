@@ -200,6 +200,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -4248,6 +4249,102 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(primary, replica);
     }
 
+    /// The cancellation can arrive before the recovery has marked the shard as recovering. The listener is notified of every request,
+    /// before and after that point.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestBeforeRecoveryStarts() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        assertThat(shard.state(), equalTo(IndexShardState.CREATED));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+        shard.markAsRecovering("store");
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(3));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(3));
+        closeShards(shard);
+    }
+
+    /// The cancellation arrives while the shard is recovering. The listener is notified of every request.
+    public void testRequestRecoveryCancellationNotifiesListenerOfEveryRequestWhileRecovering() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var notificationsSeeingCancellation = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+                if (indexShard.isRecoveryCancellationRequested()) {
+                    notificationsSeeingCancellation.incrementAndGet();
+                }
+            }
+        });
+        shard.markAsRecovering("store");
+        assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
+
+        shard.requestRecoveryCancellation();
+        shard.requestRecoveryCancellation();
+
+        assertThat(notifications.get(), equalTo(2));
+        assertThat(notificationsSeeingCancellation.get(), equalTo(2));
+        closeShards(shard);
+    }
+
+    /// A cancellation request for a shard that is already past recovery is rejected, so nobody is told about a cancellation that did not
+    /// happen.
+    public void testRequestRecoveryCancellationDoesNotNotifyListenerWhenShardHasAlreadyStarted() throws Exception {
+        final var notifications = new AtomicInteger();
+        final var shard = newPrimaryShardWithEventListener(new IndexEventListener() {
+            @Override
+            public void onRecoveryCancellationRequested(IndexShard indexShard) {
+                notifications.incrementAndGet();
+            }
+        });
+        recoverShardFromStore(shard);
+        assertThat(shard.state(), equalTo(IndexShardState.STARTED));
+
+        expectThrows(IndexShardNotRecoveringException.class, shard::requestRecoveryCancellation);
+
+        assertThat(notifications.get(), equalTo(0));
+        assertThat(shard.isRecoveryCancellationRequested(), is(false));
+        closeShards(shard);
+    }
+
+    /// Creates a primary shard that will recover from an empty store, notifying the given listener of shard events.
+    private IndexShard newPrimaryShardWithEventListener(IndexEventListener indexEventListener) throws IOException {
+        final var shardId = new ShardId("index", "_na_", 0);
+        final var shardRouting = shardRoutingBuilder(shardId, "node", true, ShardRoutingState.INITIALIZING).withRecoverySource(
+            RecoverySource.EmptyStoreRecoverySource.INSTANCE
+        ).build();
+        final var dataPath = new NodeEnvironment.DataPath(createTempDir());
+        final var shardPath = new ShardPath(false, dataPath.resolve(shardId), dataPath.resolve(shardId), shardId);
+        final var metadata = IndexMetadata.builder(shardRouting.getIndexName())
+            .settings(indexSettings(IndexVersion.current(), 1, 0).build())
+            .primaryTerm(0, 1)
+            .build();
+        return newShard(
+            shardRouting,
+            null,
+            shardPath,
+            metadata,
+            null,
+            null,
+            new InternalEngineFactory(),
+            NOOP_GCP_SYNCER,
+            RetentionLeaseSyncer.EMPTY,
+            indexEventListener
+        );
+    }
+
     public void testPreRecoveryThrowsIndexShardClosedException() throws IOException {
         IndexShard shard = newShard(true);
         shard.markAsRecovering("for testing");
@@ -6895,6 +6992,44 @@ public class IndexShardTests extends IndexShardTestCase {
         assertThat(stats3.getTotal().getPeakWriteLoad(), equalTo(recentWriteLoad3));
 
         closeShards(shard);
+    }
+
+    public void testPostRecoverySkipsWriteLockByDefault() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertFalse(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    assertTrue(engineConfig.getEngineResetLock().isReadLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
+    public void testPostRecoveryAcquiresWriteLockWhenRequired() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public Lock postRecoveryRefreshLock() {
+                return engineConfig.getEngineResetLock().writeLock();
+            }
+
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertTrue(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
     }
 
     static class FakeClock implements LongSupplier {

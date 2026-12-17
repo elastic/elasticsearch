@@ -11,6 +11,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -113,6 +114,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -127,15 +129,16 @@ setup:
   - match: { acknowledged: true }
 
 ---
-"ASH with bits 7 is rejected":
+"ASH with bits 3 is rejected":
   - do:
       catch: bad_request
       indices.create:
-        index: ash_bits_7
+        index: ash_bits_3
         body:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:
@@ -146,7 +149,7 @@ setup:
                 index_options:
                   type: bbq_disk
                   quantization_type: ash
-                  bits: 7
+                  bits: 3
   - match: { error.type: "mapper_parsing_exception" }
 
 ---
@@ -159,6 +162,7 @@ setup:
           settings:
             index:
               number_of_shards: 1
+              dense_vector.experimental_features: true
           mappings:
             properties:
               vector:

@@ -16,6 +16,7 @@ import org.apache.lucene.document.StringField;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -46,6 +47,11 @@ public class SliceIdFieldMapper extends IdFieldMapper {
     @Override
     public boolean isColumnarMode() {
         return columnar;
+    }
+
+    @Override
+    public StringColumnOptions columnarStringOptions() {
+        return columnar ? COLUMNAR_STRING_OPTIONS : null;
     }
 
     static final class SliceIdFieldType extends AbstractIdFieldType {

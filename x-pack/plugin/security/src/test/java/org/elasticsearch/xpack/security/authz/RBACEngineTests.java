@@ -38,8 +38,10 @@ import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.license.GetLicenseAction;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.EmptyRequest;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.xpack.core.XPackPlugin;
+import org.elasticsearch.xpack.core.esql.EsqlStreamActionNames;
 import org.elasticsearch.xpack.core.security.action.apikey.GetApiKeyAction;
 import org.elasticsearch.xpack.core.security.action.apikey.GetApiKeyRequest;
 import org.elasticsearch.xpack.core.security.action.user.AuthenticateAction;
@@ -2134,6 +2136,49 @@ public class RBACEngineTests extends ESTestCase {
                 Assert.fail(e.getMessage());
             }
         });
+    }
+
+    public void testEsqlStreamGetNeedsTheActionOnSomeIndex() {
+        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.READ, "some-index").build();
+        final IndexAuthorizationResult granted = authorizeEsqlStreamGet(reader);
+        assertTrue(granted.isGranted());
+        assertThat(granted, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
+
+        final Role writer = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.WRITE, "some-index").build();
+        for (Role role : List.of(Role.EMPTY, writer)) {
+            final IndexAuthorizationResult denied = authorizeEsqlStreamGet(role);
+            assertFalse(denied.isGranted());
+            assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
+        }
+    }
+
+    public void testEsqlStreamDeleteIsDenied() {
+        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.ALL, "*").build();
+        for (Role role : List.of(Role.EMPTY, reader)) {
+            final IndexAuthorizationResult denied = authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_DELETE_ACTION_NAME);
+            assertFalse(denied.isGranted());
+            assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
+        }
+    }
+
+    private IndexAuthorizationResult authorizeEsqlStreamGet(Role role) {
+        return authorizeEsqlStreamAction(role, EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME);
+    }
+
+    private IndexAuthorizationResult authorizeEsqlStreamAction(Role role, String action) {
+        final RBACAuthorizationInfo authzInfo = new RBACAuthorizationInfo(role, null);
+        final RequestInfo requestInfo = createRequestInfo(new EmptyRequest(), action, null);
+        final AsyncSupplier<ResolvedIndices> indicesAsyncSupplier = () -> {
+            throw new AssertionError("the request has no indices to resolve");
+        };
+        return safeAwait(
+            engine.authorizeIndexAction(
+                requestInfo,
+                authzInfo,
+                indicesAsyncSupplier,
+                ProjectMetadata.builder(randomProjectIdOrDefault()).build()
+            )
+        );
     }
 
     private void authorizeIndicesAction(

@@ -164,4 +164,12 @@ public abstract class SourceOperator implements Operator {
         }
         return true;
     }
+
+    public boolean tracksDiscardedOutput() {
+        return false;
+    }
+
+    // Called only if tracksDiscardedOutput() is true, possibly from another thread and after close, with each page this source or a later
+    // operator produced that the driver drops between two operators or a sink honoring setOnPageDiscarded drops. Released on return.
+    public void outputDiscarded(Page page) {}
 }

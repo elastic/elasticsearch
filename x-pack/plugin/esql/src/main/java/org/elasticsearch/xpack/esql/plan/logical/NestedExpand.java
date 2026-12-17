@@ -27,14 +27,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
-
 /**
- * Turns each parent row into one row per object of a mapped nested field, repeating the parent columns. A parent
- * without objects keeps one row with null child columns, as {@code MV_EXPAND} does. The parser only knows the field
- * name; analysis binds the nested path and one column per child field.
+ * {@code NESTED_EXPAND} of a mapped nested field, whose objects are child documents. The parser only knows the field
+ * name; analysis binds the nested path and one column per child field, or makes it a {@link DatasetNestedExpand}.
  */
-public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPreserving {
+public final class NestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_expand");
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         LogicalPlan.class,
@@ -46,10 +43,6 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     private final NamedExpression target;
     @Nullable
     private final String path;
-    private final List<Attribute> expanded;
-    private final List<String> paths;
-
-    private volatile List<Attribute> output;
 
     /** The parsed, unbound command. */
     public NestedExpand(Source source, LogicalPlan child, NamedExpression target) {
@@ -64,11 +57,9 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         List<Attribute> expanded,
         List<String> paths
     ) {
-        super(source, child);
+        super(source, child, expanded, paths);
         this.target = target;
         this.path = path;
-        this.expanded = List.copyOf(expanded);
-        this.paths = List.copyOf(paths);
     }
 
     private NestedExpand(StreamInput in) throws IOException {
@@ -121,14 +112,9 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return path;
     }
 
-    /** One column per child field, named by its full path. */
-    public List<Attribute> expanded() {
-        return expanded;
-    }
-
-    /** Each child field's path relative to the nested object. */
-    public List<String> paths() {
-        return paths;
+    @Override
+    public NestedExpand with(List<Attribute> newExpanded, List<String> newPaths) {
+        return new NestedExpand(source(), child(), target, path, newExpanded, newPaths);
     }
 
     @Override
@@ -141,6 +127,15 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return docAttributes(child().output());
     }
 
+    /**
+     * Whether {@code attribute} is one of the child columns a {@link NestedExpand} in {@code plan} produces.
+     */
+    public static boolean isExpandedChild(LogicalPlan plan, Attribute attribute) {
+        return plan.anyMatch(
+            p -> p instanceof NestedExpand expand && expand.expanded().stream().anyMatch(a -> a.id().equals(attribute.id()))
+        );
+    }
+
     public static AttributeSet docAttributes(List<Attribute> attributes) {
         List<Attribute> docs = new ArrayList<>();
         for (Attribute attribute : attributes) {
@@ -151,23 +146,12 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
         return AttributeSet.of(docs);
     }
 
+    /**
+     * The expanded collection's child fields leave the private nested schema as ordinary columns. Other collections keep
+     * theirs, so a later NESTED_EXPAND can expand them.
+     */
     @Override
-    public List<Attribute> output() {
-        if (output == null) {
-            List<Attribute> result = new ArrayList<>();
-            for (Attribute attribute : child().output()) {
-                // The expanded collection's child fields leave the private nested schema as ordinary columns. Other
-                // collections keep theirs, so a later NESTED_EXPAND can expand them.
-                if (expandedScope(attribute) == false) {
-                    result.add(attribute);
-                }
-            }
-            output = mergeOutputAttributes(expanded, result);
-        }
-        return output;
-    }
-
-    private boolean expandedScope(Attribute attribute) {
+    protected boolean replaces(Attribute attribute) {
         return attribute instanceof FieldAttribute field
             && field.field() instanceof NestedScopeField scope
             && (bound() == false || scope.path().equals(path) || scope.path().startsWith(path + "."));
@@ -184,14 +168,8 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
     }
 
     @Override
-    public boolean skipTelemetry() {
-        // Unadvertised. A FeatureMetric would change the _xpack/usage shape; add one before advertising the command.
-        return true;
-    }
-
-    @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), target, path, expanded, paths);
+        return Objects.hash(super.hashCode(), target, path);
     }
 
     @Override
@@ -200,9 +178,6 @@ public final class NestedExpand extends UnaryPlan implements SortAgnostic, DocPr
             return false;
         }
         NestedExpand other = (NestedExpand) obj;
-        return Objects.equals(target, other.target)
-            && Objects.equals(path, other.path)
-            && expanded.equals(other.expanded)
-            && paths.equals(other.paths);
+        return Objects.equals(target, other.target) && Objects.equals(path, other.path);
     }
 }

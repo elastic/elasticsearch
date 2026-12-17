@@ -9,21 +9,10 @@
 package org.elasticsearch.env;
 
 import org.apache.logging.log4j.Level;
-import org.apache.lucene.analysis.core.KeywordAnalyzer;
-import org.apache.lucene.index.DirectoryReader;
-import org.apache.lucene.index.IndexWriter;
-import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.SegmentInfos;
-import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.SetOnce;
-import org.elasticsearch.Build;
-import org.elasticsearch.Version;
-import org.elasticsearch.cluster.ClusterName;
-import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
-import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.set.Sets;
@@ -31,11 +20,8 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.gateway.MetadataStateFormat;
-import org.elasticsearch.gateway.PersistedClusterStateService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
@@ -59,10 +45,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.elasticsearch.env.NodeEnvironment.checkForIndexCompatibility;
-import static org.elasticsearch.env.NodeMetadata.NODE_VERSION_KEY;
-import static org.elasticsearch.env.NodeMetadata.OLDEST_INDEX_VERSION_KEY;
-import static org.elasticsearch.gateway.PersistedClusterStateService.METADATA_DIRECTORY_NAME;
 import static org.elasticsearch.test.NodeRoles.nonDataNode;
 import static org.elasticsearch.test.NodeRoles.nonMasterNode;
 import static org.hamcrest.CoreMatchers.equalTo;
@@ -541,83 +523,21 @@ public class NodeEnvironmentTests extends ESTestCase {
         }
     }
 
-    public void testIndexCompatibilityChecks() throws IOException {
-        final Settings settings = buildEnvSettings(Settings.EMPTY);
+    public void testLegacyNodesDirectory() throws IOException {
+        final Path dataPathWithFile = createTempDir();
+        final Path dataPath = createTempDir();
+        final String[] dataPaths = { dataPathWithFile.toString(), dataPath.toString() };
+        final Path nodesFile = Files.writeString(dataPathWithFile.resolve("nodes"), "legacy downgrade marker");
+        final Path nodesPath = dataPath.resolve("nodes");
 
-        try (NodeEnvironment env = newNodeEnvironment(settings)) {
-            try (
-                PersistedClusterStateService.Writer writer = new PersistedClusterStateService(
-                    env.nodeDataPaths(),
-                    env.nodeId(),
-                    xContentRegistry(),
-                    new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
-                    () -> 0L,
-                    ESTestCase::randomBoolean
-                ).createWriter()
-            ) {
-                writer.writeFullStateAndCommit(
-                    1L,
-                    ClusterState.builder(ClusterName.DEFAULT)
-                        .metadata(
-                            Metadata.builder()
-                                .persistentSettings(Settings.builder().put(Metadata.SETTING_READ_ONLY_SETTING.getKey(), true).build())
-                                .build()
-                        )
-                        .build()
-                );
-            }
+        newNodeEnvironment(dataPaths, Settings.EMPTY).close();
+        assertEquals("legacy downgrade marker", Files.readString(nodesFile));
+        Files.delete(nodesPath);
+        Files.createDirectory(nodesPath);
 
-            Version oldVersion = Version.fromId(between(1, Version.CURRENT.minimumCompatibilityVersion().id - 1));
-            IndexVersion oldIndexVersion = IndexVersion.fromId(between(1, IndexVersions.MINIMUM_COMPATIBLE.id() - 1));
-            Version previousNodeVersion = Version.fromId(between(Version.CURRENT.minimumCompatibilityVersion().id, Version.CURRENT.id - 1));
-            overrideOldestIndexVersion(oldIndexVersion, previousNodeVersion, env.nodeDataPaths());
-
-            IllegalStateException ex = expectThrows(
-                IllegalStateException.class,
-                "Must fail the check on index that's too old",
-                () -> checkForIndexCompatibility(logger, env.dataPaths())
-            );
-
-            assertThat(
-                ex.getMessage(),
-                allOf(
-                    containsString("Cannot start this node"),
-                    containsString("it holds metadata for indices with version [" + oldIndexVersion.toReleaseVersion() + "]"),
-                    containsString(
-                        "Revert this node to version ["
-                            + (previousNodeVersion.onOrAfter(Version.CURRENT.minimumCompatibilityVersion())
-                                ? previousNodeVersion
-                                : Version.CURRENT.minimumCompatibilityVersion())
-                            + "]"
-                    )
-                )
-            );
-
-            // This should work
-            overrideOldestIndexVersion(IndexVersions.MINIMUM_COMPATIBLE, previousNodeVersion, env.nodeDataPaths());
-            checkForIndexCompatibility(logger, env.dataPaths());
-
-            // Trying to boot with newer version should pass this check
-            overrideOldestIndexVersion(NodeMetadataTests.tooNewIndexVersion(), previousNodeVersion, env.nodeDataPaths());
-            checkForIndexCompatibility(logger, env.dataPaths());
-
-            // Simulate empty old index version, attempting to upgrade before 7.17
-            removeOldestIndexVersion(oldVersion, env.nodeDataPaths());
-
-            ex = expectThrows(
-                IllegalStateException.class,
-                "Must fail the check on index that's too old",
-                () -> checkForIndexCompatibility(logger, env.dataPaths())
-            );
-
-            assertThat(
-                ex.getMessage(),
-                allOf(
-                    startsWith("cannot upgrade a node from version [" + oldVersion + "] directly"),
-                    containsString("upgrade to version [" + Build.current().minWireCompatVersion())
-                )
-            );
-        }
+        final var exception = expectThrows(IllegalStateException.class, () -> newNodeEnvironment(dataPaths, Settings.EMPTY).close());
+        assertThat(exception.getMessage(), containsString("found a legacy [nodes] directory at [" + nodesPath + "]"));
+        assertTrue(Files.isDirectory(nodesPath));
     }
 
     public void testSymlinkDataDirectory() throws Exception {
@@ -639,41 +559,6 @@ public class NodeEnvironmentTests extends ESTestCase {
 
         assertTrue(Files.exists(symLinkPath));
         env.close();
-    }
-
-    public void testGetBestDowngradeVersion() {
-        int prev = Version.CURRENT.minimumCompatibilityVersion().major;
-        int last = Version.CURRENT.minimumCompatibilityVersion().minor;
-        int old = prev - 1;
-
-        assumeTrue("The current compatibility rules are active only from 8.x onward", prev >= 7);
-        assertEquals(Version.CURRENT.major - 1, prev);
-
-        assertEquals(
-            "From an old major, recommend prev.last",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(old + ".0.0")),
-            BuildVersion.fromString(prev + "." + last + ".0")
-        );
-
-        if (last >= 1) {
-            assertEquals(
-                "From an old minor of the previous major, recommend prev.last",
-                NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(prev + "." + (last - 1) + ".0")),
-                BuildVersion.fromString(prev + "." + last + ".0")
-            );
-        }
-
-        assertEquals(
-            "From an old patch of prev.last, return that version itself",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(prev + "." + last + ".1")),
-            BuildVersion.fromString(prev + "." + last + ".1")
-        );
-
-        assertEquals(
-            "From the first version of this major, return that version itself",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(Version.CURRENT.major + ".0.0")),
-            BuildVersion.fromString(Version.CURRENT.major + ".0.0")
-        );
     }
 
     private void verifyFailsOnShardData(Settings settings, Path indexPath, String shardDataDirName) {
@@ -755,56 +640,5 @@ public class NodeEnvironmentTests extends ESTestCase {
             .putList(Environment.PATH_DATA_SETTING.getKey(), dataPaths)
             .build();
         return new NodeEnvironment(build, TestEnvironment.newEnvironment(build));
-    }
-
-    private static void overrideOldestIndexVersion(IndexVersion oldestIndexVersion, Version previousNodeVersion, Path... dataPaths)
-        throws IOException {
-        for (final Path dataPath : dataPaths) {
-            final Path indexPath = dataPath.resolve(METADATA_DIRECTORY_NAME);
-            if (Files.exists(indexPath)) {
-                try (DirectoryReader reader = DirectoryReader.open(new NIOFSDirectory(dataPath.resolve(METADATA_DIRECTORY_NAME)))) {
-                    final Map<String, String> userData = reader.getIndexCommit().getUserData();
-                    final IndexWriterConfig indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
-
-                    try (
-                        IndexWriter indexWriter = new IndexWriter(
-                            new NIOFSDirectory(dataPath.resolve(METADATA_DIRECTORY_NAME)),
-                            indexWriterConfig
-                        )
-                    ) {
-                        final Map<String, String> commitData = new HashMap<>(userData);
-                        commitData.put(NODE_VERSION_KEY, Integer.toString(previousNodeVersion.id));
-                        commitData.put(OLDEST_INDEX_VERSION_KEY, Integer.toString(oldestIndexVersion.id()));
-                        indexWriter.setLiveCommitData(commitData.entrySet());
-                        indexWriter.commit();
-                    }
-                }
-            }
-        }
-    }
-
-    private static void removeOldestIndexVersion(Version oldVersion, Path... dataPaths) throws IOException {
-        for (final Path dataPath : dataPaths) {
-            final Path indexPath = dataPath.resolve(METADATA_DIRECTORY_NAME);
-            if (Files.exists(indexPath)) {
-                try (DirectoryReader reader = DirectoryReader.open(new NIOFSDirectory(dataPath.resolve(METADATA_DIRECTORY_NAME)))) {
-                    final Map<String, String> userData = reader.getIndexCommit().getUserData();
-                    final IndexWriterConfig indexWriterConfig = new IndexWriterConfig(new KeywordAnalyzer());
-
-                    try (
-                        IndexWriter indexWriter = new IndexWriter(
-                            new NIOFSDirectory(dataPath.resolve(METADATA_DIRECTORY_NAME)),
-                            indexWriterConfig
-                        )
-                    ) {
-                        final Map<String, String> commitData = new HashMap<>(userData);
-                        commitData.put(NODE_VERSION_KEY, Integer.toString(oldVersion.id));
-                        commitData.remove(OLDEST_INDEX_VERSION_KEY);
-                        indexWriter.setLiveCommitData(commitData.entrySet());
-                        indexWriter.commit();
-                    }
-                }
-            }
-        }
     }
 }

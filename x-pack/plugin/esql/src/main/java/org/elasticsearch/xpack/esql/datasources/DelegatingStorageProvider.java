@@ -113,6 +113,11 @@ public abstract class DelegatingStorageProvider implements StorageProvider {
         return delegate().listsInKeyOrder();
     }
 
+    @Override
+    public boolean supportsDurableContinuation() {
+        return delegate().supportsDurableContinuation();
+    }
+
     /**
      * Deliberately not forwarded, and left abstract so the compiler asks. Every other call here has one safe
      * default — reach the delegate — but closing does not: a decorator that holds a pooled or leased provider has

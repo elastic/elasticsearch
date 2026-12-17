@@ -28,9 +28,11 @@ import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
 import org.elasticsearch.xpack.inference.services.settings.RateLimitSettingsTests;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.inference.MatchersUtils.equalToIgnoringWhitespaceInJsonString;
@@ -44,8 +46,10 @@ import static org.elasticsearch.xpack.inference.services.ServiceFields.MAX_INPUT
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MODEL_ID;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.MULTIMODAL_MODEL;
 import static org.elasticsearch.xpack.inference.services.ServiceFields.SIMILARITY;
+import static org.elasticsearch.xpack.inference.services.jinaai.JinaAIService.JINA_AI_CUSTOM_URL_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED;
 import static org.elasticsearch.xpack.inference.services.jinaai.embeddings.BaseJinaAIEmbeddingsServiceSettings.JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.is;
 
@@ -72,6 +76,7 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
         Integer maxInputTokens = randomBoolean() ? null : randomIntBetween(128, 256);
         var embeddingType = randomBoolean() ? null : randomFrom(JinaAIEmbeddingType.values());
         var dimensionsSetByUser = randomBoolean();
+        var url = randomBoolean() ? null : randomUrl();
 
         return new JinaAITextEmbeddingServiceSettings(
             randomAlphaOfLength(15),
@@ -80,8 +85,13 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             maxInputTokens,
             embeddingType,
             dimensionsSetByUser,
+            url,
             RateLimitSettingsTests.createRandom()
         );
+    }
+
+    private static URI randomUrl() {
+        return URI.create("https://" + randomAlphaOfLength(8).toLowerCase(Locale.ROOT) + ".example.com/v1/embeddings");
     }
 
     public static JinaAITextEmbeddingServiceSettings createRandomWithNoNullValues() {
@@ -92,6 +102,7 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             randomIntBetween(128, 256),
             randomFrom(JinaAIEmbeddingType.values()),
             randomBoolean(),
+            randomUrl(),
             RateLimitSettingsTests.createRandom()
         );
     }
@@ -107,8 +118,12 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
     }
 
     @Override
-    protected JinaAITextEmbeddingServiceSettings createServiceSettings(String modelId, RateLimitSettings rateLimitSettings) {
-        return new JinaAITextEmbeddingServiceSettings(modelId, null, null, null, null, false, rateLimitSettings);
+    protected JinaAITextEmbeddingServiceSettings createServiceSettings(
+        String modelId,
+        @Nullable URI url,
+        RateLimitSettings rateLimitSettings
+    ) {
+        return new JinaAITextEmbeddingServiceSettings(modelId, null, null, null, null, false, url, rateLimitSettings);
     }
 
     @Override
@@ -459,10 +474,47 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             settings.maxInputTokens(),
             settings.getEmbeddingType(),
             settings.dimensionsSetByUser(),
+            settings.url(),
             settings.rateLimitSettings()
         );
 
         assertThat(newSettings, is(expectedSettings));
+    }
+
+    public void testFromMap_WithUrl_ParsesUrl() {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID, ServiceFields.URL, url));
+
+        var serviceSettings = JinaAITextEmbeddingServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertThat(serviceSettings.url(), is(URI.create(url)));
+    }
+
+    public void testFromMap_WithoutUrl_UrlIsNull() {
+        var settingsMap = new HashMap<String, Object>(Map.of(MODEL_ID, TEST_MODEL_ID));
+
+        var serviceSettings = JinaAITextEmbeddingServiceSettings.fromMap(settingsMap, randomFrom(ConfigurationParseContext.values()));
+
+        assertNull(serviceSettings.url());
+    }
+
+    public void testToXContent_WithUrl_WritesUrl() throws IOException {
+        var url = "https://my-host.example.com/v1/embeddings";
+        var serviceSettings = new JinaAITextEmbeddingServiceSettings(
+            TEST_MODEL_ID,
+            null,
+            null,
+            null,
+            TEST_EMBEDDING_TYPE,
+            false,
+            URI.create(url),
+            new RateLimitSettings(TEST_RATE_LIMIT)
+        );
+
+        XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
+        serviceSettings.toXContent(builder, null);
+
+        assertThat(Strings.toString(builder), containsString("\"url\":\"" + url + "\""));
     }
 
     @Override
@@ -484,7 +536,8 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
         var maxInputTokens = instance.maxInputTokens();
         var embeddingType = instance.getEmbeddingType();
         var dimensionsSetByUser = instance.dimensionsSetByUser();
-        switch (randomInt(6)) {
+        var url = instance.url();
+        switch (randomInt(7)) {
             case 0 -> modelId = randomValueOtherThan(modelId, () -> randomAlphaOfLength(15));
             case 1 -> rateLimitSettings = randomValueOtherThan(rateLimitSettings, RateLimitSettingsTests::createRandom);
             case 2 -> similarity = randomValueOtherThan(similarity, () -> randomFrom(randomSimilarityMeasure(), null));
@@ -492,6 +545,7 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             case 4 -> maxInputTokens = randomValueOtherThan(maxInputTokens, () -> randomFrom(randomIntBetween(128, 256), null));
             case 5 -> embeddingType = randomValueOtherThan(embeddingType, () -> randomFrom(JinaAIEmbeddingType.values()));
             case 6 -> dimensionsSetByUser = dimensionsSetByUser == false;
+            case 7 -> url = randomValueOtherThan(url, () -> randomBoolean() ? null : randomUrl());
             default -> throw new AssertionError("Illegal randomisation branch");
         }
 
@@ -502,6 +556,7 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             maxInputTokens,
             embeddingType,
             dimensionsSetByUser,
+            url,
             rateLimitSettings
         );
     }
@@ -511,17 +566,11 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
         JinaAITextEmbeddingServiceSettings instance,
         TransportVersion version
     ) {
-        if (version.supports(JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED)) {
-            return instance;
-        }
-
-        JinaAIEmbeddingType embeddingType;
-        if (version.supports(JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED)) {
-            embeddingType = instance.getEmbeddingType();
-        } else {
-            // default to null embedding type if node is on a version before embedding type was introduced
-            embeddingType = null;
-        }
+        // default to a null embedding type if node is on a version before embedding type was introduced
+        var embeddingType = version.supports(JINA_AI_EMBEDDING_TYPE_SUPPORT_ADDED) ? instance.getEmbeddingType() : null;
+        var dimensionsSetByUser = version.supports(JINA_AI_EMBEDDING_DIMENSIONS_SUPPORT_ADDED) && instance.dimensionsSetByUser();
+        // default to a null url if node is on a version before custom url support was introduced
+        var url = version.supports(JINA_AI_CUSTOM_URL_SUPPORT_ADDED) ? instance.url() : null;
 
         return new JinaAITextEmbeddingServiceSettings(
             instance.modelId(),
@@ -529,7 +578,8 @@ public class JinaAITextEmbeddingServiceSettingsTests extends AbstractJinaAIServi
             instance.dimensions(),
             instance.maxInputTokens(),
             embeddingType,
-            false,
+            dimensionsSetByUser,
+            url,
             instance.rateLimitSettings()
         );
     }

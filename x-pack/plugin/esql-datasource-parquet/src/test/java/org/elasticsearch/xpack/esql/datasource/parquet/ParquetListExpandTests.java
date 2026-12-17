@@ -725,6 +725,19 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /** A child with a null element where another has an element fails the read in every error mode. */
+    public void testChildrenDisagreeingOnAnElementFail() throws IOException {
+        Elem elem = new Elem(1L, "a");
+        byte[] elements = write("standard", List.of(List.of(elem, elem), List.of(elem)), 20_000, 10, i -> "c");
+        byte[] nullElement = write("standard", List.of(Arrays.asList(elem, null), List.of(elem)), 20_000, 10, i -> "c");
+        byte[] file = spliceLeaf(elements, nullElement, "s");
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            FormatReadContext ctx = contextBuilder(List.of("id", "items.x", "items.s"), 16).errorPolicy(policy).build();
+            Exception e = expectThrows(Exception.class, () -> read(reader(X, S), storage(file), ctx));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.s] has no element in row [1] where [items.x] has one"));
+        }
+    }
+
     /** A list with other rows than the row group fails when the batch is cut, and says where. */
     public void testListWithMoreRowsThanTheRowGroupFails() throws IOException {
         Elem elem = new Elem(1L, "a");

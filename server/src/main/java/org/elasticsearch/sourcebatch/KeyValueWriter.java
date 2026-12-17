@@ -114,33 +114,33 @@ public final class KeyValueWriter implements ObjectFieldSink {
     }
 
     @Override
-    public void longField(String name, long value) {
-        writeLongField(name, value);
+    public void longField(ObjectField field, long value) {
+        writeLongField(field.name(), value);
     }
 
     @Override
-    public void doubleField(String name, double value) {
-        writeDoubleField(name, value);
+    public void doubleField(ObjectField field, double value) {
+        writeDoubleField(field.name(), value);
     }
 
     @Override
-    public void stringField(String name, XContentString.UTF8Bytes value) {
-        writeStringField(name, value.bytes(), value.offset(), value.length());
+    public void stringField(ObjectField field, XContentString.UTF8Bytes value) {
+        writeStringField(field.name(), value.bytes(), value.offset(), value.length());
     }
 
     @Override
-    public void nullField(String name) {
-        writeNullField(name);
+    public void nullField(ObjectField field) {
+        writeNullField(field.name());
     }
 
     @Override
-    public void longArrayField(String name, long[] values, int count) {
-        writeFixedArrayField(name, SourceValueType.LONG, values, count);
+    public void longArrayField(ObjectField field, long[] values, int count) {
+        writeFixedArrayField(field.name(), SourceValueType.LONG, values, count);
     }
 
     @Override
-    public void doubleArrayField(String name, long[] rawBits, int count) {
-        writeFixedArrayField(name, SourceValueType.DOUBLE, rawBits, count);
+    public void doubleArrayField(ObjectField field, long[] rawBits, int count) {
+        writeFixedArrayField(field.name(), SourceValueType.DOUBLE, rawBits, count);
     }
 
     private void writeFixedArrayField(String name, byte type, long[] values, int count) {

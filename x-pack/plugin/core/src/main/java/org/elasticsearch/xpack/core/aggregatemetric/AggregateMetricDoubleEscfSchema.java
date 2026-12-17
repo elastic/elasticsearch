@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.aggregatemetric;
 
+import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
@@ -25,6 +26,12 @@ public record AggregateMetricDoubleEscfSchema(int minColIdx, int maxColIdx, int 
     public static final String SUM_FIELD = "sum";
     public static final String VALUE_COUNT_FIELD = "value_count";
 
+    /** The fields of an {@code aggregate_metric_double} value, for an {@link ObjectFieldSink}. */
+    public static final ObjectField MIN = new ObjectField(MIN_FIELD, 0);
+    public static final ObjectField MAX = new ObjectField(MAX_FIELD, 1);
+    public static final ObjectField SUM = new ObjectField(SUM_FIELD, 2);
+    public static final ObjectField VALUE_COUNT = new ObjectField(VALUE_COUNT_FIELD, 3);
+
     /** Registers the fields of an {@code aggregate_metric_double} value, see {@link SourceSchema#getSubSchema}. */
     public static final SourceSchema.SubSchemaFactory<AggregateMetricDoubleEscfSchema> FACTORY = (schema, parentIdx, name) -> {
         int aggregate = schema.appendNonLeaf(name, parentIdx);
@@ -39,21 +46,21 @@ public record AggregateMetricDoubleEscfSchema(int minColIdx, int maxColIdx, int 
 
     /** Writes the minimum of an {@code aggregate_metric_double} value to {@code sink}. */
     public static void writeMin(ObjectFieldSink sink, double min) {
-        sink.doubleField(MIN_FIELD, min);
+        sink.doubleField(MIN, min);
     }
 
     /** Writes the maximum of an {@code aggregate_metric_double} value to {@code sink}. */
     public static void writeMax(ObjectFieldSink sink, double max) {
-        sink.doubleField(MAX_FIELD, max);
+        sink.doubleField(MAX, max);
     }
 
     /** Writes the sum of an {@code aggregate_metric_double} value to {@code sink}. */
     public static void writeSum(ObjectFieldSink sink, double sum) {
-        sink.doubleField(SUM_FIELD, sum);
+        sink.doubleField(SUM, sum);
     }
 
     /** Writes the value count of an {@code aggregate_metric_double} value to {@code sink}. */
     public static void writeValueCount(ObjectFieldSink sink, long valueCount) {
-        sink.longField(VALUE_COUNT_FIELD, valueCount);
+        sink.longField(VALUE_COUNT, valueCount);
     }
 }

@@ -9,19 +9,19 @@
 
 package org.elasticsearch.escf;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.xcontent.XContentString;
-
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * The columns of an {@link EscfColumnBatchBuilder} that the values of one field are written to, when a value is an object:
  * a column for each field of the object, under an object with the name of the field. As an {@link ObjectFieldSink}, it
  * takes the fields of the object of one row, which is the row that {@link #row(int)} was last called with.
  *
- * <p>A column is added when its field is first written, so a field that no row has takes no column, and neither does the
+ * <p>The fields are those of one field type, and a column is found by the {@link ObjectField#id() id} of its field, with no
+ * lookup by name. A column is added when its field is first written, so a field that no row has takes no column, and neither does the
  * object when no row writes a field of it. A row writes only some of the columns: each is brought up to the row before it
  * is written, and {@link EscfColumnBatchBuilder#commitRows(int)} makes the rows after its last value absent.
  *
@@ -34,8 +34,10 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     private final String name;
     private int row;
     private int object = -1;
-    /** The columns of the fields of the object, added when they are first written. */
-    private final Map<String, EscfColumnBuilder> columns = new HashMap<>();
+    /** The columns of the fields of the object, by the id of the field, added when the field is first written. */
+    private EscfColumnBuilder[] columns = new EscfColumnBuilder[4];
+    /** The field of each column, to tell the fields of two field types apart. Only kept when assertions are enabled. */
+    private ObjectField[] fields = new ObjectField[4];
     @Nullable
     private EscfColumnBuilder whole;
 
@@ -64,21 +66,29 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     }
 
     /** The column of the field {@code field} of the object, at the row that is written. */
-    private EscfColumnBuilder column(String field) {
-        EscfColumnBuilder column = columns.get(field);
-        if (column == null) {
-            column = batch.sparseColumn(object(), field);
-            columns.put(field, column);
+    private EscfColumnBuilder column(ObjectField field) {
+        int id = field.id();
+        if (id >= columns.length) {
+            columns = ArrayUtil.grow(columns, id + 1);
+            fields = ArrayUtil.grow(fields, id + 1);
         }
+        EscfColumnBuilder column = columns[id];
+        if (column == null) {
+            column = batch.sparseColumn(object(), field.name());
+            columns[id] = column;
+            fields[id] = field;
+        }
+        assert fields[id].equals(field) : "fields [" + fields[id].name() + "] and [" + field.name() + "] share the id [" + id + "]";
         return at(column);
     }
 
     /**
-     * The column of the field {@code field} of {@code parent}, which is {@link #object()} or an object below it, at the row that
-     * is written. For a field whose value is none of those that the sink takes, such as a boolean.
+     * The column of the field named {@code field} of {@code parent}, which is {@link #object()} or an object below it, at the row
+     * that is written. For an object whose fields are not known up front, so that they are not {@link ObjectField}s: this looks
+     * the column up by its name each time. A field is written either this way or through the sink, not both.
      */
     public EscfColumnBuilder column(int parent, String field) {
-        return parent == object() ? column(field) : at(batch.sparseColumn(parent, field));
+        return at(batch.sparseColumn(parent, field));
     }
 
     /** The column of a value that is not written as fields, at the row that is written. It has the name of the object. */
@@ -98,32 +108,32 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     }
 
     @Override
-    public void longField(String field, long value) {
+    public void longField(ObjectField field, long value) {
         column(field).addLong(value);
     }
 
     @Override
-    public void doubleField(String field, double value) {
+    public void doubleField(ObjectField field, double value) {
         column(field).addDouble(value);
     }
 
     @Override
-    public void stringField(String field, XContentString.UTF8Bytes value) {
+    public void stringField(ObjectField field, XContentString.UTF8Bytes value) {
         column(field).addString(value);
     }
 
     @Override
-    public void nullField(String field) {
+    public void nullField(ObjectField field) {
         column(field).addNull();
     }
 
     @Override
-    public void longArrayField(String field, long[] values, int count) {
+    public void longArrayField(ObjectField field, long[] values, int count) {
         column(field).addLongArray(values, count);
     }
 
     @Override
-    public void doubleArrayField(String field, long[] rawBits, int count) {
+    public void doubleArrayField(ObjectField field, long[] rawBits, int count) {
         column(field).addDoubleArray(rawBits, count);
     }
 }

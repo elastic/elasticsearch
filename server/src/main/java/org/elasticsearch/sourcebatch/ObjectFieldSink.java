@@ -16,24 +16,25 @@ import org.elasticsearch.xcontent.XContentString;
  * of a field type. The sub-schemas of the field types write to it, so that the layout of a value is spelled out once,
  * wherever the object goes: to a column for each field, or into the payload of one object.
  *
- * <p>A field is written at most once for an object. A field that is not written is absent from it.
+ * <p>A field is written at most once for an object. A field that is not written is absent from it. The fields that one
+ * sink is given are those of one field type, as their {@link ObjectField#id() ids} tell them apart.
  */
 public interface ObjectFieldSink {
 
-    void longField(String name, long value);
+    void longField(ObjectField field, long value);
 
-    void doubleField(String name, double value);
+    void doubleField(ObjectField field, double value);
 
-    void stringField(String name, XContentString.UTF8Bytes value);
+    void stringField(ObjectField field, XContentString.UTF8Bytes value);
 
-    void nullField(String name);
+    void nullField(ObjectField field);
 
     /** Writes an array of longs from {@code values[0, count)}. The values are copied, so the caller may reuse the array. */
-    void longArrayField(String name, long[] values, int count);
+    void longArrayField(ObjectField field, long[] values, int count);
 
     /**
      * Writes an array of doubles from the raw bits ({@link Double#doubleToRawLongBits}) in {@code rawBits[0, count)}. The
      * values are copied, so the caller may reuse the array.
      */
-    void doubleArrayField(String name, long[] rawBits, int count);
+    void doubleArrayField(ObjectField field, long[] rawBits, int count);
 }

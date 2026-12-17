@@ -16,6 +16,7 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.mapper.GeoPointEscfSchema;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
+import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.test.ESTestCase;
@@ -34,6 +35,15 @@ import java.util.Map;
 import static org.hamcrest.Matchers.equalTo;
 
 public class EscfObjectColumnsTests extends ESTestCase {
+
+    private static final ObjectField L = new ObjectField("l", 0);
+    private static final ObjectField D = new ObjectField("d", 1);
+    private static final ObjectField S = new ObjectField("s", 2);
+    private static final ObjectField N = new ObjectField("n", 3);
+    private static final ObjectField LS = new ObjectField("ls", 4);
+    private static final ObjectField DS = new ObjectField("ds", 5);
+    private static final ObjectField A = new ObjectField("a", 0);
+    private static final ObjectField B = new ObjectField("b", 1);
 
     /** Every kind of field, written to a column each and into the payload of one object, reads back as the same object. */
     public void testFieldsReadBackTheSameFromColumnsAndFromAnObjectPayload() throws IOException {
@@ -55,13 +65,13 @@ public class EscfObjectColumnsTests extends ESTestCase {
     }
 
     private static void writeEveryKind(ObjectFieldSink sink) {
-        sink.longField("l", 7);
-        sink.doubleField("d", 1.5);
-        sink.stringField("s", utf8("text"));
-        sink.nullField("n");
+        sink.longField(L, 7);
+        sink.doubleField(D, 1.5);
+        sink.stringField(S, utf8("text"));
+        sink.nullField(N);
         // The arrays are longer than what is written of them
-        sink.longArrayField("ls", new long[] { 1, 2, 3, 99 }, 3);
-        sink.doubleArrayField("ds", new long[] { Double.doubleToRawLongBits(0.5), Double.doubleToRawLongBits(2.5), 99 }, 2);
+        sink.longArrayField(LS, new long[] { 1, 2, 3, 99 }, 3);
+        sink.doubleArrayField(DS, new long[] { Double.doubleToRawLongBits(0.5), Double.doubleToRawLongBits(2.5), 99 }, 2);
     }
 
     /** A column is added when its field is first written, and a row that does not write it has no value for it. */
@@ -70,11 +80,11 @@ public class EscfObjectColumnsTests extends ESTestCase {
             EscfObjectColumns columns = builder.objectColumns("o");
             // Row 0 writes nothing
             columns.row(1);
-            columns.longField("a", 1);
+            columns.longField(A, 1);
             columns.row(2);
-            columns.doubleField("b", 2.5);
+            columns.doubleField(B, 2.5);
             columns.row(4);
-            columns.longField("a", 4);
+            columns.longField(A, 4);
             // Row 5 writes nothing, and the columns are not written up to it
             builder.commitRows(6);
             try (EscfBatch batch = builder.build()) {
@@ -107,12 +117,12 @@ public class EscfObjectColumnsTests extends ESTestCase {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfObjectColumns first = builder.objectColumns("o");
             first.row(0);
-            first.longField("a", 1);
+            first.longField(A, 1);
             builder.commitRows(2);
             EscfObjectColumns second = builder.objectColumns("o");
             second.row(builder.docCount() + 1);
-            second.longField("a", 4);
-            second.longField("b", 5);
+            second.longField(A, 4);
+            second.longField(B, 5);
             builder.commitRows(2);
             try (EscfBatch batch = builder.build()) {
                 assertThat(leafs(batch), equalTo(List.of("o.a", "o.b")));
@@ -148,7 +158,7 @@ public class EscfObjectColumnsTests extends ESTestCase {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfObjectColumns columns = builder.objectColumns("o");
             columns.row(0);
-            columns.longField("a", 1);
+            columns.longField(A, 1);
             int nested = columns.object(columns.object(), "n");
             columns.column(nested, "b").addLong(2);
             columns.column(columns.object(), "c").addLong(3);
@@ -160,12 +170,43 @@ public class EscfObjectColumnsTests extends ESTestCase {
         }
     }
 
+    /** The columns are found by the id of their field, so a sink is only given the fields of one field type. */
+    public void testFieldsOfTwoFieldTypesTripAnAssertion() {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns("o");
+            columns.row(0);
+            columns.longField(A, 1);
+            AssertionError e = expectThrows(AssertionError.class, () -> columns.longField(L, 2));
+            assertThat(e.getMessage(), equalTo("fields [a] and [l] share the id [0]"));
+        }
+    }
+
+    /** An id past those seen so far is found too, as are the ones before it afterwards. */
+    public void testFieldsWrittenOutOfTheOrderOfTheirIds() throws IOException {
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns("o");
+            ObjectField last = new ObjectField("z", 40);
+            columns.row(0);
+            columns.longField(last, 1);
+            columns.longField(B, 2);
+            columns.row(1);
+            columns.longField(A, 3);
+            columns.longField(last, 4);
+            builder.commitRows(2);
+            try (EscfBatch batch = builder.build()) {
+                assertThat(leafs(batch), equalTo(List.of("o.z", "o.b", "o.a")));
+                assertThat(reconstruct(batch, 0), equalTo(asMap("{\"o\": {\"z\": 1, \"b\": 2}}")));
+                assertThat(reconstruct(batch, 1), equalTo(asMap("{\"o\": {\"z\": 4, \"a\": 3}}")));
+            }
+        }
+    }
+
     public void testRowWrittenTwiceTripsAnAssertion() {
         try (EscfColumnBatchBuilder builder = newBuilder()) {
             EscfObjectColumns columns = builder.objectColumns("o");
             columns.row(0);
-            columns.longField("a", 1);
-            AssertionError e = expectThrows(AssertionError.class, () -> columns.longField("a", 2));
+            columns.longField(A, 1);
+            AssertionError e = expectThrows(AssertionError.class, () -> columns.longField(A, 2));
             assertThat(e.getMessage(), equalTo("row [0] is written twice"));
         }
     }

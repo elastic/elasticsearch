@@ -460,7 +460,6 @@ public class OpenJobPersistentTasksExecutor extends AbstractJobPersistentTasksEx
             }, e -> {
                 logger.error(() -> "[" + jobId + "] failed to set task state to failed after retries", e);
                 jobTask.markAsFailed(e);
-                stopAssociatedDatafeedForFailedJob(jobId);
             })
         ).run();
     }

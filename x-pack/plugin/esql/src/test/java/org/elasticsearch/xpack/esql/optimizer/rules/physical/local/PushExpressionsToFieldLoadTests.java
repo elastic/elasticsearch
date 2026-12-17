@@ -9,10 +9,12 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.shard.ShardId;
@@ -25,6 +27,8 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -40,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -290,6 +295,26 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
             }
             assertThat(query, pushed, empty());
         }
+    }
+
+    /**
+     * A field read after an aggregation is read once per group, so it does not stop {@code IS NOT NULL} below the
+     * aggregation from loading presence only. The same read below the aggregation does.
+     */
+    public void testReadsAboveAnAggregationAreNotPerRow() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | STATS c = COUNT(*) BY languages
+            """);
+        AggregateExec aggregate = findFirst(plan, AggregateExec.class, a -> a.getMode() == AggregatorMode.INITIAL);
+        FieldAttribute field = EsqlTestUtils.getFieldAttribute("last_name", DataType.KEYWORD);
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+
+        PhysicalPlan above = new FieldExtractExec(Source.EMPTY, aggregate, List.of(field), preference);
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(above).contains(field.id()), is(false));
+
+        PhysicalPlan below = aggregate.replaceChild(new FieldExtractExec(Source.EMPTY, aggregate.child(), List.of(field), preference));
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(below).contains(field.id()), is(true));
     }
 
     // ---- ROUND_TO push tests ----

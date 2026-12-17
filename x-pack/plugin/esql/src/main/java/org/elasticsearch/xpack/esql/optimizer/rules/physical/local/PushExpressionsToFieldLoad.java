@@ -94,13 +94,26 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
      */
     static Set<NameId> fieldsReadPerRow(PhysicalPlan plan) {
         Set<NameId> reads = new HashSet<>();
-        plan.forEachDown(node -> {
+        collectReads(plan, reads);
+        return reads;
+    }
+
+    /**
+     * Collects the reads of {@code node} and the nodes below it, skipping the nodes above an aggregation: those read
+     * once per group, not per row. Returns whether {@code node} is or sits above an aggregation.
+     */
+    private static boolean collectReads(PhysicalPlan node, Set<NameId> reads) {
+        boolean aggregatedBelow = false;
+        for (PhysicalPlan child : node.children()) {
+            aggregatedBelow |= collectReads(child, reads);
+        }
+        if (aggregatedBelow == false) {
             boolean presenceIsEnough = node instanceof FilterExec == false;
             for (Expression expression : node.expressions()) {
                 collectReads(expression, presenceIsEnough, reads);
             }
-        });
-        return reads;
+        }
+        return aggregatedBelow || node instanceof AggregateExec;
     }
 
     private static void collectReads(Expression expression, boolean presenceIsEnough, Set<NameId> reads) {

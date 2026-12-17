@@ -92,7 +92,16 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
 
     private static DatasetNestedExpand datasetExpand(LogicalPlan child) {
         DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
-        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
+        DatasetFieldAttribute column = new DatasetFieldAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            field,
+            "answers",
+            Nullability.TRUE,
+            null,
+            false
+        );
         return new DatasetNestedExpand(Source.EMPTY, child, column, List.of(), List.of());
     }
 

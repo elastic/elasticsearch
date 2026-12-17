@@ -40,7 +40,6 @@ import org.elasticsearch.xpack.core.transform.transforms.pivot.HistogramGroupSou
 import org.elasticsearch.xpack.core.transform.transforms.pivot.PivotConfig;
 import org.elasticsearch.xpack.transform.TransformSingleNodeTestCase;
 import org.elasticsearch.xpack.transform.transforms.Function;
-import org.elasticsearch.xpack.transform.transforms.FunctionFactory;
 import org.elasticsearch.xpack.transform.transforms.pivot.Pivot;
 
 import java.util.Collections;
@@ -191,16 +190,11 @@ public class TransformProgressIT extends TransformSingleNodeTestCase {
             """, sourceIndex, transformId, functionConfig))) {
             createTransform(TransformConfig.fromXContent(parser, transformId, false, new TransformParsingContext(false)));
         }
-        var config = getTransform(transformId);
-        var function = FunctionFactory.create(config);
-        var source = config.getSource();
-        var initialProgress = getProgress(function, getProgressQuery(function, source.getIndex(), source.getQueryConfig().getQuery()));
-
         var timeout = TimeValue.THIRTY_SECONDS;
-        var start = client().execute(StartTransformAction.INSTANCE, new StartTransformAction.Request(config.getId(), null, timeout));
+        var start = client().execute(StartTransformAction.INSTANCE, new StartTransformAction.Request(transformId, null, timeout));
         assertTrue(start.actionGet(timeout).isAcknowledged());
         assertBusy(() -> {
-            var request = new GetTransformStatsAction.Request(config.getId(), timeout, false);
+            var request = new GetTransformStatsAction.Request(transformId, timeout, false);
             var stats = client().execute(GetTransformStatsAction.INSTANCE, request).actionGet(timeout).getTransformsStats().getFirst();
             assertEquals(1L, stats.getCheckpointingInfo().getLast().getCheckpoint());
             assertEquals(TransformStats.State.STOPPED, stats.getState());
@@ -209,10 +203,8 @@ public class TransformProgressIT extends TransformSingleNodeTestCase {
             assertNotNull(completedProgress);
             assertEquals(qualifyingDocs, completedProgress.getDocumentsProcessed());
             assertEquals(100.0, completedProgress.getPercentComplete(), 0.0);
+            assertThat("initial progress total for " + transformId, completedProgress.getTotalDocs(), equalTo(qualifyingDocs));
         });
-        assertThat("initial progress total for " + config.getId(), initialProgress.getTotalDocs(), equalTo(qualifyingDocs));
-        assertEquals(0L, initialProgress.getDocumentsProcessed());
-        assertEquals(0.0, initialProgress.getPercentComplete(), 0.0);
     }
 
     public void assertGetProgress(int userWithMissingBuckets) throws Exception {

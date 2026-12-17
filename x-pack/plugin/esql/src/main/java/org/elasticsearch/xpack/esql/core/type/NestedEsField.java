@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.core.Nullable;
 
+import java.util.Collections;
 import java.util.Map;
 import java.util.Objects;
 import java.util.SortedMap;
@@ -22,6 +23,7 @@ import java.util.TreeMap;
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
+    private SortedMap<String, EsField> lazyChildFields;
 
     public NestedEsField(EsField field, Map<String, EsField> nestedFields) {
         super(
@@ -54,14 +56,18 @@ public final class NestedEsField extends EsField implements ChildTypes {
      * properties are not walked.
      */
     public SortedMap<String, EsField> childFields() {
-        SortedMap<String, EsField> fields = new TreeMap<>();
-        forEachMappedField(
-            null,
-            nestedFields,
-            field -> field instanceof NestedEsField == false,
-            (parent, name, field) -> fields.put(name, field)
-        );
-        return fields;
+        SortedMap<String, EsField> childFields = lazyChildFields;
+        if (childFields == null) {
+            SortedMap<String, EsField> fields = new TreeMap<>();
+            forEachMappedField(
+                null,
+                nestedFields,
+                field -> field instanceof NestedEsField == false,
+                (parent, name, field) -> fields.put(name, field)
+            );
+            lazyChildFields = childFields = Collections.unmodifiableSortedMap(fields);
+        }
+        return childFields;
     }
 
     @Override

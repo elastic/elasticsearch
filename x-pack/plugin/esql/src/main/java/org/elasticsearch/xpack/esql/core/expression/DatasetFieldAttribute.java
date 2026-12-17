@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.SortedMap;
@@ -24,6 +25,7 @@ import java.util.SortedMap;
 public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;
     private final String fieldPath;
+    private SortedMap<String, List<DatasetField>> lazyChildFields;
 
     public DatasetFieldAttribute(
         Source source,
@@ -70,7 +72,12 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
 
     @Override
     public SortedMap<String, List<DatasetField>> childFields() {
-        return field.childFields();
+        SortedMap<String, List<DatasetField>> childFields = lazyChildFields;
+        if (childFields == null) {
+            // the field is a record and walks its schema on each call
+            lazyChildFields = childFields = Collections.unmodifiableSortedMap(field.childFields());
+        }
+        return childFields;
     }
 
     /**

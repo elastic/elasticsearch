@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.SortedMap;
@@ -34,6 +35,7 @@ import java.util.TreeMap;
 public final class IndexNestedReference extends ReferenceAttribute implements NestedAttribute<EsField> {
     private final NestedEsField field;
     private final String fieldPath;
+    private SortedMap<String, List<EsField>> lazyChildFields;
 
     /**
      * @param fieldPath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
@@ -62,9 +64,13 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
 
     @Override
     public SortedMap<String, List<EsField>> childFields() {
-        SortedMap<String, List<EsField>> fields = new TreeMap<>();
-        field.childFields().forEach((path, child) -> fields.put(path, List.of(child)));
-        return fields;
+        SortedMap<String, List<EsField>> childFields = lazyChildFields;
+        if (childFields == null) {
+            SortedMap<String, List<EsField>> fields = new TreeMap<>();
+            field.childFields().forEach((path, child) -> fields.put(path, List.of(child)));
+            lazyChildFields = childFields = Collections.unmodifiableSortedMap(fields);
+        }
+        return childFields;
     }
 
     /**

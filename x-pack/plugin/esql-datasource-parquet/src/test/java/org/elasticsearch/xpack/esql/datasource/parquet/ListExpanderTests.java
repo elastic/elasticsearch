@@ -453,6 +453,46 @@ public class ListExpanderTests extends ListReadTestCase {
     }
 
     /** A null or empty list is the one entry of its row. An entry that goes on in that row is no list any writer makes. */
+    /**
+     * Two children that have no element at an entry, each for another reason: no list, an empty list or a null element. The
+     * rows would be the same, but the file says two things of one list.
+     */
+    public void testChildrenWithoutAnElementForDifferentReasonsFail() {
+        int[] kinds = { NULL_LIST, EMPTY_LIST, NULL_ELEMENT };
+        for (int x : kinds) {
+            for (int y : kinds) {
+                for (boolean v2 : new boolean[] { false, true }) {
+                    int[] reps = reps(0, 0, 0);
+                    int[] xs = defs(VALUE, x, VALUE);
+                    int[] ys = defs(VALUE, y, VALUE);
+                    Map<String, PageReader> pages = Map.of(
+                        "x",
+                        pages(v2 ? v2(reps, xs, 1) : v1(reps, xs, 1)),
+                        "y",
+                        pages(v2 ? v2(reps, ys, 1) : v1(reps, ys, 1))
+                    );
+                    if (x == y) {
+                        assertEquals(List.of("0: [1, 1]", "1: [null, null]", "2: [2, 2]"), expandFake(pages, 3, 64));
+                    } else {
+                        assertMalformed("[items.y] and [items.x] have no element in row [102] for different reasons", pages, 3);
+                    }
+                }
+            }
+        }
+        // After a word of bits, and found whatever the batch is.
+        int agreed = between(64, 200);
+        int[] reps = new int[agreed + 1];
+        int[] xs = new int[agreed + 1];
+        Arrays.fill(xs, VALUE);
+        int[] ys = xs.clone();
+        xs[agreed] = EMPTY_LIST;
+        ys[agreed] = NULL_LIST;
+        for (int batch : new int[] { 1, 64, 1000 }) {
+            Map<String, PageReader> pages = Map.of("x", pages(page(reps, xs, 1)), "y", pages(page(reps, ys, 1)));
+            assertMalformed("have no element in row [" + (101 + agreed) + "] for different reasons", pages, agreed + 1, batch);
+        }
+    }
+
     public void testListWithoutElementsThatGoesOnFails() {
         for (int def : new int[] { NULL_LIST, EMPTY_LIST }) {
             String expected = "[items.x] has no list in row [102] and goes on in it";
@@ -481,14 +521,6 @@ public class ListExpanderTests extends ListReadTestCase {
                 );
                 assertMalformed(expected, pages, 3, batch);
             }
-            // Only one of the two says so: the children disagree before anything else.
-            Map<String, PageReader> pages = Map.of(
-                "x",
-                pages(page(reps(0, 0, 1), defs(VALUE, NULL_ELEMENT, VALUE), 1)),
-                "y",
-                pages(page(reps(0, 0, 1), defs(VALUE, def, VALUE), 1))
-            );
-            assertEquals(List.of("0: [1, 1]", "1: [null, null]", "1: [2, 2]"), expandFake(pages, 2, 64));
         }
         // A list of only the reference's entries, after a word of bits.
         int agreed = between(64, 200);

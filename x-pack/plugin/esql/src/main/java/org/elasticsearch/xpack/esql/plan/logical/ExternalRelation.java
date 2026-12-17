@@ -10,7 +10,6 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -545,8 +544,16 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         // output. fileList and schemaMap are coordinator-only state, also omitted here.
         // SameQuery compares these properties to decide whether subqueries can share a result.
         // Within one query, the dataset name identifies the read settings even when two datasets share a path and schema.
-        List<Object> properties = datasetName == null ? List.of(sourcePath, output) : List.of(sourcePath, output, datasetName);
-        return pruningConditions.isEmpty() ? properties : CollectionUtils.appendToCopyNoNullElements(properties, pruningConditions);
+        List<Object> properties = new ArrayList<>(4);
+        properties.add(sourcePath);
+        properties.add(output);
+        if (datasetName != null) {
+            properties.add(datasetName);
+        }
+        if (pruningConditions.isEmpty() == false) {
+            properties.add(pruningConditions);
+        }
+        return List.copyOf(properties);
     }
 
     @Override

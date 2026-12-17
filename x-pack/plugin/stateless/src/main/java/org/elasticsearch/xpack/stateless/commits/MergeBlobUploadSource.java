@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.core.AbstractRefCounted;
@@ -44,12 +45,12 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
 
     private final MergeBlobHeader header;
     private final BlobSlices slices;
-    private final AbortGuard abortGuard;
+    private final IORunnable abortCheck;
 
-    private MergeBlobUploadSource(MergeBlobHeader header, BlobSlices slices, AbortGuard abortGuard) {
+    private MergeBlobUploadSource(MergeBlobHeader header, BlobSlices slices, IORunnable abortCheck) {
         this.header = header;
         this.slices = slices;
-        this.abortGuard = abortGuard;
+        this.abortCheck = abortCheck;
     }
 
     /// Creates the source of the blob of a segment, which starts with the reference of the caller. The blob has the files of the segment,
@@ -90,19 +91,23 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         final BytesReference headerBytes = headerOutput.bytes();
         assert headerBytes.length() == header.headerSizeInBytes() : headerBytes.length() + " != " + header.headerSizeInBytes();
 
-        final var abortGuard = new AbortGuard(isMergeAborted, shardId, blob);
+        final IORunnable abortCheck = () -> {
+            if (isMergeAborted.getAsBoolean()) {
+                throw new MergePolicy.MergeAbortedException(shardId + " merge of [" + blob + "] is aborted");
+            }
+        };
         final var slices = new BlobSlices();
-        slices.append(new GuardedSliceReader(new HeaderBytesReader(headerBytes), abortGuard));
+        slices.append(new GuardedSliceReader(new HeaderBytesReader(headerBytes), abortCheck));
         for (var replicatedRangeReader : replicatedContent.readers()) {
-            slices.append(new GuardedSliceReader(replicatedRangeReader, abortGuard));
+            slices.append(new GuardedSliceReader(replicatedRangeReader, abortCheck));
         }
         assert slices.length() == header.contentOffset() : slices.length() + " != " + header.contentOffset();
         for (var file : files) {
-            slices.append(new GuardedSliceReader(new FileSliceReader(file.name(), directory, file.length()), abortGuard));
+            slices.append(new GuardedSliceReader(new FileSliceReader(file.name(), directory, file.length()), abortCheck));
         }
         assert slices.length() == header.blobLength() : slices.length() + " != " + header.blobLength();
         slices.freeze();
-        return new MergeBlobUploadSource(header, slices, abortGuard);
+        return new MergeBlobUploadSource(header, slices, abortCheck);
     }
 
     @Override
@@ -154,7 +159,7 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         acquire();
         boolean success = false;
         try {
-            abortGuard.check();
+            abortCheck.run();
             final var stream = new ReleasingInputStream(opener.get());
             success = true;
             return stream;
@@ -171,18 +176,8 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         }
     }
 
-    /// Fails with a [MergePolicy.MergeAbortedException] once the merge is aborted.
-    private record AbortGuard(BooleanSupplier isMergeAborted, ShardId shardId, MergeBlob blob) {
-
-        void check() throws MergePolicy.MergeAbortedException {
-            if (isMergeAborted.getAsBoolean()) {
-                throw new MergePolicy.MergeAbortedException(shardId + " merge of [" + blob + "] is aborted");
-            }
-        }
-    }
-
     /// A reader of a slice whose streams fail once the merge is aborted: when they are opened and when they are read.
-    private record GuardedSliceReader(BlobSliceInputStreamProvider reader, AbortGuard abortGuard) implements BlobSliceInputStreamProvider {
+    private record GuardedSliceReader(BlobSliceInputStreamProvider reader, IORunnable abortCheck) implements BlobSliceInputStreamProvider {
 
         @Override
         public long length() {
@@ -191,35 +186,35 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
 
         @Override
         public InputStream getInputStream(long offset, long length) throws IOException {
-            abortGuard.check();
-            return new GuardedStream(reader.getInputStream(offset, length), abortGuard);
+            abortCheck.run();
+            return new GuardedStream(reader.getInputStream(offset, length), abortCheck);
         }
 
         @Override
         public InputStream getInputStream() throws IOException {
-            abortGuard.check();
-            return new GuardedStream(reader.getInputStream(), abortGuard);
+            abortCheck.run();
+            return new GuardedStream(reader.getInputStream(), abortCheck);
         }
     }
 
     private static final class GuardedStream extends FilterInputStream {
 
-        private final AbortGuard abortGuard;
+        private final IORunnable abortCheck;
 
-        private GuardedStream(InputStream in, AbortGuard abortGuard) {
+        private GuardedStream(InputStream in, IORunnable abortCheck) {
             super(in);
-            this.abortGuard = abortGuard;
+            this.abortCheck = abortCheck;
         }
 
         @Override
         public int read() throws IOException {
-            abortGuard.check();
+            abortCheck.run();
             return super.read();
         }
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            abortGuard.check();
+            abortCheck.run();
             return super.read(b, off, len);
         }
     }

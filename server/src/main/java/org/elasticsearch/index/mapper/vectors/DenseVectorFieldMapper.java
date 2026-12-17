@@ -46,6 +46,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -3245,7 +3246,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         sliceField,
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
                     );
                 }
                 IvfMergeConfigResolver nextMergeConfigResolver = autoCalibrate()
@@ -3282,7 +3284,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
                         sliceField,
                         IvfFlushConfigSource.empty(),
                         IvfMergeConfigResolver.useCodecDefault(),
-                        onDiskMerge
+                        onDiskMerge,
+                        NoopCircuitBreaker.INSTANCE
                     );
                 } else {
                     IvfMergeConfigResolver mergeConfigResolver = autoCalibrate()

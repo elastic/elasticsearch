@@ -38,7 +38,7 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -79,7 +79,7 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
         assertThat(get.offset(), equalTo(0L));
         assertThat("no max_rows means no limit", get.hasRowLimit(), equalTo(false));
         assertThat("no max_bytes means no limit", get.hasByteLimit(), equalTo(false));
-        assertThat("no wait_timeout means no wait", get.waitTimeout().millis(), lessThanOrEqualTo(0L));
+        assertThat(get.waitTimeout(), equalTo(GetStreamResultRequest.DEFAULT_WAIT_TIMEOUT));
     }
 
     public void testValues() {
@@ -104,21 +104,17 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
         assertThat(parse(Map.of("wait_timeout", "5m")).waitTimeout(), equalTo(GetStreamResultRequest.MAX_WAIT_TIMEOUT));
     }
 
-    /**
-     * A wait_timeout of 0 or -1 means no wait, as an unset one does, and -1 is accepted with a unit too. Any other negative value is
-     * rejected, see below.
-     */
-    public void testZeroAndMinusOneWaitTimeoutMeanNoWait() {
-        for (String value : new String[] { "0", "0s", "-1", "-1s" }) {
-            assertThat(value, parse(Map.of("wait_timeout", value)).waitTimeout().millis(), lessThanOrEqualTo(0L));
+    public void testZeroWaitTimeoutMeansNoWait() {
+        for (String value : new String[] { "0", "0s" }) {
+            assertThat(value, parse(Map.of("wait_timeout", value)).waitTimeout().millis(), equalTo(0L));
         }
     }
 
     // ---- parameters that are rejected ----
 
     /**
-     * A value that cannot be parsed, a fractional limit, a negative offset or limit, and a wait_timeout above the upper limit are all
-     * a 400.
+     * A value that cannot be parsed, a fractional limit, a negative offset, limit or wait_timeout, and a wait_timeout above the upper
+     * limit are all a 400.
      */
     public void testInvalidValuesAreBadRequests() {
         for (Map<String, String> params : List.of(
@@ -132,6 +128,8 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             Map.of("max_bytes", "lots"),
             Map.of("max_bytes", "2048.5"),
             Map.of("wait_timeout", "soon"),
+            Map.of("wait_timeout", "-1"),
+            Map.of("wait_timeout", "-1s"),
             Map.of("wait_timeout", "-2s"),
             Map.of("wait_timeout", "6m")
         )) {
@@ -213,7 +211,7 @@ public class RestEsqlGetStreamResultActionTests extends ESTestCase {
             assertThat("the body is one NDJSON line, the same as the last line of a stream", body.strip().split("\n").length, equalTo(1));
             assertThat(body, containsString("\"status\":404"));
             assertThat(body, containsString("\"complete\":false"));
-            assertThat("the offset of the request, not 0", body, containsString("\"next_offset\":5"));
+            assertThat("a stream that is not found has no rows to read", body, not(containsString("next_offset")));
         } finally {
             request.getHttpChannel().close();
             terminate(threadPool);

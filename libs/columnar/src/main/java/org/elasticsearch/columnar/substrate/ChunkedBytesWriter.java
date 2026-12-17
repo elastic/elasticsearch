@@ -56,9 +56,9 @@ public final class ChunkedBytesWriter {
     private int numChunks = 0;
     private boolean finished = false;
 
-    public ChunkedBytesWriter(ChunkCodec codec, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
+    public ChunkedBytesWriter(ChunkCodec codec, int compressionLevel, ChunkBounds bounds, IndexOutput data, IndexOutput navigation) {
         this.codec = codec;
-        this.compressor = codec.newCompressor();
+        this.compressor = codec.newCompressor(compressionLevel);
         this.bounds = bounds;
         this.data = data;
         this.dataOffset = data.getFilePointer();

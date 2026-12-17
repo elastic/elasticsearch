@@ -15,8 +15,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -25,6 +23,8 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -91,6 +91,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
                 throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
             }
+            if (context.minimumVersion().supports(NestedPredicate.FULL_TEXT) == false) {
+                p.forEachExpression(NestedAny.class, any -> {
+                    if (any.body().anyMatch(FullTextFunction.class::isInstance)) {
+                        throw error(any, "NESTED_ANY requires all nodes to support full-text functions in its predicate");
+                    }
+                });
+            }
             if (p instanceof Filter == false && p instanceof Eval == false) {
                 throw error(nested, "NESTED_ANY is supported in EVAL and WHERE");
             }
@@ -125,8 +132,29 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         }
         rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
+        checkSearchesChildren(nested, body);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
         return new NestedPredicate(nested.source(), reads.path(), bound, inputs.channels(), inputs.relativePaths(), null, configuration);
+    }
+
+    /**
+     * Each full-text function of {@code body} must search a field of the nested objects, which Lucene then searches in each child
+     * document. Anything else, such as an expression over a child, is an error.
+     */
+    private static void checkSearchesChildren(NestedAny nested, Expression body) {
+        body.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            if (function.field() instanceof FieldAttribute child && child.field() instanceof NestedScopeField) {
+                return;
+            }
+            throw error(
+                nested,
+                "NESTED_ANY can only search a field of the nested objects with ["
+                    + function.functionName()
+                    + "], not ["
+                    + function.field().sourceText()
+                    + "]"
+            );
+        });
     }
 
     /**
@@ -266,21 +294,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 throw lookupError(nested, publicName(read));
             }
             relativePaths.add(read.name().substring(NestedScopeField.PREFIX.length() + reads.path().length() + 1));
-            if (field.field() instanceof UnionTypeEsField) {
-                channels.add(field);
-            } else {
-                ReferenceAttribute ref = new ReferenceAttribute(
+            FieldAttribute child = field.field() instanceof UnionTypeEsField
+                ? field
+                : new FieldAttribute(
                     attribute.source(),
+                    attribute.name().substring(0, attribute.name().lastIndexOf('.')),
                     null,
                     attribute.name(),
-                    attribute.dataType(),
-                    Nullability.TRUE,
-                    null,
-                    false
+                    scope.leaf()
                 );
-                channels.add(ref);
-                replacement.put(attribute.id(), ref);
-            }
+            channels.add(child);
+            replacement.put(attribute.id(), child);
         }
         return new Inputs(channels, relativePaths, replacement);
     }

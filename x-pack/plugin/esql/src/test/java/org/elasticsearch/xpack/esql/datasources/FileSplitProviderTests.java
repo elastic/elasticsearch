@@ -6895,6 +6895,85 @@ public class FileSplitProviderTests extends ESTestCase {
         assertNull("Whole-file split should not have RANGE_SPLIT_KEY", fs.config().get(FileSplitProvider.RANGE_SPLIT_KEY));
     }
 
+    /**
+     * Files that disagree on what {@code x} is make it unsupported. The split of the file that has it as a number says it is
+     * unsupported there too, so a node of any version reads it as null and counts none of its values.
+     */
+    public void testSplitHasAColumnAsTheQueryHasItWhenUnsupported() {
+        DatasetField id = datasetColumn("id", DataType.LONG, false);
+        DatasetField unsupported = datasetColumn("x", DataType.UNSUPPORTED, true);
+        DatasetField name = datasetColumn("name", DataType.KEYWORD, false);
+        ExternalSchema unified = new ExternalSchema(List.of(id, unsupported, name));
+        SourceStatistics resolved = statsWithColumns(
+            3L,
+            1,
+            Map.of("id", columnStats(1L, 9L, 3L), "x", columnStats(1L, 9L, 3L), "name", columnStats("a", "b", 3L))
+        );
+
+        for (DataType inFile : List.of(DataType.LONG, DataType.UNSUPPORTED)) {
+            ExternalSchema file = new ExternalSchema(List.of(id, datasetColumn("x", inFile, true), name));
+            for (FileSplit split : List.of(
+                splitOf(unified, file, null, new SplitRange(100, 500, harvestStatsOf("id", "x", "name"))),
+                splitOf(unified, file, resolved, new SplitRange(100, 500, Map.of()))
+            )) {
+                assertEquals(unified.attributes(), split.readSchema());
+                SplitStats stats = split.splitStats();
+                assertEquals(3L, stats.rowCount());
+                assertEquals(3L, stats.columnNullCount("x"));
+                assertTrue(stats.hasColumn("id"));
+                assertTrue(stats.hasColumn("name"));
+            }
+        }
+    }
+
+    /** A column the file lacks, or has no counts for, leaves nothing to remove, so the footer's statistics are shared. */
+    public void testSplitSharesStatisticsWithoutCountsOfAnUnsupportedColumn() {
+        DatasetField id = datasetColumn("id", DataType.LONG, false);
+        DatasetField unsupported = datasetColumn("x", DataType.UNSUPPORTED, true);
+        ExternalSchema unified = new ExternalSchema(List.of(id, unsupported));
+        Map<String, Object> sizeOnly = harvestStatsOf("id");
+        sizeOnly.put(SourceStatisticsSerializer.columnSizeBytesKey("x"), 24L);
+
+        for (Map<String, Object> raw : List.of(harvestStatsOf("id"), sizeOnly)) {
+            ExternalSchema file = raw == sizeOnly ? unified : new ExternalSchema(List.of(id));
+            SplitStats built = SplitStats.of(raw);
+            assertSame(built, splitOf(unified, file, null, new SplitRange(100, 500, raw).withSplitStats(built)).splitStats());
+        }
+    }
+
+    private static Map<String, Object> harvestStatsOf(String... columns) {
+        Map<String, Object> stats = new HashMap<>();
+        stats.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 3L);
+        for (String column : columns) {
+            stats.put(SourceStatisticsSerializer.columnValueCountKey(column), 3L);
+            stats.put(SourceStatisticsSerializer.columnNullCountKey(column), 0L);
+            stats.put(SourceStatisticsSerializer.columnSizeBytesKey(column), 24L);
+        }
+        return stats;
+    }
+
+    /** The one split of a file, with {@code resolved} statistics from resolution or those of {@code range} from its footer. */
+    private static FileSplit splitOf(ExternalSchema unified, ExternalSchema file, SourceStatistics resolved, SplitRange range) {
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/a.parquet"), 2000, Instant.EPOCH);
+        ColumnMapping mapping = SchemaReconciliation.computeMapping(unified.attributes(), file.attributes());
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet"),
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(file, mapping, resolved)),
+            Map.of("schema_resolution", "union_by_name"),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            unified,
+            unified,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE
+        );
+        List<ExternalSplit> splits = splitterFor(createMockRangeReader(List.of(range))).discoverSplits(ctx).splits();
+        assertEquals(1, splits.size());
+        return (FileSplit) splits.get(0);
+    }
+
     public void testRangeAwareSingleRowGroupReturnsOneRangeWithStats() {
         SplitRange singleRange = new SplitRange(4, 496, Map.of("_stats.row_count", 1000L, "_stats.columns.id.null_count", 0L));
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(singleRange));

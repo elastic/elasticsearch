@@ -35,7 +35,7 @@ final class ZstdBlockBytesCodec implements BlockBytesCodec {
     private static final byte STORED_PLAIN = 0;
     private static final byte STORED_COMPRESSED = 1;
 
-    private final ChunkCompressor compressor = ChunkCodec.ZSTD.newCompressor();
+    private final ChunkCompressor compressor = ChunkCodec.ZSTD.newCompressor(ChunkCodec.DEFAULT_COMPRESSION_LEVEL);
     private final ChunkDecompressor decompressor = ChunkCodec.ZSTD.newDecompressor();
     private final Scratch block = new Scratch();
     private final Scratch compressed = new Scratch();

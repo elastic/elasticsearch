@@ -39,6 +39,7 @@ import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.ColumnOrder;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
@@ -76,10 +77,12 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -108,6 +111,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
@@ -3728,12 +3732,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
             ExternalClientException.class,
             () -> reader.metadata(createStorageObject(wideOptionalLongFile(cap + 1)))
         );
-        assertThat(e.getMessage(), containsString("more than [" + cap + "] columns"));
+        assertThat(e.getMessage(), containsString("more than [" + cap + "] fields"));
         assertThat(e.getMessage(), containsString("schema_max_fields"));
         assertEquals(RestStatus.BAD_REQUEST, e.status());
     }
 
-    /** The cap counts leaves after flattening, so a few nested groups cannot slip past a cap on the footer's root fields. */
+    /** A schema of structs counts its leaves after flattening, so a few groups cannot slip past a cap on the footer's root fields. */
     public void testNestedSchemaIsCountedAfterFlatteningAgainstCap() throws Exception {
         MessageType schema = MessageTypeParser.parseMessageType("""
             message nested {
@@ -3771,7 +3775,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     charged.set(true);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -3787,7 +3791,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
             @Override
             public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
-                if (ParquetFormatReader.SchemaBudget.LABEL.equals(label)) {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
                     throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
                 }
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
@@ -3799,6 +3803,42 @@ public class ParquetFormatReaderTests extends ESTestCase {
         CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> tight.metadata(createStorageObject(data)));
         assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());
         assertEquals(0, refusing.getUsed());
+    }
+
+    /**
+     * The fields a list of structs describes for its element are charged like columns and released on return. One list
+     * column is the only top-level field, so the element fields alone must cross a charge batch.
+     */
+    public void testElementFieldsAreChargedAndReleased() throws Exception {
+        int fieldCount = 1_000;
+        Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+        for (int i = 0; i < fieldCount; i++) {
+            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("element_field_with_a_long_name_" + i));
+        }
+        Type items = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+            .named("items");
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+        AtomicBoolean charged = new AtomicBoolean();
+        LimitedBreaker roomy = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
+                    charged.set(true);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays())).withSchemaMaxFields(
+            fieldCount + 2
+        );
+        reader.clearFooterCachesForTests();
+        List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
+        assertEquals(1, schema.size());
+        assertEquals(fieldCount, schema.get(0).element().children().size());
+        assertTrue("the element fields must be charged", charged.get());
+        assertEquals(0, roomy.getUsed());
     }
 
     /**
@@ -6266,6 +6306,1081 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(DataType.UNSUPPORTED, types.get("named_tuple"));
         assertEquals(DataType.INTEGER, types.get("required_element"));
         assertEquals(DataType.INTEGER, types.get("optional_element"));
+    }
+
+    public void testListOfStructsDescribesItsElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (STRING);
+                    required int64 qty;
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(List.of("id", "items"), schema.stream().map(DatasetField::name).toList());
+        assertEquals(DatasetField.value("id", DataType.LONG, true), schema.get(0));
+        DatasetField items = schema.get(1);
+        assertEquals(DataType.UNSUPPORTED, items.dataType());
+        assertTrue(items.nullable());
+        assertEquals(
+            Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, true)),
+            items.element().children()
+        );
+    }
+
+    public void testPrimitiveElementFieldIsTypedAsTheSamePrimitiveAtTopLevel() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional int32 i;
+              optional int32 u (UINT_32);
+              optional int32 d (DATE);
+              optional int64 ts (TIMESTAMP(MICROS,true));
+              optional binary s (STRING);
+              optional double f;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int32 i;
+                    optional int32 u (UINT_32);
+                    optional int32 d (DATE);
+                    optional int64 ts (TIMESTAMP(MICROS,true));
+                    optional binary s (STRING);
+                    optional double f;
+                  }
+                }
+              }
+            }
+            """);
+        Map<String, DatasetField> children = schema.get(schema.size() - 1).element().children();
+        assertEquals(Set.of("i", "u", "d", "ts", "s", "f"), children.keySet());
+        for (DatasetField top : schema.subList(0, schema.size() - 1)) {
+            assertEquals(top.name(), top.dataType(), children.get(top.name()).dataType());
+        }
+        assertEquals(DataType.LONG, children.get("u").dataType());
+        assertEquals(DataType.DATE_NANOS, children.get("ts").dataType());
+    }
+
+    public void testLegacyTwoLevelListOfStructsDescribesItsElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group array {
+                  optional binary sku (STRING);
+                  optional int64 qty;
+                }
+              }
+            }
+            """);
+        assertEquals(1, schema.size());
+        assertEquals("items", schema.get(0).name());
+        assertEquals(DataType.UNSUPPORTED, schema.get(0).dataType());
+        assertEquals(
+            Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true), "qty", DatasetField.value("qty", DataType.LONG, true)),
+            schema.get(0).element().children()
+        );
+    }
+
+    /** A struct inside an element is a child that carries its own fields, down to {@link DatasetField#MAX_DEPTH}. */
+    public void testStructInsideElementCarriesItsOwnChildren() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary name (STRING);
+                    optional group addr {
+                      optional binary city (STRING);
+                      required group geo {
+                        required double lat;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            Map.of(
+                "name",
+                DatasetField.value("name", DataType.KEYWORD, true),
+                "addr",
+                DatasetField.struct(
+                    "addr",
+                    true,
+                    Map.of(
+                        "city",
+                        DatasetField.value("city", DataType.KEYWORD, true),
+                        "geo",
+                        DatasetField.struct("geo", true, Map.of("lat", DatasetField.value("lat", DataType.DOUBLE, true)))
+                    )
+                )
+            ),
+            schema.get(0).element().children()
+        );
+    }
+
+    public void testListsMapsAndVariantsInsideAnElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 id;
+                    optional group tags (LIST) {
+                      repeated group list {
+                        optional binary element (STRING);
+                      }
+                    }
+                    optional group parts (LIST) {
+                      repeated group list {
+                        optional group element {
+                          optional int64 n;
+                        }
+                      }
+                    }
+                    optional group attrs (MAP) {
+                      repeated group key_value {
+                        required binary key (STRING);
+                        optional int64 value;
+                      }
+                    }
+                    optional group var (VARIANT(1)) {
+                      required binary metadata;
+                      optional binary value;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        // A list and a map are described wherever they sit. A variant has nothing to describe: it is one field, and the
+        // walk does not go into its metadata and value.
+        assertEquals(
+            Map.of(
+                "var",
+                DatasetField.value("var", DataType.UNSUPPORTED, true),
+                "id",
+                DatasetField.value("id", DataType.LONG, true),
+                "tags",
+                DatasetField.list("tags", true, DatasetField.value("e", DataType.KEYWORD, true)),
+                "parts",
+                DatasetField.list(
+                    "parts",
+                    true,
+                    DatasetField.struct("element", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                ),
+                "attrs",
+                DatasetField.map(
+                    "attrs",
+                    true,
+                    DatasetField.value("k", DataType.KEYWORD, true),
+                    DatasetField.value("v", DataType.LONG, true)
+                )
+            ),
+            schema.get(0).element().children()
+        );
+    }
+
+    /** A list of values is the multivalued column it has always been. A list of lists and a map are described in full. */
+    public void testListsOfListsAndMapsAreDescribed() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group numbers (LIST) {
+                repeated group list {
+                  optional int32 element;
+                }
+              }
+              optional group nested (LIST) {
+                repeated group list {
+                  optional group element (LIST) {
+                    repeated group list {
+                      optional int32 element;
+                    }
+                  }
+                }
+              }
+              optional group attrs (MAP) {
+                repeated group key_value {
+                  required binary key (STRING);
+                  optional group value {
+                    optional int64 n;
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("numbers", DataType.INTEGER, true),
+                DatasetField.list("nested", true, DatasetField.list("e", true, DatasetField.value("e", DataType.INTEGER, true))),
+                DatasetField.map(
+                    "attrs",
+                    true,
+                    DatasetField.value("k", DataType.KEYWORD, true),
+                    DatasetField.struct("v", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                )
+            ),
+            schema
+        );
+        // To a query each is still the one unsupported column it was.
+        assertEquals(
+            List.of(DataType.INTEGER, DataType.UNSUPPORTED, DataType.UNSUPPORTED),
+            schema.stream().map(DatasetField::dataType).toList()
+        );
+    }
+
+    /**
+     * Columns and the fields under list columns count alike towards the field cap: a file reads at a cap that holds them
+     * all, and one field short it is refused with the message a file of too many columns gets.
+     */
+    public void testElementFieldsCountTowardsTheFieldCapLikeColumns() throws Exception {
+        byte[] oneList = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (STRING);
+                    optional int64 qty;
+                  }
+                }
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        // Five fields: the two columns, the list's element, and the element's two fields.
+        assertEquals(List.of(0, 2), elementFieldCounts(oneList, 5));
+        assertWidthRefused(oneList, 4);
+        assertWidthRefused(oneList, 1);
+
+        byte[] twoLists = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group a (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 x;
+                    optional int64 y;
+                  }
+                }
+              }
+              optional group b (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 x;
+                    optional int64 y;
+                  }
+                }
+              }
+              optional int64 id;
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(List.of(2, 2, 0), elementFieldCounts(twoLists, 9));
+        assertWidthRefused(twoLists, 8);
+    }
+
+    /** A map column counts as three fields, itself, its key and its value; an unsupported column counts as one. */
+    public void testMapCountsAsThreeFieldsAndUnsupportedAsOne() throws Exception {
+        byte[] map = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group m (MAP) {
+                repeated group key_value {
+                  required binary key (STRING);
+                  optional int64 value;
+                }
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(
+            List.of(
+                DatasetField.value("id", DataType.LONG, true),
+                DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, true), DatasetField.value("v", DataType.LONG, true))
+            ),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(map)).schema()
+        );
+        assertWidthRefused(map, 3);
+
+        byte[] variant = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group var (VARIANT(1)) {
+                required binary metadata;
+                optional binary value;
+              }
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(
+            List.of(DatasetField.value("id", DataType.LONG, true), DatasetField.value("var", DataType.UNSUPPORTED, true)),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(2).metadata(createStorageObject(variant)).schema()
+        );
+        assertWidthRefused(variant, 1);
+    }
+
+    private List<Integer> elementFieldCounts(byte[] data, int cap) throws Exception {
+        List<DatasetField> schema = new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap)
+            .metadata(createStorageObject(data))
+            .schema();
+        return schema.stream().map(field -> field.kind() == DatasetField.Kind.LIST ? field.element().children().size() : 0).toList();
+    }
+
+    /** {@code data} is refused at {@code cap} with the message a file without lists gets. */
+    private void assertWidthRefused(byte[] data, int cap) {
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap).metadata(createStorageObject(data))
+        );
+        assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(cap)), e.getMessage());
+    }
+
+    /**
+     * A struct {@code addr} holding {@code city} and a field literally named {@code addr.city} are different fields of one
+     * element, and both are described: the struct's field sits under the struct, so the two names never meet.
+     */
+    public void testStructFieldAndDottedNameInOneElementAreBothDescribed() throws Exception {
+        Type element = Types.optionalGroup()
+            .addField(Types.optionalGroup().optional(PrimitiveType.PrimitiveTypeName.INT64).named("city").named("addr"))
+            .addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("addr.city"))
+            .named("element");
+        Type items = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element).named("list"))
+            .named("items");
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+        Map<String, DatasetField> children = Map.of(
+            "addr",
+            DatasetField.struct("addr", true, Map.of("city", DatasetField.value("city", DataType.LONG, true))),
+            "addr.city",
+            DatasetField.value("addr.city", DataType.LONG, true)
+        );
+        // The column, its element and the three fields under that make five: a struct counts, and so does each field below.
+        assertEquals(
+            List.of(DatasetField.list("items", true, DatasetField.struct("element", true, children))),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(data)).schema()
+        );
+        assertWidthRefused(data, 4);
+    }
+
+    /**
+     * An element far wider than the cap refuses the file at the cap, not after the element is walked to its end: a
+     * breaker that refuses every schema charge is never asked, as it would be once a charge batch of names had been built.
+     */
+    public void testWideElementRefusesTheFileAtTheCap() throws Exception {
+        int fieldCount = 2_000;
+        Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+        for (int i = 0; i < fieldCount; i++) {
+            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("element_field_with_a_long_name_" + i));
+        }
+        Type items = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+            .named("items");
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+
+        LimitedBreaker refusing = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
+                    throw new CircuitBreakingException("refused [" + label + "]", CircuitBreaker.Durability.TRANSIENT);
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
+        ParquetFormatReader small = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays())).withSchemaMaxFields(5);
+        small.clearFooterCachesForTests();
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> small.metadata(createStorageObject(data)));
+        assertEquals(widthRefusal(ParquetFormatReader.schemaWidthMessage(5)), e.getMessage());
+        assertEquals(0, refusing.getUsed());
+
+        // One more field than the cap is still a refusal, and what was charged on the way is released.
+        assertWidthRefused(data, fieldCount + 1);
+        assertEquals(fieldCount, elementFieldCounts(data, fieldCount + 2).get(0).intValue());
+    }
+
+    /**
+     * An element field keeps its own name, so that is what it is charged for: a long list name is
+     * charged once, for the column, not again with every field of the element.
+     */
+    public void testElementFieldsAreChargedTheirOwnNameNotTheListPath() throws Exception {
+        int fieldCount = 999;
+        String listName = "items_" + "x".repeat(120);
+        Types.GroupBuilder<GroupType> element = Types.optionalGroup();
+        for (int i = 0; i < fieldCount; i++) {
+            element.addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("f" + i));
+        }
+        Type items = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element.named("element")).named("list"))
+            .named(listName);
+        byte[] data = createParquetFile(new MessageType("test_schema", items), factory -> List.of(factory.newGroup()));
+
+        AtomicLong schemaBytes = new AtomicLong();
+        LimitedBreaker tracking = new LimitedBreaker("test", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) throws CircuitBreakingException {
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+                if (ParquetFormatReader.SchemaBuilder.LABEL.equals(label)) {
+                    schemaBytes.addAndGet(bytes);
+                }
+            }
+        };
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(tracking, blockFactory.bigArrays())).withSchemaMaxFields(
+            fieldCount + 2
+        );
+        reader.clearFooterCachesForTests();
+        List<DatasetField> schema = reader.metadata(createStorageObject(data)).schema();
+        assertEquals(fieldCount, schema.get(0).element().children().size());
+        long ownNames = fieldCount * HeapEstimates.columnBytes("f998".length()) + HeapEstimates.columnBytes(listName.length())
+            + HeapEstimates.columnBytes("element".length());
+        long withListPath = fieldCount * HeapEstimates.columnBytes(listName.length() + 1 + "f0".length());
+        assertTrue("the two ways of charging must differ by more than a charge batch", withListPath - ownNames > 2 * 64 * 1024);
+        assertTrue("charged [" + schemaBytes.get() + "], own names come to [" + ownNames + "]", schemaBytes.get() <= ownNames);
+    }
+
+    /** A file with more columns than the cap is refused with a message naming the cap and the settings that raise it. */
+    public void testWidthRefusalMessage() throws Exception {
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(wideOptionalLongFile(6)))
+        );
+        assertEquals(
+            widthRefusal(
+                "Parquet schema has more than [5] fields; raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields]"
+                    + " to read a wider schema"
+            ),
+            e.getMessage()
+        );
+    }
+
+    /** A list's element fields and the columns around it share one cap: at five fields the file reads, at four it is refused. */
+    public void testDescribedListAndColumnsShareTheCap() throws Exception {
+        byte[] data = createParquetFile(MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 x;
+                    optional int64 y;
+                  }
+                }
+              }
+              optional int64 id;
+            }
+            """), factory -> List.of(factory.newGroup()));
+        assertEquals(
+            List.of(
+                DatasetField.list(
+                    "items",
+                    true,
+                    DatasetField.struct(
+                        "element",
+                        true,
+                        Map.of("x", DatasetField.value("x", DataType.LONG, true), "y", DatasetField.value("y", DataType.LONG, true))
+                    )
+                ),
+                DatasetField.value("id", DataType.LONG, true)
+            ),
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(data)).schema()
+        );
+        assertWidthRefused(data, 4);
+    }
+
+    /** The message of a width refusal with {@code detail}, as {@link ExternalClientException#schemaTooWide} frames it. */
+    private static String widthRefusal(String detail) {
+        return ExternalClientException.schemaTooWide(detail).getMessage();
+    }
+
+    /** A required list of required structs is a non-nullable column, but its element fields are nullable like any other. */
+    public void testRequiredListOfRequiredStructsDescribesItsElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              required group items (LIST) {
+                repeated group list {
+                  required group element {
+                    required int64 qty;
+                    optional binary sku (STRING);
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.list(
+                    "items",
+                    false,
+                    DatasetField.struct(
+                        "element",
+                        true,
+                        Map.of(
+                            "qty",
+                            DatasetField.value("qty", DataType.LONG, true),
+                            "sku",
+                            DatasetField.value("sku", DataType.KEYWORD, true)
+                        )
+                    )
+                )
+            ),
+            schema
+        );
+    }
+
+    /**
+     * When the repeated group's only field is itself repeated, Parquet's backward-compatibility rules make the repeated
+     * group the element. Its repeated field is then a list of structs inside the element, as any repeated struct there is.
+     */
+    public void testThreeLevelListWithRepeatedElementGroup() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group list {
+                  repeated group element {
+                    optional int64 n;
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.list(
+                    "items",
+                    true,
+                    DatasetField.struct(
+                        "element",
+                        true,
+                        Map.of(
+                            "element",
+                            DatasetField.list(
+                                "element",
+                                true,
+                                DatasetField.struct("element", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                            )
+                        )
+                    )
+                )
+            ),
+            schema
+        );
+    }
+
+    /**
+     * Every conversion of a footer counts element fields alike. At a cap the columns fit and the columns with their
+     * element fields do not, schema inference refuses the file, and split typing leaves it untyped as it does any file
+     * inference would refuse.
+     */
+    public void testElementFieldsCountTowardsTheCapInEveryConversion() throws Exception {
+        MessageType messageType = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (STRING);
+                    optional int64 qty;
+                  }
+                }
+              }
+            }
+            """);
+        byte[] data = createParquetFile(messageType, factory -> {
+            Group g = factory.newGroup();
+            g.add("id", 7L);
+            return List.of(g);
+        });
+        assertWidthRefused(data, 4);
+
+        ParquetFormatReader splits = new ParquetFormatReader(blockFactory).withSchemaMaxFields(4);
+        splits.clearFooterCachesForTests();
+        List<RangeAwareFormatReader.SplitRange> ranges = splits.discoverSplitRanges(createStorageObject(data));
+        assertFalse(ranges.isEmpty());
+        for (RangeAwareFormatReader.SplitRange range : ranges) {
+            assertNull(range.fileColumnTypes());
+        }
+
+        ParquetFormatReader wide = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5);
+        wide.clearFooterCachesForTests();
+        for (RangeAwareFormatReader.SplitRange range : wide.discoverSplitRanges(createStorageObject(data))) {
+            assertEquals(Map.of("id", DataType.LONG, "items", DataType.UNSUPPORTED), range.fileColumnTypes());
+        }
+    }
+
+    public void testOneFieldLegacyListsDescribeTheirStructElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group array {
+                  optional int64 n;
+                }
+              }
+              optional group parts (LIST) {
+                repeated group parts_tuple {
+                  optional binary sku (STRING);
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.list(
+                    "items",
+                    true,
+                    DatasetField.struct("element", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                ),
+                DatasetField.list(
+                    "parts",
+                    true,
+                    DatasetField.struct("element", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
+                )
+            ),
+            schema
+        );
+    }
+
+    public void testListOfStructsInsideStructDescribesItsElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group s {
+                optional int64 id;
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional binary sku (STRING);
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("s.id", DataType.LONG, true),
+                DatasetField.list(
+                    "s.items",
+                    true,
+                    DatasetField.struct("element", true, Map.of("sku", DatasetField.value("sku", DataType.KEYWORD, true)))
+                )
+            ),
+            schema
+        );
+    }
+
+    /**
+     * Fields below a list count depth on from their column, the element one level below it and its fields one below
+     * that, against the same {@link DatasetField#MAX_DEPTH} as top-level fields: a list two
+     * levels above the cap types a value at the cap and types nothing below it.
+     */
+    public void testElementFieldsStopAtTheStructDepthCap() throws Exception {
+        Type element = Types.optionalGroup()
+            .addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("p"))
+            .addField(Types.optionalGroup().addField(Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("q")).named("g"))
+            .named("element");
+        Type field = Types.optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .addField(Types.repeatedGroup().addField(element).named("list"))
+            .named("items");
+        int listDepth = DatasetField.MAX_DEPTH - 2;
+        for (int i = 0; i < listDepth - 1; i++) {
+            field = Types.optionalGroup().addField(field).named("s" + i);
+        }
+        byte[] data = createParquetFile(new MessageType("deep_schema", field), factory -> List.of());
+        List<DatasetField> schema = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema();
+        assertEquals(1, schema.size());
+        assertEquals(listDepth, schema.get(0).name().split("\\.").length);
+        assertEquals(
+            Map.of(
+                "p",
+                DatasetField.value("p", DataType.LONG, true),
+                "g",
+                DatasetField.struct("g", true, Map.of("q", DatasetField.value("q", DataType.UNSUPPORTED, true)))
+            ),
+            schema.get(0).element().children()
+        );
+    }
+
+    /**
+     * A list below a repeated group is one list per entry of that group, so a row holds several: it describes no element,
+     * while the same list below a plain struct does.
+     */
+    public void testListOfStructsBelowARepeatedGroupDescribesNoElement() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              repeated group tp {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional int64 n;
+                    }
+                  }
+                }
+              }
+              optional group s {
+                repeated group r {
+                  optional group t {
+                    optional group items (LIST) {
+                      repeated group list {
+                        optional group element {
+                          optional int64 n;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              optional group st {
+                optional group items (LIST) {
+                  repeated group list {
+                    optional group element {
+                      optional int64 n;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("tp.items", DataType.UNSUPPORTED, true),
+                DatasetField.value("s.r.t.items", DataType.UNSUPPORTED, true),
+                DatasetField.list(
+                    "st.items",
+                    true,
+                    DatasetField.struct("element", true, Map.of("n", DatasetField.value("n", DataType.LONG, true)))
+                )
+            ),
+            schema
+        );
+    }
+
+    /**
+     * Inside an element a repeated field is a list written without the list annotation: a repeated struct is a list of
+     * structs, and a repeated value is a list of values.
+     */
+    public void testRepeatedFieldInsideElementIsAList() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              repeated int32 tv;
+              repeated group tp {
+                optional double x;
+              }
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 id;
+                    repeated int32 v;
+                    repeated group pts {
+                      optional double x;
+                      optional double y;
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("tv", DataType.INTEGER, true),
+                DatasetField.value("tp.x", DataType.DOUBLE, true),
+                DatasetField.list(
+                    "items",
+                    true,
+                    DatasetField.struct(
+                        "element",
+                        true,
+                        Map.of(
+                            "id",
+                            DatasetField.value("id", DataType.LONG, true),
+                            "v",
+                            DatasetField.list("v", true, DatasetField.value("e", DataType.INTEGER, true)),
+                            "pts",
+                            DatasetField.list(
+                                "pts",
+                                true,
+                                DatasetField.struct(
+                                    "element",
+                                    true,
+                                    Map.of(
+                                        "x",
+                                        DatasetField.value("x", DataType.DOUBLE, true),
+                                        "y",
+                                        DatasetField.value("y", DataType.DOUBLE, true)
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            ),
+            schema
+        );
+    }
+
+    private static DatasetField longValue(String name) {
+        return DatasetField.value(name, DataType.LONG, true);
+    }
+
+    /**
+     * What a query is handed for a file is what it was handed before: one column for each list and map, of type
+     * unsupported, whatever is described below it.
+     */
+    public void testColumnsHandedToAQueryAreThoseOfAFileWithNothingDescribed() throws Exception {
+        List<DatasetField> schema = schemaOfAFileWithoutRows("""
+            message test_schema {
+              optional group answers (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional int64 ttl;
+                  }
+                }
+              }
+              optional group grid (LIST) {
+                repeated group list {
+                  optional group element (LIST) {
+                    repeated group list {
+                      optional int64 element;
+                    }
+                  }
+                }
+              }
+              optional group attrs (MAP) {
+                repeated group key_value {
+                  required binary key (STRING);
+                  optional int64 value;
+                }
+              }
+              required int64 id;
+            }
+            """);
+        assertEquals(
+            List.of(DatasetField.Kind.LIST, DatasetField.Kind.LIST, DatasetField.Kind.MAP, DatasetField.Kind.VALUE),
+            schema.stream().map(DatasetField::kind).toList()
+        );
+        List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema);
+        assertEquals(List.of("answers", "grid", "attrs", "id"), attributes.stream().map(Attribute::name).toList());
+        assertEquals(
+            List.of(DataType.UNSUPPORTED, DataType.UNSUPPORTED, DataType.UNSUPPORTED, DataType.LONG),
+            attributes.stream().map(Attribute::dataType).toList()
+        );
+        assertEquals(
+            List.of(Nullability.TRUE, Nullability.TRUE, Nullability.TRUE, Nullability.FALSE),
+            attributes.stream().map(Attribute::nullable).toList()
+        );
+    }
+
+    /** Each way Parquet writes a list of structs is the same list: its element is the struct. */
+    public void testEveryWayAListOfStructsIsWritten() throws Exception {
+        DatasetField expected = DatasetField.list(
+            "l",
+            true,
+            DatasetField.struct("e", true, Map.of("a", longValue("a"), "b", longValue("b")))
+        );
+        for (String list : List.of(
+            "optional group l (LIST) { repeated group list { optional group element { optional int64 a; optional int64 b; } } }",
+            "optional group l (LIST) { repeated group list { required group element { optional int64 a; optional int64 b; } } }",
+            // The older two-level forms, where the repeated group is itself the element.
+            "optional group l (LIST) { repeated group element { optional int64 a; optional int64 b; } }",
+            "optional group l (LIST) { repeated group array { optional int64 a; optional int64 b; } }",
+            "optional group l (LIST) { repeated group l_tuple { optional int64 a; optional int64 b; } }"
+        )) {
+            assertEquals(list, List.of(expected), schemaOf("message test_schema { " + list + " }"));
+        }
+        // A list not written as one: two fields under it, or a child that does not repeat. Nothing is said of it.
+        for (String list : List.of(
+            "optional group l (LIST) { repeated group list { optional int64 a; } optional int64 extra; }",
+            "optional group l (LIST) { optional group list { optional int64 a; } }"
+        )) {
+            assertEquals(
+                list,
+                List.of(DatasetField.value("l", DataType.UNSUPPORTED, true)),
+                schemaOf("message test_schema { " + list + " }")
+            );
+        }
+    }
+
+    /** A map has its key and its value, taken in that order whatever they are named, and the value may be anything. */
+    public void testEveryWayAMapIsWritten() throws Exception {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, true);
+        for (String entry : List.of(
+            "repeated group key_value { required binary key (STRING); optional int64 value; }",
+            "repeated group map (MAP_KEY_VALUE) { required binary key (STRING); optional int64 value; }",
+            "repeated group key_value { required binary first (STRING); optional int64 second; }"
+        )) {
+            assertEquals(
+                entry,
+                List.of(DatasetField.map("m", true, key, longValue("v"))),
+                schemaOf("message test_schema { optional group m (MAP) { " + entry + " } }")
+            );
+        }
+        assertEquals(List.of(DatasetField.map("m", true, key, DatasetField.list("v", true, longValue("e")))), schemaOf("""
+            message test_schema {
+              optional group m (MAP) {
+                repeated group key_value {
+                  required binary key (STRING);
+                  optional group value (LIST) { repeated group list { optional int64 element; } }
+                }
+              }
+            }
+            """));
+        // Not exactly one key and one value: no value, a third field, a repeated value, two entries, or an entry that does not repeat.
+        for (String entry : List.of(
+            "repeated group key_value { required binary key (STRING); }",
+            "repeated group key_value { required binary key (STRING); repeated int64 value; }",
+            "repeated group key_value { required binary key (STRING); optional int64 value; } optional int64 extra;",
+            "repeated group key_value { required binary key (STRING); optional int64 value; optional int64 extra; }",
+            "optional group key_value { required binary key (STRING); optional int64 value; }"
+        )) {
+            assertEquals(
+                entry,
+                List.of(DatasetField.value("m", DataType.UNSUPPORTED, true)),
+                schemaOf("message test_schema { optional group m (MAP) { " + entry + " } }")
+            );
+        }
+    }
+
+    /**
+     * A group that only carries the older key-and-value annotation is the struct it has always been: at the top of a
+     * file its fields are columns, as before.
+     */
+    public void testGroupAnnotatedOnlyAsKeyAndValueIsAStruct() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              optional group mm (MAP_KEY_VALUE) {
+                repeated group map {
+                  required binary key (STRING);
+                  optional int64 value;
+                }
+              }
+            }
+            """);
+        assertEquals(List.of("mm.map.key", "mm.map.value"), schema.stream().map(DatasetField::name).toList());
+    }
+
+    /**
+     * Fields are held by name, so a struct with two fields of one name cannot say which is which: nothing is said of it,
+     * and the field beside it is still described.
+     */
+    public void testStructWithTwoFieldsOfOneNameIsNotDescribed() throws Exception {
+        List<DatasetField> schema = schemaOfAFileWithoutRows("""
+            message test_schema {
+              optional group l (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional group twice {
+                      optional int64 x;
+                      optional int64 x;
+                    }
+                    optional int64 once;
+                  }
+                }
+              }
+            }
+            """);
+        assertEquals(
+            Map.of("twice", DatasetField.value("twice", DataType.UNSUPPORTED, true), "once", longValue("once")),
+            schema.get(0).element().children()
+        );
+    }
+
+    /** A field of a struct may be named as a list's element is; it is an ordinary field. */
+    public void testStructFieldNamedAsAListsElementIsAnOrdinaryField() throws Exception {
+        String elementName = DatasetField.list("l", true, longValue("x")).element().name();
+        List<DatasetField> schema = schemaOf(
+            "message test_schema { optional group l (LIST) { repeated group list { optional group element { optional int64 "
+                + elementName
+                + "; optional int64 x; } } } }"
+        );
+        DatasetField struct = schema.get(0).element();
+        assertEquals(DatasetField.Kind.STRUCT, struct.kind());
+        assertEquals(Map.of(elementName, longValue(elementName), "x", longValue("x")), struct.children());
+    }
+
+    /**
+     * A row holds several of anything that sits below a repeated struct, and that struct is flattened into the column's
+     * name, so nothing in the schema would say so: a list or a map there is a column nothing is said of.
+     */
+    public void testListOrMapBelowARepeatedStructIsNotDescribed() throws Exception {
+        List<DatasetField> schema = schemaOf("""
+            message test_schema {
+              repeated group r {
+                optional group l (LIST) { repeated group list { optional group element { optional int64 a; } } }
+                optional group m (MAP) { repeated group key_value { required binary key (STRING); optional int64 value; } }
+                optional int64 v;
+              }
+            }
+            """);
+        assertEquals(
+            List.of(
+                DatasetField.value("r.l", DataType.UNSUPPORTED, true),
+                DatasetField.value("r.m", DataType.UNSUPPORTED, true),
+                longValue("r.v")
+            ),
+            schema
+        );
+    }
+
+    /** A repeated field at the depth limit is a list whose element is past it, as an annotated list there is. */
+    public void testRepeatedFieldAtAndPastTheDepthLimit() throws Exception {
+        for (int leafDepth : new int[] { DatasetField.MAX_DEPTH, DatasetField.MAX_DEPTH + 1 }) {
+            // The list column at depth 1, its element at 2, its fields at 3: structs from there down to the repeated field.
+            Type field = Types.repeated(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
+            for (int i = 0; i < leafDepth - 3; i++) {
+                field = Types.optionalGroup().addField(field).named("s" + i);
+            }
+            Type column = Types.optionalGroup()
+                .as(LogicalTypeAnnotation.listType())
+                .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(field).named("element")).named("list"))
+                .named("l");
+            byte[] data = createParquetFile(new MessageType("deep_schema", column), factory -> List.of());
+            DatasetField leaf = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema().get(0);
+            for (int depth = 1; depth < leafDepth; depth++) {
+                leaf = leaf.children().values().iterator().next();
+            }
+            assertEquals("leaf", leaf.name());
+            if (leafDepth == DatasetField.MAX_DEPTH) {
+                assertEquals(DatasetField.list("leaf", true, DatasetField.value("leaf", DataType.UNSUPPORTED, true)), leaf);
+            } else {
+                assertEquals(DatasetField.value("leaf", DataType.UNSUPPORTED, true), leaf);
+            }
+        }
+    }
+
+    /** A column is described down to the depth limit: a value at the limit has its type, and one level further has none. */
+    public void testFieldsAreDescribedDownToTheDepthLimit() throws Exception {
+        for (int below : new int[] { DatasetField.MAX_DEPTH, DatasetField.MAX_DEPTH + 1 }) {
+            // A list column at depth 1, its element at 2, its fields at 3: structs from there down to a value at [below].
+            Type field = Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("leaf");
+            for (int i = 0; i < below - 3; i++) {
+                field = Types.optionalGroup().addField(field).named("s" + i);
+            }
+            Type column = Types.optionalGroup()
+                .as(LogicalTypeAnnotation.listType())
+                .addField(Types.repeatedGroup().addField(Types.optionalGroup().addField(field).named("element")).named("list"))
+                .named("l");
+            byte[] data = createParquetFile(new MessageType("deep_schema", column), factory -> List.of());
+            DatasetField described = new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema().get(0);
+            int depth = 1;
+            DatasetField deepest = described;
+            while (deepest.children().isEmpty() == false) {
+                deepest = deepest.children().values().iterator().next();
+                depth++;
+            }
+            assertEquals(below, depth);
+            assertEquals("leaf", deepest.name());
+            assertEquals(below == DatasetField.MAX_DEPTH ? DataType.LONG : DataType.UNSUPPORTED, deepest.dataType());
+        }
+    }
+
+    private List<DatasetField> schemaOfAFileWithoutRows(String messageType) throws IOException {
+        byte[] data = createParquetFile(MessageTypeParser.parseMessageType(messageType), factory -> List.of());
+        return new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema();
+    }
+
+    private List<DatasetField> schemaOf(String messageType) throws IOException {
+        byte[] data = createParquetFile(MessageTypeParser.parseMessageType(messageType), factory -> List.of(factory.newGroup()));
+        return new ParquetFormatReader(blockFactory).metadata(createStorageObject(data)).schema();
     }
 
     public void testReadListOfIntegersColumn() throws Exception {
@@ -12015,9 +13130,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     public void testNestedStructDepthCap() throws Exception {
-        // Synthesize a struct that exceeds MAX_STRUCT_FLATTENING_DEPTH; assert the over-cap group
+        // Synthesize a struct that exceeds DatasetField.MAX_DEPTH; assert the over-cap group
         // surfaces as a single UNSUPPORTED attribute (no infinite loop).
-        int over = ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 4;
+        int over = DatasetField.MAX_DEPTH + 4;
         Type field = Types.optional(PrimitiveType.PrimitiveTypeName.INT32).named("leaf");
         for (int i = 0; i < over; i++) {
             field = Types.optionalGroup().addField(field).named("g" + i);
@@ -12037,7 +13152,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(DataType.UNSUPPORTED, attr.dataType());
         assertEquals(
             "expected name with cap+1 segments (the first over-cap level)",
-            ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH + 1,
+            DatasetField.MAX_DEPTH + 1,
             attr.name().split("\\.").length
         );
     }

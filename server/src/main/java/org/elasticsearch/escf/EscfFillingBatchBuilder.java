@@ -9,6 +9,9 @@
 
 package org.elasticsearch.escf;
 
+import com.carrotsearch.hppc.IntArrayList;
+import com.carrotsearch.hppc.cursors.IntCursor;
+
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Releasable;
@@ -43,11 +46,8 @@ import java.util.function.Consumer;
  * <p>Usage per row: write fields, then call {@link #commitRow()}. Call {@link #build()} once every row has
  * been committed; the returned {@link EscfBatch} owns the column buffers and must be closed to release them.
  *
- * <p>Because writes land directly in the column builders, a row that fails partway through (the caller throws
- * before calling {@link #commitRow()}) cannot be un-written: whichever columns it already touched are left one
- * row ahead of {@link #docCount()}, so the whole builder must be discarded. TODO: add an {@code abortRow()}
- * that tombstones the partially-written row instead, so a single failed row doesn't force discarding the rest
- * of an otherwise-good batch.
+ * <p>A row that fails partway through is discarded with {@link #abortRow()} instead of being committed; the
+ * caller can then carry on with the next row.
  *
  * <p><b>Fills:</b> a caller that knows a value is shared by many consecutive rows (e.g. an attribute of a
  * common parent entity that is repeated in every document derived from it) marks the start of the range with
@@ -68,7 +68,10 @@ public final class EscfFillingBatchBuilder implements Releasable {
     private final Recycler<BytesRef> recycler;
     private final List<EscfColumnBuilder> builders = new ArrayList<>(INITIAL_LEAF_CAPACITY);
 
-    private int docCount;
+    /** Rows written to the column builders so far, committed and aborted ones alike. */
+    private int rowCount;
+    /** Indices of the aborted rows, in ascending order; {@link #build()} drops them. */
+    private final IntArrayList abortedRows = new IntArrayList();
     private boolean built;
 
     /** Creates a builder using {@code recycler} to back column byte buffers. */
@@ -110,22 +113,39 @@ public final class EscfFillingBatchBuilder implements Releasable {
     // -------------------------------------------------------------------------
 
     /**
-     * Records the current row as complete and returns its zero-based row index. Must be called exactly once
-     * per row, after every field write for that row has succeeded. There is no {@code beginRow()}: writes go
-     * directly into the column builders, so there's no per-row state to set up or flush.
+     * Records the current row as complete and returns its zero-based row index in the built batch. Must be
+     * called exactly once per row, after every field write for that row has succeeded. There is no
+     * {@code beginRow()}: writes go directly into the column builders, so there's no per-row state to set up
+     * or flush.
      */
     public int commitRow() {
-        return docCount++;
+        int docIndex = docCount();
+        rowCount++;
+        return docIndex;
+    }
+
+    /**
+     * Discards the current row, typically because a field write failed partway through it, so that it is not
+     * part of the built batch. Like {@link #commitRow()}, ends the row, so the next write starts a new one.
+     */
+    public void abortRow() {
+        // The row may have failed while streaming an array; close it so the column can be written again.
+        for (EscfColumnBuilder builder : builders) {
+            if (builder.isArrayOpen()) {
+                builder.endArray();
+            }
+        }
+        abortedRows.add(rowCount++);
     }
 
     /** Returns the number of rows committed so far. */
     public int docCount() {
-        return docCount;
+        return rowCount - abortedRows.size();
     }
 
     /**
-     * Finalizes all column builders and returns the resulting {@link EscfBatch}. The batch owns the column
-     * buffers; close it to release them. Calling this twice is an error.
+     * Finalizes all column builders and returns the resulting {@link EscfBatch} of the committed rows. The
+     * batch owns the column buffers; close it to release them. Calling this twice is an error.
      */
     public EscfBatch build() {
         if (built) {
@@ -134,11 +154,38 @@ public final class EscfFillingBatchBuilder implements Releasable {
         int leafCount = schema.leafCount();
         EscfColumnData[] columns = new EscfColumnData[leafCount];
         for (int c = 0; c < leafCount; c++) {
-            columns[c] = catchUp(c, docCount).finish(docCount);
+            columns[c] = catchUp(c, rowCount).finish(rowCount);
         }
         built = true;
         // Each column owns its recycler-backed buffers; the batch releases them all on close.
-        return new EscfBatch(schema, docCount, columns, Releasables.wrap(columns));
+        EscfBatch batch = new EscfBatch(schema, rowCount, columns, Releasables.wrap(columns));
+        if (abortedRows.isEmpty()) {
+            return batch;
+        }
+        try (batch) {
+            return dropAbortedRows(batch);
+        }
+    }
+
+    /** Copies the rows of {@code batch} that weren't aborted into a new batch. */
+    private EscfBatch dropAbortedRows(EscfBatch batch) {
+        if (docCount() == 0) {
+            EscfColumnData[] columns = new EscfColumnData[schema.leafCount()];
+            for (int c = 0; c < columns.length; c++) {
+                columns[c] = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT, recycler).finish(0);
+            }
+            return new EscfBatch(schema, 0, columns, Releasables.wrap(columns));
+        }
+        // Scatter live rows to partition 0 and aborted rows to partition 1, which is released right away.
+        int[] partitionIds = new int[rowCount];
+        for (IntCursor abortedRow : abortedRows) {
+            partitionIds[abortedRow.value] = 1;
+        }
+        try (EscfBatchScatterer scatterer = new EscfBatchScatterer(recycler)) {
+            EscfBatch[] partitions = scatterer.scatter(batch, partitionIds, 2);
+            partitions[1].close();
+            return partitions[0];
+        }
     }
 
     /** Releases all unbuilt column builders, freeing their recycler-backed buffers. A no-op after {@link #build()}. */
@@ -155,22 +202,22 @@ public final class EscfFillingBatchBuilder implements Releasable {
 
     /** Writes a long value at {@code colIdx}. */
     public void longField(int colIdx, long value) {
-        catchUp(colIdx, docCount).addLong(value);
+        catchUp(colIdx, rowCount).addLong(value);
     }
 
     /** Writes a double value at {@code colIdx}. */
     public void doubleField(int colIdx, double value) {
-        catchUp(colIdx, docCount).addDouble(value);
+        catchUp(colIdx, rowCount).addDouble(value);
     }
 
     /** Writes a boolean value at {@code colIdx}. */
     public void booleanField(int colIdx, boolean value) {
-        catchUp(colIdx, docCount).addBoolean(value);
+        catchUp(colIdx, rowCount).addBoolean(value);
     }
 
     /** Writes a UTF-8 string value at {@code colIdx} from a raw byte slice. */
     public void stringField(int colIdx, byte[] bytes, int offset, int length) {
-        catchUp(colIdx, docCount).addString(new XContentString.UTF8Bytes(bytes, offset, length));
+        catchUp(colIdx, rowCount).addString(new XContentString.UTF8Bytes(bytes, offset, length));
     }
 
     /** Writes a string value at {@code colIdx}. */
@@ -188,7 +235,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
         // Packed rather than streamed through EscfColumnBuilder#beginArray/appendX/endArray: the streaming API
         // cannot append a boolean or a null element.
         // TODO: we should probably extend EscfColumnBuilder.beginArray() / endArray() to properly work with bools and nulls
-        catchUp(colIdx, docCount).addArray(array.arrayType(), array.packed());
+        catchUp(colIdx, rowCount).addArray(array.arrayType(), array.packed());
     }
 
     // -------------------------------------------------------------------------
@@ -206,7 +253,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
      * a duplicate field.
      */
     public int prepareFill() {
-        return docCount;
+        return rowCount;
     }
 
     /** Writes {@code value} at {@code colIdx} for every row committed since {@code fillFrom}, see {@link #prepareFill}. */
@@ -256,8 +303,8 @@ public final class EscfFillingBatchBuilder implements Releasable {
     }
 
     private void fillValue(int colIdx, int fillFrom, Consumer<EscfColumnBuilder> addValue) {
-        assert fillFrom <= docCount : "fill range starts at [" + fillFrom + "] after the last committed row [" + docCount + "]";
-        int numEntriesToFill = docCount - fillFrom;
+        assert fillFrom <= rowCount : "fill range starts at [" + fillFrom + "] after the last committed row [" + rowCount + "]";
+        int numEntriesToFill = rowCount - fillFrom;
         if (numEntriesToFill == 0) {
             return; // nothing to fill, no rows were added since prepareFill() was called
         }
@@ -273,8 +320,8 @@ public final class EscfFillingBatchBuilder implements Releasable {
      * column is written again or the batch is built.
      */
     public EscfColumnBuilder beginArray(int colIdx) {
-        EscfColumnBuilder builder = catchUp(colIdx, docCount);
-        builder.beginArray(docCount);
+        EscfColumnBuilder builder = catchUp(colIdx, rowCount);
+        builder.beginArray(rowCount);
         return builder;
     }
 
@@ -284,7 +331,7 @@ public final class EscfFillingBatchBuilder implements Releasable {
      * duplicates, which a column can't represent.
      */
     public boolean hasValue(int colIdx) {
-        return colIdx < builders.size() && builders.get(colIdx).nextAppendRow() > docCount;
+        return colIdx < builders.size() && builders.get(colIdx).nextAppendRow() > rowCount;
     }
 
     /**

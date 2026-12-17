@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
@@ -17,6 +18,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.PositionOutputStream;
@@ -188,6 +190,99 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classified));
             assertThat(classified.getMessage(), allOf(containsString("test.parquet"), containsString("SNAPPY")));
         }
+    }
+
+    public void testExtractFlatCompressedMultiPageSparseWithNull() throws IOException {
+        MessageType schema = Types.buildMessage().optional(PrimitiveType.PrimitiveTypeName.INT32).named("v").named("ints");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        int rows = 4000;
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.SNAPPY)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(1000)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                if (i != 2005) {
+                    g.append("v", i * 10);
+                }
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        StoragePath path = StoragePath.of("memory://bucket/multi-page.parquet");
+        StorageObject so = createStorageObject(data, path);
+        long[] sparsePositions = { 2001, 2005, 2010 };
+        long[] allPositions = new long[rows];
+        for (int i = 0; i < rows; i++) {
+            allPositions[i] = i;
+        }
+        try (
+            ColumnExtractor extractor = newFullFileExtractor(so);
+            IntBlock dense = (IntBlock) extractor.extract("v", allPositions, blockFactory);
+            IntBlock sparse = (IntBlock) extractor.extract("v", sparsePositions, blockFactory)
+        ) {
+            assertEquals(3, sparse.getPositionCount());
+            for (int i = 0; i < sparsePositions.length; i++) {
+                int pos = (int) sparsePositions[i];
+                assertEquals(dense.isNull(pos), sparse.isNull(i));
+                if (dense.isNull(pos) == false) {
+                    assertEquals(dense.getInt(pos), sparse.getInt(i));
+                }
+            }
+        }
+        OffsetIndex oi;
+        try (
+            ParquetFileReader fr = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(so, footerByteCache, blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            oi = fr.readOffsetIndex(fr.getFooter().getBlocks().getFirst().getColumns().getFirst());
+        }
+        assertTrue("expected >= 4 pages", oi.getPageCount() >= 4);
+        StorageObject skippedBadSo = createStorageObject(corruptPagePayload(data, oi, 0), path);
+        try (
+            ParquetColumnExtractor extractor = newStrictExtractor(skippedBadSo);
+            IntBlock sparse = (IntBlock) extractor.extract("v", sparsePositions, blockFactory)
+        ) {
+            assertEquals(3, sparse.getPositionCount());
+            assertEquals(2001 * 10, sparse.getInt(0));
+            assertTrue(sparse.isNull(1));
+            assertEquals(2010 * 10, sparse.getInt(2));
+        }
+        StorageObject badSo = createStorageObject(corruptPagePayload(data, oi, 2), path);
+        try (ParquetColumnExtractor extractor = newStrictExtractor(badSo)) {
+            ParquetDecodingException thrown = expectThrows(
+                ParquetDecodingException.class,
+                () -> extractor.extract("v", sparsePositions, blockFactory)
+            );
+            assertThat(thrown.getMessage(), allOf(containsString("multi-page.parquet"), containsString("SNAPPY")));
+        }
+    }
+
+    private ParquetColumnExtractor newStrictExtractor(StorageObject so) throws IOException {
+        return new ParquetColumnExtractor(so, new ParquetFormatReader(blockFactory), loadFooter(so), ErrorPolicy.STRICT);
+    }
+
+    private static byte[] corruptPagePayload(byte[] data, OffsetIndex oi, int pageIndex) throws IOException {
+        byte[] damaged = data.clone();
+        int pageOffset = Math.toIntExact(oi.getOffset(pageIndex));
+        int pageLen = oi.getCompressedPageSize(pageIndex);
+        var in = new ByteArrayInputStream(damaged, pageOffset, pageLen);
+        int before = in.available();
+        Util.readPageHeader(in);
+        for (int i = pageOffset + (before - in.available()); i < pageOffset + pageLen; i++) {
+            damaged[i] ^= 0x5A;
+        }
+        return damaged;
     }
 
     public void testExtractInOrder() throws IOException {

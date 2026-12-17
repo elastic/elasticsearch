@@ -420,7 +420,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(lines, hasSize(docCount + 2));// + header and footer
         Map<String, Object> footer = parseJson(lines.getLast());
         assertThat(footer.get("complete"), equalTo(true));
-        assertThat(footer.get("next_offset"), equalTo(docCount));
+        assertThat(footer, not(hasKey("next_offset")));
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 
@@ -439,7 +439,7 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         assertThat(lines, hasSize(2));// header and footer
         Map<String, Object> footer = parseJson(lines.getLast());
         assertThat(footer.get("complete"), equalTo(true));
-        assertThat(footer.get("next_offset"), equalTo(0));
+        assertThat(footer, not(hasKey("next_offset")));
         String streamId = (String) parseJson(lines.getFirst()).get(STREAM_ID_FIELD);
         assertNotNull("the first line must carry the stream id", streamId);
 

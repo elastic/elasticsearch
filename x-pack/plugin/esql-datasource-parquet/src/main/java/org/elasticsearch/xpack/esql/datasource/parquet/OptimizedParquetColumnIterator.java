@@ -5394,9 +5394,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             try {
                 releaseHeldIo(true);
             } finally {
-                dropCurrentGroupHold();
-                finishRemainingLeases();
-                reader.close();
+                try {
+                    Releasables.close(nestedFilters);
+                } finally {
+                    dropCurrentGroupHold();
+                    finishRemainingLeases();
+                    reader.close();
+                }
             }
         }
     }

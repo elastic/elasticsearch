@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -89,6 +90,13 @@ public final class DatasetExpansionChain {
         /** Another expansion of a dataset's column. */
         record AnotherExpansion(String column) implements Step {}
 
+        /**
+         * A view kept as a merge of one branch, such as {@code FROM lists_view} sent with a request filter. The merge becomes
+         * an exchange in the physical plan. The expansion stays above it and the scan is below it, so the rule cannot move the
+         * expansion into the scan. The physical plan has no such step: the rule never sees the merge.
+         */
+        record ThroughView(String view) implements Step {}
+
         /** Any other command. */
         record Other() implements Step {}
     }
@@ -115,6 +123,9 @@ public final class DatasetExpansionChain {
         }
         if (plan instanceof DatasetNestedExpand expand) {
             return new Step.AnotherExpansion(expand.column().name());
+        }
+        if (plan instanceof BranchPlan branches && branches.children().size() == 1 && branches.isViewBranch(0)) {
+            return new Step.ThroughView(branches.branchIdentity(0).name());
         }
         return new Step.Other();
     }
@@ -233,6 +244,7 @@ public final class DatasetExpansionChain {
             case Step.KeepsFirst limit -> limit.rows() >= needed ? OptionalInt.of(needed) : OptionalInt.empty();
             case Step.Dataset dataset -> OptionalInt.empty();
             case Step.AnotherExpansion another -> OptionalInt.empty();
+            case Step.ThroughView view -> OptionalInt.empty();
             case Step.Other other -> OptionalInt.empty();
         };
     }
@@ -258,15 +270,20 @@ public final class DatasetExpansionChain {
 
     /**
      * A projection only passes the column on. It cannot give the column a second name: that takes an {@code EVAL}, and the
-     * analyzer refuses {@code EVAL} for the column's type.
+     * analyzer refuses {@code EVAL} for the column's type. A view kept as a merge also only passes its branch's columns on.
      */
     private static boolean usesColumn(QueryPlan<?> command, Step step, Attribute column) {
-        return step instanceof Step.PassesColumn == false && command.references().contains(column);
+        return step instanceof Step.PassesColumn == false
+            && step instanceof Step.ThroughView == false
+            && command.references().contains(column);
     }
 
     private static Failure cannotMoveBelow(Node<?> expansion, Node<?> command, Step step, Attribute column) {
         if (step instanceof Step.AnotherExpansion another) {
             return fail(expansion, "a query can expand one column of a dataset, not both [{}] and [{}]", another.column(), column.name());
+        }
+        if (step instanceof Step.ThroughView view) {
+            return fail(expansion, "[{}] cannot expand a column read through the view [{}] yet", expansion.sourceText(), view.view());
         }
         return fail(expansion, "[{}] cannot run before [{}] on a dataset", text(command), expansion.sourceText());
     }

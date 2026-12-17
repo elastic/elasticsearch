@@ -10,9 +10,14 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
+import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
@@ -24,7 +29,9 @@ import org.junit.Before;
 import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
@@ -92,6 +99,36 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             }
         }
         assertThat(missing, empty());
+    }
+
+    /**
+     * A request filter keeps a view as a merge of one branch, such as {@code FROM items_view} over {@code FROM ds}. The
+     * expansion cannot move through that merge, and the refusal names the view. Without the merge the same plan reaches the
+     * dataset and is refused as any dataset expansion is.
+     */
+    public void testAViewKeptAsAMergeIsNamed() {
+        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items");
+        assertEquals(List.of("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"), refusals(plan));
+
+        LogicalPlan throughView = plan.transformUp(DatasetNestedExpand.class, expand -> {
+            LinkedHashMap<String, LogicalPlan> branches = new LinkedHashMap<>();
+            branches.put("items_view", expand.child());
+            BranchPlan merge = new BranchPlan(
+                expand.child().source(),
+                branches,
+                Map.of("items_view", BranchIdentity.view("items_view")),
+                expand.child().output()
+            );
+            assertEquals(new DatasetExpansionChain.Step.ThroughView("items_view"), DatasetExpansionChain.step(merge));
+            return expand.replaceChild(merge);
+        });
+        assertEquals(List.of("[NESTED_EXPAND items] cannot expand a column read through the view [items_view] yet"), refusals(throughView));
+    }
+
+    private static List<String> refusals(LogicalPlan plan) {
+        Failures failures = new Failures();
+        DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);
+        return failures.failures().stream().map(Failure::message).toList();
     }
 
     private LogicalPlan analyze(String query) {

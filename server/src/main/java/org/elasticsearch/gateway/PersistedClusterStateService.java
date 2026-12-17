@@ -285,6 +285,11 @@ public class PersistedClusterStateService {
         try (var writer = createWriter()) {
             writer.writeFullStateAndCommit(currentTerm, clusterState);
         }
+        writeLegacyNodeMetadata(clusterState);
+    }
+
+    void writeLegacyNodeMetadata(ClusterState clusterState) throws IOException {
+        // Prevent accidental downgrades from starting with an empty cluster state.
         // A path must have the coordination state before its legacy file can let it recover this node ID on its own.
         NodeMetadata.FORMAT.writeAndCleanup(
             new NodeMetadata(nodeId, BuildVersion.current(), clusterState.metadata().oldestIndexVersionAllProjects()),

@@ -41,8 +41,8 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
             return matches;
         }
         final BlockStates states = cache.states(key);
-        // No room for an entry, or nothing to skip or emit in what has been seen of this segment: the wrapped iterator alone.
-        if (states == null || states.blockCount() == 0 || states.worthReading() == false) {
+        // No room for an entry: the wrapped iterator alone.
+        if (states == null || states.blockCount() == 0) {
             return matches;
         }
         TwoPhaseIterator inner = TwoPhaseIterator.unwrap(matches);

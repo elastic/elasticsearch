@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.local;
 
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -132,6 +133,8 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
                 relationOutput,
                 attr -> (attr instanceof FieldAttribute f && shouldBeRetained.test(f) == false)
                     || (attr instanceof UnmappedFieldsAttribute && nullifyUnmappedFields)
+                    // No field loader produces the placeholder of a mapping without fields.
+                    || Analyzer.isNoFieldsPlaceholder(attr)
             );
             var nullLiterals = aliasedNulls.v1();
             var newProjections = aliasedNulls.v2();

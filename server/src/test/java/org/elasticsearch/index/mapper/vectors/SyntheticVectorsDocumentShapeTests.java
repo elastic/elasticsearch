@@ -13,6 +13,7 @@ import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
@@ -41,7 +42,7 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
     private static final String VECTOR = "{\"type\":\"dense_vector\",\"element_type\":\"float\",\"dims\":3,\"index\":true,"
         + "\"similarity\":\"l2_norm\"}";
 
-    private static final String MAPPING = """
+    private static final String MAPPING = Strings.format("""
         {
           "_doc": {
             "properties": {
@@ -52,7 +53,7 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
             }
           }
         }
-        """.formatted(VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
+        """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
 
     /** A dotted key into a nested field is a nested document that has nothing left in {@code _source} once the vector is removed. */
     public void testDottedPathIntoNested() throws IOException {

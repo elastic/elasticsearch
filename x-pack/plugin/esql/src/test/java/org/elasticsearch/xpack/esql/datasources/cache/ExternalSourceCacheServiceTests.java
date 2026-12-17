@@ -2727,6 +2727,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -2792,19 +2793,35 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     public void testMixedHarvestBoundToAnotherSourceDoesNotFulfillADatasetAggregate() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String path = "s3://bucket/data/a.csv";
+            String other = "s3://bucket/data/b.csv";
             long mtime = 1000L;
             DatasetAggregateKey key = DatasetAggregateKey.of(
                 "s3://bucket/data/*.csv",
                 new FileSetFingerprint(111, 222),
                 TestDatasetIdentities.identity("csv", "endpoint=b", Map.of())
             );
-            service.registerPendingDatasetAggregate(key, Map.of(path, mtime), 1, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(path, mtime, other, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+            Map<String, Object> fromB = stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=b", null);
 
             Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", null);
             Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
-            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail)));
-
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, tail), other, List.of(fromB)));
             assertNull(service.getDatasetAggregate(key));
+
+            // The promise stands: B's own harvest of the path fulfills it.
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=b", null)), other, List.of(fromB))
+            );
+            assertEquals(25L, ((Number) service.getDatasetAggregate(key).get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
         }
     }
 
@@ -2830,8 +2847,8 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
     }
 
     /**
-     * A dataset promise records no version, so a path its source read at two versions leaves it unfulfilled, even when
-     * only one of them was read whole.
+     * A dataset promise with no listed version cannot tell which of two versions its source read is the listed one, so it
+     * is left unfulfilled, even when only one of them was read whole.
      */
     public void testDatasetAggregateIsNotFulfilledFromTwoVersionsOfOnePath() throws Exception {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
@@ -2848,6 +2865,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 Map.of(pathA, mtime, pathB, mtime),
                 2,
                 "fp",
+                Map.of(),
                 Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
@@ -2922,6 +2940,112 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             service.reconcileSourceStatsFromContributions(Map.of(path, contributions));
 
             assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * An unstamped harvest beside a stamped v1 stripe of store A may be store B's harvest of v2. B's record is of another
+     * version, but still in reach, so neither record is enriched. With no other store in reach, the stamped part's
+     * version still picks the record.
+     */
+    public void testMixedHarvestDoesNotEnrichAcrossStoresAndVersions() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey storeA = storeKey(path, mtime, "v1", "endpoint=a");
+            SchemaCacheKey storeB = storeKey(path, mtime, "v2", "endpoint=b");
+            seedSchemaCache(service, storeA, path, "fp");
+            seedSchemaCache(service, storeB, path, "fp");
+
+            Map<String, Object> head = stamped(stripeFragment(mtime, "fp", 4L, 100L, 0, 0, 50, true, false, false), "endpoint=a", "v1");
+            service.reconcileSourceStatsFromContributions(Map.of(path, List.of(head, wholeFileStats(mtime, "fp", 20L))));
+            assertNull(warm(service, storeA).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, storeB).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            String single = "s3://bucket/data/b.ndjson";
+            SchemaCacheKey v1 = storeKey(single, mtime, "v1", "endpoint=a");
+            SchemaCacheKey v2 = storeKey(single, mtime, "v2", "endpoint=a");
+            seedSchemaCache(service, v1, single, "fp");
+            seedSchemaCache(service, v2, single, "fp");
+            Map<String, Object> tail = stripeFragment(mtime, "fp", 6L, 100L, 0, 50, 100, false, true, true);
+            service.reconcileSourceStatsFromContributions(Map.of(single, List.of(head, tail)));
+            assertEquals(10L, warm(service, v1).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+            assertNull(warm(service, v2).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+        }
+    }
+
+    /**
+     * A rewrite that keeps the mtime and size keeps the file set's key, so only the listed versions tell the files apart:
+     * a scan of v2 does not fulfill a promise listed at v1, and one that read both picks v1's counts.
+     */
+    public void testDatasetAggregateIsFulfilledOnlyByTheListedVersions() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String pathA = "s3://bucket/data/a.csv";
+            String pathB = "s3://bucket/data/b.csv";
+            long mtime = 1000L;
+            DatasetAggregateKey key = DatasetAggregateKey.of(
+                "s3://bucket/data/*.csv",
+                new FileSetFingerprint(111, 222),
+                TestDatasetIdentities.identity("csv", "endpoint=a", Map.of())
+            );
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, mtime, pathB, mtime),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(pathA, "v1", pathB, "v1"),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(
+                    pathA,
+                    List.of(stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")),
+                    pathB,
+                    List.of(stamped(wholeFileStats(mtime, "fp", 50L), "endpoint=a", "v2"))
+                )
+            );
+            assertNull(service.getDatasetAggregate(key));
+
+            List<Map<String, Object>> a = new ArrayList<>(
+                List.of(
+                    stamped(wholeFileStats(mtime, "fp", 10L), "endpoint=a", "v1"),
+                    stamped(wholeFileStats(mtime, "fp", 20L), "endpoint=a", "v2")
+                )
+            );
+            Collections.shuffle(a, random());
+            service.reconcileSourceStatsFromContributions(
+                Map.of(pathA, a, pathB, List.of(stamped(wholeFileStats(mtime, "fp", 5L), "endpoint=a", "v1")))
+            );
+            assertEquals(15L, ((Number) service.getDatasetAggregate(key).get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+    }
+
+    /**
+     * Complementary stripes of two versions, committed by separate reconciles, do not complete a record that knows no
+     * version: the second version restarts the cover, which its own stripes then complete.
+     */
+    public void testStripesOfTwoVersionsDoNotCompleteAnUnversionedRecord() throws Exception {
+        try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
+            String path = "s3://bucket/data/a.ndjson";
+            long mtime = 1000L;
+            SchemaCacheKey unversioned = storeKey(path, mtime, null, "endpoint=a");
+            seedSchemaCache(service, unversioned, path, "fp");
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 60L, 100L, 0, 0, 100, true, true, false), "endpoint=a", "v1")))
+            );
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 40L, 100L, 1, 100, 180, true, true, true), "endpoint=a", "v2")))
+            );
+            assertNull(warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
+
+            service.reconcileSourceStatsFromContributions(
+                Map.of(path, List.of(stamped(stripeFragment(mtime, "fp", 70L, 100L, 0, 0, 100, true, true, false), "endpoint=a", "v2")))
+            );
+            assertEquals(110L, warm(service, unversioned).safeMetadata().get(SourceStatisticsSerializer.STATS_ROW_COUNT));
         }
     }
 
@@ -3038,6 +3162,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(pathA, "config-own", pathB, "config-own"),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -3118,6 +3243,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(pathA, "config-promised", pathB, "config-promised"),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -5097,7 +5223,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             for (int i = 0; i < overBudget; i++) {
                 paths.put("s3://bucket/data/f" + i + ".csv", (long) i);
             }
-            service.registerPendingDatasetAggregate(datasetKey(), paths, overBudget, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+            service.registerPendingDatasetAggregate(
+                datasetKey(),
+                paths,
+                overBudget,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
             assertEquals("an over-budget glob registers no promise", 0, service.usageStats().get("dataset_aggregate.pending"));
         }
     }
@@ -5118,7 +5253,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                     new FileSetFingerprint(g, g),
                     TestDatasetIdentities.identity("csv", "", Map.of("format", "csv"))
                 );
-                service.registerPendingDatasetAggregate(key, paths, pathsPerGlob, "fp", Map.of(), "csv", "s3://bucket/g" + g + "/*.csv");
+                service.registerPendingDatasetAggregate(
+                    key,
+                    paths,
+                    pathsPerGlob,
+                    "fp",
+                    Map.of(),
+                    Map.of(),
+                    "csv",
+                    "s3://bucket/g" + g + "/*.csv"
+                );
             }
             int pending = (Integer) service.usageStats().get("dataset_aggregate.pending");
             // Well under the count bound (64), so the path budget is what evicted, deterministically:
@@ -5173,6 +5317,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -5214,6 +5359,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -5250,6 +5396,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "ndjson",
                 "file:///data/*.ndjson"
             );
@@ -5283,6 +5430,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -5310,6 +5458,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -5332,6 +5481,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 Map.of(pathA, 1000L, pathB, 2000L),
                 2,
                 "fp",
+                Map.of(),
                 Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
@@ -5358,6 +5508,7 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 2,
                 "fp",
                 Map.of(),
+                Map.of(),
                 "csv",
                 "s3://bucket/data/*.csv"
             );
@@ -5380,14 +5531,14 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
                 new FileSetFingerprint(0, 0),
                 TestDatasetIdentities.identity("csv", "", Map.of())
             );
-            service.registerPendingDatasetAggregate(oldest, paths, 2, "fp", Map.of(), "csv", "g0");
+            service.registerPendingDatasetAggregate(oldest, paths, 2, "fp", Map.of(), Map.of(), "csv", "g0");
             for (int i = 1; i <= 64; i++) {
                 DatasetAggregateKey k = DatasetAggregateKey.of(
                     "g" + i,
                     new FileSetFingerprint(i, i),
                     TestDatasetIdentities.identity("csv", "", Map.of())
                 );
-                service.registerPendingDatasetAggregate(k, paths, 2, "fp", Map.of(), "csv", "g" + i);
+                service.registerPendingDatasetAggregate(k, paths, 2, "fp", Map.of(), Map.of(), "csv", "g" + i);
             }
 
             service.reconcileSourceStatsFromContributions(
@@ -5412,7 +5563,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
         try (ExternalSourceCacheService service = new ExternalSourceCacheService(defaultSettings())) {
             String pathA = "s3://bucket/data/a.csv";
             DatasetAggregateKey key = datasetKey();
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L), 1, "fp", Map.of(), "csv", "s3://bucket/data/*.csv");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L),
+                1,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "s3://bucket/data/*.csv"
+            );
             service.reconcileSourceStatsFromContributions(Map.of(pathA, List.of(wholeFileStats(1000L, "fp", 100L))));
             assertNull(service.getDatasetAggregate(key));
         }
@@ -5428,7 +5588,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String pathB = "s3://bucket/data/b.csv";
             DatasetAggregateKey key = datasetKey();
             // 3 listed files (b.csv listed twice) but only 2 unique paths.
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L, pathB, 2000L), 3, "fp", Map.of(), "csv", "dup-glob");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L, pathB, 2000L),
+                3,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "dup-glob"
+            );
 
             service.reconcileSourceStatsFromContributions(
                 Map.of(pathA, List.of(wholeFileStats(1000L, "fp", 100L)), pathB, List.of(wholeFileStats(2000L, "fp", 200L)))
@@ -5447,7 +5616,16 @@ public class ExternalSourceCacheServiceTests extends ESTestCase {
             String pathA = "s3://bucket/data/a.csv";
             String pathB = "s3://bucket/data/b.csv";
             DatasetAggregateKey key = datasetKey();
-            service.registerPendingDatasetAggregate(key, Map.of(pathA, 1000L, pathB, 2000L), 2, "fp", Map.of(), "csv", "slow-scan-glob");
+            service.registerPendingDatasetAggregate(
+                key,
+                Map.of(pathA, 1000L, pathB, 2000L),
+                2,
+                "fp",
+                Map.of(),
+                Map.of(),
+                "csv",
+                "slow-scan-glob"
+            );
 
             Thread.sleep(200); // stand in for a multi-minute cold scan between register and fulfill
 

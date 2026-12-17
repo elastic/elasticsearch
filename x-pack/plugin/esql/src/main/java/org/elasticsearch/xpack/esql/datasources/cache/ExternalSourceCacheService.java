@@ -150,6 +150,7 @@ public class ExternalSourceCacheService implements Closeable {
         Map<String, Long> pathToMtimeMillis,
         String configFingerprint,
         Map<String, String> pathToReadConfig,
+        Map<String, String> pathToVersion,
         String sourceType,
         String location,
         long registeredAtNanos
@@ -479,6 +480,9 @@ public class ExternalSourceCacheService implements Closeable {
      * twice). {@code pathToMtimeMillis} is a map and therefore deduplicates; when the two disagree the
      * promise-side sum over unique paths would publish an undercount relative to the scan, so
      * registration is refused — the dataset stays on the re-scan path (correct-or-miss).
+     * <p>
+     * {@code pathToVersion} holds the listed object versions, where known: a rewrite can keep a file's mtime and size,
+     * and so the set's key, so only the version tells the listed file from its successor.
      */
     public void registerPendingDatasetAggregate(
         DatasetAggregateKey datasetKey,
@@ -486,6 +490,7 @@ public class ExternalSourceCacheService implements Closeable {
         int expectedFileCount,
         String configFingerprint,
         Map<String, String> pathToReadConfig,
+        Map<String, String> pathToVersion,
         String sourceType,
         String location
     ) {
@@ -506,6 +511,7 @@ public class ExternalSourceCacheService implements Closeable {
             Map.copyOf(pathToMtimeMillis),
             configFingerprint,
             pathToReadConfig == null ? Map.of() : Map.copyOf(pathToReadConfig),
+            pathToVersion == null ? Map.of() : Map.copyOf(pathToVersion),
             sourceType,
             location,
             System.nanoTime()
@@ -1294,7 +1300,8 @@ public class ExternalSourceCacheService implements Closeable {
         long sum = 0;
         String producer = pending.datasetKey().dataset().producer();
         for (Map.Entry<String, Long> expected : pending.pathToMtimeMillis().entrySet()) {
-            Map<String, Object> stats = statsFrom(producer, completedWholeFile.get(expected.getKey()));
+            String path = expected.getKey();
+            Map<String, Object> stats = statsFrom(producer, pending.pathToVersion().get(path), completedWholeFile.get(path));
             if (stats == null) {
                 return null;
             }
@@ -1313,7 +1320,7 @@ public class ExternalSourceCacheService implements Closeable {
             // of rows. Without it the multi-file rail is a way around that gate — a declared glob could be handed the
             // sum of an inferred read's counts. Compared per path, and only where this resolution recorded what it
             // expects for that path; an unrecorded path falls back to the config-level check alone.
-            String expectedReadConfig = pending.pathToReadConfig().get(expected.getKey());
+            String expectedReadConfig = pending.pathToReadConfig().get(path);
             if (expectedReadConfig != null) {
                 Object contributionReadConfig = stats.get(ExternalStats.READ_CONFIG_FINGERPRINT_KEY);
                 boolean licensed = ExternalStats.rowCountCrossesReadConfigs(stats);
@@ -1327,26 +1334,30 @@ public class ExternalSourceCacheService implements Closeable {
     }
 
     /**
-     * The stats {@code producer} measured, else those of an unstamped (older) producer, else {@code null}. The promise
-     * records no object version, so when {@code producer} read several versions, completed or not, none of them can be
-     * told to be the listed one: {@code null}. An unstamped candidate is unattributed, as before provenance was carried,
-     * unless part of it was stamped by another source ({@link Provenance#bound}): then it is not {@code producer}'s.
+     * The stats {@code producer} measured at the listed {@code version}, else those of an unstamped (older) producer, else
+     * {@code null}. A candidate of another known version measured another file. With no listed version, when
+     * {@code producer} read several versions, completed or not, none of them can be told to be the listed one: {@code null}.
+     * An unstamped candidate is unattributed, as before provenance was carried, unless part of it was stamped by another
+     * source ({@link Provenance#bound}): then it is not {@code producer}'s.
      */
     @Nullable
-    private static Map<String, Object> statsFrom(String producer, @Nullable List<FileStats> completed) {
+    private static Map<String, Object> statsFrom(String producer, @Nullable String version, @Nullable List<FileStats> completed) {
         if (completed == null) {
             return null;
         }
         Map<String, Object> own = null;
         Map<String, Object> unstamped = null;
         for (FileStats candidate : completed) {
-            String source = candidate.provenance().source();
-            if (producer.equals(source)) {
-                if (candidate.provenance().rewritten()) {
+            Provenance provenance = candidate.provenance();
+            if (version != null && provenance.version() != null && version.equals(provenance.version()) == false) {
+                continue;
+            }
+            if (producer.equals(provenance.source())) {
+                if (provenance.rewritten() && version == null) {
                     return null;
                 }
                 own = candidate.stats();
-            } else if (source == null && (candidate.provenance().bound() == null || producer.equals(candidate.provenance().bound()))) {
+            } else if (provenance.source() == null && (provenance.bound() == null || producer.equals(provenance.bound()))) {
                 unstamped = candidate.stats();
             }
         }
@@ -1419,6 +1430,8 @@ public class ExternalSourceCacheService implements Closeable {
         Provenance provenance,
         @Nullable List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> fallback
     ) {
+        // A mixed contribution's version is its stamped part's: the ambiguity check below must see every version.
+        Provenance scan = provenance.bound() == null ? provenance : Provenance.UNKNOWN;
         List<Map.Entry<SchemaCacheKey, SchemaCacheEntry>> matches = new ArrayList<>();
         // Cache.forEach iterates each segment's HashMap under the segment's readLock, making it safe
         // against concurrent LRU mutations: promote() (called by get(), computeIfAbsent, etc. on any
@@ -1427,7 +1440,7 @@ public class ExternalSourceCacheService implements Closeable {
         // are therefore unsafe here. Do NOT call get() or put() inside the forEach consumer — the
         // segment readLock is not reentrant and put() acquires the segment writeLock.
         schemaStore.forEach((key, existing) -> {
-            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint, provenance)) {
+            if (matchesContribution(key, existing, path, mtimeMillis, fingerprint, scan)) {
                 matches.add(Map.entry(key, existing));
             }
         });
@@ -1439,7 +1452,7 @@ public class ExternalSourceCacheService implements Closeable {
             int recovered = 0;
             for (Map.Entry<SchemaCacheKey, SchemaCacheEntry> candidate : fallback) {
                 if (liveKeys.contains(candidate.getKey()) == false
-                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint, provenance)) {
+                    && matchesContribution(candidate.getKey(), candidate.getValue(), path, mtimeMillis, fingerprint, scan)) {
                     matches.add(candidate);
                     recovered++;
                 }
@@ -1448,12 +1461,15 @@ public class ExternalSourceCacheService implements Closeable {
                 logger.debug("recovering [{}] cache entries for [{}] swept by a sibling commit", recovered, path);
             }
         }
-        if (provenance.bound() != null
-            && matches.stream().anyMatch(m -> provenance.bound().equals(m.getKey().dataset().producer()) == false)) {
-            // The stamped part names its store, and the unstamped part may be another's: a record of any other store
-            // in reach makes the whole ambiguous, which also covers the bound store's own record having been evicted.
-            logger.debug("refusing to enrich entries for [{}]: a mixed contribution may belong to another source", path);
-            return List.of();
+        if (provenance.bound() != null) {
+            if (matches.stream().anyMatch(m -> provenance.bound().equals(m.getKey().dataset().producer()) == false)) {
+                // The stamped part names its store, and the unstamped part may be another's: a record of any other store
+                // in reach, at any version, makes the whole ambiguous, which also covers the bound store's own record
+                // having been evicted.
+                logger.debug("refusing to enrich entries for [{}]: a mixed contribution may belong to another source", path);
+                return List.of();
+            }
+            matches.removeIf(m -> provenance.matches(m.getKey()) == false);
         }
         if (matches.size() > 1) {
             // Participants only, which is what this compared before the three components were bundled into one
@@ -1859,13 +1875,16 @@ public class ExternalSourceCacheService implements Closeable {
             // rolling restart, config drift), merging this delta's ordinals into it would let the 0..K fold
             // serve a silently wrong count over a "complete" cover. Clear the stale-grid state and restart
             // accumulation on this delta's grid (safe-miss, never mixed). Stripes with NO stamp predate the
-            // stamp — their grid is unknowable, same reset.
+            // stamp — their grid is unknowable, same reset. Likewise for the object version the stripes were read at.
             Object entryGrid = enriched.get(ExternalStats.STRIPE_GRID_KEY);
             boolean gridMatches = entryGrid instanceof Number n && n.longValue() == delta.stripeSize();
-            if (gridMatches == false) {
+            if (gridMatches == false || Objects.equals(enriched.get(ExternalStats.STRIPE_VERSION_KEY), provenance.version()) == false) {
                 clearStripeState(enriched);
             }
             enriched.put(ExternalStats.STRIPE_GRID_KEY, delta.stripeSize());
+            if (provenance.version() != null) {
+                enriched.put(ExternalStats.STRIPE_VERSION_KEY, provenance.version());
+            }
             for (Map.Entry<Long, Map<String, Object>> stripe : delta.stripes().entrySet()) {
                 // Push the resolved column type down to each stripe's min/max before it is stored, so the
                 // 0..K fold (foldCommittedStripes -> mergeStatistics) never folds a Long extremum against a
@@ -2054,7 +2073,7 @@ public class ExternalSourceCacheService implements Closeable {
 
     /**
      * Drops the per-stripe accumulation state ({@code _stats.stripe.<k>} sub-entries, EOF marker, grid
-     * stamp) from an entry's metadata, once the stripes can no longer contribute. Two call sites:
+     * and version stamps) from an entry's metadata, once the stripes can no longer contribute. Two call sites:
      * <ul>
      *   <li>After {@link #foldCommittedStripes} materializes the whole-file {@code _stats.*}, as weight
      *   compaction — the stripes' only purpose was composing partial knowledge until the file was fully
@@ -2064,8 +2083,8 @@ public class ExternalSourceCacheService implements Closeable {
      *   safe because the file is fully known: a later scan of the same (path, mtime, fingerprint)
      *   re-emits identical stripes idempotently, and a partial re-scan folds to null but leaves the
      *   committed whole-file stats in place.</li>
-     *   <li>On the grid-mismatch reset in {@link #applyStripeDelta} — stale-grid ordinals are
-     *   incomparable with the delta's, so accumulation restarts on the delta's grid.</li>
+     *   <li>On the grid- or version-mismatch reset in {@link #applyStripeDelta} — stale-grid ordinals, or
+     *   stripes of another object version, are incomparable with the delta's, so accumulation restarts.</li>
      * </ul>
      */
     private static void clearStripeState(Map<String, Object> enriched) {

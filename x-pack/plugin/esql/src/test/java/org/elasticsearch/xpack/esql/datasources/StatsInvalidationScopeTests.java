@@ -88,6 +88,7 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         ExternalStats.STRIPE_ENTRY_PREFIX,
         ExternalStats.STRIPE_LAST_INDEX_KEY,
         ExternalStats.STRIPE_GRID_KEY,
+        ExternalStats.STRIPE_VERSION_KEY,
         // A licence attached to the row count, not a measurement of its own: it records that the producing policy
         // makes the count read-config-independent. Invalidated with the entry that carries it.
         ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY
@@ -191,7 +192,8 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         Map.entry(ExternalStats.STRIPE_AT_END_KEY, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(ExternalStats.STRIPE_ENTRY_PREFIX, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(ExternalStats.STRIPE_LAST_INDEX_KEY, FoldBehaviour.MODEL_INTERNAL),
-        Map.entry(ExternalStats.STRIPE_GRID_KEY, FoldBehaviour.MODEL_INTERNAL)
+        Map.entry(ExternalStats.STRIPE_GRID_KEY, FoldBehaviour.MODEL_INTERNAL),
+        Map.entry(ExternalStats.STRIPE_VERSION_KEY, FoldBehaviour.MODEL_INTERNAL)
     );
 
     /** Every classified key must also declare what the multi-file merge does to it. */

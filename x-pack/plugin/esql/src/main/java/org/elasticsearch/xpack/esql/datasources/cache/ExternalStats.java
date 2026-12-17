@@ -200,16 +200,25 @@ public final class ExternalStats {
      * stripe state and re-stamps — accumulation restarts on the new grid (safe-miss, never mixed).
      */
     public static final String STRIPE_GRID_KEY = "_stats.stripe_grid";
+    /**
+     * The object version ({@link #OBJECT_VERSION_KEY}) the entry's committed stripes were read at, absent when unknown.
+     * Like the grid, a delta of another (or an unknown) version clears the stripe state, so a record that knows no
+     * version cannot complete a cover from stripes of two versions committed by separate reconciles.
+     */
+    public static final String STRIPE_VERSION_KEY = "_stats.stripe_version";
 
     /**
      * True for the coordinator-cache per-stripe bookkeeping keys ({@link #STRIPE_ENTRY_PREFIX} sub-entries,
-     * {@link #STRIPE_LAST_INDEX_KEY}, {@link #STRIPE_GRID_KEY}) — the accumulation state behind the
+     * {@link #STRIPE_LAST_INDEX_KEY}, {@link #STRIPE_GRID_KEY}, {@link #STRIPE_VERSION_KEY}) — the accumulation state behind the
      * {@code 0..K} whole-file fold. They have no consumer outside {@code ExternalSourceCacheService}: the
      * resolver strips them off the plan wire and the cache clears them once they can no longer contribute
-     * (complete fold, stale grid). This predicate is the single definition of that key set.
+     * (complete fold, stale grid or version). This predicate is the single definition of that key set.
      */
     public static boolean isStripeBookkeeping(String key) {
-        return key.startsWith(STRIPE_ENTRY_PREFIX) || key.equals(STRIPE_LAST_INDEX_KEY) || key.equals(STRIPE_GRID_KEY);
+        return key.startsWith(STRIPE_ENTRY_PREFIX)
+            || key.equals(STRIPE_LAST_INDEX_KEY)
+            || key.equals(STRIPE_GRID_KEY)
+            || key.equals(STRIPE_VERSION_KEY);
     }
 
     private ExternalStats() {}

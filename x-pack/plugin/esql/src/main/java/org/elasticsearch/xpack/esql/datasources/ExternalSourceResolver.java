@@ -2879,8 +2879,12 @@ public class ExternalSourceResolver {
         // is a real fallback hit rate.
         cacheService.recordDatasetAggregateMiss();
         Map<String, Long> pathToMtime = new HashMap<>(listing.fileCount());
+        Map<String, String> pathToVersion = new HashMap<>();
         for (int i = 0; i < listing.fileCount(); i++) {
             pathToMtime.put(listing.path(i).toString(), listing.lastModifiedMillis(i));
+            if (listing.version(i) != null) {
+                pathToVersion.put(listing.path(i).toString(), listing.version(i));
+            }
         }
         Map<String, Object> referenceMetadata = referenceMeta.sourceMetadata();
         Object stamped = referenceMetadata != null ? referenceMetadata.get(ExternalStats.CONFIG_FINGERPRINT_KEY) : null;
@@ -2894,6 +2898,7 @@ public class ExternalSourceResolver {
             listing.fileCount(),
             fingerprint,
             pathToReadConfig,
+            pathToVersion,
             referenceMeta.sourceType(),
             listing.originalPattern()
         );

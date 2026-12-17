@@ -706,7 +706,7 @@ public class ComputeService {
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
         return plan.transformUp(ExternalSourceExec.class, exec -> {
-            if (limitOnly && exec.listingContinuation() != null) {
+            if (exec.listingContinuation() != null && (limitOnly || exec.listingContinuation().reducing())) {
                 return exec;
             }
             List<ExternalSplit> splits = exec.splits();
@@ -1204,7 +1204,7 @@ public class ComputeService {
             ExternalDistributionStrategy.hasReducingOperator(plan),
             plannedFor,
             ActionListener.wrap(rewritten -> {
-                if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
+                if (hasListingContinuation(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);

@@ -7,18 +7,31 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
@@ -29,6 +42,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Min;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -2002,7 +2018,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
         PlainActionFuture<Void> cancelFuture = new PlainActionFuture<>();
         cancelQ.refill(() -> true).addListener(cancelFuture);
         Exception thrown = expectThrows(Exception.class, () -> cancelFuture.actionGet(10, TimeUnit.SECONDS));
-        assertNotNull(org.elasticsearch.ExceptionsHelper.unwrap(thrown, TaskCancelledException.class));
+        assertNotNull(ExceptionsHelper.unwrap(thrown, TaskCancelledException.class));
         cancelQ.close();
     }
 
@@ -2041,5 +2057,755 @@ public class ExternalSliceQueueTests extends ESTestCase {
         RuntimeException seen = expectThrows(RuntimeException.class, () -> future.actionGet(1, TimeUnit.SECONDS));
         assertEquals("lease close boom", seen.getMessage());
         assertEquals(0, seen.getSuppressed().length);
+    }
+
+    private static PagedStatsFoldSpec countMinMaxSpec(String colName, boolean implicitNulls) {
+        FieldAttribute valAttr = new FieldAttribute(
+            Source.EMPTY,
+            colName,
+            new EsField(colName, DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        return new PagedStatsFoldSpec(
+            List.of(
+                new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")),
+                new Count(Source.EMPTY, valAttr),
+                new Min(Source.EMPTY, valAttr),
+                new Max(Source.EMPTY, valAttr)
+            ),
+            List.of(DataType.LONG, DataType.LONG, DataType.LONG, DataType.LONG),
+            implicitNulls,
+            Set.of(),
+            AttributeSet.of(valAttr)
+        );
+    }
+
+    private static FileSplit splitWithLongStats(
+        String path,
+        long offset,
+        long length,
+        String colName,
+        long rows,
+        long nulls,
+        Long min,
+        Long max
+    ) {
+        SplitStats.Builder builder = new SplitStats.Builder().rowCount(rows);
+        int col = builder.addColumn(colName);
+        builder.nullCount(col, nulls);
+        if (min != null) {
+            builder.min(col, min);
+        }
+        if (max != null) {
+            builder.max(col, max);
+        }
+        return FileSplit.withSplitStats("test", StoragePath.of(path), offset, length, "parquet", Map.of(), Map.of(), null, builder.build());
+    }
+
+    public void testPagedStatsFoldAllServableReleasesImmediatelyAndCompletesAtEof() throws Exception {
+        AtomicInteger page1Released = new AtomicInteger();
+        AtomicInteger page2Released = new AtomicInteger();
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 2, 5L, 20L)),
+            continuation("tok-1", null, page1Released::incrementAndGet).withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        assertEquals("all-servable Page 1 must release reservation immediately", 1, page1Released.get());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(1, queue.admittedFiles());
+        assertEquals(0, queue.remaining());
+        assertFalse(queue.isStatsFoldDone());
+
+        PlainActionFuture<Void> waiter = new PlainActionFuture<>();
+        queue.waitForStatsFold().addListener(waiter);
+        assertFalse(waiter.isDone());
+
+        queue.setRefill((cont, cancelled, listener) -> {
+            SplitDiscoveryResult page2 = new SplitDiscoveryResult(
+                List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 1, -3L, 12L)),
+                1,
+                false,
+                0L,
+                null,
+                null,
+                List.of()
+            ).withPlanningReservation(page2Released::incrementAndGet);
+            listener.onResponse(page2);
+        });
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals("all-servable Page 2 must release reservation immediately", 1, page2Released.get());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(2, queue.admittedFiles());
+        assertTrue(queue.isStatsFoldDone());
+        assertNull(waiter.actionGet(1, TimeUnit.SECONDS));
+
+        Page page = queue.takeStatsFoldPage();
+        assertNotNull(page);
+        assertEquals(15L, ((LongBlock) page.getBlock(0)).getLong(0));
+        assertTrue(((BooleanBlock) page.getBlock(1)).getBoolean(0));
+        assertEquals(12L, ((LongBlock) page.getBlock(2)).getLong(0));
+        assertEquals(-3L, ((LongBlock) page.getBlock(4)).getLong(0));
+        assertEquals(20L, ((LongBlock) page.getBlock(6)).getLong(0));
+        assertNull("takeStatsFoldPage must consume page once", queue.takeStatsFoldPage());
+    }
+
+    public void testPagedStatsFoldMixedServableAndUnservableCoalescesRemainderOnly() throws Exception {
+        AtomicInteger page1Released = new AtomicInteger();
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        List<ExternalSplit> page1 = new ArrayList<>();
+        page1.add(splitWithLongStats("s3://bucket/servable.parquet", 0, 1024, "v", 4, 0, 100L, 200L));
+        // 35 unservable splits (> SplitCoalescer.COALESCING_THRESHOLD) -> must coalesce remainder only.
+        for (int i = 0; i < 35; i++) {
+            page1.add(fileSplit("s3://bucket/unservable-" + i + ".parquet"));
+        }
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            page1,
+            continuation("tok-1", null, page1Released::incrementAndGet).withPagedStatsFoldSpec(spec),
+            2,
+            2
+        );
+        assertEquals(0, page1Released.get());
+        assertEquals(35, queue.residentFiles());
+        assertEquals(36, queue.admittedFiles());
+        assertTrue("unservable remainder must coalesce without tainting servable splits", queue.remaining() < 35);
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()))
+        );
+        while (queue.nextSplit() != null) {
+            queue.releaseClaim();
+        }
+        assertEquals(1, page1Released.get());
+        assertTrue(queue.isStatsFoldDone());
+        Page page = queue.takeStatsFoldPage();
+        assertNotNull(page);
+        assertEquals(4L, ((LongBlock) page.getBlock(0)).getLong(0));
+        assertEquals(100L, ((LongBlock) page.getBlock(4)).getLong(0));
+        assertEquals(200L, ((LongBlock) page.getBlock(6)).getLong(0));
+    }
+
+    public void testPagedStatsFoldMultiRangeSingleFileAndAllNullExtremum() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        // Multiple byte-range splits from one file: empty range, all-null range, and populated range.
+        FileSplit emptyRange = splitWithLongStats("s3://bucket/multi.parquet", 0, 128, "v", 0, 0, null, null);
+        FileSplit allNullRange = splitWithLongStats("s3://bucket/multi.parquet", 128, 256, "v", 7, 7, null, null);
+        FileSplit valueRange = splitWithLongStats("s3://bucket/multi.parquet", 384, 512, "v", 3, 1, 11L, 42L);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(emptyRange, allNullRange, valueRange),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        assertEquals(0, queue.remaining());
+        assertEquals(1, queue.admittedFiles());
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()))
+        );
+        assertTrue(queue.refill(() -> false).isDone());
+        Page page = queue.takeStatsFoldPage();
+        assertNotNull(page);
+        assertEquals(10L, ((LongBlock) page.getBlock(0)).getLong(0));
+        assertEquals(2L, ((LongBlock) page.getBlock(2)).getLong(0));
+        assertEquals(11L, ((LongBlock) page.getBlock(4)).getLong(0));
+        assertEquals(42L, ((LongBlock) page.getBlock(6)).getLong(0));
+
+        // All-null across every range must still fold (COUNT(v) = 0, MIN(v) = null, MAX(v) = null).
+        ExternalSliceQueue allNullQueue = new ExternalSliceQueue(
+            List.of(
+                splitWithLongStats("s3://bucket/nulls.parquet", 0, 128, "v", 0, 0, null, null),
+                splitWithLongStats("s3://bucket/nulls.parquet", 128, 256, "v", 5, 5, null, null)
+            ),
+            continuation("tok-2").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        allNullQueue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()))
+        );
+        assertTrue(allNullQueue.refill(() -> false).isDone());
+        Page allNullPage = allNullQueue.takeStatsFoldPage();
+        assertNotNull(allNullPage);
+        assertEquals(5L, ((LongBlock) allNullPage.getBlock(0)).getLong(0));
+        assertEquals(0L, ((LongBlock) allNullPage.getBlock(2)).getLong(0));
+        assertTrue(allNullPage.getBlock(4).isNull(0));
+        assertTrue(allNullPage.getBlock(6).isNull(0));
+    }
+
+    public void testPagedStatsFoldCancelOrFailureFailsWaiterAndReleasesReservations() throws Exception {
+        AtomicInteger page1Released = new AtomicInteger();
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        ExternalSliceQueue closeQueue = new ExternalSliceQueue(
+            List.of(
+                splitWithLongStats("s3://bucket/servable.parquet", 0, 1024, "v", 10, 0, 1L, 10L),
+                fileSplit("s3://bucket/unservable.parquet")
+            ),
+            continuation("tok-1", null, page1Released::incrementAndGet).withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        PlainActionFuture<Void> closeWaiter = new PlainActionFuture<>();
+        closeQueue.waitForStatsFold().addListener(closeWaiter);
+        closeQueue.close();
+        assertEquals("close before EOF must release Page 1 reservation", 1, page1Released.get());
+        assertEquals(0, closeQueue.residentFiles());
+        Exception closeErr = expectThrows(Exception.class, () -> closeWaiter.actionGet(1, TimeUnit.SECONDS));
+        assertNotNull(ExceptionsHelper.unwrap(closeErr, TaskCancelledException.class));
+
+        ExternalSliceQueue failQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/servable.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+            continuation("tok-2").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        PlainActionFuture<Void> failWaiter = new PlainActionFuture<>();
+        failQueue.waitForStatsFold().addListener(failWaiter);
+        failQueue.setRefill((cont, cancelled, listener) -> listener.onFailure(new IOException("listing boom")));
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        failQueue.refill(() -> false).addListener(refillFuture);
+        Exception refillErr = expectThrows(Exception.class, () -> refillFuture.actionGet(1, TimeUnit.SECONDS));
+        assertNotNull(ExceptionsHelper.unwrap(refillErr, IOException.class));
+        Exception failErr = expectThrows(Exception.class, () -> failWaiter.actionGet(1, TimeUnit.SECONDS));
+        assertNotNull(ExceptionsHelper.unwrap(failErr, IOException.class));
+    }
+
+    public void testPagedStatsFoldAllUnservableEmitsNullPageAtEof() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", false);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        assertEquals(1, queue.remaining());
+        assertEquals(1, queue.admittedFiles());
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()))
+        );
+        assertNotNull(queue.nextSplit());
+        queue.releaseClaim();
+        assertTrue(queue.isStatsFoldDone());
+        assertNull("zero folded splits must produce null MATCH page", queue.takeStatsFoldPage());
+    }
+
+    public void testPagedStatsFoldWaitsForEofCleanupAndAbortsIfCleanupThrows() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(new NoopCircuitBreaker("test"))) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1Lease = run.reservePage(1024);
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+                continuation("tok-1", null, page1Lease).withPagedStatsFoldSpec(spec),
+                1,
+                1
+            );
+            assertEquals(0, run.held());
+
+            PlainActionFuture<Void> waiter = new PlainActionFuture<>();
+            queue.waitForStatsFold().addListener(waiter);
+
+            CountDownLatch cleanupEntered = new CountDownLatch(1);
+            CountDownLatch allowCleanupExit = new CountDownLatch(1);
+            Releasable page2Lease = run.reservePage(2048);
+            Releasable throwingEofLease = () -> {
+                page2Lease.close();
+                cleanupEntered.countDown();
+                try {
+                    assertTrue(allowCleanupExit.await(5, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                throw new RuntimeException("eof cleanup boom");
+            };
+            queue.setRefill(
+                (cont, cancelled, listener) -> listener.onResponse(
+                    new SplitDiscoveryResult(
+                        List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 0, 2L, 20L)),
+                        1,
+                        false,
+                        0L,
+                        null,
+                        null,
+                        List.of()
+                    ).withPlanningReservation(throwingEofLease)
+                )
+            );
+
+            PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+            Thread worker = new Thread(() -> queue.refill(() -> false).addListener(refillFuture));
+            worker.start();
+            try {
+                assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS));
+                assertFalse("statsFold must not publish before EOF cleanup finishes", waiter.isDone());
+                assertFalse("queue must not report statsFold done before EOF cleanup finishes", queue.isStatsFoldDone());
+                allowCleanupExit.countDown();
+
+                Exception refillErr = expectThrows(Exception.class, () -> refillFuture.actionGet(5, TimeUnit.SECONDS));
+                assertEquals("eof cleanup boom", ExceptionsHelper.unwrap(refillErr, RuntimeException.class).getMessage());
+                Exception waiterErr = expectThrows(Exception.class, () -> waiter.actionGet(5, TimeUnit.SECONDS));
+                assertEquals("eof cleanup boom", ExceptionsHelper.unwrap(waiterErr, RuntimeException.class).getMessage());
+                RuntimeException takeErr = expectThrows(RuntimeException.class, queue::takeStatsFoldPage);
+                assertEquals("eof cleanup boom", takeErr.getMessage());
+                assertEquals(0, run.held());
+            } finally {
+                allowCleanupExit.countDown();
+                worker.join(5000);
+            }
+        }
+    }
+
+    public void testPagedStatsFoldMixedPagesBoundPeakReservation() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        final long pageBytes = 4096L;
+        final int pages = 10;
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(new NoopCircuitBreaker("test"))) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            // Two unservable splits per page with lowWater=1: claiming the 1st leaves 1 unclaimed
+            // on the old page (keeping its lease held) while kicking refill for the next page,
+            // genuinely overlapping 2 page leases (8192 B). Claiming the 2nd drops back to 4096 B.
+            ExternalSliceQueue queue = new ExternalSliceQueue(
+                List.of(
+                    splitWithLongStats("s3://bucket/p0-s.parquet", 0, 1024, "v", 2, 0, 1L, 2L),
+                    fileSplit("s3://bucket/p0-u0.parquet"),
+                    fileSplit("s3://bucket/p0-u1.parquet")
+                ),
+                continuation("tok-1", null, run.reservePage(pageBytes)).withPagedStatsFoldSpec(spec),
+                1,
+                1
+            );
+            long peakHeld = run.held();
+            AtomicInteger pageCursor = new AtomicInteger(1);
+            queue.setRefill((cont, cancelled, listener) -> {
+                int p = pageCursor.getAndIncrement();
+                String nextTok = p + 1 < pages ? "tok-" + (p + 1) : null;
+                listener.onResponse(
+                    new SplitDiscoveryResult(
+                        List.of(
+                            splitWithLongStats("s3://bucket/p" + p + "-s.parquet", 0, 1024, "v", 2, 0, 1L, 10L),
+                            fileSplit("s3://bucket/p" + p + "-u0.parquet"),
+                            fileSplit("s3://bucket/p" + p + "-u1.parquet")
+                        ),
+                        3,
+                        false,
+                        0L
+                    ).withResume(nextTok == null ? null : new ListingResume(nextTok, 0, 0))
+                        .withPlanningReservation(run.reservePage(pageBytes))
+                );
+            });
+            for (int p = 0; p < pages; p++) {
+                // Claiming 1st unservable split leaves 2nd unclaimed (<= lowWater=1) -> overlaps 2 pages.
+                assertNotNull(queue.nextSplit());
+                queue.releaseClaim();
+                peakHeld = Math.max(peakHeld, run.held());
+                // Claiming 2nd unservable split releases old page lease.
+                assertNotNull(queue.nextSplit());
+                queue.releaseClaim();
+                peakHeld = Math.max(peakHeld, run.held());
+            }
+            assertNull(queue.nextSplit());
+            assertEquals("peak held must stay bounded to the 2-page low-water window, not full dataset", 2 * pageBytes, peakHeld);
+            assertEquals(0L, run.held());
+            assertTrue(queue.isStatsFoldDone());
+            Page page = queue.takeStatsFoldPage();
+            assertNotNull(page);
+            assertEquals(20L, ((LongBlock) page.getBlock(0)).getLong(0));
+        }
+    }
+
+    public void testPagedStatsFoldCloseAfterEofPreservesMatchPageAndConsumerCloseReleasesUntakenPage() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+
+        // 1. Scan shutdown (queue.close()) after clean EOF must preserve the MATCH page for its consumer.
+        ExternalSliceQueue scanCloseQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 2, 5L, 20L)),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        scanCloseQueue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(
+                    List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 1, -3L, 12L)),
+                    1,
+                    false,
+                    0L,
+                    null,
+                    null,
+                    List.of()
+                )
+            )
+        );
+        assertTrue(scanCloseQueue.refill(() -> false).isDone());
+        assertTrue(scanCloseQueue.isStatsFoldDone());
+
+        // Simulate final scan driver closing the queue before AsyncMatchSourceOperator runs.
+        scanCloseQueue.close();
+        Page preserved = scanCloseQueue.takeStatsFoldPage();
+        assertNotNull("scan close after clean EOF must not discard published MATCH page", preserved);
+        Block preservedBlock = preserved.getBlock(0);
+        assertEquals(15L, ((LongBlock) preservedBlock).getLong(0));
+        assertEquals(12L, ((LongBlock) preserved.getBlock(2)).getLong(0));
+        assertEquals(-3L, ((LongBlock) preserved.getBlock(4)).getLong(0));
+        assertEquals(20L, ((LongBlock) preserved.getBlock(6)).getLong(0));
+        scanCloseQueue.closeStatsFoldConsumer();
+        // Consumer close after page was already taken must not close the caller-owned page.
+        assertFalse(preservedBlock.isReleased());
+        assertEquals(15L, ((LongBlock) preserved.getBlock(0)).getLong(0));
+        preserved.close();
+        assertTrue(preservedBlock.isReleased());
+
+        // 2. If MATCH consumer closes without taking the published page, closeStatsFoldConsumer() releases it.
+        ExternalSliceQueue untakenQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/c.parquet", 0, 1024, "v", 7, 0, 1L, 7L)),
+            continuation("tok-2").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        untakenQueue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()))
+        );
+        assertTrue(untakenQueue.refill(() -> false).isDone());
+        Page untakenPage = untakenQueue.peekStatsFoldPageForTest();
+        assertNotNull(untakenPage);
+        Block untakenBlock = untakenPage.getBlock(0);
+        assertFalse(untakenBlock.isReleased());
+        untakenQueue.close();
+        assertFalse("scan close must not release untaken MATCH page blocks", untakenBlock.isReleased());
+        untakenQueue.closeStatsFoldConsumer();
+        assertTrue("consumer close must release untaken MATCH page blocks", untakenBlock.isReleased());
+        expectThrows(IllegalStateException.class, () -> untakenPage.getBlock(0));
+        assertNull("untaken MATCH page must be claimed and released on consumer close", untakenQueue.takeStatsFoldPage());
+    }
+
+    public void testPagedStatsFoldCloseDuringGatedThrowingFanOutCloseFailsMatchWithoutStealingFanOut() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        CountDownLatch refundEntered = new CountDownLatch(1);
+        CountDownLatch allowRefundExit = new CountDownLatch(1);
+        Releasable gatedRefund = () -> {
+            refundEntered.countDown();
+            try {
+                assertTrue(allowRefundExit.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        AtomicInteger fanOutCloseCalls = new AtomicInteger();
+        Releasable throwingFanOut = () -> {
+            fanOutCloseCalls.incrementAndGet();
+            throw new RuntimeException("boom fanOut");
+        };
+        ListingContinuation cont = new ListingContinuation(
+            new SplitDiscoveryContext(
+                new SimpleSourceMetadata(List.of(), "parquet", "file:///test/*.parquet"),
+                FileList.EMPTY,
+                Map.of(),
+                PartitionMetadata.EMPTY,
+                List.of()
+            ).withPagedListing(true),
+            new ListingResume("tok-1", 1, 1, 0, throwingFanOut)
+        ).withPagedStatsFoldSpec(spec);
+
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+            cont,
+            1,
+            1
+        );
+        PlainActionFuture<Void> waiter = new PlainActionFuture<>();
+        queue.waitForStatsFold().addListener(waiter);
+        queue.setRefill(
+            (c, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(
+                    List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 0, 2L, 20L)),
+                    1,
+                    false,
+                    0L,
+                    null,
+                    null,
+                    List.of()
+                ).withPlanningReservation(gatedRefund)
+            )
+        );
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        Thread worker = new Thread(() -> queue.refill(() -> false).addListener(refillFuture));
+        worker.start();
+        try {
+            assertTrue(refundEntered.await(5, TimeUnit.SECONDS));
+            assertTrue("queue must stay pending while EOF detached refund is in flight", queue.listingState().needsRefill());
+            queue.close();
+            assertEquals("close() must not steal fanOut while EOF detached refund is parked", 0, fanOutCloseCalls.get());
+            assertFalse("MATCH must wait until EOF cleanup and fanOut.close() settle", waiter.isDone());
+            assertFalse(queue.isStatsFoldDone());
+
+            allowRefundExit.countDown();
+
+            RuntimeException waiterErr = expectThrows(RuntimeException.class, () -> waiter.actionGet(5, TimeUnit.SECONDS));
+            assertEquals("boom fanOut", waiterErr.getMessage());
+            RuntimeException refillErr = expectThrows(RuntimeException.class, () -> refillFuture.actionGet(5, TimeUnit.SECONDS));
+            assertEquals("boom fanOut", refillErr.getMessage());
+            RuntimeException takeErr = expectThrows(RuntimeException.class, queue::takeStatsFoldPage);
+            assertEquals("boom fanOut", takeErr.getMessage());
+            assertEquals(1, fanOutCloseCalls.get());
+        } finally {
+            allowRefundExit.countDown();
+            worker.join(5000);
+        }
+    }
+
+    public void testPagedStatsFoldThrowingErrorWaiterPreservesPageAndSettlesRefill() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+
+        // 1. Throwing Error from a statsFold callback must still settle refill and leave the stored page valid for take().
+        ExternalSliceQueue takeQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        takeQueue.waitForStatsFold().addListener(ActionListener.wrap(v -> { throw new AssertionError("waiter error"); }, e -> {}));
+        AtomicReference<Throwable> workerThrown = new AtomicReference<>();
+        CountDownLatch workerDone = new CountDownLatch(1);
+        takeQueue.setRefill((c, cancelled, listener) -> {
+            Thread t = new Thread(() -> {
+                try {
+                    listener.onResponse(
+                        new SplitDiscoveryResult(
+                            List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 0, -3L, 20L)),
+                            1,
+                            false,
+                            0L,
+                            null,
+                            null,
+                            List.of()
+                        )
+                    );
+                } catch (Throwable err) {
+                    workerThrown.set(err);
+                } finally {
+                    workerDone.countDown();
+                }
+            });
+            t.start();
+        });
+        SubscribableListener<Void> refillListener = takeQueue.refill(() -> false);
+        assertTrue(workerDone.await(5, TimeUnit.SECONDS));
+        assertTrue(workerThrown.get() instanceof AssertionError);
+        assertEquals("waiter error", workerThrown.get().getMessage());
+        assertTrue("refill must be settled even when statsFold callback throws Error", refillListener.isDone());
+        assertTrue("refill must settle cleanly after statsFold stored page", refillListener.isSuccess());
+        assertFalse(takeQueue.isRefillInFlight());
+        assertFalse(takeQueue.listingState().needsRefill());
+        assertTrue(takeQueue.isStatsFoldDone());
+
+        Page preserved = takeQueue.takeStatsFoldPage();
+        assertNotNull("stored MATCH page must remain valid after callback Error", preserved);
+        Block preservedBlock = preserved.getBlock(0);
+        assertFalse(preservedBlock.isReleased());
+        assertEquals(15L, ((LongBlock) preservedBlock).getLong(0));
+        assertEquals(-3L, ((LongBlock) preserved.getBlock(4)).getLong(0));
+        assertEquals(20L, ((LongBlock) preserved.getBlock(6)).getLong(0));
+        preserved.close();
+        assertTrue(preservedBlock.isReleased());
+
+        // 2. When the page is not taken after a callback Error, closeStatsFoldConsumer() still releases it cleanly.
+        ExternalSliceQueue disposeQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/c.parquet", 0, 1024, "v", 7, 0, 2L, 9L)),
+            continuation("tok-2").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        disposeQueue.waitForStatsFold().addListener(ActionListener.wrap(v -> { throw new AssertionError("waiter error"); }, e -> {}));
+        AtomicReference<Throwable> disposeThrown = new AtomicReference<>();
+        CountDownLatch disposeDone = new CountDownLatch(1);
+        disposeQueue.setRefill((c, cancelled, listener) -> {
+            Thread t = new Thread(() -> {
+                try {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()));
+                } catch (Throwable err) {
+                    disposeThrown.set(err);
+                } finally {
+                    disposeDone.countDown();
+                }
+            });
+            t.start();
+        });
+        SubscribableListener<Void> disposeRefill = disposeQueue.refill(() -> false);
+        assertTrue(disposeDone.await(5, TimeUnit.SECONDS));
+        assertTrue(disposeThrown.get() instanceof AssertionError);
+        assertTrue(disposeRefill.isDone());
+        assertTrue(disposeRefill.isSuccess());
+
+        Page untakenPage = disposeQueue.peekStatsFoldPageForTest();
+        assertNotNull(untakenPage);
+        Block untakenBlock = untakenPage.getBlock(0);
+        assertFalse(untakenBlock.isReleased());
+        disposeQueue.closeStatsFoldConsumer();
+        assertTrue(untakenBlock.isReleased());
+        expectThrows(IllegalStateException.class, () -> untakenPage.getBlock(0));
+        assertNull(disposeQueue.takeStatsFoldPage());
+    }
+
+    public void testPagedStatsFoldConsumerCloseBeforeRefundWithThrowingErrorWaiterReleasesCleanly() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+
+        // 1. Consumer close while EOF refund is parked skips Page allocation even when a waiter throws Error.
+        ExternalSliceQueue preClosedQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        preClosedQueue.waitForStatsFold().addListener(ActionListener.wrap(v -> { throw new AssertionError("waiter error"); }, e -> {}));
+        CountDownLatch refundEntered = new CountDownLatch(1);
+        CountDownLatch allowRefundExit = new CountDownLatch(1);
+        Releasable gatedRefund = () -> {
+            refundEntered.countDown();
+            try {
+                assertTrue(allowRefundExit.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        AtomicReference<Throwable> workerThrown = new AtomicReference<>();
+        CountDownLatch workerDone = new CountDownLatch(1);
+        preClosedQueue.setRefill((c, cancelled, listener) -> {
+            Thread t = new Thread(() -> {
+                try {
+                    listener.onResponse(
+                        new SplitDiscoveryResult(
+                            List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 0, 2L, 20L)),
+                            1,
+                            false,
+                            0L,
+                            null,
+                            null,
+                            List.of()
+                        ).withPlanningReservation(gatedRefund)
+                    );
+                } catch (Throwable err) {
+                    workerThrown.set(err);
+                } finally {
+                    workerDone.countDown();
+                }
+            });
+            t.start();
+        });
+        SubscribableListener<Void> refillListener = preClosedQueue.refill(() -> false);
+        try {
+            assertTrue(refundEntered.await(5, TimeUnit.SECONDS));
+            preClosedQueue.closeStatsFoldConsumer();
+            allowRefundExit.countDown();
+            assertTrue(workerDone.await(5, TimeUnit.SECONDS));
+            assertTrue(workerThrown.get() instanceof AssertionError);
+            assertEquals("waiter error", workerThrown.get().getMessage());
+            assertTrue(refillListener.isDone());
+            assertTrue(refillListener.isSuccess());
+            assertFalse(preClosedQueue.isRefillInFlight());
+            assertFalse(preClosedQueue.listingState().needsRefill());
+            assertTrue(preClosedQueue.isStatsFoldDone());
+            assertNull(preClosedQueue.peekStatsFoldPageForTest());
+            assertNull(preClosedQueue.takeStatsFoldPage());
+        } finally {
+            allowRefundExit.countDown();
+        }
+
+        // 2. Consumer close during onResponse (before an Error-throwing waiter aborts later callbacks) releases the Page cleanly.
+        ExternalSliceQueue concurrentCloseQueue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/c.parquet", 0, 1024, "v", 7, 0, 2L, 9L)),
+            continuation("tok-2").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        concurrentCloseQueue.waitForStatsFold().addListener(ActionListener.wrap(v -> {
+            concurrentCloseQueue.closeStatsFoldConsumer();
+            throw new AssertionError("waiter error");
+        }, e -> {}));
+        AtomicReference<Throwable> concurrentThrown = new AtomicReference<>();
+        CountDownLatch concurrentDone = new CountDownLatch(1);
+        concurrentCloseQueue.setRefill((c, cancelled, listener) -> {
+            Thread t = new Thread(() -> {
+                try {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()));
+                } catch (Throwable err) {
+                    concurrentThrown.set(err);
+                } finally {
+                    concurrentDone.countDown();
+                }
+            });
+            t.start();
+        });
+        SubscribableListener<Void> concurrentRefill = concurrentCloseQueue.refill(() -> false);
+        assertTrue(concurrentDone.await(5, TimeUnit.SECONDS));
+        assertTrue(concurrentThrown.get() instanceof AssertionError);
+        assertTrue(concurrentRefill.isDone());
+        assertTrue(concurrentRefill.isSuccess());
+        Page releasedPage = concurrentCloseQueue.peekStatsFoldPageForTest();
+        assertNotNull(releasedPage);
+        expectThrows(IllegalStateException.class, () -> releasedPage.getBlock(0));
+        assertNull(concurrentCloseQueue.takeStatsFoldPage());
+    }
+
+    public void testPagedStatsFoldCloseDuringInFlightEofCleanupPublishesSuccess() throws Exception {
+        PagedStatsFoldSpec spec = countMinMaxSpec("v", true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(splitWithLongStats("s3://bucket/a.parquet", 0, 1024, "v", 10, 0, 1L, 10L)),
+            continuation("tok-1").withPagedStatsFoldSpec(spec),
+            1,
+            1
+        );
+        PlainActionFuture<Void> waiter = new PlainActionFuture<>();
+        queue.waitForStatsFold().addListener(waiter);
+
+        CountDownLatch cleanupEntered = new CountDownLatch(1);
+        CountDownLatch allowCleanupExit = new CountDownLatch(1);
+        Releasable gatedEofLease = () -> {
+            cleanupEntered.countDown();
+            try {
+                assertTrue(allowCleanupExit.await(5, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(
+                    List.of(splitWithLongStats("s3://bucket/b.parquet", 0, 1024, "v", 5, 0, 2L, 20L)),
+                    1,
+                    false,
+                    0L,
+                    null,
+                    null,
+                    List.of()
+                ).withPlanningReservation(gatedEofLease)
+            )
+        );
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        Thread worker = new Thread(() -> queue.refill(() -> false).addListener(refillFuture));
+        worker.start();
+        try {
+            assertTrue(cleanupEntered.await(5, TimeUnit.SECONDS));
+            assertTrue("queue must not report exhaustion while EOF cleanup is in flight", queue.listingState().needsRefill());
+            queue.close();
+            assertFalse("statsFold must wait for EOF cleanup to finish", waiter.isDone());
+            assertFalse(queue.isStatsFoldDone());
+            allowCleanupExit.countDown();
+
+            assertNull(waiter.actionGet(5, TimeUnit.SECONDS));
+            assertNull(refillFuture.actionGet(5, TimeUnit.SECONDS));
+            Page page = queue.takeStatsFoldPage();
+            assertNotNull("clean EOF in flight must still publish non-null MATCH page", page);
+            assertEquals(15L, ((LongBlock) page.getBlock(0)).getLong(0));
+            assertEquals(1L, ((LongBlock) page.getBlock(4)).getLong(0));
+            assertEquals(20L, ((LongBlock) page.getBlock(6)).getLong(0));
+            page.close();
+        } finally {
+            allowCleanupExit.countDown();
+            worker.join(5000);
+        }
     }
 }

@@ -95,27 +95,33 @@ public class SearchLoadMetrics {
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_CPU_NET_METRIC_NAME,
-            "How far this search node's CPU demand sits from an equal split. " +
-                "Positive means adaptive replica selection is sending the node above an equal share.",
+            "The net difference in CPU this search node is handling than if each shard's search work were split evenly across its "
+                + "replicas. That difference is divided by the even split of every active search copy on the node. " +
+                "Positive means the node is handling more CPU than an even distribution.",
             "1",
             this::recordCpuNetDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_CPU_ABSOLUTE_METRIC_NAME,
-            "The absolute sum of this node's CPU deflection.",
+            "The absolute difference in CPU this search node is handling than if each shard's search work were split evenly across its " +
+                "replicas. That difference is divided by the even split of every active search copy on the node. " +
+                "A larger number means the copies are further from an even distribution.",
             "1",
             this::recordCpuAbsoluteDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_THREADS_NET_METRIC_NAME,
-            "How far this search node's thread demand sits from an equal split. " +
-                "Positive means adaptive replica selection is sending the node above an equal share.",
+            "The net difference in threads this search node is using than if each shard's search work were split evenly "
+                + "across its replicas. That difference is divided by the even split of every active search copy on the node. " +
+                "Positive means the node is using more threads than an even distribution.",
             "1",
             this::recordThreadsNetDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_THREADS_ABSOLUTE_METRIC_NAME,
-            "The absolute sum of this node's threads deflection.",
+            "The absolute difference in threads this search node is using than if each shard's search work were split evenly "
+                + "across its replicas. That difference is divided by the even split of every active search copy on the node. "
+                + "A larger number means the copies are further from an even split.",
             "1",
             this::recordThreadsAbsoluteDeflection
         );
@@ -294,22 +300,22 @@ public class SearchLoadMetrics {
 
     // visible for testing
     final void recordCpuNetDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingCpuNetDeflection, measurement, ArsDeflection::netCpu);
+        recordDeflectionForEachNode(pendingCpuNetDeflection, measurement, ArsDeflection::netCpuRatio);
     }
 
     // visible for testing
     final void recordCpuAbsoluteDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingCpuAbsoluteDeflection, measurement, ArsDeflection::absoluteCpu);
+        recordDeflectionForEachNode(pendingCpuAbsoluteDeflection, measurement, ArsDeflection::absoluteCpuRatio);
     }
 
     // visible for testing
     final void recordThreadsNetDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingThreadsNetDeflection, measurement, ArsDeflection::netThreads);
+        recordDeflectionForEachNode(pendingThreadsNetDeflection, measurement, ArsDeflection::netThreadsRatio);
     }
 
     // visible for testing
     final void recordThreadsAbsoluteDeflection(DoubleAsyncMeasurement measurement) {
-        recordDeflectionForEachNode(pendingThreadsAbsoluteDeflection, measurement, ArsDeflection::absoluteThreads);
+        recordDeflectionForEachNode(pendingThreadsAbsoluteDeflection, measurement, ArsDeflection::absoluteThreadsRatio);
     }
 
     private void recordCount(AtomicReference<InputCoverage> pending, LongAsyncMeasurement measurement, ToIntFunction<InputCoverage> value) {
@@ -379,19 +385,19 @@ public class SearchLoadMetrics {
      * Both of these values are normalised by the sum of every active search copy on the node, including copies that have not reported
      * their own demand.
      *
-     * @param netCpu          how far this node's CPU demand sits from an equal split, as a fraction of the CPU share allocated to
-     *                        it. Positive means the node is above an equal share
-     * @param netThreads      how far this node's thread demand sits from an equal split, as a fraction of the thread share
-     *                        allocated to it. Positive means the node is above an equal share
-     * @param absoluteCpu     how large this node's CPU gaps are in total, as a fraction of the CPU share allocated to it
-     * @param absoluteThreads how large this node's thread gaps are in total, as a fraction of the thread share allocated to it
+     * @param netCpuRatio          how far this node's CPU demand sits from an equal split, as a fraction of the CPU share allocated
+     *                             to it. Positive means the node is above an equal share
+     * @param netThreadsRatio      how far this node's thread demand sits from an equal split, as a fraction of the thread share
+     *                             allocated to it. Positive means the node is above an equal share
+     * @param absoluteCpuRatio     how large this node's CPU gaps are in total, as a fraction of the CPU share allocated to it
+     * @param absoluteThreadsRatio how large this node's thread gaps are in total, as a fraction of the thread share allocated to it
      */
-    public record ArsDeflection(double netCpu, double netThreads, double absoluteCpu, double absoluteThreads) {
+    public record ArsDeflection(double netCpuRatio, double netThreadsRatio, double absoluteCpuRatio, double absoluteThreadsRatio) {
         public ArsDeflection {
-            assert Double.isFinite(netCpu) : "net cpu deflection must be finite: " + netCpu;
-            assert Double.isFinite(netThreads) : "net thread deflection must be finite: " + netThreads;
-            assert Double.isFinite(absoluteCpu) : "absolute cpu deflection must be finite: " + absoluteCpu;
-            assert Double.isFinite(absoluteThreads) : "absolute thread deflection must be finite: " + absoluteThreads;
+            assert Double.isFinite(netCpuRatio) : "net cpu deflection must be finite: " + netCpuRatio;
+            assert Double.isFinite(netThreadsRatio) : "net thread deflection must be finite: " + netThreadsRatio;
+            assert Double.isFinite(absoluteCpuRatio) : "absolute cpu deflection must be finite: " + absoluteCpuRatio;
+            assert Double.isFinite(absoluteThreadsRatio) : "absolute thread deflection must be finite: " + absoluteThreadsRatio;
         }
     }
 }

@@ -977,38 +977,43 @@ public class SearchLoadMetricsTests extends ESTestCase {
     }
 
     public void testArsDeflectionValidation() {
-        final double netCpu = randomNegativeDouble();
-        final double netThreads = randomDoubleBetween(-1_000d, 1_000d, true);
-        final double absoluteCpu = randomDoubleBetween(0d, 1_000d, true);
-        final double absoluteThreads = randomDoubleBetween(0d, 1_000d, true);
-        final SearchLoadMetrics.ArsDeflection legal = new SearchLoadMetrics.ArsDeflection(netCpu, netThreads, absoluteCpu, absoluteThreads);
-        assertThat(legal.netCpu(), equalTo(netCpu));
-        assertThat(legal.netThreads(), equalTo(netThreads));
-        assertThat(legal.absoluteCpu(), equalTo(absoluteCpu));
-        assertThat(legal.absoluteThreads(), equalTo(absoluteThreads));
+        final double netCpuRatio = randomNegativeDouble();
+        final double netThreadsRatio = randomDoubleBetween(-1_000d, 1_000d, true);
+        final double absoluteCpuRatio = randomDoubleBetween(0d, 1_000d, true);
+        final double absoluteThreadsRatio = randomDoubleBetween(0d, 1_000d, true);
+        final SearchLoadMetrics.ArsDeflection legal = new SearchLoadMetrics.ArsDeflection(
+            netCpuRatio,
+            netThreadsRatio,
+            absoluteCpuRatio,
+            absoluteThreadsRatio
+        );
+        assertThat(legal.netCpuRatio(), equalTo(netCpuRatio));
+        assertThat(legal.netThreadsRatio(), equalTo(netThreadsRatio));
+        assertThat(legal.absoluteCpuRatio(), equalTo(absoluteCpuRatio));
+        assertThat(legal.absoluteThreadsRatio(), equalTo(absoluteThreadsRatio));
 
         for (double invalid : new double[] { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY }) {
             final AssertionError netCpuError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadMetrics.ArsDeflection(invalid, netThreads, absoluteCpu, absoluteThreads)
+                () -> new SearchLoadMetrics.ArsDeflection(invalid, netThreadsRatio, absoluteCpuRatio, absoluteThreadsRatio)
             );
             assertThat(netCpuError.getMessage(), containsString("net cpu deflection must be finite"));
 
             final AssertionError netThreadError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadMetrics.ArsDeflection(netCpu, invalid, absoluteCpu, absoluteThreads)
+                () -> new SearchLoadMetrics.ArsDeflection(netCpuRatio, invalid, absoluteCpuRatio, absoluteThreadsRatio)
             );
             assertThat(netThreadError.getMessage(), containsString("net thread deflection must be finite"));
 
             final AssertionError absoluteCpuError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadMetrics.ArsDeflection(netCpu, netThreads, invalid, absoluteThreads)
+                () -> new SearchLoadMetrics.ArsDeflection(netCpuRatio, netThreadsRatio, invalid, absoluteThreadsRatio)
             );
             assertThat(absoluteCpuError.getMessage(), containsString("absolute cpu deflection must be finite"));
 
             final AssertionError absoluteThreadError = expectThrows(
                 AssertionError.class,
-                () -> new SearchLoadMetrics.ArsDeflection(netCpu, netThreads, absoluteCpu, invalid)
+                () -> new SearchLoadMetrics.ArsDeflection(netCpuRatio, netThreadsRatio, absoluteCpuRatio, invalid)
             );
             assertThat(absoluteThreadError.getMessage(), containsString("absolute thread deflection must be finite"));
         }

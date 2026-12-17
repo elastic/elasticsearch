@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -261,6 +262,37 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         // forward scan, the optimization only affects the output projection of that scan.
         assertEquals("opaque", narrowed.pushedFilter());
         assertEquals(1, narrowed.pushedExpressions().size());
+    }
+
+    public void testBailsWhenNestedFilterHasNoPushedExpressions() {
+        ExternalSourceExec source = parquetSource(sixColumnSchema(), new CountedNestedFilter(1));
+        TopNExec topN = topN(source.output().get(0), 100, source);
+
+        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
+    }
+
+    public void testBailsWhenNestedFilterSitsBesideOrdinaryPushedExpressions() {
+        List<Attribute> schema = sixColumnSchema();
+        ExternalSourceExec source = parquetSource(schema, null).withPushedFilterAndExpressions(
+            new CountedNestedFilter(1),
+            List.of((Expression) schema.get(1))
+        );
+        TopNExec topN = topN(schema.get(0), 100, source);
+
+        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
+    }
+
+    public void testFiresWhenNestedFilterHoldsNoPredicate() {
+        List<Attribute> schema = sixColumnSchema();
+        ExternalSourceExec source = parquetSource(schema, null).withPushedFilterAndExpressions(
+            new CountedNestedFilter(0),
+            List.of((Expression) schema.get(1))
+        );
+        TopNExec topN = topN(schema.get(0), 100, source);
+
+        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
+
+        assertEquals(List.of("b", "c", "d", "e"), extract.attributesToExtract().stream().map(Attribute::name).toList());
     }
 
     public void testBailsWhenFilterColumnRefsLeaveTooFewDeferred() {
@@ -564,6 +596,8 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
     private static PhysicalPlan applyRule(TopNExec topN, FormatReaderRegistry registry) {
         return new InsertExternalFieldExtraction().apply(topN, contextWith(registry));
     }
+
+    private record CountedNestedFilter(int nestedPredicateCount) implements NestedPredicateFilter {}
 
     /** Format-reader stub that <em>does</em> implement {@link ColumnExtractorAware}. */
     private static final class ColumnExtractorAwareStub extends StubReader implements ColumnExtractorAware {}

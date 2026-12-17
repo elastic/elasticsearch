@@ -1122,7 +1122,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
 
     /**
      * Maximum recursion depth for nested STRUCT flattening; mirrors
-     * {@code ParquetFormatReader.MAX_STRUCT_FLATTENING_DEPTH}. Groups deeper than the cap
+     * the Parquet reader's depth limit. Groups deeper than the cap
      * surface as a single UNSUPPORTED attribute and a DEBUG log line.
      *
      * <p>Depth counts from 1 at the schema's top-level children, so the deepest reachable

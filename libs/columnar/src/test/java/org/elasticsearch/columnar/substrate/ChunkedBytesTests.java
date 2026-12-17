@@ -458,7 +458,7 @@ public class ChunkedBytesTests extends ESTestCase {
             IndexOutput out = dir.createOutput("chunks.bin", IOContext.DEFAULT);
             IndexOutput nav = dir.createOutput("chunks.nav", IOContext.DEFAULT)
         ) {
-            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, bounds, out, nav);
+            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, ChunkCodec.DEFAULT_COMPRESSION_LEVEL, bounds, out, nav);
             for (int i = 0; i < values.size(); i++) {
                 if (i % perGroup == 0) {
                     // A group is what this stream addresses, so a chunk may only end between two of them.

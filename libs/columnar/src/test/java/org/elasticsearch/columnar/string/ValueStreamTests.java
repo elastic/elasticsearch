@@ -137,6 +137,7 @@ public class ValueStreamTests extends ESTestCase {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
                 final ValueStream.Writer writer = new ValueStream.Writer(
                     codec,
+                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                     ChunkBounds.ofBytes(targetChunkBytes),
                     valuesPerBlock,
                     out.outputs()

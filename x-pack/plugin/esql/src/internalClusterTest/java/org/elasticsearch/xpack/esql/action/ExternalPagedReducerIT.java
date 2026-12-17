@@ -256,9 +256,17 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
      * Release-build {@code WHERE | LIMIT} query that must refill through the last listing page
      * (only the last file matches). Runs with default pragmas (no snapshot-only
      * {@code external_paged_reducers}), so Page-1-only scan or planning-I/O accounting fails.
+     * Uses {@code partition_sample_size = 1} so the {@code LIMIT 1} schema warmup does not cache
+     * a complete unbounded listing that warm slicing would reuse instead of live paging.
      */
     public void testReleaseBuildLimitRefillProfile() throws Exception {
-        String dataset = registerCsvActionDataset("release_limit_refill_profile", FILES, ROWS_PER_FILE, f -> f == FILES - 1);
+        String dataset = registerCsvActionDataset(
+            "release_limit_refill_profile",
+            FILES,
+            ROWS_PER_FILE,
+            f -> f == FILES - 1,
+            Map.of("partition_sample_size", 1)
+        );
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 1", QueryPragmas.EMPTY).close();
 
@@ -351,12 +359,12 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String dataset = registerCsvDataset("breaker_stats", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
-        long before = requestBreakerUsed(coordinator);
+        awaitRequestBreakerZero(coordinator);
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", pagedReducers())) {
             assertThat(getValuesList(response).size(), equalTo(FILES * ROWS_PER_FILE));
         }
         assertThat("breaker cleanup test must exercise multiple Phase 2 pages", CountingStorageProvider.listingPages(), greaterThan(1L));
-        assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
+        awaitRequestBreakerZero(coordinator);
     }
 
     public void testStatsListsEachPageOnce() throws Exception {
@@ -389,7 +397,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         String dataset = registerCsvDataset("stats_cancel_refill", FILES, ROWS_PER_FILE, Map.of("partition_sample_size", 1));
         String coordinator = internalCluster().getNodeNames()[0];
         warmSchema(coordinator, dataset);
-        long before = requestBreakerUsed(coordinator);
+        awaitRequestBreakerZero(coordinator);
 
         CountingStorageProvider.holdOnResume();
         String marker = "paged_stats_refill_cancel_" + System.nanoTime();
@@ -416,7 +424,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
                     .count();
                 assertThat("cancelled STATS refill must not leak the query task", leftover, equalTo(0L));
             });
-            assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
+            awaitRequestBreakerZero(coordinator);
         } finally {
             if (CountingStorageProvider.resumeRelease() != null) {
                 CountingStorageProvider.resumeRelease().countDown();
@@ -431,7 +439,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         // Fresh listing: a warm complete list would miss the listed-objects cap.
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
-        long before = requestBreakerUsed(coordinator);
+        awaitRequestBreakerZero(coordinator);
         updateClusterSettings(Settings.builder().put("esql.external.max_listed_objects", 3));
         try {
             Exception thrown = expectThrows(
@@ -439,7 +447,7 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
                 () -> query(coordinator, "FROM " + dataset + " | STATS c = COUNT(*)", pagedReducers()).close()
             );
             assertThat(ExceptionsHelper.unwrapCause(thrown).getMessage(), containsString("max_listed_objects"));
-            assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(before)));
+            awaitRequestBreakerZero(coordinator);
         } finally {
             updateClusterSettings(Settings.builder().putNull("esql.external.max_listed_objects"));
         }
@@ -492,6 +500,11 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
 
     private static QueryPragmas eagerPragmas() {
         return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only").build());
+    }
+
+    private void awaitRequestBreakerZero(String coordinator) throws Exception {
+        // Prior or warmup responses release request-breaker bytes asynchronously after actionGet() returns.
+        assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(0L)));
     }
 
     private long requestBreakerUsed(String node) {

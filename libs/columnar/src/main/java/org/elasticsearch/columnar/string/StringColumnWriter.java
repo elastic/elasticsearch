@@ -122,6 +122,7 @@ public final class StringColumnWriter {
         final DictionaryPolicy dictionaryPolicy = options.dictionary();
         final SummaryPolicy summaryPolicy = options.summary();
         final ChunkCodec chunkCodec = options.chunkCodec();
+        final int compressionLevel = options.compressionLevel();
         final StringColumnOptions.Sizes sizes = options.sizes();
         final int valuesPerBlock = sizes.valuesPerBlock();
         if (numDocsWithField == 0) {
@@ -179,6 +180,7 @@ public final class StringColumnWriter {
                         vocabulary,
                         vocabulary.columnBytes(),
                         chunkCodec,
+                        compressionLevel,
                         sizes,
                         directory,
                         context,
@@ -189,6 +191,7 @@ public final class StringColumnWriter {
                     summaryPolicy,
                     numValues - numNullSlots,
                     chunkCodec,
+                    compressionLevel,
                     sizes,
                     outputs
                 );
@@ -214,6 +217,7 @@ public final class StringColumnWriter {
         );
         final PlainValues.Writer stream = new PlainValues.Writer(
             chunkCodec,
+            compressionLevel,
             sizes.plainChunks(),
             valuesPerBlock,
             sizes.lengthBlockSize(),
@@ -370,6 +374,7 @@ public final class StringColumnWriter {
             summaryPolicy,
             numValues - numNullSlots,
             chunkCodec,
+            compressionLevel,
             sizes,
             outputs
         );
@@ -391,6 +396,7 @@ public final class StringColumnWriter {
         SummaryPolicy summaryPolicy,
         long nonNullValueCount,
         ChunkCodec chunkCodec,
+        int compressionLevel,
         StringColumnOptions.Sizes sizes,
         ColumnOutputs outputs
     ) throws IOException {
@@ -401,7 +407,7 @@ public final class StringColumnWriter {
             && vocabulary.summaryIsDictionary()
             && column.dictionarySize() == vocabulary.summarySize();
         return metadata.withSummary(
-            SummaryFormat.write(vocabulary, dictionaryHoldsTheTerms, nonNullValueCount, chunkCodec, sizes, outputs)
+            SummaryFormat.write(vocabulary, dictionaryHoldsTheTerms, nonNullValueCount, chunkCodec, compressionLevel, sizes, outputs)
         );
     }
 
@@ -422,6 +428,7 @@ public final class StringColumnWriter {
         Vocabulary.Terms vocabulary,
         long valueBytes,
         ChunkCodec chunkCodec,
+        int compressionLevel,
         StringColumnOptions.Sizes sizes,
         Directory directory,
         IOContext context,
@@ -453,6 +460,7 @@ public final class StringColumnWriter {
         // lies. The offsets are a monotonic table, read off the mapped file.
         final ValueStream.Writer dictionaryWriter = new ValueStream.Writer(
             ChunkCodec.IDENTITY,
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             DICTIONARY_CHUNKS,
             TERMS_PER_BLOCK,
             outputs
@@ -617,7 +625,7 @@ public final class StringColumnWriter {
             // Finished before the escapes are replayed: both write the data, and the ordinals' blocks have to
             // be whole before the escapes' chunks follow them.
             final NumericColumnMetadata ordinals = ordinalStream.finish(skipOrdinals, skipIndex);
-            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, outputs);
+            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, compressionLevel, sizes, outputs);
             escapeRanks = escapes == 0 ? MonotonicWriter.Table.NONE : ranks.finish();
             return StringColumnMetadata.dictionary(
                 iterator,
@@ -768,13 +776,20 @@ public final class StringColumnWriter {
         String name,
         long count,
         ChunkCodec chunkCodec,
+        int compressionLevel,
         StringColumnOptions.Sizes sizes,
         ColumnOutputs outputs
     ) throws IOException {
         if (count == 0) {
             return ValueStream.Metadata.empty();
         }
-        final ValueStream.Writer writer = new ValueStream.Writer(chunkCodec, sizes.escapeChunks(), sizes.valuesPerBlock(), outputs);
+        final ValueStream.Writer writer = new ValueStream.Writer(
+            chunkCodec,
+            compressionLevel,
+            sizes.escapeChunks(),
+            sizes.valuesPerBlock(),
+            outputs
+        );
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();
             for (long i = 0; i < count; i++) {

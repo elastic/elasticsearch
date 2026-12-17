@@ -70,6 +70,7 @@ public class ColumnarPrefetchTests extends ESTestCase {
             DictionaryPolicy.NONE,
             SummaryPolicy.NONE,
             randomFrom(ChunkCodec.values()),
+            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             new StringColumnOptions.Sizes(
                 128,
                 new ChunkBounds(randomFrom(256, 32 * 1024), 128),

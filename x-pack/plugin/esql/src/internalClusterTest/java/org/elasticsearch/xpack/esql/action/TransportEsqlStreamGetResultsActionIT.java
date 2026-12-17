@@ -98,9 +98,6 @@ import static org.hamcrest.Matchers.startsWith;
  *   <li>{@link #createStream}: a {@link SystemIndexStreamWriter} that the test drives.</li>
  * </ul>
  * The cluster has three data nodes, so that a stream can be read from a node that did not run it.
- * <p>
- * TODO (follow-up): {@code wait_timeout} is accepted but not honored, so a read never waits for rows. When it is honored, test rows
- *  that arrive and a stream that completes during a wait, and a client that disconnects while it waits.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTestCase {
@@ -162,11 +159,11 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         assertThat(empty.values(), equalTo(List.of()));
         assertThat(empty.last().get("complete"), equalTo(false));
         assertThat(empty.last().get("next_offset"), equalTo(0));
-        // Rows are stored while the stream is still running: they come back at once, even with a long wait_timeout. Nothing else
-        // would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
+        // Rows are stored while the stream is still running: they come back at once when they reach max_rows, even with a long
+        // wait_timeout. Nothing else would end this wait before the 60 seconds, so a GET that waits here is seen in the time it takes.
         writer.append(4).append(3);
         long start = System.nanoTime();
-        Read running = get("basic", "wait_timeout", "60s");
+        Read running = get("basic", "wait_timeout", "60s", "max_rows", "7");
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start), lessThan(30L));
         assertThat(running.values(), equalTo(range(0, 7)));
         assertThat(running.last().get("complete"), equalTo(false));
@@ -565,15 +562,46 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
         request.cancel();
 
-        assertBusy(() -> assertThat("the GET ended without the pages of its read", getTasks(), empty()));
         // the client was told of the cancel: a response that never came would be a TimeoutException here
         ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
         assertThat(e.getCause(), instanceOf(CancellationException.class));
+        assertBusy(() -> assertThat("the GET is cancelled", getTasks().getFirst().cancelled(), equalTo(true)));
+        assertThat("the GET waits for its read", getTasks(), hasSize(1));
 
-        // the read returns its pages after the GET ended
         PageReads.hold = false;
         PageReads.held.getAndSet(null).run();
+        assertBusy(() -> assertThat("the GET ended with its read", getTasks(), empty()));
         assertThat("no other page was read", PageReads.count.get(), equalTo(1));
+    }
+
+    public void testAClientThatDisconnectsWhileWaitingStopsTheWaitOnTheShard() throws Exception {
+        createStream("waiting");
+        awaitStored();
+        PlainActionFuture<Response> response = new PlainActionFuture<>();
+        Request get = new Request("GET", "/_query/stream/" + id("waiting"));
+        get.addParameter("wait_timeout", "5m");
+        Cancellable request = restClient(httpNode).performRequestAsync(get, new ResponseListener() {
+            @Override
+            public void onSuccess(Response r) {
+                response.onResponse(r);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                response.onFailure(e);
+            }
+        });
+        assertBusy(() -> assertThat("the read waits on the shard", pageReadTasks(TransportReadStreamPagesAction.NAME + "[s]"), hasSize(1)));
+        assertThat("the GET is running", getTasks(), hasSize(1));
+
+        request.cancel();
+
+        assertBusy(() -> {
+            assertThat("the GET ended", getTasks(), empty());
+            assertThat("the wait on the shard ended", pageReadTasks(TransportReadStreamPagesAction.NAME + "*"), empty());
+        });
+        ExecutionException e = expectThrows(ExecutionException.class, () -> response.get(30, TimeUnit.SECONDS));
+        assertThat(e.getCause(), instanceOf(CancellationException.class));
     }
 
     // ---- helpers
@@ -821,6 +849,10 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
 
     private List<TaskInfo> getTasks() {
         return clusterAdmin().prepareListTasks().setActions(EsqlStreamGetResultAction.NAME).get().getTasks();
+    }
+
+    private List<TaskInfo> pageReadTasks(String actions) {
+        return clusterAdmin().prepareListTasks().setActions(actions).get().getTasks();
     }
 
     /** Counts the reads of pages, and holds one before it is sent when the test asks for it. */

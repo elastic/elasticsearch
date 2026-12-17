@@ -140,6 +140,7 @@ public class PlainValuesTests extends ESTestCase {
         try (Directory dir = newDirectory(); ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "plain", SEGMENT_ID)) {
             final PlainValues.Writer writer = new PlainValues.Writer(
                 ChunkCodec.IDENTITY,
+                ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                 bounds,
                 valuesPerBlock,
                 lengthBlockSize,
@@ -202,6 +203,7 @@ public class PlainValuesTests extends ESTestCase {
                 try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "plain", SEGMENT_ID)) {
                     final PlainValues.Writer writer = new PlainValues.Writer(
                         codec,
+                        ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                         bounds,
                         valuesPerBlock,
                         lengthBlockSize,
@@ -275,6 +277,7 @@ public class PlainValuesTests extends ESTestCase {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "plain", SEGMENT_ID)) {
                 final PlainValues.Writer writer = new PlainValues.Writer(
                     codec,
+                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                     new ChunkBounds(chunk, Integer.MAX_VALUE),
                     valuesPerBlock,
                     valuesPerBlock,
@@ -371,6 +374,7 @@ public class PlainValuesTests extends ESTestCase {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, "plain", SEGMENT_ID)) {
                 final PlainValues.Writer writer = new PlainValues.Writer(
                     codec,
+                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                     bounds,
                     valuesPerBlock,
                     lengthBlockSize,

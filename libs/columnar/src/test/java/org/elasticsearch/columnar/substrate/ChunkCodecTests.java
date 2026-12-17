@@ -97,7 +97,7 @@ public class ChunkCodecTests extends ESTestCase {
 
     private static int write(Directory dir, ChunkCodec codec, byte[] chunk) throws IOException {
         try (IndexOutput out = dir.createOutput("chunk.bin", IOContext.DEFAULT)) {
-            return codec.newCompressor().write(chunk, chunk.length, out);
+            return codec.newCompressor(ChunkCodec.DEFAULT_COMPRESSION_LEVEL).write(chunk, chunk.length, out);
         }
     }
 

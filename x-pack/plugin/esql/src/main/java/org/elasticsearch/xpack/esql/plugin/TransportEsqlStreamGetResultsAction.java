@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -86,6 +87,8 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         return resultsStored ? List.of(STREAM_MAX_BATCH_ROWS_SETTING, STREAM_MAX_BATCH_BYTES_SETTING) : List.of();
     }
 
+    private final TransportService transportService;
+    private final ThreadPool threadPool;
     private final Client client;
     private final ProjectResolver projectResolver;
     private final BlockFactory blockFactory;
@@ -105,6 +108,8 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
         BlockFactoryProvider blockFactoryProvider
     ) {
         super(EsqlStreamGetResultAction.NAME, actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        this.transportService = transportService;
+        this.threadPool = threadPool;
         this.client = client;
         this.projectResolver = projectResolver;
         this.blockFactory = blockFactoryProvider.blockFactory();
@@ -124,12 +129,25 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
             throw new IllegalStateException("[resultStreamListener] is required to read a stream");
         }
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
-            EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId())
+            new ParentTaskAssigningClient(
+                EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId()),
+                transportService.getLocalNode(),
+                task
+            )
         );
         // the limits only apply to reads of data pages, not to the lookup of the stream: they are fixed once the producer is created
         findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
-            new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l, maxBatchRows, maxBatchBytes)
-                .start();
+            new StoredStreamPageProducer(
+                (CancellableTask) task,
+                request,
+                metadata,
+                reader,
+                blockFactory,
+                l,
+                maxBatchRows,
+                maxBatchBytes,
+                threadPool::relativeTimeInMillis
+            ).start();
         }));
     }
 

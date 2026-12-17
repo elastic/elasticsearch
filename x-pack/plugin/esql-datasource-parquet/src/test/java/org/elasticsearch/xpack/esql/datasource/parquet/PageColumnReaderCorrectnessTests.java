@@ -8,14 +8,19 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.bytes.BytesInput;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
+import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.column.statistics.IntStatistics;
+import org.apache.parquet.compression.CompressionCodecFactory;
+import org.apache.parquet.compression.CompressionCodecFactory.BytesInputDecompressor;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.NanoTime;
@@ -27,6 +32,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
@@ -3069,5 +3075,382 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
                 return "memory://correctness_test.parquet";
             }
         };
+    }
+
+    // --- Whole-page skip before decompression (#12) ---
+
+    public void testWholePageSkipBeforeDecompression() throws Exception {
+        MessageType schema = Types.buildMessage().optional(INT32).named("v").named("page_skip");
+        ColumnDescriptor desc = schema.getColumns().getFirst();
+        ColumnInfo info = new ColumnInfo(desc, INT32, DataType.INTEGER, desc.getMaxDefinitionLevel(), 0, null);
+        int rows = 800;
+        int[] survivors = { 410, 463, 480 };
+        for (var version : new ParquetProperties.WriterVersion[] {
+            ParquetProperties.WriterVersion.PARQUET_1_0,
+            ParquetProperties.WriterVersion.PARQUET_2_0 }) {
+            byte[] data = writePagedIntColumn(schema, version, rows, 200);
+            try (Block dense = sparseRead(data, "v", DataType.INTEGER, survivors)) {
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.all(rows), survivors, 1, 1, dense);
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.all(rows), new int[0], 0, 0, null);
+                assertPrefetchedPageSkip(data, schema, desc, info, rows, RowRanges.of(400, 600, rows), survivors, 1, 1, dense);
+            }
+        }
+        assertIndexedGapsCreditsAndFallbacks(desc, info);
+    }
+
+    private void assertPrefetchedPageSkip(
+        byte[] data,
+        MessageType schema,
+        ColumnDescriptor desc,
+        ColumnInfo info,
+        int rows,
+        RowRanges rowRanges,
+        int[] survivors,
+        int expectedDataCalls,
+        int expectedDictCalls,
+        Block dense
+    ) throws Exception {
+        LimitedBreaker breaker = new LimitedBreaker("page-skip", ByteSizeValue.ofMb(16));
+        BlockFactory bf = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        StorageObject so = storageObject(data);
+        Set<String> cols = Set.of("v");
+        try (ParquetFileReader reader = openReader(data)) {
+            BlockMetaData block = reader.getRowGroups().getFirst();
+            OffsetIndex oi = reader.readOffsetIndex(block.getColumns().getFirst());
+            assertTrue("expected >= 4 pages, got " + oi.getPageCount(), oi.getPageCount() >= 4);
+            ColumnChunkPrefetcher.PrefetchedChunks chunks = ColumnChunkPrefetcher.fetchSync(so, block, cols, breaker);
+            try (Releasable rel = chunks.release()) {
+                CountingCodecFactory c1 = new CountingCodecFactory(codecFactory);
+                try (
+                    PageReadStore store = PrefetchedRowGroupBuilder.build(block, 0, schema, cols, null, null, chunks.chunks(), c1, breaker);
+                    PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                    Block sparse = pcr.readBatchSparse(rows, bf, survivors, survivors.length)
+                ) {
+                    assertEquals(expectedDataCalls, c1.dataCalls.get());
+                    assertEquals(expectedDictCalls, c1.dictCalls.get());
+                    if (dense != null) {
+                        assertEquals(dense.getPositionCount(), sparse.getPositionCount());
+                        for (int i = 0; i < dense.getPositionCount(); i++) {
+                            assertEquals(dense.isNull(i), sparse.isNull(i));
+                            if (dense.isNull(i) == false) {
+                                assertEquals(((IntBlock) dense).getInt(i), ((IntBlock) sparse).getInt(i));
+                            }
+                        }
+                    }
+                }
+                if (survivors.length > 0 && rowRanges.overlaps(0, 400)) {
+                    CountingCodecFactory c2 = new CountingCodecFactory(codecFactory);
+                    try (
+                        PageReadStore store = PrefetchedRowGroupBuilder.build(
+                            block,
+                            0,
+                            schema,
+                            cols,
+                            null,
+                            null,
+                            chunks.chunks(),
+                            c2,
+                            breaker
+                        );
+                        PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                        Block b1 = pcr.readBatchSparse(400, bf, new int[0], 0);
+                        Block b2 = pcr.readBatchSparse(400, bf, new int[] { 10, 63, 80 }, 3)
+                    ) {
+                        assertEquals(0, b1.getPositionCount());
+                        assertEquals(3, b2.getPositionCount());
+                        assertEquals(1, c2.dataCalls.get());
+                        assertEquals(1, c2.dictCalls.get());
+                    }
+                } else if (survivors.length > 0) {
+                    // Direct readBatch over [400, 600) exercises loadNextPage's pre-decompression exclusion
+                    assertEquals(400L, oi.getFirstRowIndex(2));
+                    assertEquals(600L, oi.getFirstRowIndex(3));
+                    CountingCodecFactory c3 = new CountingCodecFactory(codecFactory);
+                    try (
+                        PageReadStore store = PrefetchedRowGroupBuilder.build(
+                            block,
+                            0,
+                            schema,
+                            cols,
+                            null,
+                            null,
+                            chunks.chunks(),
+                            c3,
+                            breaker
+                        );
+                        PageColumnReader pcr = new PageColumnReader(store.getPageReader(desc), desc, info, rowRanges);
+                        IntBlock page2 = (IntBlock) pcr.readBatch(200, bf)
+                    ) {
+                        assertEquals(1, c3.dataCalls.get());
+                        assertEquals(1, c3.dictCalls.get());
+                        assertEquals(200, page2.getPositionCount());
+                        for (int j = 0; j < 200; j++) {
+                            int row = 400 + j;
+                            assertEquals(row == 463, page2.isNull(j));
+                            if (row != 463) {
+                                assertEquals((row % 5) * 10, page2.getInt(j));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    private void assertIndexedGapsCreditsAndFallbacks(ColumnDescriptor desc, ColumnInfo info) throws Exception {
+        LimitedBreaker breaker = new LimitedBreaker("gaps", ByteSizeValue.ofMb(16));
+        CountingCodecFactory counting = new CountingCodecFactory(codecFactory);
+        BytesInputDecompressor decomp = counting.getDecompressor(CompressionCodecName.SNAPPY);
+        var comp = codecFactory.getCompressor(CompressionCodecName.SNAPPY);
+        byte[] p0 = intPlainBytes(10, 10);
+        byte[] p1 = intPlainBytes(30, 10);
+        byte[] p2 = intPlainBytes(40, 10);
+        List<PrefetchedPageReader.CompressedPage> pages = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p0)), p0.length), 10L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p1)), p1.length), 30L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p2)), p2.length), -1L)
+        );
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, pages, null, 30);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(50))
+        ) {
+            pcr.skipRows(4);
+            pcr.skipRows(6);
+            assertEquals(0, counting.dataCalls.get());
+            try (IntBlock b1 = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(10, b1.getInt(0));
+                assertEquals(11, b1.getInt(1));
+            }
+            assertEquals(1, counting.dataCalls.get());
+            pcr.skipRows(8); // exact boundary at row 20
+            assertEquals(1, counting.dataCalls.get());
+            pcr.skipRows(4); // jumps interior gap [20, 30), banks 6 credit
+            pcr.skipRows(6); // spends credit
+            assertEquals(1, counting.dataCalls.get());
+            try (IntBlock b2 = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(30, b2.getInt(0));
+                assertEquals(31, b2.getInt(1));
+            }
+            assertEquals(2, counting.dataCalls.get());
+            pcr.skipRows(18); // drains [32, 40) + skips page 2 whole without decompressing
+            assertEquals(2, counting.dataCalls.get());
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // End-of-chunk excluded-page overshoot credit + damaged skipped page vs intact selected page
+        byte[] bad = new byte[] { 1, 2, 3, 4 };
+        List<PrefetchedPageReader.CompressedPage> eocPages = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 0L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p1)), p1.length), 10L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 20L)
+        );
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, eocPages, null, 30);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.of(10, 15, 30))
+        ) {
+            pcr.skipRows(10); // skips damaged page 0 without decompressing
+            try (IntBlock b = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(30, b.getInt(0));
+            }
+            pcr.skipRows(10); // drains [12, 20) + skips excluded damaged page 2 past target 22 (banks 8)
+            pcr.skipRows(7);
+            expectThrows(IllegalStateException.class, () -> pcr.readBatch(1, blockFactory));
+            pcr.skipRows(1); // spends the final banked row cleanly
+            try (Block eof = pcr.readBatch(1, blockFactory)) {
+                assertEquals(0, eof.getPositionCount());
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // Allocating decompressor retains previous page charge across discard while decoder views stay live
+        BytesInputDecompressor allocatingDecomp = new BytesInputDecompressor() {
+            @Override
+            public BytesInput decompress(BytesInput bytes, int uncompressedSize) throws IOException {
+                return codecFactory.getDecompressor(CompressionCodecName.SNAPPY).decompress(bytes, uncompressedSize);
+            }
+
+            @Override
+            public void decompress(ByteBuffer c, int cs, ByteBuffer d, int us) throws IOException {
+                codecFactory.getDecompressor(CompressionCodecName.SNAPPY).decompress(c, cs, d, us);
+            }
+
+            @Override
+            public void release() {}
+        };
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(allocatingDecomp, breaker, pages.subList(0, 2), null, 20);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(40))
+        ) {
+            try (IntBlock b = (IntBlock) pcr.readBatch(2, blockFactory)) {
+                assertEquals(10, b.getInt(0));
+            }
+            assertEquals(p0.length, breaker.getUsed());
+            pcr.skipRows(28); // drains [12, 20) and discards [30, 40) whole; p0 views stay live
+            assertEquals(p0.length, breaker.getUsed());
+        }
+        assertEquals(0L, breaker.getUsed());
+
+        // Fallbacks: mismatched V2 rowCount != valueCount (full-page skip proves fallback), repeated column, generic PageReader
+        List<PrefetchedPageReader.CompressedPage> mismatch = List.of(
+            new PrefetchedPageReader.CompressedPage(v2Page(5, 6, comp.compress(BytesInput.from(intPlainBytes(0, 6))), 24), -1L),
+            new PrefetchedPageReader.CompressedPage(v2Page(10, 10, comp.compress(BytesInput.from(p0)), p0.length), -1L)
+        );
+        int beforeMismatch = counting.dataCalls.get();
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(decomp, breaker, mismatch, null, 16);
+            PageColumnReader pcr = new PageColumnReader(pr, desc, info, RowRanges.all(16))
+        ) {
+            pcr.skipRows(6);
+            assertEquals(beforeMismatch + 1, counting.dataCalls.get());
+            try (IntBlock b = (IntBlock) pcr.readBatch(1, blockFactory)) {
+                assertEquals(10, b.getInt(0));
+            }
+        }
+        ColumnDescriptor repDesc = new ColumnDescriptor(new String[] { "v" }, Types.repeated(INT32).named("v"), 1, 1);
+        try (
+            PrefetchedPageReader pr = new PrefetchedPageReader(
+                decomp,
+                breaker,
+                List.of(new PrefetchedPageReader.CompressedPage(v2Page(10, 10, BytesInput.from(bad), 40), 0L)),
+                null,
+                10
+            );
+            PageColumnReader repPcr = new PageColumnReader(pr, repDesc, info, RowRanges.all(10))
+        ) {
+            expectThrows(ParquetDecodingException.class, () -> repPcr.skipRows(10));
+        }
+        byte[] dl = new byte[] { (byte) (10 << 1), 0x01 };
+        PageReader generic = new PageReader() {
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                return null;
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return 10;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return DataPageV2.uncompressed(
+                    10,
+                    0,
+                    10,
+                    BytesInput.empty(),
+                    BytesInput.from(dl),
+                    Encoding.PLAIN,
+                    BytesInput.from(p0),
+                    new IntStatistics()
+                );
+            }
+        };
+        try (PageColumnReader gpcr = new PageColumnReader(generic, desc, info, RowRanges.all(10))) {
+            gpcr.skipRows(5);
+            try (IntBlock b = (IntBlock) gpcr.readBatch(1, blockFactory)) {
+                assertEquals(15, b.getInt(0));
+            }
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    private byte[] writePagedIntColumn(MessageType schema, ParquetProperties.WriterVersion version, int rows, int pageRows)
+        throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(codecFactory)
+                .withType(schema)
+                .withWriterVersion(version)
+                .withCompressionCodec(CompressionCodecName.SNAPPY)
+                .withDictionaryEncoding(true)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withPageRowCountLimit(pageRows)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                if (i != 463) {
+                    g.append("v", (i % 5) * 10);
+                }
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] intPlainBytes(int startVal, int count) {
+        ByteBuffer buf = ByteBuffer.allocate(count * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            buf.putInt(startVal + i);
+        }
+        return buf.array();
+    }
+
+    private static DataPageV2 v2Page(int rows, int values, BytesInput data, int uncompressedDataLen) {
+        byte[] dl = new byte[] { (byte) (values << 1), 0x01 };
+        return new DataPageV2(
+            rows,
+            0,
+            values,
+            BytesInput.empty(),
+            BytesInput.from(dl),
+            Encoding.PLAIN,
+            data,
+            dl.length + uncompressedDataLen,
+            new IntStatistics(),
+            true
+        );
+    }
+
+    private static final class CountingCodecFactory implements CompressionCodecFactory {
+        private final CompressionCodecFactory delegate;
+        final AtomicInteger dataCalls = new AtomicInteger();
+        final AtomicInteger dictCalls = new AtomicInteger();
+
+        CountingCodecFactory(CompressionCodecFactory delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public BytesInputCompressor getCompressor(CompressionCodecName codecName) {
+            return delegate.getCompressor(codecName);
+        }
+
+        @Override
+        public BytesInputDecompressor getDecompressor(CompressionCodecName codecName) {
+            PlainCompressionCodecFactory.HeapDestDecompressor inner = (PlainCompressionCodecFactory.HeapDestDecompressor) delegate
+                .getDecompressor(codecName);
+            return new PlainCompressionCodecFactory.HeapDestDecompressor() {
+                @Override
+                public BytesInput decompress(BytesInput bytes, int uncompressedSize) throws IOException {
+                    dictCalls.incrementAndGet();
+                    return inner.decompress(bytes, uncompressedSize);
+                }
+
+                @Override
+                public void decompress(ByteBuffer compressed, int compressedSize, ByteBuffer decompressed, int uncompressedSize)
+                    throws IOException {
+                    inner.decompress(compressed, compressedSize, decompressed, uncompressedSize);
+                }
+
+                @Override
+                public void decompressInto(BytesInput bytes, byte[] dest, int uncompressedSize) throws IOException {
+                    dataCalls.incrementAndGet();
+                    inner.decompressInto(bytes, dest, uncompressedSize);
+                }
+
+                @Override
+                public void release() {
+                    inner.release();
+                }
+            };
+        }
+
+        @Override
+        public void release() {}
     }
 }

@@ -21,6 +21,7 @@ import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
@@ -389,9 +390,38 @@ public class PerFieldFormatSupplier {
         private static final int VECTORDB_COMPRESSED_ORDINAL_BLOCK_SIZE = 512;
 
         private final MapperService mapperService;
+        private final StringCompression stringCompression;
+
+        /** The string compression settings of the index. A value is null when its setting is not set. */
+        private record StringCompression(Integer chunkTargetBytes, Integer level) {
+
+            static StringCompression of(final Settings settings) {
+                return new StringCompression(
+                    IndexSettings.COLUMNAR_STRING_COMPRESSION_CHUNK_SIZE_SETTING.exists(settings)
+                        ? Math.toIntExact(IndexSettings.COLUMNAR_STRING_COMPRESSION_CHUNK_SIZE_SETTING.get(settings).getBytes())
+                        : null,
+                    IndexSettings.COLUMNAR_STRING_COMPRESSION_LEVEL_SETTING.exists(settings)
+                        ? IndexSettings.COLUMNAR_STRING_COMPRESSION_LEVEL_SETTING.get(settings)
+                        : null
+                );
+            }
+
+            StringColumnOptions applyTo(final StringColumnOptions options) {
+                StringColumnOptions result = options;
+                // NOTE: a field that sets its own plain chunk target, such as a payload column read back whole, keeps it
+                if (chunkTargetBytes != null && result.sizes().plainChunks().equals(StringColumnOptions.DEFAULT_PLAIN_CHUNKS)) {
+                    result = result.withSizes(result.sizes().withChunkTargetBytes(chunkTargetBytes));
+                }
+                if (level != null) {
+                    result = result.withCompressionLevel(level);
+                }
+                return result;
+            }
+        }
 
         ColumnarFields(final MapperService mapperService) {
             this.mapperService = mapperService;
+            this.stringCompression = StringCompression.of(mapperService.getIndexSettings().getSettings());
         }
 
         /** Whether the ColumNAR codec stores the named field, as a string column or a numeric one. */
@@ -484,15 +514,18 @@ public class PerFieldFormatSupplier {
         /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
-         * has its plain column bounded by block, because the sort puts its values in order.
+         * has its plain column bounded by block, because the sort puts its values in order. The chunk size and compression level
+         * the index configures are applied before the limits of the index mode, which therefore still hold. A field that sets its own plain
+         * chunk target keeps it.
          */
         StringColumnOptions stringOptions(final String field, final ColumnarFieldType type) {
-            final StringColumnOptions fieldOptions = stringOptionsOf(field);
-            if (fieldOptions == null) {
+            final StringColumnOptions mapperOptions = stringOptionsOf(field);
+            if (mapperOptions == null) {
                 throw new IllegalStateException(
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
+            final StringColumnOptions fieldOptions = stringCompression.applyTo(mapperOptions);
             final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
                 : fieldOptions;

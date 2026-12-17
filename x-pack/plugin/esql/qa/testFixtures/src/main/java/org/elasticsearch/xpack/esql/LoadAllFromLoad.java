@@ -43,6 +43,12 @@ public final class LoadAllFromLoad {
     /** Tests of a command that {@code LOAD_ALL} doesn't support yet. */
     private static final Set<String> UNSUPPORTED_BY_LOAD_ALL = Set.of("describe.describePartiallyMappedFieldHasNoOriginalTypes");
 
+    /** Tests of {@code NESTED_EXPAND}, which {@code LOAD_ALL} doesn't support yet. */
+    private static final Set<String> NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
+        "nested_expand.dropUnmappedBeforeExpandLoad",
+        "nested_expand.dropUnmappedBeforeExpandInForkBranchesLoad"
+    );
+
     public static final String UNMAPPED_FIELDS_COLUMN = "_unmapped_fields";
 
     private static final Pattern LOAD_SETTING = Pattern.compile("(?i)(unmapped_fields\\s*=\\s*)\"load\"");
@@ -70,6 +76,9 @@ public final class LoadAllFromLoad {
         }
         if (UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
             return "LOAD_ALL doesn't support DESCRIBE yet";
+        }
+        if (NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
+            return "LOAD_ALL doesn't support NESTED_EXPAND yet";
         }
         if (testId.startsWith("eql.")) {
             return "LOAD_ALL doesn't support EQL yet";

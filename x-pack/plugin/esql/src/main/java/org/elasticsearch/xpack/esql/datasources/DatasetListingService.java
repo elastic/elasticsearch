@@ -23,7 +23,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
@@ -123,26 +122,6 @@ public final class DatasetListingService {
      */
     public boolean isCacheable(StorageProvider provider) {
         return cacheService != null && cacheService.isEnabled() && provider.supportsStableMetadata();
-    }
-
-    /**
-     * The failure the listing itself produced, rather than the cache's report of it.
-     * <p>
-     * {@code Cache#computeIfAbsent} wraps whatever the loader threw in an {@link ExecutionException}, which is a
-     * checked exception no caller of a listing expects and which carries no status of its own. Handed on as-is it
-     * answers 500: a cap the listing exceeded throws {@link IllegalArgumentException} with the text telling the user
-     * which setting to raise, and that is a 400 the client can act on. Unwrapping here rather than at each caller is
-     * what keeps a cacheable dataset and a non-cacheable one answering the same way.
-     */
-    private static Exception asListingFailure(ExecutionException wrapper) {
-        Throwable cause = wrapper.getCause();
-        if (cause instanceof Exception cachedFailure) {
-            return cachedFailure;
-        }
-        if (cause instanceof Error error) {
-            throw error;
-        }
-        return wrapper;
     }
 
     /** One live listing under the current caps. */
@@ -320,6 +299,7 @@ public final class DatasetListingService {
             folderRange
         );
         usedListing.accept(listingKey);
+        long startGeneration = cacheService.captureListingGeneration(listingKey);
         // Set by whichever thread runs the compute and read by whichever completes the listing.
         AtomicBoolean computedHere = new AtomicBoolean();
         cacheService.getOrComputeListingAsync(listingKey, innerListener -> {
@@ -374,13 +354,14 @@ public final class DatasetListingService {
                         ListingExtents.UNBOUNDED,
                         folderRange
                     ),
-                    listing
+                    listing,
+                    startGeneration
                 );
             }
         }, listener::onFailure));
     }
 
-    private static ListingCacheKey listingCacheKey(
+    static ListingCacheKey listingCacheKey(
         String path,
         StoragePath storagePath,
         String storageIdentity,
@@ -448,16 +429,11 @@ public final class DatasetListingService {
             ListingExtents.UNBOUNDED,
             folderRange
         );
-        FileList listing;
         boolean[] servedFromCacheHolder = { true };
-        try {
-            listing = cacheService.getOrComputeListing(listingKey, k -> {
-                servedFromCacheHolder[0] = false;
-                return expand(path, provider, hints, config, storagePath, ListingExtents.UNBOUNDED, memory, cancelled, folderRange);
-            });
-        } catch (ExecutionException e) {
-            throw asListingFailure(e);
-        }
+        FileList listing = cacheService.getOrComputeListing(listingKey, k -> {
+            servedFromCacheHolder[0] = false;
+            return expand(path, provider, hints, config, storagePath, ListingExtents.UNBOUNDED, memory, cancelled, folderRange);
+        }, cancelled);
         // A refusal rather than an assertion: assertions are off in production, and a truncated listing reaching
         // this cache would be served to later queries as though it were the dataset - they would answer from a
         // prefix with nothing to tell them. Nothing reaches it today: this path lists unbounded, so truncation

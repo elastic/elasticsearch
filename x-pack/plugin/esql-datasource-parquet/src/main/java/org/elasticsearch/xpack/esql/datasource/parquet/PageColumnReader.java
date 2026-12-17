@@ -231,10 +231,7 @@ final class PageColumnReader implements Releasable {
         );
     }
 
-    /**
-     * A reader of a child of a list, named as a query names it. Its definition levels are checked against the maximum: a level
-     * above it would bind the next value to an entry that has none.
-     */
+    /** A reader of a child of a list, named as a query names it. */
     static PageColumnReader ofListChild(
         PageReader pageReader,
         ColumnDescriptor descriptor,
@@ -245,7 +242,7 @@ final class PageColumnReader implements Releasable {
     ) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         assert descriptor.getMaxRepetitionLevel() <= 1 : name + " is below an inner list, so its values are not one per entry";
-        DefinitionLevelDecoder levels = DefinitionLevelDecoder.checking(name);
+        DefinitionLevelDecoder levels = new DefinitionLevelDecoder();
         return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, levels);
     }
 

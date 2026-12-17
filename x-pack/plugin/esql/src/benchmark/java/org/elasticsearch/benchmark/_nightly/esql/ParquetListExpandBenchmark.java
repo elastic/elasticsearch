@@ -147,7 +147,8 @@ public class ParquetListExpandBenchmark {
         FormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(pushedFilter);
         if (isList()) {
             DatasetField x = DatasetField.value("x", "long".equals(child) ? DataType.LONG : DataType.KEYWORD, true);
-            reader = reader.withExpansion(DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", x))));
+            DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", x)));
+            reader = reader.withExpansion(List.of(items));
         }
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(projection)

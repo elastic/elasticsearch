@@ -61,6 +61,10 @@ class TSDBSyntheticIdDocValuesHolder {
     private boolean randomAccessTimestampsResolved;
     private RandomAccessNumericValues randomAccessTsIdOrds;
     private boolean randomAccessTsIdOrdsResolved;
+    // The skipper interval of the latest ordinal looked up, see seekTsIdInterval.
+    private int tsIdIntervalOrd = -1;
+    private int tsIdIntervalStart;
+    private int tsIdIntervalEnd;
     // tsids in the same segment have the same length
     private int tsidFixedLength = -1;
     // Keep around the latest tsId ordinal and value
@@ -210,23 +214,30 @@ class TSDBSyntheticIdDocValuesHolder {
         if (hasTsIdSkipper == false) {
             return 0;
         }
-        var skipper = tsIdSkipperAt(tsIdOrd);
-        return skipper == null ? DocIdSetIterator.NO_MORE_DOCS : skipper.minDocID(0);
+        seekTsIdInterval(tsIdOrd);
+        return tsIdIntervalStart;
     }
 
     /**
-     * Returns a skipper positioned on the first interval that holds a _tsid ordinal of at least {@code tsIdOrd}, or {@code null} if
-     * the ordinal is outside the segment range. The first document with such an ordinal lies in that interval.
+     * Sets {@code tsIdIntervalStart} and {@code tsIdIntervalEnd} to the first skipper interval that holds a _tsid ordinal of at least
+     * {@code tsIdOrd}, both {@link DocIdSetIterator#NO_MORE_DOCS} if the ordinal is outside the segment range. The first document with
+     * such an ordinal lies in that interval. The latest ordinal is cached, as lookups ask for it more than once.
      */
-    @Nullable
-    private DocValuesSkipper tsIdSkipperAt(int tsIdOrd) throws IOException {
+    private void seekTsIdInterval(int tsIdOrd) throws IOException {
+        if (tsIdIntervalOrd == tsIdOrd) {
+            return;
+        }
         var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
         assert skipper != null;
         if (skipper.minValue() > tsIdOrd || tsIdOrd > skipper.maxValue()) {
-            return null;
+            tsIdIntervalStart = DocIdSetIterator.NO_MORE_DOCS;
+            tsIdIntervalEnd = DocIdSetIterator.NO_MORE_DOCS;
+        } else {
+            skipper.advance(tsIdOrd, Long.MAX_VALUE);
+            tsIdIntervalStart = skipper.minDocID(0);
+            tsIdIntervalEnd = skipper.maxDocID(0);
         }
-        skipper.advance(tsIdOrd, Long.MAX_VALUE);
-        return skipper;
+        tsIdIntervalOrd = tsIdOrd;
     }
 
     /**
@@ -391,12 +402,12 @@ class TSDBSyntheticIdDocValuesHolder {
         int from = 0;
         int to = maxDocs;
         if (hasTsIdSkipper) {
-            final var skipper = tsIdSkipperAt(tsIdOrd);
-            if (skipper == null) {
+            seekTsIdInterval(tsIdOrd);
+            if (tsIdIntervalStart == DocIdSetIterator.NO_MORE_DOCS) {
                 return DocIdSetIterator.NO_MORE_DOCS;
             }
-            from = skipper.minDocID(0);
-            to = Math.min(maxDocs, skipper.maxDocID(0) + 1);
+            from = tsIdIntervalStart;
+            to = Math.min(maxDocs, tsIdIntervalEnd + 1);
         }
         final int first = ords.firstDocWithValueAtLeast(tsIdOrd, from, to);
         return first == maxDocs ? DocIdSetIterator.NO_MORE_DOCS : first;

@@ -38,7 +38,9 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    a temporary file — created on the first escape, so a column without one creates no file — and replayed.
    Its ordinals are not staged: they stream into the data as the values are walked, through
    `NumericColumnWriter.Stream`, with only the first two blocks held back until the trial that picks their
-   shape has them. A new structure streams too; staging needs a reason.
+   shape has them. The Bloom skip region is staged too: its directory has to precede the filters, and a
+   filter's size is known only when its entry ends, so both go to temporary files and are appended to the
+   skip index at the end (or dropped). A new structure streams too; staging needs a reason.
 
 7. **Metadata and content live in different files**, one of each per segment and shared by every field:
 
@@ -49,7 +51,7 @@ Read `README.md` for the architecture first, then this. It covers what is expens
    | `.cna` addressing | per document: presence, slot counts, numeric value addresses | on demand |
    | `.cnl` lengths | a plain column's per-slot length codes | on demand |
    | `.cnn` navigation | per block or per chunk: block offsets, the chunk index, slot bases, escape ranks, length-block starts | up front (index file) |
-   | `.cns` skip index | per-interval min/max | before the values |
+   | `.cns` skip index | per-interval min/max, a Bloom filter per plain chunk, or Bloom filters of a dictionary column's escapes | before the values |
 
    A structure goes where its read pattern puts it. Navigation is opened as an index file and fetched
    whole by a cache that warms metadata files, so it must stay coarse — per block or per chunk, never per

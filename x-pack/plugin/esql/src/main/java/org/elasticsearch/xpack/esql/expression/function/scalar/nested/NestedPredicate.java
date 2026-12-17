@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -310,18 +311,30 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * the runtime fields it resolves, so this refuses one that a shard defines after the query is planned.
      */
     private void checkSearchesIndexedChildren(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards) {
+        checkSearchesIndexedChildren("NESTED_ANY", body, shards);
+    }
+
+    /** The error for a search the child documents cannot serve, named after the {@code command} that expands them. */
+    public static IllegalArgumentException cannotSearch(String command, SingleFieldFullTextFunction function, String field, String reason) {
+        return new IllegalArgumentException(
+            Strings.format("%s cannot search [%s] with [%s]: %s", command, field, function.functionName(), reason)
+        );
+    }
+
+    static void checkSearchesIndexedChildren(
+        String command,
+        Expression body,
+        IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> shards
+    ) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
             if (function.field() instanceof FieldAttribute child) {
                 for (EsPhysicalOperationProviders.ShardContext shard : shards.iterable()) {
                     if (shard.fieldType(child.fieldName().string()) instanceof AbstractScriptFieldType) {
-                        throw new IllegalArgumentException(
-                            "NESTED_ANY cannot search ["
-                                + child.fieldName().string()
-                                + "] with ["
-                                + function.functionName()
-                                + "]: it is a runtime field in ["
-                                + shard.shardIdentifier()
-                                + "]"
+                        throw cannotSearch(
+                            command,
+                            function,
+                            child.fieldName().string(),
+                            Strings.format("it is a runtime field in [%s]", shard.shardIdentifier())
                         );
                     }
                 }
@@ -334,9 +347,18 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
      * everything but the layout from it: a full-text function of the body runs its query on the child documents of each page, so
      * the shards build it as a query of those documents rather than of the parents.
      */
-    private static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents) {
+    static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents) {
+        return onChildDocuments(parents, null);
+    }
+
+    /** As above, and a query only matches the child documents of the nested field at {@code path} when it is not {@code null}. */
+    static EvaluatorMapper.ToEvaluator onChildDocuments(EvaluatorMapper.ToEvaluator parents, @Nullable String path) {
         IndexedByShardId<EsPhysicalOperationProviders.ShardContext> children = parents.shardContexts()
-            .map(shard -> shard instanceof EsPhysicalOperationProviders.DefaultShardContext context ? context.childDocuments() : shard);
+            .map(
+                shard -> shard instanceof EsPhysicalOperationProviders.DefaultShardContext context
+                    ? (path == null ? context.childDocuments() : context.childDocuments(path))
+                    : shard
+            );
         return new EvaluatorMapper.ToEvaluator() {
             @Override
             public ExpressionEvaluator.Factory apply(Expression expression) {

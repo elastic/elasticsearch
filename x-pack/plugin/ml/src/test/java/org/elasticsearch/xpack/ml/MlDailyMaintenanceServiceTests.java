@@ -143,6 +143,33 @@ public class MlDailyMaintenanceServiceTests extends ESTestCase {
         assertRestartLeavesOneSuccessor(false);
     }
 
+    public void testStartWhileStartedShouldScheduleOnce() {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        TimeValue interval = TimeValue.timeValueDays(1);
+        when(clusterService.state()).thenReturn(createClusterState(true));
+        try (
+            MlDailyMaintenanceService service = new MlDailyMaintenanceService(
+                Settings.EMPTY,
+                taskQueue.getThreadPool(),
+                client,
+                clusterService,
+                auditor,
+                mlAssignmentNotifier,
+                () -> interval,
+                TestIndexNameExpressionResolver.newInstance(),
+                true,
+                true,
+                true,
+                true
+            )
+        ) {
+            service.start();
+            service.start();
+            taskQueue.runTasksUpToTimeInOrder(interval.millis());
+            verify(clusterService).state();
+        }
+    }
+
     private void assertRestartLeavesOneSuccessor(boolean restartDuringMaintenance) {
         DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
         TimeValue interval = TimeValue.timeValueDays(1);

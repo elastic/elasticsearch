@@ -1,0 +1,5 @@
+area: Engine
+issues: []
+pr: 170747
+summary: Use the time-based merge policy only for data streams by default
+type: enhancement

@@ -62,19 +62,19 @@ final class ListExpander implements Releasable {
             this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, MissingElements.of(plan, breaker));
         }
 
-        /** Takes the levels out of the next page; {@code false} after the last. */
-        boolean readPage() {
+        /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
+        boolean readOn() {
             return pages.readPage() != null;
         }
 
-        /** How many entries there are before the next page is needed; 0 after the last. Reads on over pages without any. */
-        int entriesLeftInPage() {
+        /**
+         * How many entries are known and not read yet, after reading on over the pages until there are {@code enough} of them
+         * or the last page is read.
+         */
+        int entriesKnown(int enough) {
             EntryBits starts = pages.rowStarts();
             try {
-                while (starts.size() == 0) {
-                    if (readPage() == false) {
-                        return 0;
-                    }
+                while (starts.size() < enough && readOn()) {
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);
@@ -117,10 +117,10 @@ final class ListExpander implements Releasable {
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
         }
 
-        /** The decoder holds the page, so it asks for the next one. */
+        /** The decoder asks for the next page when it holds none. A page past the one it holds is read ahead of it. */
         @Override
-        boolean readPage() {
-            return values.positionsLeftInPage() > 0;
+        boolean readOn() {
+            return values.holdsPage() || pages.pagesAhead() > 0 ? pages.readAhead() : values.positionsLeftInPage() > 0;
         }
 
         Block read(BlockFactory blockFactory) {
@@ -234,14 +234,14 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * Moves to the next batch, of at most {@code maxEntries} entries; {@code false} after the last. A row is split over
-     * batches only when it has more entries than that, or when it goes on in the next page. A batch ends with the
-     * reference's page: the next page overwrites the bytes of this one, so its entries cannot be known before the values
-     * of this one are decoded.
+     * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer only to end
+     * where a row does, or with the row group: the pages of the file do not end a batch. A row is split over batches only
+     * when it has more entries than that.
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
-        int left = reference.entriesLeftInPage();
+        // One entry more than the batch can take, to know whether its last row goes on.
+        int left = reference.entriesKnown(maxEntries == Integer.MAX_VALUE ? maxEntries : maxEntries + 1);
         EntryBits starts = reference.pages.rowStarts();
         boolean startsRow = left == 0 || starts.get(0);
         if (rowsRead == 0 && startsRow == false) {
@@ -283,7 +283,7 @@ final class ListExpander implements Releasable {
      * after the last when the row group did not have the rows its metadata says.
      */
     boolean hasMore() {
-        if (reference.entriesLeftInPage() > 0) {
+        if (reference.entriesKnown(1) > 0) {
             return true;
         }
         checkAllRowsRead();

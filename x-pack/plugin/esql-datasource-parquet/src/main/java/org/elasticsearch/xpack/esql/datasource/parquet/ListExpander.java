@@ -57,9 +57,9 @@ final class ListExpander implements Releasable {
         final String name;
         final ChildPageReader pages;
 
-        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker) {
+        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, MissingElements.of(plan, breaker));
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -112,7 +112,7 @@ final class ListExpander implements Releasable {
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, breaker);
+            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan, plan.structDefLevel(slot), breaker));
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
@@ -150,6 +150,8 @@ final class ListExpander implements Releasable {
     private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
+    /** The child read for each field of the plan that has one. */
+    private final Child[] childOf;
 
     private long rowsRead;
 
@@ -184,6 +186,7 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.rowGroup = rowGroup;
         boolean success = false;
+        this.childOf = new Child[plan.fields().size()];
         try {
             this.reference = readLeaves(pages, breaker, coercionWarnings, informationalWarningSink);
             long expected = reference.pages.getTotalValueCount();
@@ -223,12 +226,13 @@ final class ListExpander implements Releasable {
                 Child child = new Child(slot, field.name(), leafPages, info, breaker, coercionWarnings, informationalWarningSink);
                 children.add(child);
                 leaves.add(child);
+                childOf[slot] = child;
                 reference = info == plan.reference() ? child : reference;
             }
         }
         if (reference == null) {
             ColumnDescriptor leaf = plan.reference().descriptor();
-            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker);
+            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker, MissingElements.of(plan, breaker));
             leaves.add(reference);
         }
         return reference;
@@ -327,6 +331,7 @@ final class ListExpander implements Releasable {
                 checkRowStarts(child);
             }
             children.forEach(this::checkMissingElements);
+            plan.sharedStructs().forEach(this::checkSharedStruct);
             checkListsWithoutElements();
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
@@ -390,6 +395,25 @@ final class ListExpander implements Releasable {
             row,
             childHasNone ? reference.name : child.name
         );
+    }
+
+    /**
+     * Two children in one struct of the element that say something else of it, or of a struct around it, at an entry: that
+     * one has the struct where the other has none. Both were compared with the reference at the list and its element.
+     */
+    private void checkSharedStruct(ExpansionPlan.SharedStruct shared) {
+        Child first = childOf[shared.first()];
+        Child second = childOf[shared.second()];
+        int entry = first.pages.missing().firstDifferenceInStructs(second.pages.missing(), shared.defLevel(), entries);
+        if (entry < entries) {
+            throw malformed(
+                "[%s] and [%s] say different things of the struct [%s] they are both in, in row [%d]",
+                first.name,
+                second.name,
+                shared.name(),
+                rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1)
+            );
+        }
     }
 
     /** A null or empty list has one entry, which starts its row, and the next entry starts another row. */

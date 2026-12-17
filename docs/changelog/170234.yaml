@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169660
+pr: 170234
+summary: Use a page-size floor for wide rows
+type: enhancement

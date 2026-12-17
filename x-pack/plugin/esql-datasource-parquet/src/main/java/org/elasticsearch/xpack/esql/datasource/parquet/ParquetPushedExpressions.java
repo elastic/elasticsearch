@@ -142,8 +142,8 @@ final class ParquetPushedExpressions {
      * automaton run, which executes outside the lock against the immutable {@link ByteRunAutomaton}.
      */
     private final IdentityHashMap<WildcardLike, CompiledWildcard> automatonCache = new IdentityHashMap<>();
-    private static final byte[][] INVALID_CIDR_INTERVALS = new byte[0][];
-    private final IdentityHashMap<CIDRMatch, byte[][]> cidrIntervalCache = new IdentityHashMap<>();
+    private static final IpIntervalSetPredicate INVALID_CIDR_PREDICATE = IpIntervalSetPredicate.empty();
+    private final IdentityHashMap<CIDRMatch, IpIntervalSetPredicate> cidrIntervalCache = new IdentityHashMap<>();
 
     /**
      * Literal sets of the {@link In} and {@link MvIntersects} expressions, built once instead of on every batch. Keyed and
@@ -1226,6 +1226,21 @@ final class ParquetPushedExpressions {
                     nonNegativeLongColumns
                 );
             return new TranslatedExpr(fp, exact);
+        }
+        if (underNot == false && allowBinary && expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            ResolvedLeaf resolved = resolveLeaf(schema, ne.name(), false);
+            if (resolved == null || isStringBackedIpLeaf(resolved.type()) == false) {
+                return TranslatedExpr.NONE;
+            }
+            IpIntervalSetPredicate udp = cachedCidrPredicate(cm);
+            if (udp == null) {
+                return TranslatedExpr.NONE;
+            }
+            FilterPredicate fp = FilterApi.userDefined(binaryColumn(schema, ne.name()), udp);
+            return new TranslatedExpr(fp, false);
         }
         // WildcardLike has no native Parquet FilterPredicate translation: Parquet only supports
         // ordered comparisons, equality, and IN. The pattern is evaluated during late materialization
@@ -2392,6 +2407,28 @@ final class ParquetPushedExpressions {
     Set<String> predicateColumnNames() {
         Set<String> names = new HashSet<>();
         for (Expression expr : expressions) {
+            if (ParquetFilterPushdownSupport.isRootCidr(expr)) {
+                CIDRMatch cm = (CIDRMatch) (expr instanceof Not not ? not.field() : expr);
+                if (cm.ipField() instanceof NamedExpression ne) {
+                    names.add(ne.name());
+                }
+            } else {
+                collectPredicateColumnNames(expr, names, false);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Returns the subset of {@link #predicateColumnNames()} evaluated row-by-row during late
+     * materialization (the union of {@link #columnNamesOf(Expression)} across all pushed
+     * expressions). Unlike {@link #predicateColumnNames()}, this excludes columns referenced only
+     * by nested {@link CIDRMatch} arms evaluated solely at row-group / dictionary level, keeping
+     * them out of Phase 1 eager decoding under {@code ErrorPolicy.STRICT}.
+     */
+    Set<String> lateMaterializationColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
             collectRootColumnNames(expr, names);
         }
         return names;
@@ -2425,6 +2462,24 @@ final class ParquetPushedExpressions {
             return;
         }
         collectColumnNames(expr, names);
+    }
+
+    private static void collectPredicateColumnNames(Expression expr, Set<String> names, boolean underNot) {
+        if (expr instanceof And and) {
+            collectPredicateColumnNames(and.left(), names, underNot);
+            collectPredicateColumnNames(and.right(), names, underNot);
+        } else if (expr instanceof Or or) {
+            collectPredicateColumnNames(or.left(), names, underNot);
+            collectPredicateColumnNames(or.right(), names, underNot);
+        } else if (expr instanceof Not not) {
+            collectPredicateColumnNames(not.field(), names, true);
+        } else if (expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
+            if (underNot == false && parseCidrIntervals(cm) != null) {
+                names.add(ne.name());
+            }
+        } else {
+            collectColumnNames(expr, names, false);
+        }
     }
 
     private static void collectColumnNames(Expression expr, Set<String> names) {
@@ -3024,15 +3079,16 @@ final class ParquetPushedExpressions {
     }
 
     @Nullable
-    private byte[][] cachedCidrIntervals(CIDRMatch cm) {
+    private IpIntervalSetPredicate cachedCidrPredicate(CIDRMatch cm) {
         synchronized (cidrIntervalCache) {
-            byte[][] cached = cidrIntervalCache.get(cm);
+            IpIntervalSetPredicate cached = cidrIntervalCache.get(cm);
             if (cached != null) {
-                return cached == INVALID_CIDR_INTERVALS ? null : cached;
+                return cached == INVALID_CIDR_PREDICATE ? null : cached;
             }
             byte[][] parsed = parseCidrIntervals(cm);
-            cidrIntervalCache.put(cm, parsed != null ? parsed : INVALID_CIDR_INTERVALS);
-            return parsed;
+            IpIntervalSetPredicate predicate = parsed != null ? IpIntervalSetPredicate.of(parsed) : INVALID_CIDR_PREDICATE;
+            cidrIntervalCache.put(cm, predicate);
+            return parsed != null ? predicate : null;
         }
     }
 
@@ -3043,7 +3099,7 @@ final class ParquetPushedExpressions {
         CIDRMatch cm = (CIDRMatch) (negated ? ((Not) expr).field() : expr);
         Block block = namedBlock(cm.ipField(), blocks);
         if (block == null) {
-            return cachedCidrIntervals(cm) == null ? null : missingColumnMask(cm.ipField(), blocks, rowCount);
+            return cachedCidrPredicate(cm) == null ? null : missingColumnMask(cm.ipField(), blocks, rowCount);
         }
         WordMask mask = evaluateCidrMatch(cm, block, rowCount);
         if (mask == null) {
@@ -3059,8 +3115,8 @@ final class ParquetPushedExpressions {
         if (allNullShortCircuit(block, rowCount, mask)) {
             return mask;
         }
-        byte[][] intervals = cachedCidrIntervals(cm);
-        if (intervals == null || !(block instanceof BytesRefBlock bb)) {
+        IpIntervalSetPredicate predicate = cachedCidrPredicate(cm);
+        if (predicate == null || !(block instanceof BytesRefBlock bb)) {
             return null;
         }
         // Phase 1 declared ip blocks hold 16-byte StringUtils.parseIP-encoded BytesRefs; decline non-16-byte values.
@@ -3074,12 +3130,8 @@ final class ParquetPushedExpressions {
             if (br.length != 16) {
                 return null;
             }
-            for (int j = 0; j < intervals.length; j += 2) {
-                if (Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j], 0, 16) >= 0
-                    && Arrays.compareUnsigned(br.bytes, br.offset, br.offset + 16, intervals[j + 1], 0, 16) <= 0) {
-                    mask.set(i);
-                    break;
-                }
+            if (predicate.contains(br.bytes, br.offset)) {
+                mask.set(i);
             }
         }
         return mask;

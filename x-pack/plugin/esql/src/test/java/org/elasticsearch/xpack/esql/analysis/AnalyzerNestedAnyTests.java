@@ -328,7 +328,14 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     public void testCollectionAndAFieldOfAnotherCollectionAreRejected() {
         nestedAnalyzer().error(
             "FROM ne | WHERE NESTED_ANY(items, events.start > 1)",
-            containsString("NESTED_ANY requires one nested path")
+            containsString("NESTED_ANY cannot read [events.start]: it is a field of [events], not of [items]")
+        );
+    }
+
+    public void testCollectionThatIsNotTheOwnerOfAFieldIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, items.parts.pn == \"x\")",
+            containsString("NESTED_ANY cannot read [items.parts.pn]: it is a field of [items.parts], not of [items]")
         );
     }
 

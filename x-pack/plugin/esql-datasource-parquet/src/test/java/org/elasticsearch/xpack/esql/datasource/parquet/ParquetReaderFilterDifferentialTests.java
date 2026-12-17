@@ -2360,8 +2360,8 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * <p>Compares surviving row {@code id} sets only (never {@code Warning} headers). Under
      * {@link ErrorPolicy.Mode#SKIP_ROW}, filter pushdown is withheld whenever
      * {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false} (mirroring
-     * {@code PushFiltersToSource}), so the production path compares against the unpushed path
-     * rather than pushing into late materialization. Note on oracle aliasing: the pure-Java oracle
+     * {@code PushFiltersToSource}); Parquet answers {@code true}, so the pushed path, which drops
+     * failed rows in late materialization, is compared against the unpushed one. Note on oracle aliasing: the pure-Java oracle
      * parses strings with {@link StringUtils#parseIP}, the same parser used by
      * {@code DeclaredTypeCoercions.castBlock} ({@code DeclaredTypeCoercions.java:692}), so this
      * harness catches pushdown, pruning, and coercion-wiring bugs rather than IP parser bugs.
@@ -2574,8 +2574,8 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * at id=2, {@code ::1 -> "0:0::1"} at id=7), alias-only {@code IN}, {@code !=}, {@code NOT IN},
      * {@code IS NULL} / {@code IS NOT NULL}, {@code NOT(AND(ip, LIKE))}, and dirty {@code STRICT}
      * failure vs keyword-pruned success. Under {@link ErrorPolicy.Mode#SKIP_ROW}, pushdown is
-     * withheld while {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false}
-     * (mirroring {@code PushFiltersToSource}).
+     * withheld only if {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false}
+     * (mirroring {@code PushFiltersToSource}); Parquet answers {@code true}.
      *
      * <p>Generated with {@code pyarrow 23.0.0}:
      * <pre>{@code
@@ -3072,6 +3072,147 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             }
         }
         assertIpPruningCounters(parquetBytes, not(in(SRC_IP, DataType.IP, "10.0.0.1", "10.0.0.2")), expectedIds, 3L, 2L, 0L);
+    }
+
+    /**
+     * Acceptance test: null-free 3-group dictionary fixture prunes to 1 group with
+     * {@code rowGroupsDictionaryFilterSkipped == 0} for single-block, multi-block, and no-slash
+     * {@code CIDR_MATCH} predicates.
+     */
+    public void testCidrMatchMultiGroupDictionaryPruningAcceptance() throws IOException {
+        MessageType schema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")
+        );
+        int rowsPerGroup = 30;
+        List<String> rawIps = new ArrayList<>(rowsPerGroup * 3);
+        // Group 0: 10.0.0.x (includes non-canonical ::ffff:10.0.0.1)
+        rawIps.add("::ffff:10.0.0.1");
+        for (int i = 1; i < rowsPerGroup; i++) {
+            rawIps.add("10.0.0." + (2 + (i % 4)));
+        }
+        // Group 1: 192.168.1.x
+        for (int i = 0; i < rowsPerGroup; i++) {
+            rawIps.add("192.168.1." + (1 + (i % 4)));
+        }
+        // Group 2: 2001:db8::x
+        for (int i = 0; i < rowsPerGroup; i++) {
+            rawIps.add("2001:db8::" + Integer.toHexString(1 + (i % 4)));
+        }
+
+        byte[] parquetBytes = writeMultiGroupDictIpParquet(schema, rowsPerGroup, rawIps);
+        assertThreeDictRowGroups(parquetBytes);
+
+        List<Long> group0Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = 0; i < rowsPerGroup; i++) {
+            group0Ids.add((long) i);
+        }
+        List<Long> group1Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = rowsPerGroup; i < rowsPerGroup * 2; i++) {
+            group1Ids.add((long) i);
+        }
+        List<Long> group2Ids = new ArrayList<>(rowsPerGroup);
+        for (int i = rowsPerGroup * 2; i < rowsPerGroup * 3; i++) {
+            group2Ids.add((long) i);
+        }
+
+        // Single-block IPv4 CIDR (matches ::ffff:10.0.0.1 and 10.0.0.x in group 0 only)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "10.0.0.0/24"), group0Ids, 3L, 1L, 0L);
+
+        // Multi-block IPv4 + IPv6 CIDR (only group 2 matches 2001:db8::/32, plus disjoint 172.16.0.0/16)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "172.16.0.0/16", "2001:db8::/32"), group2Ids, 3L, 1L, 0L);
+
+        // No-slash single-address CIDR (matches ::ffff:10.0.0.1 at id 0 in group 0 only)
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "10.0.0.1"), List.of(0L), 3L, 1L, 0L);
+
+        // Control: single-block matching group 1 only
+        assertIpPruningCounters(parquetBytes, cidrMatch(SRC_IP, "192.168.1.0/24"), group1Ids, 3L, 1L, 0L);
+
+        // Compound AND(..., CIDR_MATCH(...)) kept unsplit also prunes groups 1 and 2 via dictionary pruning;
+        // OR and NOT remain conservatively unpushed.
+        Expression nonSelectiveId = new GreaterThanOrEqual(Source.EMPTY, ID, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        Expression cidr = cidrMatch(SRC_IP, "10.0.0.0/24");
+        Expression andCidr = new And(Source.EMPTY, nonSelectiveId, cidr);
+        FilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        FilterPushdownSupport.PushdownResult andPush = support.pushFilters(List.of(andCidr));
+        assertTrue(andPush.hasPushedFilter());
+        ParquetFormatReader andReader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        ).withPushedFilter(andPush.pushedFilter());
+        ParquetReaderCounters andCounters = (ParquetReaderCounters) andReader.newReadCounters();
+        FormatReadContext andCtx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .readCounters(andCounters)
+            .build();
+        List<Long> andIds = collectIds(
+            andReader,
+            parquetBytes,
+            andCtx,
+            andPush.remainder(),
+            (page, rowIndex) -> ipPageRowToMap(page, IP_ONLY_READ_SCHEMA, rowIndex)
+        );
+        assertEquals(group0Ids, andIds);
+        ParquetReaderStatus andStatus = andCounters.snapshot();
+        assertEquals(3L, andStatus.rowGroupsTotal());
+        assertEquals(1L, andStatus.rowGroupsKept());
+        assertEquals(0L, andStatus.rowGroupsDictionaryFilterSkipped());
+
+        assertFalse(support.pushFilters(List.of(new Or(Source.EMPTY, nonSelectiveId, cidr))).hasPushedFilter());
+        assertNull(new ParquetPushedExpressions(List.of(not(cidr))).toFilterPredicate(schema));
+    }
+
+    /**
+     * <b>Guard test</b>: invalid CIDRs decline pushdown without producing an empty match;
+     * {@code NOT CIDR_MATCH} with nulls and unparseables matches unpushed; {@code FLBA(16)} CIDR
+     * declines native dictionary pruning and matches unpushed.
+     */
+    public void testCidrMatchGuards() throws IOException {
+        MessageType stringSchema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")
+        );
+        byte[] mixedBytes = writeIpParquet(stringSchema, 4, (i, g) -> {
+            if (i == 0) {
+                g.add("src_ip", "10.0.0.1");
+            } else if (i == 2) {
+                g.add("src_ip", "not-an-ip");
+            } else if (i == 3) {
+                g.add("src_ip", "192.168.1.1");
+            }
+        });
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        for (String badSpec : List.of("::ffff:10.0.0.0/104", "999.0.0.0/8")) {
+            Expression badCidr = cidrMatch(SRC_IP, badSpec);
+            assertFalse("Invalid CIDR must decline pushdown: " + badSpec, support.pushFilters(List.of(badCidr)).hasPushedFilter());
+            assertNull(new ParquetPushedExpressions(List.of(badCidr)).toFilterPredicate(stringSchema));
+            assertEquals(List.of(0L, 1L, 2L, 3L), readAllIdsRawWithoutRemainderEval(mixedBytes, badCidr, true));
+        }
+
+        // NOT CIDR_MATCH with nulls and unparseables matches unpushed and pure-Java
+        Expression notCidr = not(cidrMatch(SRC_IP, "10.0.0.0/8"));
+        assertEquals(
+            readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false),
+            readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true)
+        );
+        assertEquals(List.of(3L), readDeclaredIp(mixedBytes, notCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true));
+
+        // FLBA(16) CIDR declines native predicate translation and matches unpushed
+        MessageType flbaSchema = ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip"));
+        byte[] flbaBytes = writeIpParquet(flbaSchema, 3, (i, g) -> {
+            String[] vals = { "2001:db8::1", "2001:db8::2", "10.0.0.1" };
+            byte[] bytes = StringUtils.parseIP(vals[i]).bytes;
+            assertEquals(16, bytes.length);
+            g.add("src_ip", Binary.fromConstantByteArray(bytes));
+        });
+        Expression flbaCidr = cidrMatch(SRC_IP, "2001:db8::/32");
+        assertNull(new ParquetPushedExpressions(List.of(flbaCidr)).toFilterPredicate(flbaSchema));
+        assertEquals(List.of(0L, 1L), readDeclaredIp(flbaBytes, flbaCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true));
+        assertEquals(
+            readDeclaredIp(flbaBytes, flbaCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, false),
+            readDeclaredIp(flbaBytes, flbaCidr, IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, true)
+        );
     }
 
     private void assertIpPruningCounters(
@@ -3915,6 +4056,23 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 nonFooterOverlapBytes(topNStorage, idCi.getOffset(), idCi.getLength()) > 0
             );
         }
+
+        // 5. Standalone CIDR_MATCH predicate, no TopN: no ColumnIndex read and page_index_used == false
+        var cidrStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        ParquetReaderCounters cidrCounters = runPlainIpQuery(
+            noFooterCache,
+            cidrStorage,
+            cidrMatch(SRC_IP, "10.0.0.0/24"),
+            IP_ONLY_READ_SCHEMA,
+            FormatReader.NO_LIMIT,
+            List.of(150L)
+        );
+        assertFalse("Standalone CIDR_MATCH UDP must not mark page_index_used", cidrCounters.snapshot().pageIndexUsed());
+        assertEquals(
+            "Standalone CIDR_MATCH UDP must not read src_ip ColumnIndex",
+            0L,
+            nonFooterOverlapBytes(cidrStorage, ipCi.getOffset(), ipCi.getLength())
+        );
     }
 
     private static long nonFooterOverlapBytes(ParquetLimitIoClipTests.RecordingStorageObject storage, long offset, long length) {

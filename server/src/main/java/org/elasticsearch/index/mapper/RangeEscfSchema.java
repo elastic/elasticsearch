@@ -10,6 +10,8 @@
 package org.elasticsearch.index.mapper;
 
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.sourcebatch.ObjectField;
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -30,6 +32,12 @@ public record RangeEscfSchema(int lowerColIdx, int upperColIdx) {
     public static final String GTE_FIELD = RangeQueryBuilder.GTE_FIELD.getPreferredName();
     public static final String LT_FIELD = RangeQueryBuilder.LT_FIELD.getPreferredName();
     public static final String LTE_FIELD = RangeQueryBuilder.LTE_FIELD.getPreferredName();
+
+    // The fields of a range value, for an ObjectFieldSink
+    private static final ObjectField GT = new ObjectField(GT_FIELD, 0);
+    private static final ObjectField GTE = new ObjectField(GTE_FIELD, 1);
+    private static final ObjectField LT = new ObjectField(LT_FIELD, 2);
+    private static final ObjectField LTE = new ObjectField(LTE_FIELD, 3);
 
     // One factory for each pair of fields, as a factory is a cache key by identity
     private static final SourceSchema.SubSchemaFactory<RangeEscfSchema> GT_LT = factory(GT_FIELD, LT_FIELD);
@@ -56,6 +64,19 @@ public record RangeEscfSchema(int lowerColIdx, int upperColIdx) {
     /** The name of the field of an upper bound that is included or not. */
     public static String upperField(boolean include) {
         return include ? LTE_FIELD : LT_FIELD;
+    }
+
+    /**
+     * The field of a lower bound that is included or not, for an {@link ObjectFieldSink}. A bound of any type is written to
+     * it, and a range without the bound leaves it absent or writes a null to it.
+     */
+    public static ObjectField lower(boolean include) {
+        return include ? GTE : GT;
+    }
+
+    /** The field of an upper bound that is included or not, see {@link #lower}. */
+    public static ObjectField upper(boolean include) {
+        return include ? LTE : LT;
     }
 
     private static SourceSchema.SubSchemaFactory<RangeEscfSchema> factory(String lowerField, String upperField) {

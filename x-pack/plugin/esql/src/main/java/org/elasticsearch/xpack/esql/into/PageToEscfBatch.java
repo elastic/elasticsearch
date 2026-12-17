@@ -27,10 +27,13 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfObjectColumns;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.index.mapper.GeoPointEscfSchema;
 import org.elasticsearch.index.mapper.RangeEscfSchema;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
+import org.elasticsearch.sourcebatch.ObjectField;
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentParser;
@@ -53,7 +56,6 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -115,7 +117,7 @@ final class PageToEscfBatch {
         long[] numeric = new long[8];
         long[] moreNumeric = new long[8];
         @Nullable
-        ArrayElement element;
+        KeyValueWriter element;
 
         long[] numeric(int count) {
             if (numeric.length < count) {
@@ -133,11 +135,11 @@ final class PageToEscfBatch {
         }
 
         /** An empty object, for one element of an array of objects. */
-        ArrayElement element() {
+        KeyValueWriter element() {
             if (element == null) {
-                element = new ArrayElement();
+                element = KeyValueWriter.forObjectPayload();
             }
-            element.writer.reset();
+            element.reset();
             return element;
         }
     }
@@ -168,7 +170,7 @@ final class PageToEscfBatch {
             case SOURCE -> appendSources(batch.column(name), (BytesRefBlock) block, rows, count, scratch);
             case STRINGIFIED -> appendStringified(batch.column(name), type, block, rows, count, scratch);
             case GEO_POINT -> appendObjects(
-                new Fields(batch, name),
+                batch.objectColumns(name),
                 block,
                 rows,
                 count,
@@ -177,7 +179,7 @@ final class PageToEscfBatch {
                 geoPoints((BytesRefBlock) block, scratch)
             );
             case DATE_RANGE -> appendObjects(
-                new Fields(batch, name),
+                batch.objectColumns(name),
                 block,
                 rows,
                 count,
@@ -186,7 +188,7 @@ final class PageToEscfBatch {
                 dateRanges((LongRangeBlock) block)
             );
             case DOUBLE_RANGE -> appendObjects(
-                new Fields(batch, name),
+                batch.objectColumns(name),
                 block,
                 rows,
                 count,
@@ -195,14 +197,14 @@ final class PageToEscfBatch {
                 doubleRanges((DoubleRangeBlock) block)
             );
             case AGGREGATE_METRIC_DOUBLE -> appendAggregateMetricDoubles(
-                new Fields(batch, name),
+                batch.objectColumns(name),
                 (AggregateMetricDoubleBlock) block,
                 rows,
                 count,
                 firstRow
             );
-            case HISTOGRAM -> appendHistograms(new Fields(batch, name), (BytesRefBlock) block, rows, count, firstRow, scratch);
-            case JSON_OBJECT -> appendJsonObjects(new Fields(batch, name), type, block, rows, count, firstRow, scratch);
+            case HISTOGRAM -> appendHistograms(batch.objectColumns(name), (BytesRefBlock) block, rows, count, firstRow, scratch);
+            case JSON_OBJECT -> appendJsonObjects(batch.objectColumns(name), type, block, rows, count, firstRow, scratch);
         }
     }
 
@@ -423,116 +425,10 @@ final class PageToEscfBatch {
         }
     }
 
-    /** Takes the fields of one object, whether they go to a column each or into one element of an array of objects. */
-    private interface ObjectSink {
-        void doubleField(String field, double value);
-
-        void stringField(String field, String value);
-
-        void nullField(String field);
-    }
-
     /** Writes the fields of the value at {@code index} of a block, each of whose values is an object. */
     @FunctionalInterface
     private interface ObjectWriter {
-        void write(int index, ObjectSink sink);
-    }
-
-    /** One element of an array of objects. */
-    private static final class ArrayElement implements ObjectSink {
-        final KeyValueWriter writer = KeyValueWriter.forObjectPayload();
-
-        @Override
-        public void doubleField(String field, double value) {
-            writer.writeDoubleField(field, value);
-        }
-
-        @Override
-        public void stringField(String field, String value) {
-            byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-            writer.writeStringField(field, bytes, 0, bytes.length);
-        }
-
-        @Override
-        public void nullField(String field) {
-            writer.writeNullField(field);
-        }
-    }
-
-    /**
-     * The columns that the values of one column of the page are written to, when a value is an object: a column for each field of
-     * the object, under an object with the name of the page column, and a column with that name for a value that has no such form.
-     * A row writes only some of them, so each is brought up to {@link #row} before it is written, and the others are absent in it.
-     */
-    private static final class Fields implements ObjectSink {
-        private final EscfColumnBatchBuilder batch;
-        private final String name;
-        /** The row of the batch that is written. */
-        int row;
-        private int object = -1;
-        /** The columns of the fields of the object, added when they are first written. */
-        private final Map<String, EscfColumnBuilder> columns = new HashMap<>();
-        @Nullable
-        private EscfColumnBuilder whole;
-
-        Fields(EscfColumnBatchBuilder batch, String name) {
-            this.batch = batch;
-            this.name = name;
-        }
-
-        /** The index of the object that holds the fields. */
-        int object() {
-            if (object < 0) {
-                object = batch.object(EscfColumnBatchBuilder.ROOT, name);
-            }
-            return object;
-        }
-
-        /** The column of the field {@code field} of the object, at {@link #row}. */
-        EscfColumnBuilder field(String field) {
-            EscfColumnBuilder column = columns.get(field);
-            if (column == null) {
-                column = batch.sparseColumn(object(), field);
-                columns.put(field, column);
-            }
-            return at(column);
-        }
-
-        /** The column of the field {@code field} of the object {@code parent}, which is below the object, at {@link #row}. */
-        EscfColumnBuilder field(int parent, String field) {
-            return parent == object() ? field(field) : at(batch.sparseColumn(parent, field));
-        }
-
-        /** The column of a value that is written whole: an array of objects, an object that has no column form, or strings. */
-        EscfColumnBuilder whole() {
-            if (whole == null) {
-                whole = batch.sparseColumn(EscfColumnBatchBuilder.ROOT, name);
-            }
-            return at(whole);
-        }
-
-        /** Makes the rows of {@code column} before {@link #row} that have no value absent, so that its next value is that row's. */
-        private EscfColumnBuilder at(EscfColumnBuilder column) {
-            int missing = row - column.nextAppendRow();
-            assert missing >= 0 : "row [" + row + "] is written twice";
-            column.addAbsents(missing);
-            return column;
-        }
-
-        @Override
-        public void doubleField(String field, double value) {
-            field(field).addDouble(value);
-        }
-
-        @Override
-        public void stringField(String field, String value) {
-            field(field).addString(utf8(value));
-        }
-
-        @Override
-        public void nullField(String field) {
-            field(field).addNull();
-        }
+        void write(int index, ObjectFieldSink sink);
     }
 
     /**
@@ -540,7 +436,7 @@ final class PageToEscfBatch {
      * field. Several values go as an array of objects, so that a dynamic destination sees the same shape as for a single value.
      */
     private static void appendObjects(
-        Fields fields,
+        EscfObjectColumns fields,
         Block block,
         @Nullable int[] rows,
         int count,
@@ -553,7 +449,7 @@ final class PageToEscfBatch {
             if (block.isNull(position)) {
                 continue;
             }
-            fields.row = firstRow + i;
+            fields.row(firstRow + i);
             int start = block.getFirstValueIndex(position);
             int values = block.getValueCount(position);
             if (values == 1) {
@@ -562,9 +458,9 @@ final class PageToEscfBatch {
             }
             Object[] objects = new Object[values];
             for (int v = 0; v < values; v++) {
-                ArrayElement element = scratch.element();
+                KeyValueWriter element = scratch.element();
                 writer.write(start + v, element);
-                objects[v] = element.writer.toBytes();
+                objects[v] = element.toBytes();
             }
             addObjects(fields.whole(), objects);
         }
@@ -574,14 +470,13 @@ final class PageToEscfBatch {
     private static ObjectWriter geoPoints(BytesRefBlock block, Scratch scratch) {
         return (index, sink) -> {
             Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(block.getBytesRef(index, scratch.bytes));
-            sink.doubleField(GeoPointEscfSchema.LAT_FIELD, point.getY());
-            sink.doubleField(GeoPointEscfSchema.LON_FIELD, point.getX());
+            GeoPointEscfSchema.write(sink, point.getY(), point.getX());
         };
     }
 
     // A range is half-open, so its upper bound is excluded. An open bound goes as null.
-    private static final String RANGE_FROM = RangeEscfSchema.lowerField(true);
-    private static final String RANGE_TO = RangeEscfSchema.upperField(false);
+    private static final ObjectField RANGE_FROM = RangeEscfSchema.lower(true);
+    private static final ObjectField RANGE_TO = RangeEscfSchema.upper(false);
 
     private static ObjectWriter dateRanges(LongRangeBlock block) {
         LongBlock from = block.getFromBlock();
@@ -592,11 +487,11 @@ final class PageToEscfBatch {
         };
     }
 
-    private static void dateBound(ObjectSink sink, String field, long millis, long open) {
+    private static void dateBound(ObjectFieldSink sink, ObjectField field, long millis, long open) {
         if (millis == open) {
             sink.nullField(field);
         } else {
-            sink.stringField(field, EsqlDataTypeConverter.dateTimeToString(millis));
+            sink.stringField(field, utf8(EsqlDataTypeConverter.dateTimeToString(millis)));
         }
     }
 
@@ -609,7 +504,7 @@ final class PageToEscfBatch {
         };
     }
 
-    private static void doubleBound(ObjectSink sink, String field, double value, double open) {
+    private static void doubleBound(ObjectFieldSink sink, ObjectField field, double value, double open) {
         if (value == open) {
             sink.nullField(field);
         } else {
@@ -618,15 +513,10 @@ final class PageToEscfBatch {
     }
 
     private static final Metric[] METRICS = { Metric.MIN, Metric.MAX, Metric.SUM, Metric.COUNT };
-    private static final String[] METRIC_FIELDS = {
-        AggregateMetricDoubleEscfSchema.MIN_FIELD,
-        AggregateMetricDoubleEscfSchema.MAX_FIELD,
-        AggregateMetricDoubleEscfSchema.SUM_FIELD,
-        AggregateMetricDoubleEscfSchema.VALUE_COUNT_FIELD };
 
     /** Writes the metrics that each value has, as {@link EsqlDataTypeConverter#aggregateMetricDoubleBlockToString} shows them. */
     private static void appendAggregateMetricDoubles(
-        Fields fields,
+        EscfObjectColumns fields,
         AggregateMetricDoubleBlock block,
         @Nullable int[] rows,
         int count,
@@ -641,7 +531,7 @@ final class PageToEscfBatch {
             if (block.isNull(position)) {
                 continue;
             }
-            fields.row = firstRow + i;
+            fields.row(firstRow + i);
             boolean empty = true;
             for (int m = 0; m < METRICS.length; m++) {
                 // Each metric is a block of its own: a field that is mapped without one reads it as a block of nulls only, whose
@@ -651,11 +541,12 @@ final class PageToEscfBatch {
                 }
                 int index = metrics[m].getFirstValueIndex(position);
                 empty = false;
-                EscfColumnBuilder column = fields.field(METRIC_FIELDS[m]);
-                if (METRICS[m] == Metric.COUNT) {
-                    column.addLong(((IntBlock) metrics[m]).getInt(index));
-                } else {
-                    column.addDouble(((DoubleBlock) metrics[m]).getDouble(index));
+                switch (METRICS[m]) {
+                    case MIN -> AggregateMetricDoubleEscfSchema.writeMin(fields, ((DoubleBlock) metrics[m]).getDouble(index));
+                    case MAX -> AggregateMetricDoubleEscfSchema.writeMax(fields, ((DoubleBlock) metrics[m]).getDouble(index));
+                    case SUM -> AggregateMetricDoubleEscfSchema.writeSum(fields, ((DoubleBlock) metrics[m]).getDouble(index));
+                    case COUNT -> AggregateMetricDoubleEscfSchema.writeValueCount(fields, ((IntBlock) metrics[m]).getInt(index));
+                    case DEFAULT -> throw new IllegalStateException("the default metric is not a metric of its own");
                 }
             }
             if (empty) {
@@ -669,7 +560,7 @@ final class PageToEscfBatch {
      * shows, decoded from the same bytes. A histogram with no buckets has no array form, so it is written whole.
      */
     private static void appendHistograms(
-        Fields fields,
+        EscfObjectColumns fields,
         BytesRefBlock block,
         @Nullable int[] rows,
         int count,
@@ -682,7 +573,7 @@ final class PageToEscfBatch {
             if (block.isNull(position)) {
                 continue;
             }
-            fields.row = firstRow + i;
+            fields.row(firstRow + i);
             int start = block.getFirstValueIndex(position);
             int values = block.getValueCount(position);
             if (values > 1) {
@@ -714,8 +605,7 @@ final class PageToEscfBatch {
                 addWholeObject(fields.whole(), DataType.HISTOGRAM, new BytesRef(EsqlDataTypeConverter.histogramToString(histogram)));
                 continue;
             }
-            fields.field(HistogramEscfSchema.VALUES_FIELD).addDoubleArray(valueBits, buckets);
-            fields.field(HistogramEscfSchema.COUNTS_FIELD).addLongArray(counts, buckets);
+            HistogramEscfSchema.write(fields, valueBits, counts, buckets);
         }
     }
 
@@ -724,7 +614,7 @@ final class PageToEscfBatch {
      * by ES|QL. An object goes as a column for each of its fields, or, when it has no such form, whole.
      */
     private static void appendJsonObjects(
-        Fields fields,
+        EscfObjectColumns fields,
         DataType type,
         Block block,
         @Nullable int[] rows,
@@ -740,7 +630,7 @@ final class PageToEscfBatch {
             if (block.isNull(position)) {
                 continue;
             }
-            fields.row = firstRow + i;
+            fields.row(firstRow + i);
             int index = block.getFirstValueIndex(position);
             int values = block.getValueCount(position);
             if (values > 1) {
@@ -842,14 +732,14 @@ final class PageToEscfBatch {
     }
 
     /** Writes the fields of {@code object}, which {@link #hasFields} accepted, to the columns under the object {@code parent}. */
-    private static void addFields(Fields fields, int parent, Map<?, ?> object) {
+    private static void addFields(EscfObjectColumns fields, int parent, Map<?, ?> object) {
         for (Map.Entry<?, ?> entry : object.entrySet()) {
             String field = entry.getKey().toString();
             if (entry.getValue() instanceof Map<?, ?> nested && nested.isEmpty() == false) {
-                addFields(fields, fields.batch.object(parent, field), nested);
+                addFields(fields, fields.object(parent, field), nested);
                 continue;
             }
-            EscfColumnBuilder column = fields.field(parent, field);
+            EscfColumnBuilder column = fields.column(parent, field);
             switch (entry.getValue()) {
                 case null -> column.addNull();
                 case String text -> column.addString(utf8(text));

@@ -374,7 +374,11 @@ final class ParquetColumnDecoding {
      */
     static void warnTimestampOutOfRange(ColumnInfo info, @Nullable Consumer<String> warningSink) {
         ColumnDescriptor descriptor = info.descriptor();
-        String column = descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath());
+        warnTimestampOutOfRange(descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath()), warningSink);
+    }
+
+    /** As above, for a column whose name is not its path in the file. */
+    static void warnTimestampOutOfRange(String column, @Nullable Consumer<String> warningSink) {
         // The outcome is the same in every error_mode: no caller charges the budget or drops the row. A scalar is
         // nulled; a LIST element is dropped, and the list is null only when every element is out of range.
         String warning = "column [" + column + "]: timestamps outside the [date_nanos] range (1677-09-21 to 2262-04-11); returning null";
@@ -632,6 +636,17 @@ final class ParquetColumnDecoding {
             return DatetimeDecode.DATE_DAYS;
         }
         return int32 ? DatetimeDecode.INT32_EPOCH_MILLIS : DatetimeDecode.INT64_EPOCH_MILLIS;
+    }
+
+    /**
+     * Whether reading {@code info} can report a failed row position under {@code skip_row}: a declared-type block
+     * cast, or a string parse to {@code datetime}. Narrower than {@link #decodeCanFailOrWarn}, whose {@code MICROS}
+     * arm only warns and never drops the row.
+     */
+    static boolean decodeCanDropRow(ColumnInfo info) {
+        boolean blockCast = needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+        DataType decoded = blockCast ? info.fileEsqlType() : info.esqlType();
+        return blockCast || (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE);
     }
 
     /**

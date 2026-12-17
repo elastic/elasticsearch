@@ -41,7 +41,7 @@ import java.util.List;
 public final class EscfColumnBatchBuilder implements Releasable {
 
     /** Parent index of top-level fields. */
-    public static final int ROOT = 0;
+    static final int ROOT = 0;
 
     private final Recycler<BytesRef> recycler;
     private final SourceSchema schema = new SourceSchema();
@@ -62,37 +62,40 @@ public final class EscfColumnBatchBuilder implements Releasable {
         this.recycler = recycler;
     }
 
-    /** Returns the index of the object {@code name} under {@code parent}, adding it if it is new. */
-    public int object(int parent, String name) {
-        return schema.appendNonLeaf(name, parent);
-    }
-
-    /** Returns the builder of the top-level leaf {@code name}, see {@link #column(int, String)}. */
-    public EscfColumnBuilder column(String name) {
-        return column(ROOT, name);
-    }
-
     /**
-     * Returns the builder of the leaf {@code name} under the object {@code parent}, which is {@link #ROOT} or what
-     * {@link #object(int, String)} returned, adding the leaf if it is new. The builder is at the committed row count, with every
-     * row committed so far absent if the leaf is new. The caller appends one value for each row of a run of rows to it, in row
-     * order, with {@link EscfColumnBuilder#addAbsent()} for a row that has none, and then calls {@link #commitRows(int)} with the
-     * number of rows. A leaf whose builder is not asked for is absent in those rows.
+     * Returns the builder of the top-level leaf {@code name}, adding the leaf if it is new. The builder is at the committed row
+     * count, with every row committed so far absent if the leaf is new. The caller appends one value for each row of a run of
+     * rows to it, in row order, with {@link EscfColumnBuilder#addAbsent()} for a row that has none, and then calls
+     * {@link #commitRows(int)} with the number of rows. A leaf whose builder is not asked for is absent in those rows.
      *
      * <p>The values land in the column right away, so a caller that fails before {@link #commitRows(int)} must discard this
      * builder.
      */
-    public EscfColumnBuilder column(int parent, String name) {
-        return leafBuilder(parent, name, true);
+    public EscfColumnBuilder column(String name) {
+        return leafBuilder(ROOT, name, true);
+    }
+
+    /** Returns the index of the object {@code name} under {@code parent}, adding it if it is new. */
+    int object(int parent, String name) {
+        return schema.appendNonLeaf(name, parent);
     }
 
     /**
-     * As {@link #column(int, String)}, for a leaf that only some rows of the run have a value for, such as a field of an object
-     * whose fields change from one row to the next. The caller makes the rows before a value absent itself, and does not have to
-     * write the rows after the last value: {@link #commitRows(int)} makes those absent.
+     * As {@link #column(String)}, for a leaf under the object {@code parent}, which is {@link #ROOT} or what
+     * {@link #object(int, String)} returned, that only some rows of the run have a value for, such as a field of an object whose
+     * fields change from one row to the next. The caller makes the rows before a value absent itself, and does not have to write
+     * the rows after the last value: {@link #commitRows(int)} makes those absent.
      */
-    public EscfColumnBuilder sparseColumn(int parent, String name) {
+    EscfColumnBuilder sparseColumn(int parent, String name) {
         return leafBuilder(parent, name, false);
+    }
+
+    /**
+     * Returns the columns for the top-level field {@code name} whose values are objects, see {@link EscfObjectColumns}. Nothing
+     * is added until a field of an object is written.
+     */
+    public EscfObjectColumns objectColumns(String name) {
+        return new EscfObjectColumns(this, name);
     }
 
     private EscfColumnBuilder leafBuilder(int parent, String name, boolean everyRow) {
@@ -110,8 +113,8 @@ public final class EscfColumnBatchBuilder implements Releasable {
     }
 
     /**
-     * Commits {@code rows} rows written through the builders that {@link #column} and {@link #sparseColumn} returned, and returns
-     * the zero-based index of the first of them.
+     * Commits {@code rows} rows written through the builders that {@link #column} returned and through {@link #objectColumns},
+     * and returns the zero-based index of the first of them.
      *
      * @throws IllegalStateException if a column was given more than {@code rows} values. Fewer is as much of a mistake for a
      *     {@link #column}, as the values after the row that was skipped are then one row early, but it is only asserted on.

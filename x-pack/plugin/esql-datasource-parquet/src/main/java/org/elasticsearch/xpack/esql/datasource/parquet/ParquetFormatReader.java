@@ -1129,25 +1129,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Parquet cannot drop rows once a filter is pushed into it. This restates the SPI default rather than
-     * relying on it: Parquet is the concrete reason the default is the conservative one, so the reasoning
-     * belongs where the decode paths it names live.
-     * <p>
-     * A pushed {@link ParquetPushedExpressions} turns on late materialization in
-     * {@link OptimizedParquetColumnIterator}, whose {@code nextWithLateMaterialization} /
-     * {@code nextTwoPhaseBatch} paths emit their pages without going through
-     * {@code ColumnarRowDropHelper#filterBlocks} — a coercion failure there would null the cell and keep
-     * the row. Only the {@code nextStandard} path drops. Returning {@code false} makes the planner keep
-     * the predicate in a {@code FilterExec} above the source for {@code skip_row} reads that declare
-     * column types, which routes every batch through {@code nextStandard}.
-     * <p>
-     * Lifting this restriction means teaching both filtered paths to translate their post-predicate
-     * positions back into batch coordinates before reporting them to the helper (see the "Coordinate
-     * spaces" note on {@code ColumnarRowDropHelper}).
+     * Parquet drops rows under a pushed filter. A pushed {@link ParquetPushedExpressions} turns on late
+     * materialization in {@link OptimizedParquetColumnIterator}, whose paths emit pages without going through
+     * {@code ColumnarRowDropHelper#filterBlocks}. Instead, under {@code skip_row} every column whose read can
+     * report a failed row is decoded in phase 1, over the whole batch, and the failed rows are cleared from the
+     * survivor mask before anything is compacted (see {@code OptimizedParquetColumnIterator#classifyPredicateColumns}).
+     * The baseline iterator, a test oracle, drops rows on its own record-filter path.
      */
     @Override
     public boolean dropsRowsUnderPushedFilter() {
-        return false;
+        return true;
     }
 
     /**
@@ -1187,7 +1178,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (counters == null) {
             return;
         }
-        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
+        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
         for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -3647,7 +3638,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             FilterCompat.isFilteringRequired(recordFilter),
             pageRangeColumnPaths,
             pushedExpressions != null,
-            predicateColumnPaths,
+            pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : null,
             dynamicThreshold != null ? dynamicThreshold.columnName() : null,
             projectedSchema,
             unfilteredLimit ? rowLimit : NO_LIMIT

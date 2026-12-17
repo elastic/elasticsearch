@@ -190,7 +190,12 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
     }
 
     private void deployModel(String nodeId, long estimatedMemory) {
-        String id = "model-" + nodeId;
+        deployModelOn(estimatedMemory, nodeId);
+    }
+
+    /** One deployment with a started allocation on each of the nodes. */
+    private void deployModelOn(long estimatedMemory, String... nodeIds) {
+        String id = "model-" + String.join("-", nodeIds);
         long memoryWithoutModelBytes = StartTrainedModelDeploymentAction.estimateMemoryUsageBytes(id, 0L, 0L, 0L, 1);
         long modelBytes = (estimatedMemory - memoryWithoutModelBytes) / 2;
         var params = new StartTrainedModelDeploymentAction.TaskParams(
@@ -205,10 +210,11 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
             0L,
             0L
         );
-        inference.addNewAssignment(
-            id,
-            TrainedModelAssignment.Builder.empty(params, null).addRoutingEntry(nodeId, new RoutingInfo(1, 1, RoutingState.STARTED, ""))
-        );
+        TrainedModelAssignment.Builder assignment = TrainedModelAssignment.Builder.empty(params, null);
+        for (String nodeId : nodeIds) {
+            assignment.addRoutingEntry(nodeId, new RoutingInfo(1, 1, RoutingState.STARTED, ""));
+        }
+        inference.addNewAssignment(id, assignment);
     }
 
     private void shutDown(String nodeId) {
@@ -377,6 +383,23 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         jobs("node-1", 1, 0.55);
         jobs("node-2", 1, 0.2);
         assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testInferenceThatRunsOnAnotherNodeStaysThere() {
+        // As the test before, but the model also runs on node-2, so removing node-0 moves nothing to node-1: the job alone fits.
+        // Node-2 keeps room for the job of node-1 (0.6 free for 0.55) and node-0 for the job of node-2.
+        nodesWithOldConfigVersion.add("node-2");
+        var job = JobTests.buildJobBuilder("node-0-job")
+            .setModelSnapshotId("snapshot")
+            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
+            .build();
+        var params = new OpenJobAction.JobParams("node-0-job");
+        params.setJob(job);
+        anomalyDetectionJob("node-0-job", "node-0", fraction(0.18), params);
+        deployModelOn(fraction(0.3), "node-0", "node-2");
+        jobs("node-1", 1, 0.55);
+        jobs("node-2", 1, 0.1);
+        assertRemovalAllowed();
     }
 
     public void testJobsNextToInferenceAreChecked() {

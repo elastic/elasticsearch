@@ -66,7 +66,8 @@ final class RemovalGuard {
      * Tiers without anomaly detection, data frame analytics or snapshot upgrade work return {@link Denial#NONE}:
      * inference allocations may be spread over several nodes, so they are left to the legacy check.
      * On a mixed node the inference deployments of the victim also have to move, and they compete with its jobs for the memory
-     * of the survivor. They are counted in full against the one survivor, which is conservative: the allocator may split them.
+     * of the survivor. Those that run on no other node are counted in full against the one survivor, which is conservative:
+     * the allocator may split them.
      *
      * @param shuttingDownNodeIds ids of the nodes with a shutdown registered
      * @param nodeLoadOf          the allocator's view of a node's load
@@ -126,7 +127,7 @@ final class RemovalGuard {
 
     /**
      * Capacity is the allocator's: a permanent job slot per job and the free memory after the native code overhead.
-     * The memory of the trained model deployments that the victim hosts and the survivor does not is taken off as well.
+     * The memory of the trained model deployments that run only on the victim is taken off as well.
      */
     private static boolean hasCommonSurvivor(
         DiscoveryNode victim,
@@ -134,38 +135,41 @@ final class RemovalGuard {
         MlAutoscalingContext context,
         Map<String, NodeLoad> loadByNodeId
     ) {
-        long batchMemory = jobs.stream().mapToLong(JobDemand::memoryBytes).sum();
+        long batchMemory = jobs.stream().mapToLong(JobDemand::memoryBytes).sum() + inferenceMemoryToMove(
+            victim,
+            context.modelAssignments.values()
+        );
         for (DiscoveryNode survivor : context.mlNodes) {
             NodeLoad load = loadByNodeId.get(survivor.getId());
             if (survivor.equals(victim) == false
                 && jobs.stream().allMatch(job -> job.nodeFilter().apply(survivor) == null)
                 && load.remainingJobs() >= jobs.size()
-                && batchMemory + inferenceMemoryToMove(victim, survivor, context.modelAssignments.values()) <= load
-                    .getFreeMemoryExcludingPerNodeOverhead()) {
+                && batchMemory <= load.getFreeMemoryExcludingPerNodeOverhead()) {
                 return true;
             }
         }
         return false;
     }
 
-    /** The memory of the deployments that use memory on the victim and not yet on the survivor, as the allocator estimates it. */
-    private static long inferenceMemoryToMove(
-        DiscoveryNode victim,
-        DiscoveryNode survivor,
-        Collection<TrainedModelAssignment> assignments
-    ) {
+    /**
+     * The memory of the deployments that must move to the survivor: those that use memory on the victim and nowhere else.
+     * A deployment that also runs on a third node keeps running there, so nothing has to move.
+     * The allocator may still spread the lost allocations over the survivor later. That is not counted: it is optional work
+     * that the deployment survives without.
+     */
+    private static long inferenceMemoryToMove(DiscoveryNode victim, Collection<TrainedModelAssignment> assignments) {
         long memory = 0L;
         for (TrainedModelAssignment assignment : assignments) {
-            if (consumesMemoryOn(assignment, victim) && consumesMemoryOn(assignment, survivor) == false) {
+            Map<String, RoutingInfo> routes = assignment.getNodeRoutingTable();
+            boolean onVictim = routes.containsKey(victim.getId()) && routes.get(victim.getId()).getState().consumesMemory();
+            boolean elsewhere = routes.entrySet()
+                .stream()
+                .anyMatch(route -> route.getKey().equals(victim.getId()) == false && route.getValue().getState().consumesMemory());
+            if (onVictim && elsewhere == false) {
                 memory += assignment.getTaskParams().estimateMemoryUsageBytes();
             }
         }
         return memory;
-    }
-
-    private static boolean consumesMemoryOn(TrainedModelAssignment assignment, DiscoveryNode node) {
-        RoutingInfo routing = assignment.getNodeRoutingTable().get(node.getId());
-        return routing != null && routing.getState().consumesMemory();
     }
 
     private static boolean consumesMemory(PersistentTask<?> task) {

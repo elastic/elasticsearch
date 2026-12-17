@@ -2985,6 +2985,10 @@ public class FileSplitProvider implements SplitProvider {
         }
     }
 
+    int maxDiscoveredFiles() {
+        return listingService.maxDiscoveredFiles();
+    }
+
     /**
      * Prefetch LIST uses prior 0 so page N remainder does not trip the cap before planning.
      * Planning then checks remainder plus this page against {@code max_discovered_files}.

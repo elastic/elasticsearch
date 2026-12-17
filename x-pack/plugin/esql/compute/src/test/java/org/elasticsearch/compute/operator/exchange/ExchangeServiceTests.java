@@ -95,7 +95,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -1293,7 +1292,8 @@ public class ExchangeServiceTests extends ESTestCase {
     public void testStopInputsAgainTellsWhatTheSinksSaidTheFirstTime() {
         var sourceHandler = new ExchangeSourceHandler(randomExchangeBuffer(), threadPool.executor(ESQL_TEST_EXECUTOR));
         AtomicInteger asked = new AtomicInteger();
-        AtomicReference<ActionListener<ExchangeResponse>> fetch = new AtomicReference<>();
+        // The sink is fetched from on another thread
+        PlainActionFuture<ActionListener<ExchangeResponse>> fetch = new PlainActionFuture<>();
         PlainActionFuture<Void> sinkDone = new PlainActionFuture<>();
         sourceHandler.addRemoteSink(new RemoteSink() {
             @Override
@@ -1302,7 +1302,7 @@ public class ExchangeServiceTests extends ESTestCase {
                     listener.onResponse(new ExchangeResponse(null, true));
                 } else {
                     // The sink stays open until the end of the test
-                    fetch.set(listener);
+                    fetch.onResponse(listener);
                 }
             }
 
@@ -1321,7 +1321,7 @@ public class ExchangeServiceTests extends ESTestCase {
         assertTrue(second.actionGet(10, TimeUnit.SECONDS));
         assertThat("the sink is asked once", asked.get(), equalTo(1));
 
-        fetch.get().onResponse(new ExchangeResponse(null, true));
+        fetch.actionGet(10, TimeUnit.SECONDS).onResponse(new ExchangeResponse(null, true));
         sinkDone.actionGet(10, TimeUnit.SECONDS);
     }
 

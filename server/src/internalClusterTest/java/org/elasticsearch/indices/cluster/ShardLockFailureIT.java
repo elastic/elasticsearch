@@ -38,8 +38,7 @@ public class ShardLockFailureIT extends ESIntegTestCase {
             Settings.builder()
                 .put(IndicesClusterStateService.SHARD_LOCK_RETRY_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(10))
                 .put(IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(), TimeValue.timeValueDays(10))
-                // warn at the fifth retry, and then at every tenth retry after that
-                .put(IndicesClusterStateService.SHARD_LOCK_RETRY_WARN_AFTER_SETTING.getKey(), TimeValue.timeValueMillis(50))
+                // warn at every tenth retry
                 .put(IndicesClusterStateService.SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(100))
                 .build()
         );
@@ -95,8 +94,8 @@ public class ShardLockFailureIT extends ESIntegTestCase {
                         if (event.getMessage().getFormattedMessage().matches("shard lock for .* has been unavailable for at least .*")) {
                             if (event.getLevel() == Level.WARN) {
                                 warnMessagesSeen += 1;
-                                // the first retry is iteration 0, iteration 5 warns, and then every tenth iteration after it
-                                assertEquals(9L * warnMessagesSeen - 4, debugMessagesSeen);
+                                // the first retry is iteration 0, and then every tenth iteration warns
+                                assertEquals(9L * warnMessagesSeen + 1, debugMessagesSeen);
                                 if (warnMessagesSeen == 3) {
                                     countDownLatch.countDown();
                                 }

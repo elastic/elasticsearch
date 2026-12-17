@@ -129,22 +129,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Setting.Property.NodeScope
     );
 
-    /// How long a new copy of a shard waits for the shard lock before a warning is logged, which describes what is holding the lock. It
-    /// is independent of [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so that waits that are slow enough to be a problem remain visible however
-    /// long the timeout is. The wait is polled every [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of
-    /// that. See also [#SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING].
-    public static final Setting<TimeValue> SHARD_LOCK_RETRY_WARN_AFTER_SETTING = Setting.timeSetting(
-        "indices.store.shard_lock_retry.warn_after",
-        TimeValue.timeValueSeconds(5),
-        TimeValue.timeValueMillis(1),
-        Setting.Property.NodeScope
-    );
-
-    /// How often the warning is repeated, after the first one at [#SHARD_LOCK_RETRY_WARN_AFTER_SETTING], while a new copy of a shard is
-    /// still waiting for the shard lock. Rounded down to a multiple of [#SHARD_LOCK_RETRY_INTERVAL_SETTING].
+    /// How long a new copy of a shard waits for the shard lock before a warning is logged, which describes what is holding the lock, and
+    /// how often the warning is repeated after that while it is still waiting. It is independent of
+    /// [#SHARD_LOCK_RETRY_TIMEOUT_SETTING], so that waits that are slow enough to be a problem remain visible however long the timeout
+    /// is. The wait is polled every [#SHARD_LOCK_RETRY_INTERVAL_SETTING], so this is rounded down to a multiple of that.
     public static final Setting<TimeValue> SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING = Setting.timeSetting(
         "indices.store.shard_lock_retry.warn_interval",
-        TimeValue.timeValueSeconds(30),
+        TimeValue.timeValueSeconds(25),
         TimeValue.timeValueMillis(1),
         Setting.Property.NodeScope
     );
@@ -323,7 +314,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private final NodeClient client;
     private final TimeValue shardLockRetryInterval;
     private final TimeValue shardLockRetryTimeout;
-    private final int shardLockRetriesBeforeWarning;
     private final int shardLockRetriesPerWarning;
     private volatile boolean localRecoveryRetryEnabled;
     private volatile int localRecoveryMaxAttempts;
@@ -401,7 +391,6 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         this.client = client;
         this.shardLockRetryInterval = SHARD_LOCK_RETRY_INTERVAL_SETTING.get(settings);
         this.shardLockRetryTimeout = SHARD_LOCK_RETRY_TIMEOUT_SETTING.get(settings);
-        this.shardLockRetriesBeforeWarning = retriesWithin(SHARD_LOCK_RETRY_WARN_AFTER_SETTING.get(settings));
         this.shardLockRetriesPerWarning = retriesWithin(SHARD_LOCK_RETRY_WARN_INTERVAL_SETTING.get(settings));
         this.shardCloseExecutor = new ShardCloseExecutor(settings, threadPool.generic());
         // settings only registered in serverless and in tests today:
@@ -1392,10 +1381,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 listener.onFailure(new ElasticsearchTimeoutException("timed out while waiting to acquire shard lock for " + shardRouting));
                 return;
             }
-            // Warn once the wait has lasted for the warn_after time, and then again each time it has lasted for another warn_interval,
-            // but not at every retry, which would be noisy. The message includes what the holder of the lock reported it was doing.
-            final Level level = iteration >= shardLockRetriesBeforeWarning
-                && (iteration - shardLockRetriesBeforeWarning) % shardLockRetriesPerWarning == 0 ? Level.WARN : Level.DEBUG;
+            // Warn each time the wait has lasted for another warn_interval, but not at every retry, which would be noisy. The message
+            // includes what the holder of the lock reported it was doing.
+            final Level level = iteration > 0 && iteration % shardLockRetriesPerWarning == 0 ? Level.WARN : Level.DEBUG;
             logger.log(
                 level,
                 """

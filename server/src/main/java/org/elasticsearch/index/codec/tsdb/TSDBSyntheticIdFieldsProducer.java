@@ -27,7 +27,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.Uid;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.Set;
@@ -642,9 +641,9 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
         private int docID = -1;
 
         /**
-         * Number of documents matching the synthetic term, or -1 if it is not known yet.
+         * Number of documents matching the synthetic term, or -1 if it is not known.
          */
-        private int docFreq;
+        private final int docFreq;
 
         private SyntheticIdPostingsEnum(int docID, int termTsIdOrd, long termTimestamp, int docFreq) {
             assert docID < maxDocs : docID + " >= " + maxDocs;
@@ -697,20 +696,9 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
         @Override
         public long cost() {
-            if (docFreq == -1) {
-                try {
-                    // Count with dedicated doc values so that the iteration over the postings is left undisturbed
-                    docFreq = countDocsWithTerm(
-                        new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs),
-                        startDocId,
-                        termTsIdOrd,
-                        termTimestamp
-                    );
-                } catch (IOException e) {
-                    throw new UncheckedIOException(e);
-                }
-            }
-            return docFreq;
+            // The cost is an estimate: when the number of matching documents is not known, assume a single one. A synthetic _id matches
+            // more documents only if the segment holds older copies or a delete tombstone of the document.
+            return docFreq == -1 ? 1L : docFreq;
         }
 
         @Override

@@ -313,8 +313,10 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         if (statsBeforePostings) {
                             assertThat(docFreqBeforePostings, equalTo(expectedDocFreq));
                         }
+                        // The cost is the number of matching documents if it was known when pulling the postings, or else an estimate of 1
+                        final long expectedCost = statsBeforePostings ? expectedDocFreq : 1L;
                         if (randomBoolean()) {
-                            assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                            assertThat(postings.cost(), equalTo(expectedCost));
                         }
                         if (randomBoolean()) {
                             assertThat(termsEnum.docFreq(), equalTo(expectedDocFreq));
@@ -356,7 +358,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                         }
                         assertThat(postings.nextDoc(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
                         assertThat(postings.docID(), equalTo(DocIdSetIterator.NO_MORE_DOCS));
-                        assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                        assertThat(postings.cost(), equalTo(expectedCost));
                     }
                 }
 
@@ -473,7 +475,8 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                     assertThat(term, equalTo(expected.getKey()));
 
                     final int expectedDocFreq = expected.getValue().version();
-                    if (randomBoolean()) {
+                    final boolean statsBeforePostings = randomBoolean();
+                    if (statsBeforePostings) {
                         assertThat(termsEnum.docFreq(), equalTo(expectedDocFreq));
                         assertThat(termsEnum.totalTermFreq(), equalTo((long) expectedDocFreq));
                         // Reading the statistics must leave the enum on the same term
@@ -483,8 +486,10 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
 
                     if (randomBoolean()) {
                         final PostingsEnum postings = randomBoolean() ? termsEnum.postings(null) : termsEnum.impacts(PostingsEnum.FREQS);
+                        // The cost is the number of matching documents if it was known when pulling the postings, or else an estimate of 1
+                        final long expectedCost = statsBeforePostings ? expectedDocFreq : 1L;
                         if (randomBoolean()) {
-                            assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                            assertThat(postings.cost(), equalTo(expectedCost));
                         }
                         int docs = 0;
                         while (postings.nextDoc() != DocIdSetIterator.NO_MORE_DOCS) {
@@ -492,7 +497,7 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                             docs++;
                         }
                         assertThat(docs, equalTo(expectedDocFreq));
-                        assertThat(postings.cost(), equalTo((long) expectedDocFreq));
+                        assertThat(postings.cost(), equalTo(expectedCost));
                         docCount += docs;
                     } else {
                         docCount += expectedDocFreq;

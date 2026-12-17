@@ -27,7 +27,7 @@ import org.elasticsearch.compute.data.TDigestBlockBuilder;
 import org.elasticsearch.compute.test.BlockTestUtils;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.escf.EscfBatch;
-import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramCircuitBreaker;
 import org.elasticsearch.index.IndexSettings;
@@ -183,9 +183,9 @@ public class IntoColumnarBatchPathTests extends AbstractShardBatchMapperResolveT
         }));
         IndexSettings serviceSettings = mapperService.getIndexSettings();
         Page page = new Page(block);
-        try (EscfBatchBuilder builder = new EscfBatchBuilder(BytesRefRecycler.NON_RECYCLING_INSTANCE)) {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(BytesRefRecycler.NON_RECYCLING_INSTANCE)) {
             PageToEscfBatch.append(builder, page, List.of(type.name()), List.of(type.type()));
-            try (EscfBatch batch = builder.buildPartition(0)) {
+            try (EscfBatch batch = builder.build()) {
                 ShardBatchMapper.BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
                     batch,
                     mapperService.mappingLookup(),

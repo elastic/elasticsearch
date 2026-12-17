@@ -25,7 +25,7 @@ import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.geometry.Point;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
@@ -55,7 +55,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one column at a time: a page holds its values by column, and
+ * Appends an ES|QL {@link Page} into an {@link EscfColumnBatchBuilder}, one column at a time: a page holds its values by column, and
  * so does the batch, so each block is read in one pass and its type is resolved once, not for every row.
  */
 final class PageToEscfBatch {
@@ -63,26 +63,26 @@ final class PageToEscfBatch {
 
     private static final int NO_SKIPPED_COLUMN = -1;
 
-    /** Appends the page to partition 0 of {@code batch}. */
-    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types) {
+    /** Appends the page to {@code batch}. */
+    static void append(EscfColumnBatchBuilder batch, Page page, List<String> names, List<DataType> types) {
         append(batch, page, names, types, NO_SKIPPED_COLUMN);
     }
 
     /**
-     * As {@link #append(EscfBatchBuilder, Page, List, List)}, but leaves out the column at {@code skippedColumn}, unless that is
+     * As {@link #append(EscfColumnBatchBuilder, Page, List, List)}, but leaves out the column at {@code skippedColumn}, unless that is
      * {@link #NO_SKIPPED_COLUMN}.
      */
-    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types, int skippedColumn) {
+    static void append(EscfColumnBatchBuilder batch, Page page, List<String> names, List<DataType> types, int skippedColumn) {
         append(batch, page, names, types, skippedColumn, null);
     }
 
     /**
-     * As {@link #append(EscfBatchBuilder, Page, List, List, int)}, but appends only the rows at the positions {@code rows}, in that
+     * As {@link #append(EscfColumnBatchBuilder, Page, List, List, int)}, but appends only the rows at the positions {@code rows}, in that
      * order, unless that is {@code null}, which appends all of them. Reads the page in place, with no copy of it. If it throws,
      * {@code batch} may hold some columns of the page and must be discarded.
      */
     static void append(
-        EscfBatchBuilder batch,
+        EscfColumnBatchBuilder batch,
         Page page,
         List<String> names,
         List<DataType> types,
@@ -94,7 +94,7 @@ final class PageToEscfBatch {
             return;
         }
         Scratch scratch = new Scratch();
-        int firstRow = batch.docCount(0);
+        int firstRow = batch.docCount();
         for (int c = 0; c < names.size(); c++) {
             Block block = page.getBlock(c);
             if (c == skippedColumn || block.areAllValuesNull()) {
@@ -102,7 +102,7 @@ final class PageToEscfBatch {
             }
             appendColumn(batch, names.get(c), types.get(c), block, rows, count, firstRow, scratch);
         }
-        batch.commitRows(0, count);
+        batch.commitRows(count);
     }
 
     /** What the columns of a page share while they are appended. */
@@ -144,7 +144,7 @@ final class PageToEscfBatch {
      * whose value is an object has a column for each field of the object.
      */
     private static void appendColumn(
-        EscfBatchBuilder batch,
+        EscfColumnBatchBuilder batch,
         String name,
         DataType type,
         Block block,
@@ -154,15 +154,15 @@ final class PageToEscfBatch {
         Scratch scratch
     ) {
         switch (toKind(type)) {
-            case LONG -> appendLongs(batch.column(0, name), (LongBlock) block, rows, count);
-            case INT -> appendInts(batch.column(0, name), (IntBlock) block, rows, count);
-            case DOUBLE -> appendDoubles(batch.column(0, name), (DoubleBlock) block, rows, count);
-            case DENSE_VECTOR -> appendDenseVectors(batch.column(0, name), (FloatBlock) block, rows, count, scratch);
-            case BOOLEAN -> appendBooleans(batch.column(0, name), (BooleanBlock) block, rows, count);
-            case UNSIGNED_LONG -> appendUnsignedLongs(batch.column(0, name), (LongBlock) block, rows, count);
-            case KEYWORD -> appendKeywords(batch.column(0, name), (BytesRefBlock) block, rows, count, scratch);
-            case SOURCE -> appendSources(batch.column(0, name), (BytesRefBlock) block, rows, count, scratch);
-            case STRINGIFIED -> appendStringified(batch.column(0, name), type, block, rows, count, scratch);
+            case LONG -> appendLongs(batch.column(name), (LongBlock) block, rows, count, scratch);
+            case INT -> appendInts(batch.column(name), (IntBlock) block, rows, count, scratch);
+            case DOUBLE -> appendDoubles(batch.column(name), (DoubleBlock) block, rows, count, scratch);
+            case DENSE_VECTOR -> appendDenseVectors(batch.column(name), (FloatBlock) block, rows, count, scratch);
+            case BOOLEAN -> appendBooleans(batch.column(name), (BooleanBlock) block, rows, count);
+            case UNSIGNED_LONG -> appendUnsignedLongs(batch.column(name), (LongBlock) block, rows, count);
+            case KEYWORD -> appendKeywords(batch.column(name), (BytesRefBlock) block, rows, count, scratch);
+            case SOURCE -> appendSources(batch.column(name), (BytesRefBlock) block, rows, count, scratch);
+            case STRINGIFIED -> appendStringified(batch.column(name), type, block, rows, count, scratch);
             case GEO_POINT -> appendObjects(
                 new Fields(batch, name),
                 block,
@@ -202,19 +202,7 @@ final class PageToEscfBatch {
         }
     }
 
-    /**
-     * Whether the values of {@code block} are written to {@code column} as arrays, single values included. A column that holds
-     * both single values and arrays is a union, which the mappers of numbers do not take on the batch path, so that its rows are
-     * indexed one by one. A column of arrays only is taken. This only looks at one page, and at what the column holds from the
-     * pages before it: a batch whose first pages have no multi-value for the column and whose later pages have one is still a
-     * union.
-     */
-    private static boolean asArrays(EscfColumnBuilder column, Block block) {
-        return block.mayHaveMultivaluedFields() || column.holdsArrays();
-    }
-
-    private static void appendLongs(EscfColumnBuilder column, LongBlock block, @Nullable int[] rows, int count) {
-        boolean arrays = asArrays(column, block);
+    private static void appendLongs(EscfColumnBuilder column, LongBlock block, @Nullable int[] rows, int count, Scratch scratch) {
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -222,21 +210,20 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            if (arrays == false) {
+            int values = block.getValueCount(position);
+            if (values == 1) {
                 column.addLong(block.getLong(start));
                 continue;
             }
-            int values = block.getValueCount(position);
-            column.beginArray(column.nextAppendRow());
+            long[] numeric = scratch.numeric(values);
             for (int v = 0; v < values; v++) {
-                column.appendLong(block.getLong(start + v));
+                numeric[v] = block.getLong(start + v);
             }
-            column.endArray();
+            column.addLongArray(numeric, values);
         }
     }
 
-    private static void appendInts(EscfColumnBuilder column, IntBlock block, @Nullable int[] rows, int count) {
-        boolean arrays = asArrays(column, block);
+    private static void appendInts(EscfColumnBuilder column, IntBlock block, @Nullable int[] rows, int count, Scratch scratch) {
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -244,21 +231,20 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            if (arrays == false) {
+            int values = block.getValueCount(position);
+            if (values == 1) {
                 column.addLong(block.getInt(start));
                 continue;
             }
-            int values = block.getValueCount(position);
-            column.beginArray(column.nextAppendRow());
+            long[] numeric = scratch.numeric(values);
             for (int v = 0; v < values; v++) {
-                column.appendLong(block.getInt(start + v));
+                numeric[v] = block.getInt(start + v);
             }
-            column.endArray();
+            column.addLongArray(numeric, values);
         }
     }
 
-    private static void appendDoubles(EscfColumnBuilder column, DoubleBlock block, @Nullable int[] rows, int count) {
-        boolean arrays = asArrays(column, block);
+    private static void appendDoubles(EscfColumnBuilder column, DoubleBlock block, @Nullable int[] rows, int count, Scratch scratch) {
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -266,16 +252,16 @@ final class PageToEscfBatch {
                 continue;
             }
             int start = block.getFirstValueIndex(position);
-            if (arrays == false) {
+            int values = block.getValueCount(position);
+            if (values == 1) {
                 column.addDouble(block.getDouble(start));
                 continue;
             }
-            int values = block.getValueCount(position);
-            column.beginArray(column.nextAppendRow());
+            long[] numeric = scratch.numeric(values);
             for (int v = 0; v < values; v++) {
-                column.appendDouble(block.getDouble(start + v));
+                numeric[v] = Double.doubleToRawLongBits(block.getDouble(start + v));
             }
-            column.endArray();
+            column.addDoubleArray(numeric, values);
         }
     }
 
@@ -475,7 +461,7 @@ final class PageToEscfBatch {
      * A row writes only some of them, so each is brought up to {@link #row} before it is written, and the others are absent in it.
      */
     private static final class Fields implements ObjectSink {
-        private final EscfBatchBuilder batch;
+        private final EscfColumnBatchBuilder batch;
         private final String name;
         /** The row of the batch that is written. */
         int row;
@@ -485,7 +471,7 @@ final class PageToEscfBatch {
         @Nullable
         private EscfColumnBuilder whole;
 
-        Fields(EscfBatchBuilder batch, String name) {
+        Fields(EscfColumnBatchBuilder batch, String name) {
             this.batch = batch;
             this.name = name;
         }
@@ -493,7 +479,7 @@ final class PageToEscfBatch {
         /** The index of the object that holds the fields. */
         int object() {
             if (object < 0) {
-                object = batch.object(EscfBatchBuilder.ROOT, name);
+                object = batch.object(EscfColumnBatchBuilder.ROOT, name);
             }
             return object;
         }
@@ -502,7 +488,7 @@ final class PageToEscfBatch {
         EscfColumnBuilder field(String field) {
             EscfColumnBuilder column = columns.get(field);
             if (column == null) {
-                column = batch.sparseColumn(0, object(), field);
+                column = batch.sparseColumn(object(), field);
                 columns.put(field, column);
             }
             return at(column);
@@ -510,13 +496,13 @@ final class PageToEscfBatch {
 
         /** The column of the field {@code field} of the object {@code parent}, which is below the object, at {@link #row}. */
         EscfColumnBuilder field(int parent, String field) {
-            return parent == object() ? field(field) : at(batch.sparseColumn(0, parent, field));
+            return parent == object() ? field(field) : at(batch.sparseColumn(parent, field));
         }
 
         /** The column of a value that is written whole: an array of objects, an object that has no column form, or strings. */
         EscfColumnBuilder whole() {
             if (whole == null) {
-                whole = batch.sparseColumn(0, EscfBatchBuilder.ROOT, name);
+                whole = batch.sparseColumn(EscfColumnBatchBuilder.ROOT, name);
             }
             return at(whole);
         }

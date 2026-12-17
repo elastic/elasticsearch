@@ -34,12 +34,10 @@ import org.elasticsearch.index.mapper.TestBlock;
 import org.elasticsearch.indices.CrankyCircuitBreakerService;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.elasticsearch.test.ListMatcher.matchesList;
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.hamcrest.Matchers.equalTo;
@@ -117,36 +115,23 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         }
     }
 
-    public void testCompactWithNulls() {
-        assertCompactToUnique(new int[] { -1, -1, -1, -1, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactNoNulls() {
-        assertCompactToUnique(new int[] { 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactDups() {
-        assertCompactToUnique(new int[] { 0, 0, 0, 1, 2 }, List.of(0, 1, 2));
-    }
-
-    public void testCompactSkips() {
-        assertCompactToUnique(new int[] { 2, 7, 1000 }, List.of(2, 7, 1000));
-    }
-
-    private void assertCompactToUnique(int[] sortedOrds, List<Integer> expected) {
-        int uniqueLength = SingletonOrdinalsBuilder.compactToUnique(sortedOrds);
-        assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
-    }
-
     public void testRegularBlockSizesDistinctContiguousOrdinals() throws IOException {
-        assertDistinctOrdinals(4, 2, 3);
+        assertDenseRegularBlock(4, 2, 3);
     }
 
     public void testRegularBlockSizesDistinctOrdinalsWithGaps() throws IOException {
-        assertDistinctOrdinals(4, 1, 3);
+        assertDenseRegularBlock(4, 1, 3);
     }
 
-    private void assertDistinctOrdinals(int... ords) throws IOException {
+    public void testRegularBlockSizesRepeatedContiguousOrdinals() throws IOException {
+        assertDenseRegularBlock(4, 2, 3, 2, 4, 2);
+    }
+
+    public void testRegularBlockSizesRepeatedOrdinalsWithGaps() throws IOException {
+        assertDenseRegularBlock(4, 1, 1, 1, 1, 3, 4, 4, 3);
+    }
+
+    private void assertDenseRegularBlock(int... ords) throws IOException {
         var terms = List.of(
             new BytesRef("apple"),
             new BytesRef("banana"),
@@ -199,11 +184,11 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                 var builder = new SingletonOrdinalsBuilder(
                     blockFactory(),
                     reader.leaves().getFirst().reader().getSortedDocValues("f"),
-                    4,
+                    5,
                     false
                 )
             ) {
-                builder.appendOrd(2).appendNull().appendOrd(0).appendOrd(2);
+                builder.appendOrd(2).appendNull().appendOrd(0).appendOrd(2).appendNull();
                 try (BytesRefBlock block = builder.build(); BytesRefBlock rebuilt = builder.build()) {
                     BytesRef scratch = new BytesRef();
                     assertThat(block.getBytesRef(0, scratch), equalTo(longValue));
@@ -211,6 +196,7 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
                     assertTrue(block.isNull(1));
                     assertThat(block.getBytesRef(block.getFirstValueIndex(2), scratch), equalTo(shortValue));
                     assertThat(block.getBytesRef(block.getFirstValueIndex(3), scratch), equalTo(longValue));
+                    assertTrue(block.isNull(4));
                     assertThat(rebuilt, equalTo(block));
                 }
             }

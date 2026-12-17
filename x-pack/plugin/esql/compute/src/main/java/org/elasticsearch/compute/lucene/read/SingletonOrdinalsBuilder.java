@@ -205,76 +205,60 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
         if (minOrd > maxOrd) {
             return (BytesRefBlock) blockFactory.newConstantNullBlock(expectedCount);
         }
-        try {
-            long breakerSize = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) expectedCount * Integer.BYTES;
-            // Increment breaker for sorted ords.
-            blockFactory.adjustBreaker(breakerSize);
-            try {
-                int[] sortedOrds = Arrays.copyOf(ords, expectedCount);
-                int uniqueCount = compactToUnique(sortedOrds);
-
-                try (BreakingBytesRefBuilder copies = new BreakingBytesRefBuilder(blockFactory.breaker(), "ords")) {
-                    long offsetsAndLength = RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (uniqueCount + 1L) * Integer.BYTES;
-                    blockFactory.adjustBreaker(offsetsAndLength);
-                    breakerSize += offsetsAndLength;
-                    int[] offsets = new int[uniqueCount + 1];
-                    for (int o = 0; o < uniqueCount; o++) {
-                        BytesRef v = docValues.lookupOrd(sortedOrds[o]);
-                        offsets[o] = copies.length();
-                        copies.append(v);
-                    }
-                    offsets[uniqueCount] = copies.length();
-
-                    // With no repeats or nulls, the dictionary already contains exactly the bytes we need.
-                    boolean allDistinct = uniqueCount == expectedCount;
-                    boolean contiguous = maxOrd - minOrd == uniqueCount - 1;
-                    long byteCount = allDistinct ? copies.length() : remapAndCountBytes(sortedOrds, uniqueCount, offsets);
-
-                    /*
-                     * It'd be better if BytesRefBlock could run off of a deduplicated list of
-                     * blocks. It can't at the moment. So we copy many times.
-                     */
-                    BytesRef scratch = new BytesRef();
-                    scratch.bytes = copies.bytes();
-                    try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount, byteCount)) {
-                        for (int i = 0; i < expectedCount; i++) {
-                            int o = ords[i];
-                            if (allDistinct) {
-                                o = contiguous ? o - minOrd : Arrays.binarySearch(sortedOrds, o);
-                                assert o >= 0 && sortedOrds[o] == ords[i];
-                            } else if (o == -1) {
-                                builder.appendNull();
-                                continue;
-                            } else {
-                                // A subsequent build needs the original Lucene ordinals.
-                                ords[i] = sortedOrds[o];
-                            }
-                            scratch.offset = offsets[o];
-                            scratch.length = offsets[o + 1] - scratch.offset;
-                            builder.appendBytesRef(scratch);
-                        }
-                        return builder.build();
-                    }
+        int maxUniqueCount = Math.min(expectedCount, maxOrd - minOrd + 1);
+        long breakerSize = 2L * RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (expectedCount + 1L + maxUniqueCount) * Integer.BYTES;
+        blockFactory.adjustBreaker(breakerSize);
+        try (BreakingBytesRefBuilder copies = new BreakingBytesRefBuilder(blockFactory.breaker(), "ords")) {
+            int[] sortedOrds = Arrays.copyOf(ords, expectedCount);
+            Arrays.sort(sortedOrds);
+            int[] offsets = new int[maxUniqueCount + 1];
+            int uniqueCount = 0;
+            long byteCount = 0;
+            // Compact each run into the dictionary, but size the output for every occurrence.
+            for (int i = 0; i < expectedCount;) {
+                int start = i;
+                int ord = sortedOrds[i++];
+                while (i < expectedCount && sortedOrds[i] == ord) {
+                    i++;
                 }
-            } finally {
-                blockFactory.adjustBreaker(-breakerSize);
+                if (ord == -1) {
+                    continue;
+                }
+                BytesRef value = docValues.lookupOrd(ord);
+                byteCount += (long) value.length * (i - start);
+                sortedOrds[uniqueCount] = ord;
+                offsets[uniqueCount++] = copies.length();
+                copies.append(value);
+            }
+            offsets[uniqueCount] = copies.length();
+
+            /*
+             * It'd be better if BytesRefBlock could run off of a deduplicated list of
+             * blocks. It can't at the moment. So we copy many times.
+             */
+            boolean contiguous = maxOrd - minOrd == uniqueCount - 1;
+            BytesRef scratch = new BytesRef();
+            scratch.bytes = copies.bytes();
+            try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(expectedCount, byteCount)) {
+                for (int i = 0; i < expectedCount; i++) {
+                    int ord = ords[i];
+                    if (ord == -1) {
+                        builder.appendNull();
+                        continue;
+                    }
+                    int o = contiguous ? ord - minOrd : Arrays.binarySearch(sortedOrds, 0, uniqueCount, ord);
+                    assert o >= 0 && sortedOrds[o] == ord;
+                    scratch.offset = offsets[o];
+                    scratch.length = offsets[o + 1] - scratch.offset;
+                    builder.appendBytesRef(scratch);
+                }
+                return builder.build();
             }
         } catch (IOException e) {
             throw new UncheckedIOException("error resolving ordinals", e);
+        } finally {
+            blockFactory.adjustBreaker(-breakerSize);
         }
-    }
-
-    private long remapAndCountBytes(int[] sortedOrds, int uniqueCount, int[] offsets) {
-        long byteCount = 0;
-        for (int i = 0; i < expectedCount; i++) {
-            if (ords[i] != -1) {
-                int o = Arrays.binarySearch(sortedOrds, 0, uniqueCount, ords[i]);
-                assert 0 <= o && o < uniqueCount;
-                ords[i] = o;
-                byteCount += offsets[o + 1] - offsets[o];
-            }
-        }
-        return byteCount;
     }
 
     @Override
@@ -325,17 +309,5 @@ public class SingletonOrdinalsBuilder implements BlockLoader.SingletonOrdinalsBu
     @Override
     public Block.Builder mvOrdering(Block.MvOrdering mvOrdering) {
         throw new UnsupportedOperationException();
-    }
-
-    static int compactToUnique(int[] sortedOrds) {
-        Arrays.sort(sortedOrds);
-        int uniqueSize = 0;
-        int prev = -1;
-        for (int i = 0; i < sortedOrds.length; i++) {
-            if (sortedOrds[i] != prev) {
-                sortedOrds[uniqueSize++] = prev = sortedOrds[i];
-            }
-        }
-        return uniqueSize;
     }
 }

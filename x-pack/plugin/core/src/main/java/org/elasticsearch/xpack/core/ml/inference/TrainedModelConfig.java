@@ -24,6 +24,9 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.XContentParser.NumberType;
+import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xcontent.support.AbstractXContentParser;
 import org.elasticsearch.xpack.core.common.time.TimeUtils;
 import org.elasticsearch.xpack.core.ml.MlConfigVersion;
 import org.elasticsearch.xpack.core.ml.inference.persistence.InferenceIndexConstants;
@@ -74,6 +77,7 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
 
     private static final String ESTIMATED_HEAP_MEMORY_USAGE_HUMAN = "estimated_heap_memory_usage";
     private static final String MODEL_SIZE_HUMAN = "model_size";
+    private static final long INVALID_MEMORY_ESTIMATE = -1L;
 
     public static final ParseField MODEL_ID = new ParseField("model_id");
     public static final ParseField MODEL_TYPE = new ParseField("model_type");
@@ -126,7 +130,11 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
             ObjectParser.ValueType.VALUE
         );
         parser.declareStringArray(TrainedModelConfig.Builder::setTags, TAGS);
-        parser.declareObject(TrainedModelConfig.Builder::setMetadata, (p, c) -> p.map(), METADATA);
+        parser.declareObject(
+            TrainedModelConfig.Builder::setMetadata,
+            (p, c) -> ignoreUnknownFields ? p.map() : parseCreationMetadata(p),
+            METADATA
+        );
         parser.declareString((trainedModelConfig, s) -> {}, InferenceIndexConstants.DOC_TYPE);
         parser.declareObject(TrainedModelConfig.Builder::setInput, (p, c) -> TrainedModelInput.fromXContent(p, ignoreUnknownFields), INPUT);
         if (ignoreUnknownFields) {
@@ -419,6 +427,32 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
         return getMemoryBytes(PER_ALLOCATION_MEMORY_BYTES);
     }
 
+    private static Map<String, Object> parseCreationMetadata(XContentParser parser) throws IOException {
+        XContentType type = parser.contentType().canonical();
+        if (type == XContentType.JSON || type == XContentType.YAML) {
+            return parser.map(HashMap::new, TrainedModelConfig::parseCreationMetadataValue);
+        }
+        return parser.map();
+    }
+
+    private static Object parseCreationMetadataValue(XContentParser parser) throws IOException {
+        String field = parser.currentName();
+        if (parser.currentToken() == XContentParser.Token.VALUE_NUMBER
+            && (PER_DEPLOYMENT_MEMORY_BYTES.getPreferredName().equals(field)
+                || PER_ALLOCATION_MEMORY_BYTES.getPreferredName().equals(field))) {
+            NumberType type = parser.numberType();
+            if (type == NumberType.FLOAT || type == NumberType.DOUBLE || type == NumberType.BIG_DECIMAL) {
+                // Validate decimal estimates using their original precision during creation.
+                try {
+                    return Numbers.newBigDecimal(parser.text()).longValueExact();
+                } catch (IllegalArgumentException | ArithmeticException e) {
+                    return INVALID_MEMORY_ESTIMATE;
+                }
+            }
+        }
+        return AbstractXContentParser.readValue(parser, HashMap::new);
+    }
+
     private long getMemoryBytes(ParseField field) {
         // Treat invalid estimates in stored models as absent so callers can use the default estimate.
         return metadata == null ? 0L : Math.max(0L, parseMemoryBytes(metadata.get(field.getPreferredName())));
@@ -428,15 +462,15 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
         if (value instanceof Number number) {
             // Floating-point conversion to long saturates for values at or above 2^63.
             if ((number instanceof Float || number instanceof Double) && number.doubleValue() >= 0x1.0p63) {
-                return -1L;
+                return INVALID_MEMORY_ESTIMATE;
             }
             try {
                 return Numbers.toLongExact(number);
             } catch (IllegalArgumentException | ArithmeticException e) {
-                return -1L;
+                return INVALID_MEMORY_ESTIMATE;
             }
         }
-        return -1L;
+        return INVALID_MEMORY_ESTIMATE;
     }
 
     public String getPlatformArchitecture() {

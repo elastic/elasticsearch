@@ -47,7 +47,6 @@ import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.stateless.commits.BlobLocationTestUtils.createBlobLocation;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -67,16 +66,24 @@ public class StatelessSearchNodeRecoveryMetricsCollectorTests extends ESTestCase
 
         try (var node = createFakeStatelessNode(regionSize, cacheSize)) {
             final var searchDirectory = SearchDirectory.unwrapDirectory(node.searchStore.directory());
-            final long blobLen = regionSize.getBytes();
+            final long regionBytes = regionSize.getBytes();
+
+            // Distinct byte counts per path so swapped metric wiring or double-counting is caught.
+            final long expectedObjectStoreMissBytes = regionBytes;
+            final long expectedIndexingMissBytes = 2L * regionBytes;
+            final long expectedObjectStoreWarmBytes = 3L * regionBytes;
+            final long expectedIndexingWarmBytes = 4L * regionBytes;
+            final long expectedObjectStorePrefetchBytes = 5L * regionBytes;
+            final long expectedIndexingPrefetchBytes = 6L * regionBytes;
 
             // Generations 1..3 are uploaded (object store); generations 4..6 are un-uploaded (indexing node).
             searchDirectory.updateLatestUploadedBcc(new PrimaryTermAndGeneration(1L, 3L));
 
-            final var objectStoreMissLoc = createBlobLocation(1L, 1L, 0L, blobLen);
+            final var objectStoreMissLoc = createBlobLocation(1L, 1L, 0L, expectedObjectStoreMissBytes);
             final var objectStoreWarmBlob = new BccBlob(BccBlob.blobNameFromGeneration(2L), new PrimaryTermAndGeneration(1L, 2L));
             final var objectStorePrefetchBlob = new BccBlob(BccBlob.blobNameFromGeneration(3L), new PrimaryTermAndGeneration(1L, 3L));
 
-            final var indexingMissLoc = createBlobLocation(1L, 4L, 0L, blobLen);
+            final var indexingMissLoc = createBlobLocation(1L, 4L, 0L, expectedIndexingMissBytes);
             final var indexingWarmBlob = new BccBlob(BccBlob.blobNameFromGeneration(5L), new PrimaryTermAndGeneration(1L, 5L));
             final var indexingPrefetchBlob = new BccBlob(BccBlob.blobNameFromGeneration(6L), new PrimaryTermAndGeneration(1L, 6L));
 
@@ -92,67 +99,78 @@ public class StatelessSearchNodeRecoveryMetricsCollectorTests extends ESTestCase
                 )
             );
 
-            // CacheMiss reads (object store + indexing node)
+            // CacheMiss reads (object store: 1 region; indexing node: 2 regions)
             try (var input = searchDirectory.openInput(objectStoreMissFile, IOContext.DEFAULT)) {
                 input.readByte();
             }
             try (var input = searchDirectory.openInput(indexingMissFile, IOContext.DEFAULT)) {
                 input.readByte();
+                input.seek(regionBytes);
+                input.readByte();
             }
 
             // Offline warming reads (object store + indexing node)
-            final int readLen = Math.toIntExact(blobLen);
-            readRange(node, () -> searchDirectory.getCacheBlobReaderForWarming(objectStoreWarmBlob), readLen, true);
-            readRange(node, () -> searchDirectory.getCacheBlobReaderForWarming(indexingWarmBlob), readLen, true);
+            readRange(node, () -> searchDirectory.getCacheBlobReaderForWarming(objectStoreWarmBlob), expectedObjectStoreWarmBytes, true);
+            readRange(node, () -> searchDirectory.getCacheBlobReaderForWarming(indexingWarmBlob), expectedIndexingWarmBytes, true);
 
             // Commit prefetch reads (object store + indexing node)
-            readRange(node, () -> searchDirectory.getCacheBlobReaderForPreFetching(objectStorePrefetchBlob, true), readLen, false);
-            readRange(node, () -> searchDirectory.getCacheBlobReaderForPreFetching(indexingPrefetchBlob, false), readLen, false);
+            readRange(
+                node,
+                () -> searchDirectory.getCacheBlobReaderForPreFetching(objectStorePrefetchBlob, true),
+                expectedObjectStorePrefetchBytes,
+                false
+            );
+            readRange(
+                node,
+                () -> searchDirectory.getCacheBlobReaderForPreFetching(indexingPrefetchBlob, false),
+                expectedIndexingPrefetchBytes,
+                false
+            );
 
             final Map<String, Object> labels = Map.of("es_is_primary", false, "es_recovery_type", "PEER");
             collector.updateMetrics(mockSearchShard(node), node.searchStore, labels);
 
-            assertThat(searchDirectory.totalBytesReadFromObjectStore(), greaterThan(0L));
-            assertThat(searchDirectory.totalBytesWarmedFromObjectStore(), greaterThan(0L));
-            assertThat(searchDirectory.totalBytesPrefetchedFromObjectStore(), greaterThan(0L));
-            assertThat(searchDirectory.totalBytesReadFromIndexing(), greaterThan(0L));
-            assertThat(searchDirectory.totalBytesWarmedFromIndexing(), greaterThan(0L));
-            assertThat(searchDirectory.totalBytesPrefetchedFromIndexing(), greaterThan(0L));
+            assertThat(searchDirectory.totalBytesReadFromObjectStore(), equalTo(expectedObjectStoreMissBytes));
+            assertThat(searchDirectory.totalBytesWarmedFromObjectStore(), equalTo(expectedObjectStoreWarmBytes));
+            assertThat(searchDirectory.totalBytesPrefetchedFromObjectStore(), equalTo(expectedObjectStorePrefetchBytes));
+            assertThat(searchDirectory.totalBytesReadFromIndexing(), equalTo(expectedIndexingMissBytes));
+            assertThat(searchDirectory.totalBytesWarmedFromIndexing(), equalTo(expectedIndexingWarmBytes));
+            assertThat(searchDirectory.totalBytesPrefetchedFromIndexing(), equalTo(expectedIndexingPrefetchBytes));
 
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessRecoveryMetricsCollector.RECOVERY_BYTES_READ_FROM_OBJECT_STORE_METRIC,
-                searchDirectory.totalBytesReadFromObjectStore(),
+                expectedObjectStoreMissBytes,
                 labels
             );
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessRecoveryMetricsCollector.RECOVERY_BYTES_WARMED_FROM_OBJECT_STORE_METRIC,
-                searchDirectory.totalBytesWarmedFromObjectStore(),
+                expectedObjectStoreWarmBytes,
                 labels
             );
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC,
-                searchDirectory.totalBytesPrefetchedFromObjectStore(),
+                expectedObjectStorePrefetchBytes,
                 labels
             );
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_READ_FROM_INDEXING_METRIC,
-                searchDirectory.totalBytesReadFromIndexing(),
+                expectedIndexingMissBytes,
                 labels
             );
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_WARMED_FROM_INDEXING_METRIC,
-                searchDirectory.totalBytesWarmedFromIndexing(),
+                expectedIndexingWarmBytes,
                 labels
             );
             assertSingleCounterMeasurement(
                 meterRegistry,
                 StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC,
-                searchDirectory.totalBytesPrefetchedFromIndexing(),
+                expectedIndexingPrefetchBytes,
                 labels
             );
         }
@@ -240,9 +258,9 @@ public class StatelessSearchNodeRecoveryMetricsCollectorTests extends ESTestCase
         return indexShard;
     }
 
-    private static void readRange(FakeStatelessNode node, Supplier<CacheBlobReader> readerSupplier, int length, boolean onGenericThread) {
+    private static void readRange(FakeStatelessNode node, Supplier<CacheBlobReader> readerSupplier, long length, boolean onGenericThread) {
         final var done = new PlainActionFuture<Void>();
-        final Runnable task = () -> readerSupplier.get().getRangeInputStream(0L, length, ActionListener.wrap(in -> {
+        final Runnable task = () -> readerSupplier.get().getRangeInputStream(0L, Math.toIntExact(length), ActionListener.wrap(in -> {
             try (in) {
                 in.readAllBytes();
             }

@@ -338,10 +338,11 @@ final class ListExpander implements Releasable {
     /** Reads the children of the batch. */
     Expanded read(BlockFactory blockFactory) {
         long rowBytes = (long) entries * Integer.BYTES;
-        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
-        Releasable rowsCharge = () -> breaker.addWithoutBreaking(-rowBytes);
         Block[] blocks = new Block[plan.fields().size()];
+        Releasable rowsCharge = Releasables.releaseOnce(() -> breaker.addWithoutBreaking(-rowBytes));
         boolean success = false;
+        // Nothing is allocated between the charge and the try, so nothing can fail and keep the charge.
+        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
         try {
             int[] rowOf = new int[entries];
             if (continuesRow == false) {

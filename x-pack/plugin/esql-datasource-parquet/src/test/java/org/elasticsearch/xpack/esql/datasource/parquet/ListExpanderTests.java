@@ -14,6 +14,7 @@ import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
+import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.values.plain.PlainValuesWriter;
 import org.apache.parquet.compression.CompressionCodecFactory.BytesInputCompressor;
@@ -1019,6 +1020,52 @@ public class ListExpanderTests extends ListReadTestCase {
             assertEquals(held, limited.getUsed());
         }
         assertEquals(0, limited.getUsed());
+    }
+
+    /** An {@code Error} while the children are read gives back what the rows of the batch were charged, and closing twice once. */
+    public void testRowsChargeIsReleasedOnceOnEveryExit() {
+        ExpansionPlan plan = plan();
+        int[] reps = reps(0, 1, 1, 1);
+        int[] defs = defs(VALUE, VALUE, VALUE, VALUE);
+        boolean[] noRoom = { false };
+        Function<ColumnDescriptor, PageReader> failing = leaf -> {
+            PageReader pages = pages(v1(reps, defs, 0));
+            return new PageReader() {
+                @Override
+                public DictionaryPage readDictionaryPage() {
+                    return pages.readDictionaryPage();
+                }
+
+                @Override
+                public long getTotalValueCount() {
+                    return pages.getTotalValueCount();
+                }
+
+                @Override
+                public DataPage readPage() {
+                    if (noRoom[0]) {
+                        throw new OutOfMemoryError("no room for the page");
+                    }
+                    return pages.readPage();
+                }
+            };
+        };
+        try (ListExpander expander = expander(plan, failing, 1, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(4));
+            long held = breaker.getUsed();
+            // The child that does not end the batches reads its first page now.
+            noRoom[0] = true;
+            expectThrows(OutOfMemoryError.class, () -> expander.read(blockFactory));
+            assertEquals(held, breaker.getUsed());
+        }
+        long before = breaker.getUsed();
+        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), 1, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(4));
+            Expanded expanded = expander.read(blockFactory);
+            expanded.rowsCharge().close();
+            expanded.close();
+        }
+        assertEquals(before, breaker.getUsed());
     }
 
     /** Damage in a later page of a batch is found as in its first: one child has no element where the other has one. */

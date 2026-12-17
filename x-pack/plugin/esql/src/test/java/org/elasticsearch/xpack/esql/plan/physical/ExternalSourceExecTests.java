@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
@@ -243,15 +244,45 @@ public class ExternalSourceExecTests extends ESTestCase {
         e = expectThrows(IllegalStateException.class, () -> withTheColumn.withExpandedColumns(List.of(ITEMS)));
         assertEquals("a scan that expands [items] cannot also read it as a column", e.getMessage());
 
-        // An extra column such as items.sku is allowed: it is not a field of this element
-        ExternalSourceExec other = plainScan().withAttributes(
-            List.of(field("items.qty", DataType.LONG), field("items.sku", DataType.LONG))
-        );
-        assertEquals(List.of(ITEMS), other.withExpandedColumns(List.of(ITEMS)).expandedColumns());
         // A declared rename maps the column amount to its name in the file, items.qty
         ExternalSourceExec renamed = plainScan().withAttributes(List.of(field("amount", DataType.LONG)))
             .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
         assertEquals(List.of(ITEMS), renamed.withExpandedColumns(List.of(ITEMS)).expandedColumns());
+    }
+
+    /**
+     * Each column below a column to expand must be one of its fields. Otherwise the reader would read {@code items.s} as null,
+     * or from a file column that happens to have that name.
+     */
+    public void testAColumnBelowTheExpandedColumnMustBeOneOfItsFields() {
+        DatasetField itemsX = listOfStructs("items", "x", DataType.LONG);
+        ExternalSourceExec withS = plainScan().withAttributes(List.of(field("items.x", DataType.LONG), field("items.s", DataType.LONG)));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> withS.withExpandedColumns(List.of(itemsX)));
+        assertEquals("a scan that expands [items] cannot read [items.s], which is not one of the fields it reads there", e.getMessage());
+
+        // Adding the column to a scan that already expands is refused too
+        ExternalSourceExec expanding = plainScan().withAttributes(List.of(field("id", DataType.LONG), field("items.x", DataType.LONG)))
+            .withExpandedColumns(List.of(itemsX));
+        e = expectThrows(
+            IllegalStateException.class,
+            () -> expanding.withAttributes(List.of(field("items.x", DataType.LONG), field("items.s", DataType.LONG)))
+        );
+        assertEquals("a scan that expands [items] cannot read [items.s], which is not one of the fields it reads there", e.getMessage());
+        // Dropping a column is fine, and so is adding a column that is not below items
+        assertEquals(List.of(itemsX), expanding.withAttributes(List.of(field("items.x", DataType.LONG))).expandedColumns());
+        assertEquals(
+            List.of(itemsX),
+            expanding.withAttributes(List.of(field("items.x", DataType.LONG), field("items_s", DataType.LONG))).expandedColumns()
+        );
+
+        // A declared rename gives the column s the name items.s in the file
+        ExternalSourceExec renamed = plainScan().withAttributes(List.of(field("items.x", DataType.LONG), field("s", DataType.LONG)))
+            .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("s", "items.s")));
+        e = expectThrows(IllegalStateException.class, () -> renamed.withExpandedColumns(List.of(itemsX)));
+        assertEquals(
+            "a scan that expands [items] cannot read [s], named [items.s] in the file, which is not one of the fields it reads there",
+            e.getMessage()
+        );
     }
 
     /** Every column to expand is checked, not only the first. */
@@ -315,24 +346,34 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("a scan that expands [tags, items] cannot give the reader the filter"));
     }
 
-    /** A column named {@code items.meta}, after a struct in the element, does not stand for {@code items.meta.code}. */
+    /**
+     * A column named {@code items.meta}, after a struct in the element, does not stand for {@code items.meta.code}. Nor is it
+     * a field the scan can read, so a scan with that column is refused.
+     */
     public void testAColumnNamedLikeAStructIsNoColumnForItsFields() {
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", DatasetField.value("code", DataType.LONG, true)));
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("meta", meta)));
         ExternalSourceExec structOnly = plainScan().withAttributes(List.of(field("items.meta", DataType.KEYWORD)));
-        expectThrows(IllegalStateException.class, () -> structOnly.withExpandedColumns(List.of(items)));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> structOnly.withExpandedColumns(List.of(items)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] needs a column for each field it reads there"));
 
         ExternalSourceExec both = plainScan().withAttributes(
             List.of(field("items.meta", DataType.KEYWORD), field("items.meta.code", DataType.LONG))
-        ).withExpandedColumns(List.of(items));
-        assertEquals(List.of(items), both.expandedColumns());
-        assertEquals(
-            0,
-            both.withAttributes(List.of(field("items.meta", DataType.KEYWORD))).expandedColumns().getFirst().element().children().size()
         );
+        e = expectThrows(IllegalStateException.class, () -> both.withExpandedColumns(List.of(items)));
+        assertEquals("a scan that expands [items] cannot read [items.meta], which is not one of the fields it reads there", e.getMessage());
+
+        ExternalSourceExec expanding = plainScan().withAttributes(List.of(field("items.meta.code", DataType.LONG)))
+            .withExpandedColumns(List.of(items));
+        assertEquals(List.of(items), expanding.expandedColumns());
+        expectThrows(IllegalStateException.class, () -> expanding.withAttributes(List.of(field("items.meta", DataType.KEYWORD))));
     }
 
-    /** A column whose name goes through a map or a list in the element, such as {@code items.attrs._key}, keeps nothing. */
+    /**
+     * The reader reads only values from an element. So a scan refuses a column to expand that has a map or a list there, such
+     * as {@code items.attrs}, whether it reads that field or a part of it, such as {@code items.attrs._key}. It refuses two
+     * fields with one path too. The reader's own request, {@link ExpansionRequest#of}, refuses the same.
+     */
     public void testAColumnNamedThroughAMapOrAListIsNoColumnForItsParts() {
         DatasetField attrs = DatasetField.map(
             "attrs",
@@ -346,50 +387,65 @@ public class ExternalSourceExecTests extends ESTestCase {
             true,
             DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "attrs", attrs, "sub", sub))
         );
-        List<Attribute> all = List.of(
-            field("items.qty", DataType.LONG),
-            field("items.attrs", DataType.UNSUPPORTED),
-            field("items.sub", DataType.UNSUPPORTED),
-            field("items.attrs._key", DataType.KEYWORD),
-            field("items.sub._element.x", DataType.LONG)
-        );
-        ExternalSourceExec expanding = plainScan().withAttributes(all).withExpandedColumns(List.of(items));
-        assertEquals(List.of(items), expanding.expandedColumns());
-
-        ExternalSourceExec narrowed = expanding.withAttributes(
+        List<List<Attribute>> columnSets = List.of(
+            List.of(
+                field("items.qty", DataType.LONG),
+                field("items.attrs", DataType.UNSUPPORTED),
+                field("items.sub", DataType.UNSUPPORTED)
+            ),
             List.of(
                 field("items.qty", DataType.LONG),
                 field("items.attrs._key", DataType.KEYWORD),
                 field("items.sub._element.x", DataType.LONG)
             )
         );
-        assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
+        for (List<Attribute> columns : columnSets) {
+            ExternalSourceExec scan = plainScan().withAttributes(columns);
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.withExpandedColumns(List.of(items)));
+            assertEquals("a scan cannot expand [items]: [items.attrs] is a list or a map", e.getMessage());
+            expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(items));
+        }
+
+        // A field named a.b beside a struct a with the field b: both have the path items.a.b
+        DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
+        DatasetField twice = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)))
+        );
+        ExternalSourceExec scan = plainScan().withAttributes(List.of(field("items.a.b", DataType.LONG)));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.withExpandedColumns(List.of(twice)));
+        assertEquals("a scan cannot expand [items]: more than one field has the path [items.a.b]", e.getMessage());
+        expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(twice));
     }
 
-    /** Narrowing still gives a valid scan when a remaining column's name points into a struct or a map, such as {@code items.a}. */
+    /**
+     * Narrowing never turns a column that points into a struct below the element, such as {@code items.a}, into a field.
+     * The copy is refused, while a copy that only drops columns is not.
+     */
     public void testNarrowingByANameThatPointsIntoAStructBelowTheElement() {
-        DatasetField map = DatasetField.map(
-            "m",
-            true,
-            DatasetField.value("key", DataType.KEYWORD, false),
-            DatasetField.value("value", DataType.LONG, true)
-        );
         DatasetField inner = DatasetField.struct("b", true, Map.of("c", DatasetField.value("c", DataType.LONG, true)));
-        DatasetField outer = DatasetField.struct("a", true, Map.of("m", map, "b", inner));
+        DatasetField outer = DatasetField.struct("a", true, Map.of("b", inner));
         DatasetField items = DatasetField.list(
             "items",
             true,
             DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true), "a", outer))
         );
         ExternalSourceExec expanding = plainScan().withAttributes(
-            List.of(field("items.qty", DataType.LONG), field("items.a.m", DataType.UNSUPPORTED), field("items.a.b.c", DataType.LONG))
+            List.of(field("items.qty", DataType.LONG), field("items.a.b.c", DataType.LONG))
         ).withExpandedColumns(List.of(items));
-        for (String name : List.of("items.a.m._key", "items.a.b", "items.a")) {
-            ExternalSourceExec narrowed = expanding.withAttributes(
-                List.of(field("items.qty", DataType.LONG), field(name, DataType.KEYWORD))
+        for (String name : List.of("items.a.b.c.d", "items.a.b", "items.a")) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> expanding.withAttributes(List.of(field("items.qty", DataType.LONG), field(name, DataType.KEYWORD)))
             );
-            assertEquals(name, Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
+            assertEquals(
+                "a scan that expands [items] cannot read [" + name + "], which is not one of the fields it reads there",
+                e.getMessage()
+            );
         }
+        ExternalSourceExec narrowed = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
+        assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
     }
 
     /**

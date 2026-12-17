@@ -13,8 +13,10 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -33,6 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
+
+import static org.hamcrest.Matchers.containsString;
 
 /**
  * The behaviour of {@link FormatReader#withExpansion} that every format must share. A subclass writes each test's rows as a
@@ -321,24 +325,50 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** The file source sets the expansion first and configures each file's reader after. Every later setting must keep it. */
+    /**
+     * The file source sets the expansion on its base reader. For each file it then sets a pushed filter, a dynamic threshold
+     * when the reader takes one, the read config, the block factory and the schema, in that order. Every one of those copies
+     * must keep the expansion. The pruning conditions and the declared type columns, set before the expansion today, must
+     * keep it too. The filter and the threshold here keep every row, so only a lost expansion changes the rows.
+     */
     public void testLaterSettingsKeepTheExpansion() throws IOException {
         StorageObject file = writeFile(
-            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z"))))
+            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(1, "b", elements(element(30L, "z"))))
         );
+        FieldAttribute id = new FieldAttribute(
+            Source.EMPTY,
+            "id",
+            new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Expression idIsOne = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG));
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
         try (
+            DynamicThreshold noBound = new DynamicThreshold("id", ElementType.LONG, true, false, channel);
             FormatReader reader = newReader();
             FormatReader expanding = reader.withExpansion(List.of(items("qty")));
             FormatReader pruned = expanding.withPruningConditions(List.of());
             FormatReader declared = pruned.withDeclaredTypeColumns(Set.of());
-            FormatReader stamped = declared.withReadConfig("config");
-            FormatReader bound = stamped.withBlockFactory(blockFactory())
+            FormatReader filtered = declared.withPushedFilter(pushedFilter(declared, idIsOne));
+            FormatReader thresholded = filtered instanceof DynamicThresholdAware aware ? aware.withDynamicThreshold(noBound) : filtered;
+            FormatReader stamped = thresholded.withReadConfig("config");
+            FormatReader bound = stamped.withBlockFactory(blockFactory());
+            FormatReader withSchema = bound.withSchema(FILE_SCHEMA)
         ) {
             assertEquals(
-                List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(2L, 30L)),
-                read(bound, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
+                List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(1L, 30L)),
+                read(withSchema, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
             );
         }
+    }
+
+    /** The filter the format makes of {@code filter}, or {@code null} when it takes none, as the file source sets then. */
+    @Nullable
+    private static Object pushedFilter(FormatReader reader, Expression filter) {
+        FilterPushdownSupport support = reader.filterPushdownSupport();
+        if (support == null || support.canPush(filter) == FilterPushdownSupport.Pushability.NO) {
+            return null;
+        }
+        return support.pushFilters(List.of(filter)).pushedFilter();
     }
 
     public void testMoreThanOneColumnIsRefused() throws IOException {
@@ -348,25 +378,18 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * A name below the column to expand that the column does not describe reads null on every row, without failing or
-     * warning. Here that is {@code items.tags}, a list inside the element that the file has. The described child
-     * {@code items.qty} beside it reads as usual. A read schema lists such a name with the unsupported type.
+     * A projection that names a field below the column to expand that the column does not describe is refused. Here that is
+     * {@code items.sku}, a field the file's elements have. Reading it as null, or from a file column of that name, would give
+     * a wrong answer without a word. A described field that the file lacks is another case: it reads null.
      */
-    public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldReadsNull() throws IOException {
-        StorageObject file = writeFile(
-            List.of(
-                new Row(1, "a", elements(new Element(10L, "x", List.of("t1", "t2")), new Element(20L, "y", List.of("t3")))),
-                new Row(2, "b", elements(new Element(30L, "z", null)))
-            )
+    public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldIsRefused() throws IOException {
+        StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(10L, "x")))));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> readExpanded(file, items("qty"), List.of("id", "items.qty", "items.sku"), FormatReader.NO_LIMIT)
         );
-        List<String> projection = List.of("id", "items.qty", "items.tags");
-        List<List<Object>> expected = List.of(row(1L, 10L, null), row(1L, 20L, null), row(2L, 30L, null));
-        List<DatasetField> readSchema = List.of(FILE_SCHEMA.get(0), DatasetField.value("items.tags", DataType.UNSUPPORTED, true));
-        try (FormatReader reader = newReader(); FormatReader expanding = reader.withExpansion(List.of(items("qty")))) {
-            assertEquals(expected, read(expanding, file, projection, FormatReader.NO_LIMIT));
-            assertEquals("with a read schema", expected, read(expanding, file, projection, FormatReader.NO_LIMIT, readSchema));
-        }
-        assertEquals(List.of(), warnings);
+        assertThat(e.getMessage(), containsString("items.sku"));
+        assertThat("names the column to expand too", e.getMessage().replace("items.sku", ""), containsString("items"));
     }
 
     public void testNoColumnsReadsTheFileRowsUnchanged() throws IOException {

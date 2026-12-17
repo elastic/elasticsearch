@@ -227,6 +227,11 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     }
 
     @Override
+    public FormatReader withBlockFactory(@Nullable BlockFactory newBlockFactory) {
+        return newBlockFactory == null ? this : new InMemoryExpandingFormatReader(newBlockFactory, expansion, filter);
+    }
+
+    @Override
     public FilterPushdownSupport filterPushdownSupport() {
         return new FilterPushdownSupport() {
             @Override
@@ -290,8 +295,10 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             return expansion.children().get(name).dataType();
         }
         if (expansion != null && name.startsWith(expansion.column() + ".")) {
-            // Below the column to expand but not described, such as items.tags: it is null on every row.
-            return DataType.NULL;
+            // Below the column to expand but not described, such as items.sku when only qty is: no field to read it from
+            throw new IllegalStateException(
+                "a read that expands [" + expansion.column() + "] cannot read [" + name + "], which is not one of the fields it reads there"
+            );
         }
         DatasetField column = fileColumn(name);
         if (column == null || column.kind() != DatasetField.Kind.VALUE) {
@@ -305,8 +312,6 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         for (String name : projection) {
             if (expansion != null && expansion.children().containsKey(name)) {
                 values.add(childValue(element, name.substring(expansion.column().length() + 1)));
-            } else if (expansion != null && name.startsWith(expansion.column() + ".")) {
-                values.add(null);
             } else {
                 values.add(fileValue(row, name));
             }
@@ -415,9 +420,6 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                     }
                     return builder.build();
                 }
-            }
-            case NULL -> {
-                return blockFactory.newConstantNullBlock(rows.size());
             }
             default -> throw new IllegalArgumentException("cannot read a column of type [" + type + "]");
         }

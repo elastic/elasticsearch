@@ -191,6 +191,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * <p>
      * Each is a list of structs, such as {@code items}, under its full name in the file. Its element keeps only the fields
      * the scan reads. Each of those fields is a column of the scan, named by its name in the file, such as {@code items.qty}.
+     * The scan has no other column below it. See {@link ExpandedColumns#check}.
      * <p>
      * A reader that expands returns one row per element. A file row whose list is empty or missing gives one row of nulls.
      * A file row skipped as bad gives no row. So the number of rows a file gives is not its row count.
@@ -1169,9 +1170,10 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * The other fields are kept, including the pushed filter, the pushed limit, the splits and the source path. The columns
      * to expand are the exception: each keeps only the element fields that still have a column in {@code newAttributes}. For
      * example, dropping the column {@code items.qty} drops {@code qty} from {@code items}. Adding the column back in a later
-     * call does not restore the field.
+     * call is refused, since {@code items} no longer has that field.
      * <p>
-     * The copy is refused when {@code newAttributes} names a column to expand itself, such as {@code items}. The new
+     * The copy is refused when {@code newAttributes} names a column to expand itself, such as {@code items}, or a column below
+     * it that is not one of its fields, such as {@code items.sku} when {@code items} has only {@code qty}. The new
      * attributes are not validated against the reader's schema. The caller, an optimizer rule, makes sure they are a valid
      * subset plus {@code _rowPosition}. Serialization is unaffected because the attributes are already part of the wire
      * format.

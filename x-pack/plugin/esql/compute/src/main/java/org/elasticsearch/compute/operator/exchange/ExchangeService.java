@@ -290,24 +290,36 @@ public final class ExchangeService extends AbstractLifecycleComponent {
      * It is called by async/stop API and should be called on the node that coordinates the async request.
      * It will close all sources and return the results - unlike cancel, this does not discard the results.
      *
-     * @param listener receives {@code true} when an active exchange source was found and closed by this call,
-     *                 {@code false} when no session was registered (typically because the query already finished).
-     *                 Callers use this to distinguish "STOP actually interrupted execution" from "STOP was a no-op
-     *                 because the query had already completed".
+     * @param onInterrupt runs on the calling thread, before the finish, when the session's exchange still takes input: what
+     *                    the finish lets complete then observes its effect. Must be cheap and not throw.
+     * @param listener receives whether {@code onInterrupt} ran, i.e. whether the session was interrupted: {@code false} when
+     *                 no session was registered or its exchange took no more input (typically because the query was
+     *                 already completing).
      */
-    public void finishSessionEarly(String sessionId, ActionListener<Boolean> listener) {
+    public void finishSessionEarly(String sessionId, Runnable onInterrupt, ActionListener<Boolean> listener) {
         ExchangeSourceHandler exchangeSource = removeExchangeSourceHandler(sessionId);
         if (exchangeSource != null) {
-            exchangeSource.finishEarly(false, listener.map(v -> Boolean.TRUE));
+            boolean interrupted = interrupt(exchangeSource.noMoreInputs(), onInterrupt);
+            exchangeSource.finishEarly(false, listener.map(v -> interrupted));
             return;
         }
         LocalExchange localExchange = removeLocalExchange(sessionId);
         if (localExchange != null) {
+            boolean interrupted = interrupt(localExchange.noMoreInputs(), onInterrupt);
             localExchange.finish(false);
-            listener.onResponse(Boolean.TRUE);
+            listener.onResponse(interrupted);
             return;
         }
         listener.onResponse(Boolean.FALSE);
+    }
+
+    /** Pages already queued are still delivered after an early finish, so an exchange that takes no more input is not cut. */
+    private static boolean interrupt(boolean noMoreInputs, Runnable onInterrupt) {
+        if (noMoreInputs) {
+            return false;
+        }
+        onInterrupt.run();
+        return true;
     }
 
     private static class OpenExchangeRequest extends AbstractTransportRequest {
@@ -357,15 +369,16 @@ public final class ExchangeService extends AbstractLifecycleComponent {
                 // window must still see the marker rather than a sink that was never opened.
                 if (request.sourcesFinished()) {
                     rememberSourcesFinished(request.exchangeId());
+                    // RemoteSink.close returns on this reply, so the sink must be gone by then. The buffer can be finished before
+                    // the handler completes, e.g. by a sink that has yet to notify it, so reply from the handler's completion.
+                    // Null failure: the handler is already complete.
+                    listener = ActionListener.runBefore(listener, () -> finishSinkHandler(exchangeId, null))
+                        .delegateFailure((l, response) -> {
+                            response.incRef();
+                            sinkHandler.addCompletionListener(ActionListener.running(() -> ActionListener.respondAndRelease(l, response)));
+                        });
                 }
                 sinkHandler.fetchPageAsync(request.sourcesFinished(), listener);
-                if (request.sourcesFinished()) {
-                    ExchangeSinkHandler current = sinks.get(exchangeId);
-                    // Null failure: the buffer is already finished, and onFailure would notify listeners again.
-                    if (current != null && current.isFinished()) {
-                        finishSinkHandler(exchangeId, null);
-                    }
-                }
             }
         }
     }

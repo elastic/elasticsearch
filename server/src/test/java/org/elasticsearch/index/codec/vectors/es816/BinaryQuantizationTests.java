@@ -31,6 +31,7 @@ import java.util.Random;
 
 import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class BinaryQuantizationTests extends LuceneTestCase {
 

@@ -65,6 +65,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.persistent.PersistentTaskParams;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
@@ -123,6 +124,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     private final PersistentTasksService persistentTasksService;
     private final DownsampleMetrics downsampleMetrics;
     private final ProjectResolver projectResolver;
+    private final SystemIndices systemIndices;
     private final Supplier<Long> nowSupplier;
 
     private static final Set<String> FORBIDDEN_SETTINGS = Set.of(
@@ -163,7 +165,8 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         ProjectResolver projectResolver,
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
-        DownsampleMetrics downsampleMetrics
+        DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices
     ) {
         this(
             new OriginSettingClient(client, ClientHelper.ROLLUP_ORIGIN),
@@ -178,6 +181,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             indexScopedSettings,
             persistentTasksService,
             downsampleMetrics,
+            systemIndices,
             clusterService.createTaskQueue("downsample", Priority.URGENT, STATE_UPDATE_TASK_EXECUTOR),
             () -> client.threadPool().relativeTimeInMillis()
         );
@@ -197,6 +201,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         IndexScopedSettings indexScopedSettings,
         PersistentTasksService persistentTasksService,
         DownsampleMetrics downsampleMetrics,
+        SystemIndices systemIndices,
         MasterServiceTaskQueue<DownsampleClusterStateUpdateTask> taskQueue,
         Supplier<Long> nowSupplier
     ) {
@@ -218,6 +223,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         this.taskQueue = taskQueue;
         this.persistentTasksService = persistentTasksService;
         this.downsampleMetrics = downsampleMetrics;
+        this.systemIndices = systemIndices;
         this.nowSupplier = nowSupplier;
     }
 
@@ -253,6 +259,20 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         String sourceIndexName = request.getSourceIndex();
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(sourceIndexName);
         IndexNameExpressionResolver.assertExpressionHasNullOrDataSelector(request.getTargetIndex());
+        // The target index is created without going through the create index API, which is what protects the names of system indices
+        // and system data streams. So we validate it here.
+        if (systemIndices.isSystemName(request.getTargetIndex())) {
+            recordInvalidConfigurationMetrics(startTime);
+            listener.onFailure(
+                new IllegalArgumentException(
+                    "Downsampling into ["
+                        + request.getTargetIndex()
+                        + "] is not allowed, because the name is reserved for system indices and system data streams."
+                        + " Choose a different target name."
+                )
+            );
+            return;
+        }
         final IndicesAccessControl indicesAccessControl = AuthorizationServiceField.INDICES_PERMISSIONS_VALUE.get(
             threadPool.getThreadContext()
         );
@@ -312,8 +332,16 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         final TaskId parentTask = new TaskId(clusterService.localNode().getId(), task.getId());
         // Short circuit if target index has been downsampled:
         final String downsampleIndexName = request.getTargetIndex();
-        if (canShortCircuit(downsampleIndexName, parentTask, request.getWaitTimeout(), startTime, projectMetadata, listener)) {
-            logger.info("Skipping downsampling, because a previous execution already completed downsampling");
+        if (canShortCircuit(
+            sourceIndexMetadata.getIndex(),
+            downsampleIndexName,
+            parentTask,
+            request.getWaitTimeout(),
+            startTime,
+            projectMetadata,
+            listener
+        )) {
+            logger.info("Skipping downsampling, because a previous execution already completed downsampling or it cannot be resumed");
             return;
         }
         try {
@@ -428,6 +456,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                 }, e -> {
                     if (e instanceof ResourceAlreadyExistsException) {
                         if (canShortCircuit(
+                            sourceIndexMetadata.getIndex(),
                             request.getTargetIndex(),
                             parentTask,
                             request.getWaitTimeout(),
@@ -435,7 +464,9 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                             clusterService.state().metadata().getProject(projectMetadata.id()),
                             listener
                         )) {
-                            logger.info("Downsample tasks are not created, because a previous execution already completed downsampling");
+                            logger.info(
+                                "Downsample tasks are not created, because a previous execution already completed or cannot be resumed"
+                            );
                             return;
                         }
                         performShardDownsampling(
@@ -462,9 +493,10 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     }
 
     /**
-     * Shortcircuit when another downsample api invocation already completed successfully.
+     * Short-circuit when another downsample api invocation already completed successfully or cannot be resumed.
      */
     private boolean canShortCircuit(
+        Index sourceIndex,
         String targetIndexName,
         TaskId parentTask,
         TimeValue waitTimeout,
@@ -482,7 +514,25 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             // This isn't a downsample index, so fail:
             listener.onFailure(new ResourceAlreadyExistsException(targetIndexMetadata.getIndex()));
             return true;
-        } else if (downsampleStatus == DownsampleTaskStatus.SUCCESS) {
+        }
+        final String recordedSourceName = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY);
+        final String recordedSourceUuid = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY);
+        final Index recordedSourceIndex = recordedSourceName == null || recordedSourceUuid == null
+            ? null
+            : new Index(recordedSourceName, recordedSourceUuid);
+        if (recordedSourceIndex != null && sourceIndex.equals(recordedSourceIndex) == false) {
+            listener.onFailure(
+                new ResourceAlreadyExistsException(
+                    "The target index [{}] belongs to a different source {}. Choose a different target name, if this is not triggered by"
+                        + " a lifecycle, or delete the existing target index before retrying downsampling {}.",
+                    targetIndexName,
+                    recordedSourceIndex,
+                    sourceIndex
+                )
+            );
+            return true;
+        }
+        if (downsampleStatus == DownsampleTaskStatus.SUCCESS) {
             listener.onResponse(AcknowledgedResponse.TRUE);
             return true;
         }

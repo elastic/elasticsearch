@@ -10,27 +10,36 @@
 package org.elasticsearch.search.ccs;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.search.MultiSearchRequest;
+import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.SearchResponse.Cluster;
 import org.elasticsearch.action.search.SearchResponse.Clusters;
 import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.query.SlowRunningQueryBuilder;
 import org.elasticsearch.search.query.ThrowingQueryBuilder;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteTransportException;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -71,6 +80,56 @@ public class CrossClusterSearchIT extends AbstractCrossClusterSearchTestCase {
 
             return List.of(slowRunningSpec, throwingSpec);
         }
+    }
+
+    /**
+     * A multi-search child that targets local and remote indices with minimize_roundtrips runs the local part as its own search, which
+     * inherits the multi-search buffering. That local search hands its reduced aggregations charge to its response, which is merged with
+     * the remote one and never reaches the multi-search. The charge must still be released once the multi-search response is.
+     */
+    public void testMultiSearchMinimizeRoundtripsReleasesTheLocalAggregationsCharge() throws Exception {
+        Map<String, Object> testClusterInfo = setupTwoClusters();
+        String localIndex = (String) testClusterInfo.get("local.index");
+        String remoteIndex = (String) testClusterInfo.get("remote.index");
+        String coordinator = coordinatorWithRequestBreaker();
+        CircuitBreaker breaker = requestBreaker(coordinator);
+
+        SearchRequest searchRequest = new SearchRequest(localIndex, REMOTE_CLUSTER + ":" + remoteIndex);
+        searchRequest.setCcsMinimizeRoundtrips(true);
+        searchRequest.source(
+            new SearchSourceBuilder().query(new MatchAllQueryBuilder())
+                .size(0)
+                .aggregation(
+                    AggregationBuilders.dateHistogram("histo")
+                        .field("@timestamp")
+                        .fixedInterval(DateHistogramInterval.seconds(1))
+                        .subAggregation(AggregationBuilders.max("max").field("@timestamp"))
+                )
+        );
+        MultiSearchResponse response = cluster(LOCAL_CLUSTER).client(coordinator)
+            .execute(TransportMultiSearchAction.TYPE, new MultiSearchRequest().add(searchRequest))
+            .actionGet();
+        try {
+            MultiSearchResponse.Item item = response.getResponses()[0];
+            assertNull(item.getFailure());
+            assertThat(item.getResponse().getClusters().getClusterStateCount(Cluster.Status.SUCCESSFUL), equalTo(2));
+            assertNotNull(item.getResponse().getAggregations().get("histo"));
+        } finally {
+            response.decRef();
+        }
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
+    }
+
+    private String coordinatorWithRequestBreaker() {
+        List<String> coordinators = Arrays.stream(cluster(LOCAL_CLUSTER).getNodeNames())
+            .filter(node -> requestBreaker(node) instanceof NoopCircuitBreaker == false)
+            .toList();
+        assumeFalse("every local node has a no-op request breaker", coordinators.isEmpty());
+        return randomFrom(coordinators);
+    }
+
+    private CircuitBreaker requestBreaker(String localNode) {
+        return cluster(LOCAL_CLUSTER).getInstance(CircuitBreakerService.class, localNode).getBreaker(CircuitBreaker.REQUEST);
     }
 
     public void testClusterDetailsAfterSuccessfulCCS() throws Exception {

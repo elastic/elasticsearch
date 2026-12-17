@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Limiter;
@@ -55,6 +56,8 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
     private final int maxBufferSize;
     private final Executor executor;
     private final ExternalSliceQueue sliceQueue;
+    @Nullable
+    private final BlockFactory producerBlockFactory;
     /**
      * Downstream {@link org.elasticsearch.compute.operator.LimitOperator} limiter, installed by the
      * planner when a Filter/Eval/Project chain sits between LIMIT and this source. Read-only stop
@@ -70,6 +73,17 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
         int maxBufferSize,
         Executor executor,
         @Nullable ExternalSliceQueue sliceQueue
+    ) {
+        this(connector, baseRequest, maxBufferSize, executor, sliceQueue, null);
+    }
+
+    public AsyncConnectorSourceOperatorFactory(
+        Connector connector,
+        QueryRequest baseRequest,
+        int maxBufferSize,
+        Executor executor,
+        @Nullable ExternalSliceQueue sliceQueue,
+        @Nullable BlockFactory producerBlockFactory
     ) {
         if (connector == null) {
             throw new IllegalArgumentException("connector must not be null");
@@ -88,6 +102,7 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
         this.maxBufferSize = maxBufferSize;
         this.executor = executor;
         this.sliceQueue = sliceQueue;
+        this.producerBlockFactory = producerBlockFactory;
     }
 
     /**
@@ -112,13 +127,29 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
     }
 
     public AsyncConnectorSourceOperatorFactory(Connector connector, QueryRequest baseRequest, int maxBufferSize, Executor executor) {
-        this(connector, baseRequest, maxBufferSize, executor, null);
+        this(connector, baseRequest, maxBufferSize, executor, null, null);
+    }
+
+    /**
+     * Resolves the {@link BlockFactory} passed to connector executions: the node-level root factory
+     * wired by {@link OperatorFactoryRegistry} when present, or the driver context's parent factory
+     * when constructed directly without an explicit root factory.
+     */
+    @Nullable
+    private BlockFactory producerBlockFactory(DriverContext driverContext) {
+        if (producerBlockFactory != null) {
+            return producerBlockFactory;
+        }
+        BlockFactory factory = driverContext.blockFactory();
+        return factory == null ? null : factory.parent();
     }
 
     @Override
     public SourceOperator get(DriverContext driverContext) {
         started.set(true);
-        QueryRequest request = baseRequest.withBlockFactory(driverContext.blockFactory());
+        // Connectors build pages on the producer thread, so bind the wired root/parent factory rather than the
+        // driver-local one, whose LocalCircuitBreaker is not thread-safe.
+        QueryRequest request = baseRequest.withBlockFactory(producerBlockFactory(driverContext));
         long maxBufferBytes = (long) maxBufferSize * Operator.TARGET_PAGE_SIZE;
         AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(maxBufferBytes);
         driverContext.addAsyncAction();

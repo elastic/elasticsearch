@@ -123,7 +123,7 @@ class SpatialGeometryBlockProcessor {
             }
             final Geometry[] geometries = new Geometry[valueCount];
             for (int i = 0; i < valueCount; i++) {
-                geometries[i] = UNSPECIFIED.wkbToJtsGeometry(valueBlock.getBytesRef(firstValueIndex, scratch));
+                geometries[i] = UNSPECIFIED.wkbToJtsGeometry(valueBlock.getBytesRef(firstValueIndex + i, scratch));
             }
             return geometryFactory.createGeometryCollection(geometries);
         } catch (ParseException e) {

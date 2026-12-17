@@ -47,6 +47,8 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.SystemIndexDescriptorUtils;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.persistent.PersistentTasksService;
 import org.elasticsearch.search.aggregations.bucket.histogram.DateHistogramInterval;
@@ -69,13 +71,19 @@ import org.mockito.stubbing.Answer;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.downsample.DownsampleActionSingleNodeTests.randomSamplingMethod;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -85,6 +93,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 public class TransportDownsampleActionTests extends ESTestCase {
@@ -126,6 +135,8 @@ public class TransportDownsampleActionTests extends ESTestCase {
           }
         }""";
 
+    private static final String SYSTEM_INDEX_PATTERN = ".test-system-*";
+
     private TransportDownsampleAction action;
 
     private AutoCloseable mocks;
@@ -153,6 +164,15 @@ public class TransportDownsampleActionTests extends ESTestCase {
             IndexScopedSettings.DEFAULT_SCOPED_SETTINGS,
             persistentTaskService,
             downsampleMetrics,
+            new SystemIndices(
+                List.of(
+                    new SystemIndices.Feature(
+                        "test-feature",
+                        "a feature that owns a system index",
+                        List.of(SystemIndexDescriptorUtils.createUnmanaged(SYSTEM_INDEX_PATTERN, "a system index"))
+                    )
+                )
+            ),
             taskQueue,
             System::currentTimeMillis
         );
@@ -224,6 +244,7 @@ public class TransportDownsampleActionTests extends ESTestCase {
             .build();
 
         when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        when(clusterService.state()).thenReturn(clusterState);
 
         Answer<Void> mockPersistentTask = invocation -> {
             ActionListener<PersistentTasksCustomMetadata.PersistentTask<?>> listener = invocation.getArgument(4);
@@ -337,6 +358,102 @@ public class TransportDownsampleActionTests extends ESTestCase {
         verifyIndexFinalisation();
     }
 
+    public void testDownsamplingFailsWhenTargetIndexIsOfAnotherSource() throws InterruptedException {
+        var projectMetadata = ProjectMetadata.builder(projectId)
+            .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
+            .put(
+                IndexMetadata.builder(targetIndex)
+                    .settings(
+                        indexSettings(IndexVersion.current(), randomUUID(), primaryShards, replicaShards).put(
+                            IndexSettings.MODE.getKey(),
+                            IndexMode.TIME_SERIES.getName()
+                        )
+                            .put("index.routing_path", "dimensions")
+                            .put("index.time_series.start_time", "2021-01-01T00:00:00Z")
+                            .put("index.time_series.end_time", "2022-01-01T00:00:00Z")
+                            .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, sourceIndex)
+                            .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY, randomUUID())
+                            .put(
+                                IndexMetadata.INDEX_DOWNSAMPLE_STATUS_KEY,
+                                randomFrom(IndexMetadata.DownsampleTaskStatus.STARTED, IndexMetadata.DownsampleTaskStatus.SUCCESS)
+                            )
+                    )
+            )
+            .build();
+
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(projectMetadata)
+            .blocks(ClusterBlocks.builder().addIndexBlock(projectId, sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+
+        when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        CountDownLatch completedRequest = new CountDownLatch(1);
+        AtomicReference<String> errorMessage = new AtomicReference<>();
+        ActionListener<AcknowledgedResponse> listener = new ActionListener<>() {
+            @Override
+            public void onResponse(AcknowledgedResponse acknowledgedResponse) {
+                fail("Downsampling a target of a different source index shouldn't succeed.");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                errorMessage.set(e.getMessage());
+                completedRequest.countDown();
+            }
+        };
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(
+                ESTestCase.TEST_REQUEST_TIMEOUT,
+                sourceIndex,
+                targetIndex,
+                TimeValue.ONE_HOUR,
+                new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod())
+            ),
+            clusterState,
+            listener
+        );
+        completedRequest.await(30, TimeUnit.SECONDS);
+        assertThat(errorMessage.get(), notNullValue());
+        assertThat(
+            errorMessage.get(),
+            containsString(
+                "Choose a different target name, if this is not triggered by a lifecycle,"
+                    + " or delete the existing target index before retrying downsampling"
+            )
+        );
+    }
+
+    public void testDownsamplingFailsWhenTargetIsSystemName() {
+        String systemTarget = ".test-system-" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        var projectMetadata = ProjectMetadata.builder(projectId)
+            .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
+            .build();
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(projectMetadata)
+            .blocks(ClusterBlocks.builder().addIndexBlock(projectId, sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+        when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+
+        PlainActionFuture<AcknowledgedResponse> listener = new PlainActionFuture<>();
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(
+                ESTestCase.TEST_REQUEST_TIMEOUT,
+                sourceIndex,
+                systemTarget,
+                TimeValue.ONE_HOUR,
+                new DownsampleConfig(new DateHistogramInterval("5m"), randomSamplingMethod())
+            ),
+            clusterState,
+            listener
+        );
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, listener::actionGet);
+        assertThat(e.getMessage(), containsString("Downsampling into [" + systemTarget + "] is not allowed"));
+        // Nothing has been done for the request: no index is created and no mapping is read.
+        verifyNoInteractions(taskQueue, indicesAdminClient);
+    }
+
     public void testDownsamplingWhenTargetIndexGetsDeleted() {
         var projectMetadata = ProjectMetadata.builder(projectId)
             .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
@@ -348,6 +465,7 @@ public class TransportDownsampleActionTests extends ESTestCase {
             .build();
 
         when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+        when(clusterService.state()).thenReturn(clusterState);
 
         Answer<Void> mockPersistentTask = invocation -> {
             ActionListener<PersistentTasksCustomMetadata.PersistentTask<?>> listener = invocation.getArgument(4);

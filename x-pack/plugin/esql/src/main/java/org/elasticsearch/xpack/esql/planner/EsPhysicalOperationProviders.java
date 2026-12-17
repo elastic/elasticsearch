@@ -87,7 +87,6 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -367,10 +366,12 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         };
         if (conversion == null) {
             Expression potentiallyUnmapped = unionTypes.getUnmappedConversionExpression();
-            if (!(potentiallyUnmapped instanceof AbstractConvertFunction convert)) {
+            // The conversion reads the field as its first argument. Conversions with other arguments, like TO_LONG(field, 16), are not
+            // an AbstractConvertFunction, but they have to load the unmapped field too.
+            if (potentiallyUnmapped == null || !(potentiallyUnmapped.children().get(0) instanceof Attribute unmappedField)) {
                 return ValuesSourceReaderOperator.LOAD_CONSTANT_NULLS;
             }
-            fieldName = getFieldName((Attribute) convert.field());
+            fieldName = getFieldName(unmappedField);
             shardContext = wrapWithUnmappedFieldContext(shardContext, fieldName);
             conversion = potentiallyUnmapped;
         }

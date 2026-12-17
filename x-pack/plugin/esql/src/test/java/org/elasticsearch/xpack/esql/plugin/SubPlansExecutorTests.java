@@ -392,7 +392,7 @@ public class SubPlansExecutorTests extends ESTestCase {
         assertTrue("root local exchange must be registered", exchangeService.sourceKeys().contains("test-session"));
 
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue("STOP must find and finish the root exchange", stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
@@ -417,13 +417,53 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.execInfo.markAsStopped();
         PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
-        exchangeService.finishSessionEarly(started.sessionId, stopped);
+        exchangeService.finishSessionEarly(started.sessionId, () -> {}, stopped);
         assertTrue(stopped.get(10, TimeUnit.SECONDS));
 
         started.future.get(10, TimeUnit.SECONDS);
         assertEquals("queued leaves must not call executePlan after STOP", 1, leafDispatches.get());
         assertFalse("STOP is a graceful finish, not a failure", cancelled.get());
         assertBusy(() -> assertTrue("all exchanges must be deregistered after STOP", exchangeFullyEmpty()));
+    }
+
+    /**
+     * STOP marks the query stopped, then the running leaf completes on its own, so the queued leaves are skipped and the root exchange
+     * takes no more input before {@code finishSessionEarly} looks at it. The skipped leaves' rows are missing: the response is partial.
+     */
+    public void testStopThatSkipsQueuedLeavesMarksPartial() throws Exception {
+        List<ActionListener<DriverCompletionInfo>> roots = new ArrayList<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            context.exchangeSourceSupplier().get();
+            roots.add(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        AtomicInteger dispatched = new AtomicInteger();
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            dispatched.incrementAndGet();
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, dispatched.get());
+        // the order of TransportEsqlAsyncStopAction, with the running branch completing on its own in between
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertFalse(started.execInfo.runStopHooks());
+        PlainActionFuture<Boolean> stopped = new PlainActionFuture<>();
+        exchangeService.finishSessionEarly(started.sessionId, started.execInfo::markPartial, stopped);
+        stopped.get(10, TimeUnit.SECONDS);
+        roots.get(0).onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertEquals("two branches never ran", 1, dispatched.get());
+        assertTrue("STOP skipped two branches, so the response must be partial", started.execInfo.isPartial());
     }
 
     /**
@@ -446,6 +486,7 @@ public class SubPlansExecutorTests extends ESTestCase {
 
         started.future.get(10, TimeUnit.SECONDS);
         assertFalse("STOP is a graceful stop, not a failure", cancelled.get());
+        assertTrue("skipped branches make the response partial", execInfo.isPartial());
         verify(computeService, times(0)).runCompute(any(), any(), any(), any(), any(), any(), any());
         verify(computeService, times(0)).executePlan(
             any(),
@@ -546,6 +587,167 @@ public class SubPlansExecutorTests extends ESTestCase {
         future.get();
         assertFalse("cancelQueryOnFailure must not fire on success", cancelled.get());
         assertTrue("root exchange must be deregistered after success", exchangeFullyEmpty());
+    }
+
+    /**
+     * LIMIT-style skip via {@code parent.exchange.isFinished()}, not STOP. With {@code twoMergesThreeLeaves()} and
+     * {@code branch_parallel_degree=1}, the first wave starts only the root merge and {@code subplan-0}. Finishing the root exchange
+     * source from that leaf's {@code executePlan} stub (what {@code LimitOperator} does after the first page) must skip the nested
+     * merge's {@code runCompute} and its leaves' {@code executePlan} on refill. {@code execInfo.isStopped()} stays false so this hits the
+     * second half of {@code outputFinished}.
+     */
+    public void testFinishedRootExchangeSkipsUnstartedNestedMerge() throws Exception {
+        List<String> runComputeDescriptions = Collections.synchronizedList(new ArrayList<>());
+        List<String> executePlanPaths = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<ExchangeSource> rootSource = new AtomicReference<>();
+
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            runComputeDescriptions.add(context.description());
+            if (context.exchangeSinkSupplier() == null) {
+                rootSource.set(context.exchangeSourceSupplier().get());
+            }
+            listener.onResponse(DriverCompletionInfo.EMPTY);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        doAnswer(inv -> {
+            String path = inv.getArgument(7);
+            executePlanPaths.add(path);
+            if (path.equals("subplan-0")) {
+                assertNotNull("root source must be captured before the first leaf", rootSource.get());
+                rootSource.get().finish();
+            }
+            Supplier<ExchangeSink> sinkSupplier = inv.getArgument(9);
+            sinkSupplier.get().finish();
+            ActionListener<Result> listener = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        StartedQuery started = startQuery(
+            twoMergesThreeLeaves(),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+
+        started.future.get();
+        assertThat(runComputeDescriptions, equalTo(List.of("main.final")));
+        assertThat(executePlanPaths, equalTo(List.of("subplan-0")));
+        assertFalse("LIMIT skip is a graceful finish, not a failure", cancelled.get());
+        assertFalse("must skip via parent.exchange.isFinished(), not isStopped", started.execInfo.isStopped());
+        assertTrue("root exchange must be deregistered after LIMIT skip", exchangeFullyEmpty());
+    }
+
+    /**
+     * The skip is owed to the finished parent exchange (a satisfied {@code LIMIT}), not to STOP, which only races it: the response is
+     * complete, not partial.
+     */
+    public void testStopAfterTheParentFinishedDoesNotMarkPartial() throws Exception {
+        AtomicReference<ExchangeSource> rootSource = new AtomicReference<>();
+        AtomicReference<ActionListener<DriverCompletionInfo>> root = new AtomicReference<>();
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            rootSource.set(context.exchangeSourceSupplier().get());
+            root.set(inv.getArgument(6));
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+        List<Runnable> leaves = new ArrayList<>();
+        doAnswer(inv -> {
+            ActionListener<Result> l = inv.getArgument(8);
+            Configuration cfg = inv.getArgument(4);
+            leaves.add(() -> l.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null)));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        StartedQuery started = startQuery(
+            oneMergeNLeaves(3),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+        assertEquals(1, leaves.size());
+        rootSource.get().finish();
+        started.execInfo.markAsStopped();
+        leaves.get(0).run();
+        assertEquals("queued leaves are skipped", 1, leaves.size());
+        root.get().onResponse(DriverCompletionInfo.EMPTY);
+        started.future.get(10, TimeUnit.SECONDS);
+        assertFalse("the parent finished first, so nothing STOP owed is missing", started.execInfo.isPartial());
+    }
+
+    /**
+     * LIMIT-style skip is parent-scoped. With {@code threeMergesSixLeaves()} and {@code branch_parallel_degree=1}, the first wave starts
+     * root, innerA, and {@code leafA}. Finishing innerA's exchange source while {@code leafA} is still running must skip {@code leafB} on
+     * refill, but all four {@code innerB} leaves must still run because the root exchange is open and {@code execInfo.isStopped()} is
+     * false.
+     */
+    public void testFinishedInnerExchangeSkipsRemainingLeavesNotCousins() throws Exception {
+        List<String> runComputeDescriptions = Collections.synchronizedList(new ArrayList<>());
+        List<String> executePlanPaths = Collections.synchronizedList(new ArrayList<>());
+        AtomicReference<ExchangeSource> innerASource = new AtomicReference<>();
+        AtomicReference<ActionListener<Result>> parkedLeafA = new AtomicReference<>();
+
+        doAnswer(inv -> {
+            ComputeContext context = inv.getArgument(1);
+            ActionListener<DriverCompletionInfo> listener = inv.getArgument(6);
+            runComputeDescriptions.add(context.description());
+            if ("subplan-0.merge".equals(context.description())) {
+                innerASource.set(context.exchangeSourceSupplier().get());
+            }
+            if (context.exchangeSinkSupplier() != null) {
+                context.exchangeSinkSupplier().get().finish();
+            }
+            listener.onResponse(DriverCompletionInfo.EMPTY);
+            return null;
+        }).when(computeService).runCompute(any(), any(), any(), any(), any(), any(), any());
+
+        doAnswer(inv -> {
+            String path = inv.getArgument(7);
+            executePlanPaths.add(path);
+            ActionListener<Result> listener = ActionListener.notifyOnce(inv.getArgument(8));
+            if ("subplan-0.subplan-0".equals(path)) {
+                // Park without opening a real sink. The leaf's placeholder sink (`blocked`) keeps innerA's exchange open until parkedLeafA
+                // is completed later in the test, which closes it.
+                parkedLeafA.set(listener);
+                return null;
+            }
+            Supplier<ExchangeSink> sinkSupplier = inv.getArgument(9);
+            sinkSupplier.get().finish();
+            Configuration cfg = inv.getArgument(4);
+            listener.onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
+            return null;
+        }).when(computeService)
+            .executePlan(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+
+        StartedQuery started = startQuery(
+            threeMergesSixLeaves(),
+            new QueryPragmas(Settings.builder().put("branch_parallel_degree", 1).build())
+        );
+
+        assertThat(
+            "only leafA must be dispatched before the inner exchange is finished",
+            executePlanPaths,
+            equalTo(List.of("subplan-0.subplan-0"))
+        );
+        assertNotNull("innerA source must be captured while leafA is parked", innerASource.get());
+        assertNotNull("leafA must be parked", parkedLeafA.get());
+
+        innerASource.get().finish();
+        Configuration cfg = configuration(new QueryPragmas(Settings.EMPTY));
+        parkedLeafA.get().onResponse(new Result(List.of(), List.of(), null, cfg, DriverCompletionInfo.EMPTY, null, null));
+
+        started.future.get();
+        assertThat(Set.copyOf(runComputeDescriptions), equalTo(Set.of("main.final", "subplan-0.merge", "subplan-1.merge")));
+        assertThat(
+            Set.copyOf(executePlanPaths),
+            equalTo(
+                Set.of("subplan-0.subplan-0", "subplan-1.subplan-0", "subplan-1.subplan-1", "subplan-1.subplan-2", "subplan-1.subplan-3")
+            )
+        );
+        assertFalse("LIMIT skip is a graceful finish, not a failure", cancelled.get());
+        assertFalse("must skip via parent.exchange.isFinished(), not isStopped", started.execInfo.isStopped());
+        assertTrue("root exchange must be deregistered after parent-scoped LIMIT skip", exchangeFullyEmpty());
     }
 
     // cancel

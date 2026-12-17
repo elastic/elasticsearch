@@ -353,9 +353,12 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
         // LUCENE WORKAROUND (apache/lucene#16970): the sorted-flush reader of the temp stored fields index opens, reads and closes the
         // file on one thread, but its INDEX hint replaces the read-once hint, so mmap gives it a shared arena whose close is a
         // JVM-wide handshake. Restoring the hint gets a confined arena. Remove once Lucene 10.6.1 is adopted.
+        // Lucene names that temp file after the real one, e.g. `_0.fdx__0.tmp`, so match on `.fdx`: other temp files embed base-36
+        // segment names and counters (e.g. `_fdx_ivfvec__0.tmp`) that can spell `fdx`, and those may be cloned on other threads,
+        // which a confined arena forbids.
         private static IOContext confineTempStoredFieldsIndex(String name, IOContext context) {
             if (LuceneFilesExtensions.fromExtension(getExtension(name)) != LuceneFilesExtensions.TMP
-                || name.contains("fdx") == false
+                || name.contains("." + LuceneFilesExtensions.FDX.getExtension()) == false
                 || context.hints().contains(ReadOnceHint.INSTANCE)) {
                 return context;
             }

@@ -20,6 +20,7 @@ import org.junit.runner.RunWith;
 
 import java.io.IOException;
 
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class OffsetsAccumulatorTests extends LuceneTestCase {
 

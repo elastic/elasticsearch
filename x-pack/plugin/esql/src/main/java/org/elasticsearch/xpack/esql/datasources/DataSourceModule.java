@@ -83,6 +83,8 @@ public final class DataSourceModule implements Closeable {
     @Nullable
     private final AdmissionStallWatchdog admissionWatchdog;
     private final NodeByteBudget nodeByteBudget;
+    @Nullable
+    private final BlockFactory blockFactory;
 
     public DataSourceModule(
         List<DataSourcePlugin> dataSourcePlugins,
@@ -275,6 +277,7 @@ public final class DataSourceModule implements Closeable {
     ) {
         this.capabilities = capabilities;
         this.credentials = credentials;
+        this.blockFactory = blockFactory;
         // Always create a live accumulator so phone-home counters work even when APM is disabled.
         DataSourceUsageAccumulator accumulator = new DataSourceUsageAccumulator();
         this.externalSourceMetrics = new ExternalSourceMetrics(meterRegistry != null ? meterRegistry : MeterRegistry.NOOP, accumulator);
@@ -661,7 +664,7 @@ public final class DataSourceModule implements Closeable {
     }
 
     public OperatorFactoryRegistry createOperatorFactoryRegistry(Executor executor, Executor fileReadExecutor) {
-        return new OperatorFactoryRegistry(sourceFactories, pluginFactories, executor, fileReadExecutor);
+        return new OperatorFactoryRegistry(sourceFactories, pluginFactories, executor, fileReadExecutor, blockFactory);
     }
 
     /**

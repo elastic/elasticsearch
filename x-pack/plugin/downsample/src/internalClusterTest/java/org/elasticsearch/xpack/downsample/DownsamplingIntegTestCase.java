@@ -346,6 +346,48 @@ public abstract class DownsamplingIntegTestCase extends ESIntegTestCase {
         return Boolean.TRUE.equals(fieldMapping.get(TIME_SERIES_DIMENSION_PARAM));
     }
 
+    /**
+     * Creates a time series index with a counter metric, indexes {@code docCount} documents into a few time series and makes the
+     * index read-only, ready to be downsampled.
+     */
+    void createReadOnlyTimeSeriesIndex(String index, int shards, int replicas, int docCount) throws IOException {
+        logger.info("-> creating time series index [{}] with [{}] shards and [{}] replicas", index, shards, replicas);
+        final Settings settings = indexSettings(shards, replicas).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
+            .putList(IndexMetadata.INDEX_ROUTING_PATH.getKey(), List.of(FIELD_DIMENSION_KEYWORD))
+            .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), "1990-09-09T18:00:00Z")
+            .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2106-01-08T23:40:53.384Z")
+            .build();
+        final XContentBuilder mapping = XContentFactory.jsonBuilder().startObject().startObject("properties");
+        mapping.startObject(FIELD_TIMESTAMP).field("type", "date").endObject();
+        mapping.startObject(FIELD_DIMENSION_KEYWORD).field("type", "keyword").field("time_series_dimension", true).endObject();
+        mapping.startObject(FIELD_DIMENSION_LONG).field("type", "long").field("time_series_dimension", true).endObject();
+        mapping.startObject(FIELD_METRIC_COUNTER_DOUBLE).field("type", "double").field("time_series_metric", "counter").endObject();
+        mapping.endObject().endObject();
+        assertAcked(indicesAdmin().prepareCreate(index).setSettings(settings).setMapping(mapping));
+
+        final List<String> dimensionValues = randomList(1, 5, () -> randomAlphaOfLength(6));
+        final AtomicLong timestamp = new AtomicLong(
+            LocalDateTime.parse("1990-09-09T18:00:00").atZone(ZoneId.of("UTC")).toInstant().toEpochMilli()
+        );
+        final Supplier<XContentBuilder> sourceSupplier = () -> {
+            final long ts = timestamp.getAndAdd(randomIntBetween(0, 30) * 1000L);
+            try {
+                return XContentFactory.jsonBuilder()
+                    .startObject()
+                    .field(FIELD_TIMESTAMP, DATE_FORMATTER.formatMillis(ts))
+                    .field(FIELD_DIMENSION_KEYWORD, randomFrom(dimensionValues))
+                    .field(FIELD_DIMENSION_LONG, randomIntBetween(1, 10))
+                    .field(FIELD_METRIC_COUNTER_DOUBLE, (double) ts)
+                    .endObject();
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        };
+        bulkIndex(index, sourceSupplier, docCount);
+        updateIndexSettings(Settings.builder().put(IndexMetadata.SETTING_BLOCKS_WRITE, true), index);
+        ensureGreen(index);
+    }
+
     public static DownsampleConfig.SamplingMethod randomSamplingMethod() {
         if (between(0, DownsampleConfig.SamplingMethod.values().length) == 0) {
             return null;

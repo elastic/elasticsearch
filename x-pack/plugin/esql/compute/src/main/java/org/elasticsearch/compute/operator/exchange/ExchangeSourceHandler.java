@@ -77,6 +77,11 @@ public final class ExchangeSourceHandler {
         return buffer.isFinished();
     }
 
+    /** Whether the exchange takes no more pages, though some may still be queued. */
+    public boolean noMoreInputs() {
+        return buffer.noMoreInputs();
+    }
+
     private void checkFailure() {
         if (aborted) {
             throw new TaskCancelledException("remote sinks failed");

@@ -89,7 +89,6 @@ class TaskModellingArchUnitSpec extends AbstractArchUnitSpec {
         "org.elasticsearch.gradle.internal.release.TagVersionsTask",
         "org.elasticsearch.gradle.internal.release.UpdateVersionsTask",
         "org.elasticsearch.gradle.internal.SymbolicLinkPreservingTar",
-        "org.elasticsearch.gradle.internal.test.RestIntegTestTask",
         "org.elasticsearch.gradle.internal.transport.GenerateTransportVersionDefinitionTask",
         "org.elasticsearch.gradle.internal.transport.ResolveTransportVersionConflictTask",
     ] as Set

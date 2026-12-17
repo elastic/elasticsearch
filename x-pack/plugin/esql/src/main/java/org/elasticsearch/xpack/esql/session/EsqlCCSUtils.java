@@ -377,6 +377,11 @@ public class EsqlCCSUtils {
      * Removes the concrete inclusions an exclusion cancels. An exact name on a known cluster is a set lookup, so a long
      * pattern of names and exclusions stays linear. Wildcards are matched one exclusion at a time, as the resolver does,
      * rather than combined into one automaton, whose determinization can exceed Lucene's limit for several complex wildcards.
+     * <p>
+     * Index resolution does not expand wildcards to hidden indices, except that a wildcard starting with {@code .} matches
+     * those whose name starts with {@code .}. Whether an index is hidden is not known here, so a name starting with
+     * {@code .} is taken to be hidden: {@code .logs,-*} still requests {@code .logs}, and {@code .logs,-.*} does not.
+     * An exact exclusion is not a wildcard and always applies.
      */
     private static void excludeFrom(Set<ConcreteName> concreteInclusions, @Nullable String clusterAlias, String resource, String selector) {
         if (concreteInclusions.isEmpty()) {
@@ -388,7 +393,17 @@ public class EsqlCCSUtils {
             return;
         }
         ExclusionScope scope = new ExclusionScope(clusterAlias, selector);
-        concreteInclusions.removeIf(name -> scope.contains(name) && Regex.simpleMatch(resource, name.resource()));
+        boolean wildcard = Regex.isSimpleMatchPattern(resource);
+        boolean matchesHidden = resource.startsWith(".");
+        concreteInclusions.removeIf(name -> {
+            if (scope.contains(name) == false) {
+                return false;
+            }
+            if (wildcard && matchesHidden == false && name.resource().startsWith(".")) {
+                return false;
+            }
+            return Regex.simpleMatch(resource, name.resource());
+        });
     }
 
     /**

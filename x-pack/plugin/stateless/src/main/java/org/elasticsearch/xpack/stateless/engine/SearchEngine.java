@@ -467,6 +467,11 @@ public class SearchEngine extends Engine {
         return sharedCommitReaders.size();
     }
 
+    /// visible for testing
+    int getSegmentGenerationListenersCount() {
+        return segmentGenerationListeners.size();
+    }
+
     // Reserve bytes for a non-refresh reader (engine open, PIT relocation) using the no-break path so the caller's
     // open never fails on budget pressure. The returned Reservation must be paired with registerReaderHeapRelease
     // so the close listener decrements both the ledger and the breaker.
@@ -1020,7 +1025,6 @@ public class SearchEngine extends Engine {
                 // is hooked into store closure, so we don't want to race with it!
                 closedShardService.onShardClose(shardId, getAcquiredPrimaryTermAndGenerations());
                 IOUtils.close(this::failSegmentGenerationListeners, readerManager, relocatedPITReaderTracker, store::decRef);
-                assert segmentGenerationListeners.isEmpty() : segmentGenerationListeners;
             } catch (Exception ex) {
                 logger.warn("failed to close reader", ex);
             } finally {

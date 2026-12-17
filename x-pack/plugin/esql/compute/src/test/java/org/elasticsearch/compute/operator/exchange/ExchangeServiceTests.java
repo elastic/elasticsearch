@@ -95,6 +95,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -1283,6 +1284,45 @@ public class ExchangeServiceTests extends ESTestCase {
             exchange1.finishSinkHandler(exchangeId, null);
             exchange1.finishSinkHandler(lateId, null);
         }
+    }
+
+    /**
+     * A sink that stopped a driver can be gone when it is asked again, with what the driver finished with still on its way. The
+     * second ask must not say that nothing was stopped, as its caller would then close the exchange and lose that.
+     */
+    public void testStopInputsAgainTellsWhatTheSinksSaidTheFirstTime() {
+        var sourceHandler = new ExchangeSourceHandler(randomExchangeBuffer(), threadPool.executor(ESQL_TEST_EXECUTOR));
+        AtomicInteger asked = new AtomicInteger();
+        AtomicReference<ActionListener<ExchangeResponse>> fetch = new AtomicReference<>();
+        PlainActionFuture<Void> sinkDone = new PlainActionFuture<>();
+        sourceHandler.addRemoteSink(new RemoteSink() {
+            @Override
+            public void fetchPageAsync(boolean allSourcesFinished, ActionListener<ExchangeResponse> listener) {
+                if (allSourcesFinished) {
+                    listener.onResponse(new ExchangeResponse(null, true));
+                } else {
+                    // The sink stays open until the end of the test
+                    fetch.set(listener);
+                }
+            }
+
+            @Override
+            public void stopInputs(ActionListener<Boolean> listener) {
+                // Only the first ask finds a driver to stop
+                listener.onResponse(asked.incrementAndGet() == 1);
+            }
+        }, true, () -> {}, 1, sinkDone);
+
+        PlainActionFuture<Boolean> first = new PlainActionFuture<>();
+        sourceHandler.stopInputs(first);
+        assertTrue(first.actionGet(10, TimeUnit.SECONDS));
+        PlainActionFuture<Boolean> second = new PlainActionFuture<>();
+        sourceHandler.stopInputs(second);
+        assertTrue(second.actionGet(10, TimeUnit.SECONDS));
+        assertThat("the sink is asked once", asked.get(), equalTo(1));
+
+        fetch.get().onResponse(new ExchangeResponse(null, true));
+        sinkDone.actionGet(10, TimeUnit.SECONDS);
     }
 
     private static boolean stopInputs(RemoteSink remoteSink) {

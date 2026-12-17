@@ -34,7 +34,9 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.index.mapper.vectors.TokenPruningConfig;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.plugins.Plugin;
@@ -150,6 +152,24 @@ public class TextExpansionQueryBuilderTests extends AbstractQueryTestCase<TextEx
             assertThat(failure.getMessage(), containsString("[text] is not an appropriate field type"));
             assertThat(failure.getMessage(), containsString("[" + TEXT_FIELD_NAME + "]"));
         }
+    }
+
+    public void testUnmappedTextExpansionFieldShouldRewriteToMatchNoneDuringCanMatch() throws IOException {
+        SearchExecutionContext searchContext = createSearchExecutionContext();
+        var coordinator = createCoordinatorRewriteContext(
+            (DateFieldMapper.DateFieldType) searchContext.getFieldType(DATE_FIELD_NAME),
+            0,
+            0
+        );
+        var builder = new TextExpansionQueryBuilder("unmapped", "model text", "model id");
+        QueryBuilder weighted = assertSerialization(rewriteAndFetch(builder, coordinator), TransportVersion.minimumCompatible());
+        assertThat(weighted, instanceOf(WeightedTokensQueryBuilder.class));
+
+        QueryRewriteContext indexMetadata = createQueryRewriteContext();
+        assertNull(indexMetadata.convertToSearchExecutionContext());
+        assertNotNull(indexMetadata.convertToIndexMetadataContext());
+        assertNull(indexMetadata.getFieldType("unmapped"));
+        assertThat(rewriteAndFetch(weighted, indexMetadata), instanceOf(MatchNoneQueryBuilder.class));
     }
 
     public void testTextExpansionOnUnmappedFieldShouldMatchNoDocuments() throws IOException {

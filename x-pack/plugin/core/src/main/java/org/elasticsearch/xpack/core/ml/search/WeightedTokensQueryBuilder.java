@@ -21,7 +21,9 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.vectors.TokenPruningConfig;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.inference.WeightedTokensUtils;
@@ -51,6 +53,7 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
     private final TokenPruningConfig tokenPruningConfig;
 
     private static final Set<String> ALLOWED_FIELD_TYPES = Set.of("sparse_vector", "rank_features");
+    private static final String UNMAPPED_FIELD_REASON = "The \"" + NAME + "\" query is against a field that does not exist";
 
     private static final DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(ParseField.class);
     public static final String WEIGHTED_TOKENS_DEPRECATION_MESSAGE = NAME
@@ -109,6 +112,14 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
     }
 
     @Override
+    protected QueryBuilder doIndexMetadataRewrite(QueryRewriteContext context) {
+        if (context.getFieldType(fieldName) == null) {
+            return new MatchNoneQueryBuilder(UNMAPPED_FIELD_REASON);
+        }
+        return this;
+    }
+
+    @Override
     protected QueryBuilder doSearchRewrite(SearchExecutionContext context) {
         validateFieldType(context.getFieldType(fieldName));
         return this;
@@ -118,7 +129,7 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
     protected Query doToQuery(SearchExecutionContext context) throws IOException {
         final MappedFieldType ft = context.getFieldType(fieldName);
         if (ft == null) {
-            return new MatchNoDocsQuery("The \"" + getName() + "\" query is against a field that does not exist");
+            return new MatchNoDocsQuery(UNMAPPED_FIELD_REASON);
         }
         validateFieldType(ft);
 

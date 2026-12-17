@@ -169,6 +169,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -1479,10 +1480,10 @@ public class LocalExecutionPlanner {
     /**
      * Whether the reader can compare a Top-N threshold on {@code columnName} with the file's own values. It cannot when
      * {@code ColumnMapping} casts the column above the reader (e.g. DATETIME widened to DATE_NANOS), since the bounds are then
-     * in different units, nor for a field of an expanded list, which is not a column of the file.
+     * in different units, nor for a field of an expanded column, which is not a column of the file.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
-        return externalSource.isBelowExpandedList(columnName) == false
+        return externalSource.isBelowExpandedColumns(columnName) == false
             && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
@@ -2729,14 +2730,6 @@ public class LocalExecutionPlanner {
         // have run.
         Federation.ensureEnabled(settings);
 
-        if (externalSource.expandedList() != null) {
-            // No reader is told of the list, so the scan would return one row per file row. Three things below this point
-            // still take the scan's columns for columns of the file, and have to learn of the list before this goes: the
-            // pruning conditions given to the reader, the row counts a read reports for the per-file statistics cache, and
-            // the read of no columns at all, which a scan narrowed to no field of the list becomes.
-            throw new IllegalStateException("cannot read a scan that expands [" + externalSource.expandedList().name() + "]");
-        }
-
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
@@ -2750,15 +2743,26 @@ public class LocalExecutionPlanner {
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
-        // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // The plan carries the source type, but registered dataset settings are only valid with the file source factory, and
+        // only it hands a column to expand to its reader: any other would read one row per source row.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            if (externalSource.expandedColumns().isEmpty() == false) {
+                throw new IllegalArgumentException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2768,7 +2772,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. A column to expand still reaches the
+        // reader through expandedColumns below, so that read counts one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
@@ -2847,6 +2852,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

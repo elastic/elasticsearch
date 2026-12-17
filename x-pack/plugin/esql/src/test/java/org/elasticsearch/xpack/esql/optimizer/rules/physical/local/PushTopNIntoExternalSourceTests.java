@@ -55,6 +55,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.alias;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.hasSize;
 
 public class PushTopNIntoExternalSourceTests extends ESTestCase {
@@ -79,16 +80,12 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * The hint prunes groups in the aggregation, which sees the rows after the list is expanded, so a scan that expands a
-     * list takes it and keeps the list.
+     * The hint prunes groups in the aggregation, which sees the rows after the column is expanded, so a scan that expands
+     * a column takes it and keeps the column.
      */
-    public void testTopNPushedToAScanThatExpandsAList() {
+    public void testTopNPushedToAScanThatExpandsAColumn() {
         ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
+        DatasetField items = itemsWithQty(DataType.LONG);
         ExternalSourceExec expanding = new ExternalSourceExec(
             Source.EMPTY,
             "file:///test.parquet",
@@ -97,13 +94,13 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
             Map.of(),
             Map.of(),
             null
-        ).withExpandedList(items);
+        ).withExpandedColumns(List.of(items));
         TopNExec topN = topN(qty, Order.OrderDirection.ASC, 10, aggregateExec(qty, expanding, countStarAlias()));
 
         ExternalSourceExec ext = unwrap((TopNExec) applyRule(topN));
 
         assertNotNull(ext.pushedTopN());
-        assertEquals(items, ext.expandedList());
+        assertEquals(List.of(items), ext.expandedColumns());
     }
 
     /** With a dataset's expansion between the aggregate and the scan there is no scan below the aggregate to give the hint to. */

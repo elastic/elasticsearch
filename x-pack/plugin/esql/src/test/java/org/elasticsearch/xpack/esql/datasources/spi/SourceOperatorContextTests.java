@@ -10,11 +10,15 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
+
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 
 public class SourceOperatorContextTests extends ESTestCase {
 
@@ -79,6 +83,26 @@ public class SourceOperatorContextTests extends ESTestCase {
         assertEquals(TransportVersion.current(), builder.build().minTransportVersion());
         TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.current());
         assertEquals(older, builder.minTransportVersion(older).build().minTransportVersion());
+    }
+
+    /** Unset, a context expands nothing; set, it keeps its own copy of the columns. */
+    public void testExpandedColumns() {
+        SourceOperatorContext.Builder builder = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/file.parquet"))
+            .executor(DIRECT);
+        assertEquals(List.of(), builder.build().expandedColumns());
+
+        DatasetField items = itemsWithQty(DataType.LONG);
+        List<DatasetField> columns = new ArrayList<>(List.of(items));
+        SourceOperatorContext ctx = builder.expandedColumns(columns).build();
+        columns.clear();
+        assertEquals(List.of(items), ctx.expandedColumns());
+        expectThrows(UnsupportedOperationException.class, () -> ctx.expandedColumns().add(items));
+        assertEquals(
+            List.of(),
+            new SourceOperatorContext("file", StoragePath.of("s3://b/f.csv"), null, null, 1, 1, DIRECT, null).expandedColumns()
+        );
     }
 
     public void testBackwardCompatConstructorHasEmptyPartitionColumns() {

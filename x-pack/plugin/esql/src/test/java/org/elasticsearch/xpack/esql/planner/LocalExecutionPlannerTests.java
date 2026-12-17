@@ -148,6 +148,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.Connector;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -263,6 +264,8 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -499,11 +502,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
     }
 
-    private static final DatasetField ITEMS = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-    );
+    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
 
     private static ExternalSourceExec scanThatExpandsItems() {
         List<Attribute> attributes = List.of(
@@ -511,17 +510,104 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
         );
         return new ExternalSourceExec(Source.EMPTY, "s3://test-bucket/f.parquet", "file", attributes, Map.of(), Map.of(), 10)
-            .withExpandedList(ITEMS);
+            .withExpandedColumns(List.of(ITEMS));
     }
 
-    /** Until a reader is told of the list, the scan must not run: it would return one row per file row. */
-    public void testScanThatExpandsAListIsNotRun() throws IOException {
+    /** The scan's column reaches the reader's context, in a form the reader can expand, beside the scan's columns. */
+    public void testScanThatExpandsAColumnPassesItToTheReader() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems(),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        assertThat(captured.get(), notNullValue());
+        assertEquals(List.of(ITEMS), captured.get().expandedColumns());
+        assertEquals(List.of("id", "items.qty"), captured.get().projectedColumns());
+        ExpansionRequest.of(captured.get().expandedColumns().getFirst());
+    }
+
+    /** Two columns to expand reach the reader's context as the scan holds them, in the scan's order. */
+    public void testScanThatExpandsTwoColumnsPassesThemInItsOrder() throws IOException {
+        DatasetField tags = listOfStructs("tags", "code", DataType.KEYWORD);
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG),
+            new ReferenceAttribute(Source.EMPTY, "tags.code", DataType.KEYWORD)
+        );
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            attributes,
+            Map.of(),
+            Map.of(),
+            10
+        );
+        for (List<DatasetField> columns : List.of(List.of(ITEMS, tags), List.of(tags, ITEMS))) {
+            AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+            planner(capturingRegistry(captured)).plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                scan.withExpandedColumns(columns),
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            );
+            assertEquals(columns, captured.get().expandedColumns());
+        }
+    }
+
+    /**
+     * A scan narrowed to no element field reads no column at all, and the column still reaches the reader, so that it counts
+     * one row per element rather than one per file row.
+     */
+    public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
+        DatasetField noField = ITEMS.retainLeaves(path -> false);
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            List.of(new ReferenceAttribute(Source.EMPTY, ProjectAwayColumns.ALL_FIELDS_PROJECTED, DataType.NULL)),
+            Map.of(),
+            Map.of(),
+            10
+        ).withExpandedColumns(List.of(noField));
+        planner.plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, scan, EmptyIndexedByShardId.instance(), randomBoolean());
+        assertThat(captured.get(), notNullValue());
+        assertEquals(List.of(), captured.get().projectedColumns());
+        assertEquals(List.of(noField), captured.get().expandedColumns());
+        ExpansionRequest.of(noField);
+    }
+
+    public void testScanThatExpandsNothingPassesNoColumn() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(capturingRegistry(captured));
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems().withExpandedColumns(List.of()),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        assertEquals(List.of(), captured.get().expandedColumns());
+    }
+
+    /** A source factory that hands no column to a reader's withExpansion refuses the scan rather than read it unexpanded. */
+    public void testScanThatExpandsAColumnIsRefusedByASourceThatCannotExpand() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(
             new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
         );
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
             () -> planner.plan(
                 "test",
                 FoldContext.small(),
@@ -531,8 +617,18 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 randomBoolean()
             )
         );
-        assertEquals("cannot read a scan that expands [items]", e.getMessage());
+        assertEquals("source type [file] cannot expand [items]", e.getMessage());
         assertThat(captured.get(), nullValue());
+
+        planner.plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS,
+            scanThatExpandsItems().withExpandedColumns(List.of()),
+            EmptyIndexedByShardId.instance(),
+            randomBoolean()
+        );
+        assertThat("with nothing to expand it reads as before", captured.get(), notNullValue());
     }
 
     /** A dataset's expansion the last local rule did not move into the scan has nothing to run it, so the plan fails. */
@@ -568,11 +664,30 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(e.getMessage(), containsString("was not moved into the dataset's scan"));
     }
 
-    public void testNoThresholdOnAFieldOfAnExpandedList() {
+    /**
+     * Captures the context the planner builds, before the registry dispatches it, and answers as the file factory would: the
+     * file factory, the only one that expands, is not reachable from this package.
+     */
+    private static OperatorFactoryRegistry capturingRegistry(AtomicReference<SourceOperatorContext> captured) {
+        SourceOperatorFactoryProvider provider = capturingProvider(captured);
+        return new OperatorFactoryRegistry(Map.of(), Map.of(), Runnable::run) {
+            @Override
+            public SourceOperator.SourceOperatorFactory factory(SourceOperatorContext context) {
+                return provider.create(context);
+            }
+
+            @Override
+            public boolean isFileSourceFactory(String sourceType) {
+                return true;
+            }
+        };
+    }
+
+    public void testNoThresholdOnAFieldOfAnExpandedColumn() {
         ExternalSourceExec scan = scanThatExpandsItems();
         assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));
         assertFalse(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "items.qty"));
-        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedList(null), "items.qty"));
+        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedColumns(List.of()), "items.qty"));
 
         ExternalSourceExec renamed = scan.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
         assertFalse("the file's name for it", LocalExecutionPlanner.thresholdMatchesFileColumn(renamed, "amount"));

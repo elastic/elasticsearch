@@ -21,24 +21,26 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * A scan that expands a list ({@link ExternalSourceExec#expandedList()}) returns more rows than its files hold, and its
- * {@code <list>.<path>} columns are not columns of the file. Every rule the local physical optimizer registers has to be
+ * A scan that expands columns ({@link ExternalSourceExec#expandedColumns()}) returns more rows than its files hold, and its
+ * {@code <column>.<path>} columns are not columns of the file. Every rule the local physical optimizer registers has to be
  * in exactly one of the sets below, so that a new rule cannot be added without someone deciding what it does to such a
  * scan. A rule that reads the scan's statistics, row counts, limit or filters belongs in {@link #GUARDED} or
- * {@link #SAFE}, with a test of its own for a scan that expands a list.
+ * {@link #SAFE}, with a test of its own for a scan that expands columns. Only that optimizer is classified: only
+ * {@link ExternalSourceExec} can hold columns to expand, not the logical relation, so no logical rule sees them, and nothing
+ * in production sets them yet.
  */
-public class ExpandedListRuleCoverageTests extends ESTestCase {
+public class ExpandedColumnsRuleCoverageTests extends ESTestCase {
 
-    /** Rules that check for the list and do less when the scan has one. */
+    /** Rules that check for columns to expand and do less when the scan has any. */
     private static final Set<String> GUARDED = Set.of("PushStatsToExternalSource", "PushFiltersToSource", "InsertExternalFieldExtraction");
 
-    /** Rules that act on a dataset scan and are right for one that expands a list without checking. */
+    /** Rules that act on a dataset scan and are right for one that expands columns without checking. */
     private static final Set<String> SAFE = Set.of(
         // Every file row gives at least one row, so that many file rows are enough.
         "PushLimitToExternalSource",
-        // The hint prunes groups in the aggregation, which sees the rows after the list is expanded.
+        // The hint prunes groups in the aggregation, which sees the rows after the columns are expanded.
         "PushTopNIntoExternalSource",
-        // Adds a column and keeps the list.
+        // Adds a column and keeps the columns to expand.
         "InjectRowPositionForRecordRef"
     );
 
@@ -70,7 +72,7 @@ public class ExpandedListRuleCoverageTests extends ESTestCase {
         "SpatialShapeDocValuesExtraction"
     );
 
-    public void testEveryLocalPhysicalRuleIsClassifiedForAScanThatExpandsAList() {
+    public void testEveryLocalPhysicalRuleIsClassifiedForAScanThatExpandsColumns() {
         LocalPhysicalPlanOptimizer optimizer = new LocalPhysicalPlanOptimizer(
             new LocalPhysicalOptimizerContext(PlannerSettings.DEFAULTS, new EsqlFlags(true), null, FoldContext.small(), null)
         );
@@ -90,7 +92,7 @@ public class ExpandedListRuleCoverageTests extends ESTestCase {
 
         Set<String> unclassified = new TreeSet<>(registered);
         unclassified.removeAll(classified);
-        assertEquals("decide what each of these rules does to a scan that expands a list, and add it to a set", Set.of(), unclassified);
+        assertEquals("decide what each of these rules does to a scan that expands columns, and add it to a set", Set.of(), unclassified);
 
         Set<String> gone = new TreeSet<>(classified);
         gone.removeAll(registered);

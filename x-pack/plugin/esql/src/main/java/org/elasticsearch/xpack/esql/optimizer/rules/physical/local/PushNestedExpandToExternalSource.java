@@ -14,7 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
-import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -129,7 +129,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));
         // The reader filters file rows, on the other columns only
         for (Expression pushed : scan.pushedExpressions()) {
-            if (pushed.references().contains(column) || ExpandedListFields.referencesBelow(inFile, pushed, renames)) {
+            if (pushed.references().contains(column) || ExpandedColumns.referencesBelow(List.of(inFile), pushed, renames)) {
                 return null;
             }
         }
@@ -164,8 +164,8 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
             projections.add(rowPosition);
         }
 
-        DatasetField described = ExpandedListFields.narrowTo(DatasetExpansionChain.readableFields(inFile), columns, renames);
-        ExternalSourceExec expanding = scan.withAttributes(columns).withExpandedList(described);
+        List<DatasetField> described = ExpandedColumns.narrowTo(List.of(DatasetExpansionChain.readableFields(inFile)), columns, renames);
+        ExternalSourceExec expanding = scan.withAttributes(columns).withExpandedColumns(described);
         return renamed ? new ProjectExec(expand.source(), expanding, projections) : expanding;
     }
 }

@@ -23,7 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
-import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -116,7 +116,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertMoved(plan);
         ExternalSourceExec scan = scan(plan);
         assertThat(names(scan.output()), contains("id", "items.sku"));
-        assertThat(scan.expandedList(), equalTo(items(analyzed).retainLeaves(p -> p.equals("_element.sku"))));
+        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).retainLeaves(p -> p.equals("_element.sku")))));
         assertThat(scan.pushedLimit(), equalTo(5));
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
@@ -126,14 +126,14 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         for (String tail : List.of("KEEP id", "STATS c = COUNT(*) BY id")) {
             ExternalSourceExec scan = scan(localPlan(analyze("FROM ds | NESTED_EXPAND items | " + tail)));
             assertThat(tail, names(scan.output()), contains("id"));
-            assertThat(tail, scan.expandedList().name(), equalTo("items"));
-            assertThat(tail, scan.expandedList().element().children().keySet(), empty());
+            assertThat(tail, expanded(scan).name(), equalTo("items"));
+            assertThat(tail, expanded(scan).element().children().keySet(), empty());
         }
         PhysicalPlan count = localPlan(analyze("FROM ds | NESTED_EXPAND items | STATS c = COUNT(*)"));
         assertMoved(count);
         as(count.collect(AggregateExec.class).getLast().child(), ExternalSourceExec.class);
         assertThat(scan(count).output(), empty());
-        assertThat(scan(count).expandedList().name(), equalTo("items"));
+        assertThat(expanded(scan(count)).name(), equalTo("items"));
     }
 
     /**
@@ -147,12 +147,12 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             names(ds.output()),
             contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
         );
-        assertThat(ds.expandedList().element().children().keySet(), containsInAnyOrder("dims", "qty", "sku"));
-        assertThat(ExpansionRequest.of(ds.expandedList()).children().keySet(), contains("items.dims.w", "items.qty", "items.sku"));
+        assertThat(expanded(ds).element().children().keySet(), containsInAnyOrder("dims", "qty", "sku"));
+        assertThat(ExpansionRequest.of(expanded(ds)).children().keySet(), contains("items.dims.w", "items.qty", "items.sku"));
 
         ExternalSourceExec dots = scan(localPlan(analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.a.b")));
         assertThat(names(dots.output()), contains("items.a.b"));
-        assertThat(dots.expandedList().element().children().keySet(), empty());
+        assertThat(expanded(dots).element().children().keySet(), empty());
     }
 
     /**
@@ -168,8 +168,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             ExternalSourceExec scan = scan(localPlan(analyze(query)));
             String column = query.substring(query.lastIndexOf(' ') + 1);
             assertThat(query, names(scan.output()), contains(column));
-            assertThat(query, scan.expandedList().element().children().keySet(), empty());
-            ExpandedListFields.check(scan.expandedList(), scan.output(), scan.declaredReadSpec().renames());
+            assertThat(query, expanded(scan).element().children().keySet(), empty());
+            ExpandedColumns.check(scan.expandedColumns(), scan.output(), scan.declaredReadSpec().renames());
         }
     }
 
@@ -197,7 +197,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             assertMoved(plan);
             assertThat(command, plan.collect(type), not(empty()));
             assertThat(command, plan.output(), equalTo(analyzed.output()));
-            ExpansionRequest.of(scan(plan).expandedList());
+            ExpansionRequest.of(expanded(scan(plan)));
         });
     }
 
@@ -232,7 +232,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertMoved(plan);
         ExternalSourceExec scan = scan(plan);
         assertThat(names(scan.output()), contains("items.sku"));
-        assertThat(scan.expandedList().name(), equalTo("items"));
+        assertThat(expanded(scan).name(), equalTo("items"));
         ProjectExec rename = plan.collect(ProjectExec.class).stream().filter(p -> p.child() == scan).findFirst().orElseThrow();
         Alias alias = as(rename.projections().getFirst(), Alias.class);
         assertThat(alias.child(), equalTo(scan.output().getFirst()));
@@ -244,7 +244,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         LogicalPlan analyzed = withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"), Map.of("items", "stuff"));
         PhysicalPlan plan = localPlan(analyzed);
         ExternalSourceExec scan = scan(plan);
-        assertThat(scan.expandedList().name(), equalTo("stuff"));
+        assertThat(expanded(scan).name(), equalTo("stuff"));
         assertThat(names(scan.output()), contains("id", "stuff.sku"));
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
@@ -305,7 +305,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSourceExec expanding = scan(plan);
         // Every reader emits the row position last, so the element columns come before it
         assertThat(names(expanding.output()), contains("id", FileMetadataColumns.RECORD_REF, "items.qty", "_rowPosition"));
-        assertThat(expanding.expandedList(), equalTo(DatasetExpansionFixtures.ITEMS));
+        assertThat(expanding.expandedColumns(), equalTo(List.of(DatasetExpansionFixtures.ITEMS)));
         assertThat(plan.output(), equalTo(expand.output()));
     }
 
@@ -350,7 +350,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(local.limit().fold(FoldContext.small()), equalTo(7));
         assertThat(copy.limit().fold(FoldContext.small()), equalTo(7));
         ExternalSourceExec scan = as(copy.child(), ExternalSourceExec.class);
-        assertThat(scan.expandedList(), equalTo(items(analyzed).retainLeaves(p -> p.equals("_element.sku"))));
+        assertThat(scan.expandedColumns(), equalTo(List.of(items(analyzed).retainLeaves(p -> p.equals("_element.sku")))));
         assertThat(names(scan.output()), contains("id", "items.sku"));
         assertThat(scan.pushedExpressions(), hasSize(1));
         assertThat(names(scan.pushedExpressions().getFirst().references().stream().toList()), contains("id"));
@@ -527,10 +527,9 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         List<ExternalSourceExec> scans = plan.collect(ExternalSourceExec.class);
         assertThat(scans, not(empty()));
         for (ExternalSourceExec scan : scans) {
-            assertNotNull(scan.expandedList());
-            assertThat(names(scan.output()), not(hasItem(scan.expandedList().name())));
+            assertThat(names(scan.output()), not(hasItem(expanded(scan).name())));
             // The scan's column is one a reader can be asked to expand
-            ExpansionRequest.of(scan.expandedList());
+            ExpansionRequest.of(expanded(scan));
         }
     }
 
@@ -677,5 +676,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
         @Override
         public void close() {}
+    }
+
+    /** The scan's one column to expand: the rule moves one expansion into a scan. */
+    private static DatasetField expanded(ExternalSourceExec scan) {
+        assertThat(scan.expandedColumns(), hasSize(1));
+        return scan.expandedColumns().getFirst();
     }
 }

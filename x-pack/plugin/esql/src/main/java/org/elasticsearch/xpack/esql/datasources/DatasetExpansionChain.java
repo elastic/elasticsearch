@@ -313,7 +313,8 @@ public final class DatasetExpansionChain {
         // The reader would take such a column for a field of the element
         DatasetField columnInFile = field.withName(inFile);
         for (Attribute attribute : dataset.read()) {
-            if (attribute.name().equals(field.name()) == false && ExpandedListFields.isBelow(columnInFile, attribute.name(), renames)) {
+            if (attribute.name().equals(field.name()) == false
+                && ExpandedColumns.isBelow(List.of(columnInFile), attribute.name(), renames)) {
                 return fail(
                     expansion,
                     "[{}] cannot expand [{}] while the query reads the column [{}]: its name in the dataset is [{}], "

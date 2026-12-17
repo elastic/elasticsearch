@@ -1283,8 +1283,7 @@ public class ComputeService {
      * format reader.
      */
     private static boolean canSkipForAggregateOverExternal(Aggregate agg, ExternalRelation ext, FormatReaderRegistry registry) {
-        // PushStatsToExternalSource folds nothing for a relation that expands a list.
-        if (ext.listingContinuation() != null || ext.expandedList() != null) {
+        if (ext.listingContinuation() != null) {
             return false;
         }
         Map<String, Object> meta = ext.metadata().sourceMetadata();

@@ -185,11 +185,11 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
             // specific subclass keeps future virtual attributes correct by construction) and every
             // hive partition column (a plain ReferenceAttribute, matched by name against the
             // {@code PARTITION_COLUMNS_KEY} stamp).
-            // The fields of an expanded list stay too: _rowPosition names a file row, not an element.
+            // The fields of an expanded column stay too: _rowPosition names a file row, not an element.
             if (a instanceof VirtualAttribute
                 || eagerRefs.contains(a)
                 || partitionColumns.contains(a.name())
-                || externalSource.isBelowExpandedList(a.name())) {
+                || externalSource.isBelowExpandedColumns(a.name())) {
                 eagerColumns.add(a);
             } else {
                 deferredColumns.add(a);

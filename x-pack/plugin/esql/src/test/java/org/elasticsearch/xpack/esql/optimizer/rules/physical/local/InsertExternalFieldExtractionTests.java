@@ -47,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -474,7 +475,7 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         assertEquals(List.of("id", "STATION", ColumnExtractor.ROW_POSITION_COLUMN), narrowedNames);
     }
 
-    public void testFieldsOfAnExpandedListAreNotDeferred() {
+    public void testFieldsOfAnExpandedColumnAreNotDeferred() {
         Attribute id = field("id", DataType.LONG);
         List<Attribute> schema = List.of(
             id,
@@ -483,12 +484,8 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
             field("b", DataType.KEYWORD),
             field("c", DataType.INTEGER)
         );
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
-        TopNExec topN = topN(id, 100, parquetSource(schema, null).withExpandedList(items));
+        DatasetField items = itemsWithQty(DataType.LONG);
+        TopNExec topN = topN(id, 100, parquetSource(schema, null).withExpandedColumns(List.of(items)));
 
         ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
 
@@ -498,7 +495,7 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
             List.of("id", "items.qty", ColumnExtractor.ROW_POSITION_COLUMN),
             narrowed.output().stream().map(Attribute::name).toList()
         );
-        assertEquals(items, narrowed.expandedList());
+        assertEquals(List.of(items), narrowed.expandedColumns());
     }
 
     /**

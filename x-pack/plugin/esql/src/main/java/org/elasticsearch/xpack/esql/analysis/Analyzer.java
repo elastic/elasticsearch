@@ -53,6 +53,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -176,9 +177,11 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdow
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetShadowRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
@@ -272,6 +275,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
+import java.util.SortedMap;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -777,7 +782,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * The attributes a query plans with for a dataset's columns, one per top-level field, in order: the dataset counterpart
-     * of {@link #mappingAsAttributes}. A field's children are not mapped yet.
+     * of {@link #mappingAsAttributes}. A list or a map is one attribute, which carries its field.
      */
     public static List<Attribute> datasetFieldsAsAttributes(Source source, List<DatasetField> fields) {
         List<Attribute> attributes = new ArrayList<>(fields.size());
@@ -792,7 +797,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
         // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-        return new ReferenceAttribute(source, null, field.name(), field.dataType(), datasetFieldNullability(field), null, false);
+        return switch (field.kind()) {
+            case VALUE, STRUCT -> new ReferenceAttribute(
+                source,
+                null,
+                field.name(),
+                field.dataType(),
+                datasetFieldNullability(field),
+                null,
+                false
+            );
+            case LIST, MAP -> new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
+        };
     }
 
     /**
@@ -1068,7 +1084,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(NestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2036,8 +2052,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Binds {@code NESTED_EXPAND} to a mapped nested collection. An unknown name stays unresolved, so the verifier
-         * reports it like any other unknown column. A name that exists but is not nested fails here.
+         * Binds {@code NESTED_EXPAND} to a mapped nested collection, or to a dataset's list column. An unknown name stays
+         * unresolved, so the verifier reports it like any other unknown column. A name that exists but is not nested fails here.
          */
         private LogicalPlan resolveNestedExpand(NestedExpand expand, List<Attribute> childrenOutput, AnalyzerContext context) {
             if (expand.bound()) {
@@ -2049,6 +2065,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion");
             }
             String name = target.name();
+            for (Attribute attribute : childrenOutput) {
+                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
+                    return expandDatasetColumn(expand, column);
+                }
+            }
             String rootName = NestedScopeField.PREFIX + name;
             FieldAttribute root = null;
             Set<String> collections = new HashSet<>();
@@ -2063,6 +2084,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 }
             }
             if (root == null) {
+                if (readsDataset(expand.child())) {
+                    checkNotADatasetColumn(expand, childrenOutput);
+                }
                 if (childrenOutput.stream().anyMatch(a -> inNestedPath(a.name(), name) || inNestedPath(a.name(), rootName))) {
                     throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
                 }
@@ -2085,7 +2109,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
             }
-            checkNestedExpandReadsIndexRows(expand.child(), target);
+            checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
             for (Attribute attribute : childrenOutput) {
                 if (attribute instanceof FieldAttribute field
@@ -2136,6 +2160,99 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return new NestedExpand(expand.source(), expand.child(), null, path, expanded, paths);
         }
 
+        /** Fails for a column that is not a list of structs or has lost its field, and for a name that has columns below it. */
+        private static void checkNotADatasetColumn(NestedExpand expand, List<Attribute> childrenOutput) {
+            String name = expand.target().name();
+            // An index's field is left to the check of mapped fields
+            if (childrenOutput.stream().noneMatch(a -> a instanceof FieldAttribute == false && inNestedPath(a.name(), name))) {
+                return;
+            }
+            throw notAListOfStructs(
+                expand,
+                lostItsField(expand.child(), name)
+                    ? ", or it comes from a FORK, a JOIN subquery or several sources; use NESTED_EXPAND there instead"
+                    : ""
+            );
+        }
+
+        /** Whether a dataset is among the sources of the plan's columns. An IN subquery only filters, so it is not one. */
+        private static boolean readsDataset(LogicalPlan plan) {
+            if (plan instanceof AbstractInSubqueryJoin in) {
+                return readsDataset(in.left());
+            }
+            return plan instanceof ExternalRelation || plan.children().stream().anyMatch(ResolveRefs::readsDataset);
+        }
+
+        /** Whether a list or map of that name went through a plan whose output does not keep its field. */
+        private static boolean lostItsField(LogicalPlan plan, String name) {
+            boolean unsupported = plan.output().stream().anyMatch(a -> a.name().equals(name) && a.dataType() == UNSUPPORTED);
+            return plan.anyMatch(p -> {
+                if (p instanceof SubqueryJoin == false && (p instanceof MergePlan == false || p.children().size() == 1)) {
+                    return false;
+                }
+                List<Attribute> inBranches = p.children()
+                    .stream()
+                    .flatMap(branch -> branch.output().stream())
+                    .filter(a -> a.name().equals(name))
+                    .toList();
+                // A column renamed since is only known by its type
+                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetFieldAttribute.class::isInstance);
+            });
+        }
+
+        private static VerificationException notAListOfStructs(NestedExpand expand, String hint) {
+            String message = "NESTED_EXPAND cannot read [" + expand.target().name() + "]: it is not a list of structs" + hint;
+            return nestedExpandError(expand.target(), message);
+        }
+
+        /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
+        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
+            String name = column.name();
+            DatasetField element = column.field().element();
+            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+                throw notAListOfStructs(expand, "");
+            }
+            // The same instance, as a rename leaves the field alone and two lists can have equal fields
+            if (expand.child()
+                .anyMatch(
+                    p -> p instanceof DatasetNestedExpand outer
+                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
+                )) {
+                throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
+            }
+            checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
+            SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
+            collectElementFields(element, "", leaves);
+            List<Attribute> expanded = new ArrayList<>();
+            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
+                String childName = name + "." + leaf.getKey();
+                List<DatasetField> fields = leaf.getValue();
+                if (fields.size() == 1) {
+                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
+                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
+                    continue;
+                }
+                // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
+                // not stop, and using the name is an error
+                String message = "NESTED_EXPAND cannot read [" + childName + "]: [" + name + "] has more than one field of that name";
+                List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
+                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
+            }
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+        }
+
+        /** Adds the fields below {@code struct} by dotted path, walking into structs but not into lists and maps. */
+        private static void collectElementFields(DatasetField struct, String prefix, Map<String, List<DatasetField>> leaves) {
+            for (DatasetField field : struct.children().values()) {
+                String path = prefix + field.name();
+                if (field.kind() == DatasetField.Kind.STRUCT) {
+                    collectElementFields(field, path + ".", leaves);
+                } else {
+                    leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(field);
+                }
+            }
+        }
+
         /**
          * The columns of the runtime fields that some index defines under {@code collection}, by name. A column of a LOOKUP JOIN
          * index is not one, as its documents are not the rows being read.
@@ -2162,13 +2279,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return attributeName.equals(path) || attributeName.startsWith(path + ".");
         }
 
-        /** Child documents belong to a parent row. A STATS replaces those rows with groups, which have none. */
-        private static void checkNestedExpandReadsIndexRows(LogicalPlan input, Expression at) {
+        /** What is expanded belongs to a parent row. A STATS replaces those rows with groups, which have none. */
+        private static void checkNestedExpandReadsInputRows(LogicalPlan input, Expression at, String what) {
             LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
             if (aggregate != null) {
                 throw nestedExpandError(
                     at,
-                    "NESTED_EXPAND reads each row's nested documents, so it cannot follow [" + aggregate.sourceText() + "]"
+                    "NESTED_EXPAND reads each row's " + what + ", so it cannot follow [" + aggregate.sourceText() + "]"
                 );
             }
         }
@@ -4987,9 +5104,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         paths.add(expand.paths().get(index));
                     }
                 }
-                return expanded.size() == expand.expanded().size()
-                    ? expand
-                    : new NestedExpand(expand.source(), expand.child(), null, expand.path(), expanded, paths);
+                return expanded.size() == expand.expanded().size() ? expand : expand.with(expanded, paths);
             });
         }
 

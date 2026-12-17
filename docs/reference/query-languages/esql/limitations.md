@@ -347,6 +347,8 @@ Date math does not allow subtracting two datetimes, for example:
 now() - 2023-10-26
 ```
 
+To get the difference between two datetimes, use [`DATE_DIFF`](/reference/query-languages/esql/functions-operators/date-time-functions/date_diff.md).
+
 
 ## Enrich limitations [esql-limitations-enrich]
 

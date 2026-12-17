@@ -4852,8 +4852,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * nested STRUCT groups into dotted attribute names (e.g. {@code event.action}). Primitive
      * fields and {@code LIST<primitive>} groups emit at their parent's dotted path; other groups
      * (MAP, VARIANT, {@code LIST<STRUCT>}, UNION, anything not understood) surface as a single
-     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path, with what it holds described below it. Every
-     * field made counts towards the field cap.
+     * {@link DataType#UNSUPPORTED} attribute at the group's dotted path. What a list or a map holds is described below
+     * it; {@link #column} and {@link #describe} say what is not. Every field made counts towards the field cap.
      *
      * <p>VARIANT is deliberately not descended into. Its children are the Variant encoding's own
      * internals ({@code metadata}, {@code value}, and {@code typed_value.*} when shredded), not

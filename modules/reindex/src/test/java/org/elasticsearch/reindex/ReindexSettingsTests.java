@@ -199,19 +199,19 @@ public class ReindexSettingsTests extends ESTestCase {
     }
 
     /**
-     * The default means pages are never split, a dynamic update takes effect, and removing the update restores the default.
+     * The default is 64MB, a dynamic update takes effect, and removing the update restores the default.
      */
     public void testBulkMaxSizeFollowsClusterSetting() {
         ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
         ReindexSettings reindexSettings = new ReindexSettings(clusterSettings);
-        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(ByteSizeValue.ofMb(64).getBytes()));
 
         long updated = randomLongBetween(1, 1L << 30);
         clusterSettings.applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
         assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(updated));
 
         clusterSettings.applySettings(Settings.EMPTY);
-        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(Long.MAX_VALUE));
+        assertThat(reindexSettings.bulkMaxSizeInBytes(), equalTo(ByteSizeValue.ofMb(64).getBytes()));
     }
 
     /**

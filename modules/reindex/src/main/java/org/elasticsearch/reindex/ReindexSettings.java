@@ -52,13 +52,12 @@ public final class ReindexSettings {
 
     /**
      * Roughly the most bytes a worker puts into one bulk request. A search page that would build a bigger bulk is split into several, and a
-     * single document over the value goes in a bulk of its own. The default is the largest value there is, so by default no page is split.
-     * Nothing stops an operator setting this above what a node's coordinating indexing pressure limit admits, and such a bulk is never
-     * accepted, so choose it with the smallest nodes in mind.
+     * single document over the value goes in a bulk of its own. Nothing stops an operator setting this above what a node's coordinating
+     * indexing pressure limit admits, and such a bulk is never accepted, so choose it with the smallest nodes in mind.
      */
     public static final Setting<ByteSizeValue> REINDEX_BULK_MAX_SIZE_SETTING = Setting.byteSizeSetting(
         "cluster.reindex.bulk_max_size",
-        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        ByteSizeValue.ofMb(64),
         ByteSizeValue.ofBytes(1),
         ByteSizeValue.ofBytes(Long.MAX_VALUE),
         Property.Dynamic,
@@ -79,7 +78,8 @@ public final class ReindexSettings {
         // This uses the static default and skips dynamic updates.
         this.pitKeepAlive = REINDEX_PIT_KEEP_ALIVE_SETTING.get(Settings.EMPTY);
         this.memoryAccountingThresholdInBytes = REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.EMPTY).getBytes();
-        this.bulkMaxSizeInBytes = REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY).getBytes();
+        // Not the setting's default, because pages from these callers must never split
+        this.bulkMaxSizeInBytes = Long.MAX_VALUE;
     }
 
     /**

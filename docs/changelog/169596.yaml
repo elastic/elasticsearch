@@ -1,5 +1,5 @@
 area: Reindex
 issues: []
 pr: 169596
-summary: Add a cluster.reindex.bulk_max_size setting so reindex, update-by-query and delete-by-query split large pages into several bulks
+summary: Add a cluster.reindex.bulk_max_size setting so reindex, update-by-query and delete-by-query split large pages into several bulks (64MB by default)
 type: enhancement

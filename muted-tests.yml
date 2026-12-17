@@ -515,11 +515,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyManualExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169983
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

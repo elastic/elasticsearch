@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
       indices.create:
         index: test-index1
@@ -10,12 +12,18 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-1
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-2
         ignore: 404
@@ -44,6 +52,8 @@ teardown:
   }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-1
         body:
@@ -69,6 +79,8 @@ teardown:
   }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-2
         body:
@@ -100,6 +112,8 @@ teardown:
   }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-2
 

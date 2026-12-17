@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.application.search.action;
 
 import org.elasticsearch.client.internal.node.NodeClient;
+import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.Scope;
@@ -35,7 +36,11 @@ public class RestPutSearchApplicationAction extends EnterpriseSearchBaseRestHand
 
     @Override
     public List<Route> routes() {
-        return List.of(new Route(PUT, "/" + EnterpriseSearch.SEARCH_APPLICATION_API_ENDPOINT + "/{name}"));
+        return List.of(
+            Route.builder(PUT, "/" + EnterpriseSearch.SEARCH_APPLICATION_API_ENDPOINT + "/{name}")
+                .deprecatedForRemoval(EnterpriseSearch.SEARCH_APPLICATION_DEPRECATION_MESSAGE, RestApiVersion.V_9)
+                .build()
+        );
     }
 
     @Override

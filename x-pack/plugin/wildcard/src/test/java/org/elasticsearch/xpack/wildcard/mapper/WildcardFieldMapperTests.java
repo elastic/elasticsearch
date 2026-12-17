@@ -685,6 +685,28 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }
     }
 
+    public void testCaseVariantFormsAcrossQueries() {
+        WildcardFieldType current = wildcardFieldType.fieldType();
+        WildcardFieldType legacy = wildcardFieldType79.fieldType();
+        Set<String> shared = current.caseVariantForms('I');
+        assertSame(shared, current.caseVariantForms('I'));
+        expectThrows(UnsupportedOperationException.class, shared::clear);
+
+        // Only the newer analyzer folds punctuation. The Cyrillic and Deseret characters collide in the cache.
+        int[] codePoints = { '-', '-', 0x441, 0x10441 };
+        startInParallel(codePoints.length, i -> {
+            WildcardFieldType field = i == 0 ? legacy : current;
+            int codePoint = codePoints[i];
+            Set<String> expected = new LinkedHashSet<>();
+            for (int variant : caseVariants(codePoint)) {
+                expected.add(field.normalizeFragment(Character.toString(variant)));
+            }
+            for (int j = 0; j < 100; j++) {
+                assertEquals(expected, field.caseVariantForms(codePoint));
+            }
+        });
+    }
+
     /**
      * Case-insensitive queries expand each character into the forms the index would store it under, which assumes that index
      * analysis normalizes each character on its own. Check that it does, for every character and both index analyzers.

@@ -228,9 +228,10 @@ public class PerFieldFormatSupplier {
             IndexSettings indexSettings = mapperService.getIndexSettings();
             IndexVersion indexVersion = indexSettings.getIndexVersionCreated();
             if (mapper instanceof IdFieldMapper) {
-                if (indexVersion.onOrAfter(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES)) {
+                if (indexSettings.isStateless() && indexVersion.onOrAfter(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES)) {
                     // Uses the same underlying postings format as the one by the default postings format, however using the id postings
-                    // format, so the `_id`s land in files of their own (see `IdPostingsFormat`).
+                    // format, so the `_id`s land in files of their own (see `IdPostingsFormat`). Only stateless needs this so it can
+                    // prewarm the `_id` terms dictionary after a relocation.
                     return idPostingsFormat;
                 }
                 if (indexVersion.between(

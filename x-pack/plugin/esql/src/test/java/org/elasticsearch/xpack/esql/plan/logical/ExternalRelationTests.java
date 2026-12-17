@@ -316,7 +316,7 @@ public class ExternalRelationTests extends ESTestCase {
     }
 
     public void testNodePropertiesOmitsSecretsPlainStringPath() {
-        // Plain String values in config (foldOptionLiterals produces plain strings).
+        // Inline EXTERNAL path: plain String values in config (foldOptionLiterals produces plain strings).
         var config = Map.<String, Object>of("secret_key", "PLAINTEXT_DO_NOT_LEAK_String");
         SimpleSourceMetadata secretMetadata = new SimpleSourceMetadata(
             ExternalSchema.fieldsOf(createAttributes()),

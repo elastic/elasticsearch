@@ -122,9 +122,10 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     /**
-     * This field with only the leaves that {@code keep} takes by their path, which is the path {@link #leaves()} gives them.
-     * A struct is kept for the leaves kept below it, and never for its own name. A list or a map below this field is one
-     * leaf, kept whole or not at all. When this field is a list, its element is always kept.
+     * Returns this field with only the leaves that {@code keep} accepts. {@code keep} sees each leaf's path as
+     * {@link #leaves()} gives it, such as {@code _element.meta.code}. A struct stays only when a leaf below it stays; its
+     * own path is never tested. A list or a map below this field is one leaf, kept whole or dropped. When this field is a
+     * list, its element always stays, even with no leaf left.
      */
     public DatasetField retainLeaves(Predicate<String> keep) {
         return retain("", keep);

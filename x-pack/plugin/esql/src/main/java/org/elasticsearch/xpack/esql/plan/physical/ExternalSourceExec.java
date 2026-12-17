@@ -78,8 +78,8 @@ import java.util.Set;
  *       needs to read; in the distributed path the data node reads the files via the serialized
  *       {@code splits}. {@code pagedListing} is the serialized stand-in for the coordinator-only
  *       continuation: if it is true and the continuation is missing, the receiver fails closed.
- *       {@code declaredReadSpec} and {@code pruningConditions} belong here too. So does {@code expandedColumns}, but it has
- *       no wire format yet, and {@link #writeTo} refuses a scan that has any.</li>
+ *       {@code declaredReadSpec} and {@code pruningConditions} are serialized too. {@code expandedColumns} belongs in this
+ *       group, but it has no wire format yet, so {@link #writeTo} refuses a scan that expands any column.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
  *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
  *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
@@ -187,11 +187,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final boolean pagedListing;
     private final PruningConditions pruningConditions;
     /**
-     * The columns this scan expands, each a list of structs, in the order given to the reader; empty when it expands none.
-     * A reader that expands returns one row per element, and one row with nulls for a file row whose list is empty or
-     * missing, so a file's row count is not the number of rows it gives. Where bad rows are skipped it can be more or
-     * fewer. Each has its full name in the file and only the element fields to read, which are columns of the scan named
-     * {@code <column>.<path>} by their name in the file. {@link #writeTo} refuses a scan that has any.
+     * The columns this scan expands, in a fixed order. Empty when the scan expands nothing.
+     * <p>
+     * Each is a list of structs, such as {@code items}, under its full name in the file. Its element keeps only the fields
+     * the scan reads. Each of those fields is a column of the scan, named by its name in the file, such as {@code items.qty}.
+     * <p>
+     * A reader that expands returns one row per element. A file row whose list is empty or missing gives one row of nulls.
+     * A file row skipped as bad gives no row. So the number of rows a file gives is not its row count.
      */
     private final List<DatasetField> expandedColumns;
 
@@ -642,7 +644,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         if (expandedColumns.isEmpty() == false) {
-            // The receiver would return one row per file row.
+            // The wire format has no slot for the columns to expand. The receiving node would read one row per file row.
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot be sent to another node");
         }
         Source.EMPTY.writeTo(out);
@@ -1432,7 +1434,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         );
     }
 
-    /** The columns this scan expands into one row per element, never {@code null}. See the field Javadoc. */
+    /** The columns this scan expands. Never {@code null}; empty when the scan expands nothing. */
     public List<DatasetField> expandedColumns() {
         return expandedColumns;
     }
@@ -1442,8 +1444,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
-     * Whether the column's name in the file is below one of the {@link #expandedColumns()}, so that it must not be used as a
-     * column of the file. See {@link ExpandedColumns#isBelow}.
+     * True when the column's name in the file is below a column this scan expands, such as {@code items.qty} under
+     * {@code items}. Such a column is not a column of the file. See {@link ExpandedColumns#isBelow}.
      */
     public boolean isBelowExpandedColumns(String columnName) {
         return ExpandedColumns.isBelow(expandedColumns, columnName, declaredReadSpec.renames());
@@ -1454,6 +1456,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         return ExpandedColumns.referencesBelow(expandedColumns, expression, declaredReadSpec.renames());
     }
 
+    /** A copy of this scan that expands {@code newExpandedColumns}. The constructor checks them against the scan. */
     public ExternalSourceExec withExpandedColumns(List<DatasetField> newExpandedColumns) {
         return new ExternalSourceExec(
             source(),
@@ -1546,7 +1549,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // by matchInitialPage; adding a 16th arg would either bloat NodeInfo or leak planner state into
         // datasources.spi.DeclaredReadSpec) and preserved via the closure's withPruningConditions(...),
         // matching listingContinuation. PruningConditions stays opaque to Expression/Attribute traversals.
-        // expandedColumns: excluded and preserved in the same way, narrowed to the rebuilt attributes as withAttributes does.
+        // expandedColumns: also excluded and preserved. The rebuild narrows it to the rebuilt attributes, as withAttributes does.
         return NodeInfo.create(
             this,
             (src, path, type, attrs, cfg, meta, filter, exprs, limit, size, files, schemas, splitList, ds, spec, page) -> {

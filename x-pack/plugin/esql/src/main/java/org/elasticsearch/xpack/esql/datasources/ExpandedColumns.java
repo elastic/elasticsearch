@@ -18,19 +18,24 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * What a scan that expands columns keeps in step: each column to expand, a list of structs with the element fields to read,
- * and the scan's own columns. Each of those fields is a scan column named {@code <column>.<path>} by its name in the file. A
- * column of the file can have such a name without being a field of the column to expand, so a scan column stands for a
- * field only when its whole name is the path to it through structs: a name that stops at a struct, or goes through a list
- * or a map of the element, stands for none. An empty list of columns to expand means the scan expands nothing.
+ * Helpers for a scan that expands columns. Each column to expand is a list of structs, such as {@code items}. The scan reads
+ * the element fields it needs as its own columns, named by their name in the file, such as {@code items.qty}. These helpers
+ * keep the columns to expand consistent with the scan's columns.
+ * <p>
+ * A file can also have a column whose name looks like an element field. So a scan column counts as an element field only
+ * when its whole name is the path to that field through structs. A name that stops at a struct, such as {@code items.meta},
+ * matches no field. Neither does a name that goes through a list or a map in the element, such as {@code items.attrs._key}.
+ * <p>
+ * An empty list of columns to expand means the scan expands nothing.
  */
 public final class ExpandedColumns {
 
     private ExpandedColumns() {}
 
     /**
-     * Whether a column is below any of {@code expandedColumns} by its name in the file, which {@code renames} gives. This is
-     * wide on purpose: it also covers a top-level column of the file that has such a name.
+     * True when the column's name in the file starts with the name of a column to expand, such as {@code items.qty} under
+     * {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a top-level file column whose
+     * name happens to start with {@code items.} matches too.
      */
     public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
         if (expandedColumns.isEmpty()) {
@@ -50,8 +55,8 @@ public final class ExpandedColumns {
     }
 
     /**
-     * Each of {@code expandedColumns} with only the element fields that are among {@code columns}, in the same order. A
-     * column to expand whose element keeps no field stays.
+     * Returns each column to expand with only the element fields that have a column among {@code columns}. The order is
+     * kept. A column to expand that keeps no element field stays in the list, with an empty element.
      */
     public static List<DatasetField> narrowTo(List<DatasetField> expandedColumns, List<Attribute> columns, Map<String, String> renames) {
         if (expandedColumns.isEmpty()) {
@@ -63,7 +68,7 @@ public final class ExpandedColumns {
         }
         List<DatasetField> narrowed = new ArrayList<>(expandedColumns.size());
         for (DatasetField expanded : expandedColumns) {
-            // A leaf's path starts with the element's own name, which the column's name does not have.
+            // A leaf's path starts with the element's name, such as _element.qty, while the column is named items.qty.
             narrowed.add(
                 expanded.retainLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
             );
@@ -72,8 +77,8 @@ public final class ExpandedColumns {
     }
 
     /**
-     * Fails for a scan that expands columns and has a filter for the reader on one of their fields. The reader matches such
-     * a filter against a file's own columns and statistics, and the element fields are not among them.
+     * Fails when a filter pushed to the reader reads an element field, such as {@code items.qty}. The reader matches pushed
+     * filters against the file's own columns and statistics. Element fields are not among them.
      *
      * @throws IllegalStateException when {@code pushed} has such a filter
      */
@@ -87,18 +92,19 @@ public final class ExpandedColumns {
         }
     }
 
-    /** Whether {@code expression} reads a column that is below any of {@code expandedColumns}; see {@link #isBelow}. */
+    /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
     public static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
         return expandedColumns.isEmpty() == false
             && expression.references().stream().anyMatch(a -> isBelow(expandedColumns, a.name(), renames));
     }
 
     /**
-     * Fails for a scan that would read an element field it has no column for, read a column to expand as a column beside
-     * its expansion, or expand one column twice or one column below another, which no query can cause.
+     * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs. Each
+     * element field it reads needs a scan column. The scan cannot also read the column to expand itself as a column.
+     * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
+     * for those last two.
      *
-     * @throws IllegalStateException when a column to expand is not a list of structs, has such a field, is itself a column
-     *     of the scan, or shares its name with or lies below another column to expand
+     * @throws IllegalStateException when any of these rules is broken
      */
     public static void check(List<DatasetField> expandedColumns, List<Attribute> columns, Map<String, String> renames) {
         for (int i = 0; i < expandedColumns.size(); i++) {

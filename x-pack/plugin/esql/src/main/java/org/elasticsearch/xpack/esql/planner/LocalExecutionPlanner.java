@@ -1472,9 +1472,10 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Whether the reader can compare a Top-N threshold on {@code columnName} with the file's own values. It cannot when
-     * {@code ColumnMapping} casts the column above the reader (e.g. DATETIME widened to DATE_NANOS), since the bounds are then
-     * in different units, nor for a field of an expanded column, which is not a column of the file.
+     * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
+     * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
+     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
+     * {@code items}, is not a column of the file at all.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
         return externalSource.isBelowExpandedColumns(columnName) == false

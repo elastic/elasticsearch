@@ -68,10 +68,7 @@ final class MissingElements implements Releasable {
         return below[below.length - 1].get(entry);
     }
 
-    /**
-     * The first of {@code count} entries that {@code other} does not say the same of, at any level, or a number from
-     * {@code count} on.
-     */
+    /** The first of {@code count} entries that {@code other} does not say the same of, at any level, or {@code count}. */
     int firstDifference(MissingElements other, int count) {
         int first = count;
         for (int i = 0; i < below.length; i++) {

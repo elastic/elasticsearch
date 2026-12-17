@@ -334,6 +334,8 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(page(reps(0, 1), defs(4, 4), 1))
         );
         assertMalformed("[items.y] has [2] entries in the row group after row [100] where [items.x] has [3]", pages, 1);
+        // The constructor fails, so nothing closes the expander: it has to release what it made itself.
+        assertEquals(0, breaker.getUsed());
     }
 
     public void testValueWhereTheReferenceHasNoElementFails() {
@@ -552,6 +554,18 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] starts the row group after row [100] inside a row", pages, 2);
         pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(1, 0), defs(4, 4), 1)));
         assertMalformed("[items.y] starts the row group after row [100] inside a row", pages, 2);
+    }
+
+    /** A row group with no rows has no batch, and that is not a damaged file. */
+    public void testRowGroupWithoutRows() {
+        Map<String, PageReader> pages = Map.of("x", pages(), "y", pages());
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), 0, 100, blockFactory)) {
+            if (randomBoolean()) {
+                assertFalse(expander.hasMore());
+            }
+            assertFalse(expander.nextBatch(64));
+        }
+        assertMalformed("[items.x] has [0] rows in the row group after row [100], which has [1]", pages, 1);
     }
 
     public void testRowCountDifferentFromMetadataFails() {
@@ -1035,6 +1049,9 @@ public class ListExpanderTests extends ListReadTestCase {
                 goesOn = expanded.lastRowGoesOn();
                 assertTrue(expanded.rows().length <= maxEntries);
                 for (int i = 0; i < expanded.rows().length; i++) {
+                    if (expander.continuesRow()) {
+                        assertEquals("a continuing batch numbers every row 0", 0, expanded.rows()[i]);
+                    }
                     int row = expander.continuesRow() ? lastRow : nextRow + kept[expanded.rows()[i]];
                     List<Object> children = new ArrayList<>();
                     for (Block child : expanded.children()) {

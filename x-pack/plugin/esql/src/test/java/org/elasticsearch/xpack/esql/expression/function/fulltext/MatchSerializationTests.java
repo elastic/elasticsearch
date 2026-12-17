@@ -24,7 +24,7 @@ public class MatchSerializationTests extends AbstractExpressionSerializationTest
         Expression field = randomChild();
         Expression query = randomChild();
         Expression options = randomOptions();
-        return new Match(source, field, query, options);
+        return new Match(source, field, query, options, null, randomBoolean() ? null : between(1, 1000));
     }
 
     @Override
@@ -33,13 +33,15 @@ public class MatchSerializationTests extends AbstractExpressionSerializationTest
         Expression field = instance.field();
         Expression query = instance.query();
         Expression options = instance.options();
-        switch (between(0, 2)) {
+        Integer implicitK = instance.implicitK;
+        switch (between(0, 3)) {
             case 0 -> field = randomValueOtherThan(field, AbstractExpressionSerializationTests::randomChild);
             case 1 -> query = randomValueOtherThan(query, AbstractExpressionSerializationTests::randomChild);
             case 2 -> options = randomValueOtherThan(options, this::randomOptions);
+            case 3 -> implicitK = randomValueOtherThan(implicitK, () -> between(1, 1000));
         }
 
-        return new Match(source, field, query, options);
+        return new Match(source, field, query, options, null, implicitK);
     }
 
     private Expression randomOptions() {

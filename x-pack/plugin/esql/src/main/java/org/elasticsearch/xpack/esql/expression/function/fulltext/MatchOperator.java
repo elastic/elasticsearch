@@ -17,8 +17,6 @@ import org.elasticsearch.xpack.esql.expression.function.FunctionAppliesToLifecyc
 import org.elasticsearch.xpack.esql.expression.function.FunctionInfo;
 import org.elasticsearch.xpack.esql.expression.function.Param;
 
-import java.util.List;
-
 /**
  * This class performs a {@link org.elasticsearch.xpack.esql.querydsl.query.MatchQuery} using an operator.
  * This is used as a convenience for generating documentation and for error message purposes - it’s  a way to represent
@@ -82,8 +80,8 @@ public class MatchOperator extends Match {
         super(source, field, matchQuery, null, null);
     }
 
-    private MatchOperator(Source source, Expression field, Expression matchQuery, QueryBuilder queryBuilder) {
-        super(source, field, matchQuery, null, queryBuilder);
+    private MatchOperator(Source source, Expression field, Expression matchQuery, QueryBuilder queryBuilder, Integer implicitK) {
+        super(source, field, matchQuery, null, queryBuilder, implicitK);
     }
 
     @Override
@@ -98,16 +96,12 @@ public class MatchOperator extends Match {
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, MatchOperator::new, field(), query());
+        return NodeInfo.create(this, MatchOperator::new, field(), query(), queryBuilder(), implicitK);
     }
 
     @Override
-    public Expression replaceChildren(List<Expression> newChildren) {
-        return new MatchOperator(source(), newChildren.get(0), newChildren.get(1), queryBuilder());
-    }
-
-    @Override
-    public Expression replaceQueryBuilder(QueryBuilder queryBuilder) {
-        return new MatchOperator(source(), field, query(), queryBuilder);
+    protected Match copy(Expression field, Expression query, Expression options, QueryBuilder queryBuilder, Integer implicitK) {
+        assert options == null;
+        return new MatchOperator(source(), field, query, queryBuilder, implicitK);
     }
 }

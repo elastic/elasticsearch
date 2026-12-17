@@ -69,12 +69,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 import static java.util.Map.entry;
 import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.index.query.AbstractQueryBuilder.BOOST_FIELD;
 import static org.elasticsearch.index.query.MatchQueryBuilder.ANALYZER_FIELD;
+import static org.elasticsearch.index.query.MatchQueryBuilder.ESQL_SEMANTIC_MATCH_K;
 import static org.elasticsearch.index.query.MatchQueryBuilder.FUZZY_REWRITE_FIELD;
 import static org.elasticsearch.index.query.MatchQueryBuilder.FUZZY_TRANSPOSITIONS_FIELD;
 import static org.elasticsearch.index.query.MatchQueryBuilder.GENERATE_SYNONYMS_PHRASE_QUERY;
@@ -119,7 +121,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             "fused_field_load_fix",
             "to_text_on_indexed_field_fix",
             "to_string_on_indexed_field_fix",
-            "stats_where_analyzer_fix"
+            "stats_where_analyzer_fix",
+            "semantic_limit"
         )
         .name("match");
     public static final Set<DataType> FIELD_DATA_TYPES = Set.of(
@@ -163,6 +166,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         entry(PREFIX_LENGTH_FIELD.getPreferredName(), INTEGER),
         entry(ZERO_TERMS_QUERY_FIELD.getPreferredName(), KEYWORD)
     );
+
+    protected final Integer implicitK;
 
     @FunctionInfo(
         returnType = "boolean",
@@ -314,6 +319,17 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
     }
 
     public Match(Source source, Expression field, Expression matchQuery, Expression options, QueryBuilder queryBuilder) {
+        this(source, field, matchQuery, options, queryBuilder, null);
+    }
+
+    protected Match(
+        Source source,
+        Expression field,
+        Expression matchQuery,
+        Expression options,
+        QueryBuilder queryBuilder,
+        Integer implicitK
+    ) {
         super(
             source,
             field,
@@ -322,6 +338,7 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             options == null ? List.of(field, matchQuery) : List.of(field, matchQuery, options),
             queryBuilder
         );
+        this.implicitK = implicitK;
     }
 
     @Override
@@ -339,7 +356,8 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
             ? in.readOptionalNamedWriteable(Expression.class)
             : null;
 
-        return new Match(source, field, query, options, queryBuilder);
+        Integer implicitK = in.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K) ? in.readOptionalVInt() : null;
+        return new Match(source, field, query, options, queryBuilder, implicitK);
     }
 
     // This is not meant to be overriden by MatchOperator - MatchOperator should be serialized to Match
@@ -351,6 +369,9 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         out.writeOptionalNamedWriteable(queryBuilder());
         if (out.getTransportVersion().supports(ESQL_OPTIONS_FOR_SEARCH_FUNCTIONS)) {
             out.writeOptionalNamedWriteable(options());
+        }
+        if (out.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            out.writeOptionalVInt(implicitK);
         }
     }
 
@@ -413,30 +434,52 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, Match::new, field(), query(), options(), queryBuilder());
+        return NodeInfo.create(this, Match::new, field(), query(), options(), queryBuilder(), implicitK);
     }
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new Match(
-            source(),
-            newChildren.get(0),
-            newChildren.get(1),
-            newChildren.size() > 2 ? newChildren.get(2) : null,
-            queryBuilder()
-        );
+        return copy(newChildren.get(0), newChildren.get(1), newChildren.size() > 2 ? newChildren.get(2) : null, queryBuilder(), implicitK);
     }
 
     @Override
     public Expression replaceQueryBuilder(QueryBuilder queryBuilder) {
-        return new Match(source(), field, query(), options(), queryBuilder);
+        return copy(field(), query(), options(), queryBuilder, implicitK);
+    }
+
+    /** Sets the candidate count before coordinator rewrite for fields that could resolve to dense semantic text. */
+    public Match withImplicitK(int k) {
+        var attribute = fieldAsFieldAttribute();
+        if (k <= 0
+            || Objects.equals(k, implicitK)
+            || attribute == null
+            || attribute.dataType() != TEXT
+            || isRuntimeSearch()
+            || queryBuilder() != null) {
+            return this;
+        }
+        return copy(field(), query(), options(), queryBuilder(), k);
+    }
+
+    protected Match copy(Expression field, Expression query, Expression options, QueryBuilder queryBuilder, Integer implicitK) {
+        return new Match(source(), field, query, options, queryBuilder, implicitK);
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        return super.equals(obj) && Objects.equals(implicitK, ((Match) obj).implicitK);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), implicitK);
     }
 
     @Override
     protected Query translate(LucenePushdownPredicates pushdownPredicates, TranslatorHandler handler) {
         var fieldAttribute = fieldAsFieldAttribute();
         Check.notNull(fieldAttribute, "Match must have a field attribute as the first argument");
-        return matchQuery(getNameFromFieldAttribute(fieldAttribute));
+        return matchQuery(getNameFromFieldAttribute(fieldAttribute), implicitK);
     }
 
     /**
@@ -445,12 +488,12 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
      * as {@code semantic_text} inference.
      */
     public QueryBuilder asLexicalQueryBuilder(String fieldName) {
-        return matchQuery(fieldName).toQueryBuilder();
+        return matchQuery(fieldName, null).toQueryBuilder();
     }
 
-    private MatchQuery matchQuery(String fieldName) {
+    private MatchQuery matchQuery(String fieldName, Integer semanticK) {
         // Make query lenient so mixed field types can be queried when a field type is incompatible with the value provided
-        return new MatchQuery(source(), fieldName, queryAsObject(), matchQueryOptions());
+        return new MatchQuery(source(), fieldName, queryAsObject(), matchQueryOptions(), semanticK);
     }
 
     @Override

@@ -55,7 +55,10 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
     /** The default mode terms are combined in a match query */
     public static final Operator DEFAULT_OPERATOR = Operator.OR;
 
+    public static final TransportVersion ESQL_SEMANTIC_MATCH_K = TransportVersion.fromName("esql_semantic_match_k");
+
     private final String fieldName;
+    private Integer semanticK;
 
     private final Object value;
 
@@ -114,6 +117,9 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
         fuzzyRewrite = in.readOptionalString();
         fuzziness = in.readOptionalWriteable(Fuzziness::new);
         autoGenerateSynonymsPhraseQuery = in.readBoolean();
+        if (in.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            semanticK = in.readOptionalVInt();
+        }
     }
 
     @Override
@@ -132,6 +138,22 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
         out.writeOptionalString(fuzzyRewrite);
         out.writeOptionalWriteable(fuzziness);
         out.writeBoolean(autoGenerateSynonymsPhraseQuery);
+        if (out.getTransportVersion().supports(ESQL_SEMANTIC_MATCH_K)) {
+            out.writeOptionalVInt(semanticK);
+        }
+    }
+
+    /** Supplies the ES|QL predicate's limit for a possible dense semantic rewrite. */
+    public MatchQueryBuilder semanticK(Integer k) {
+        if (k != null && k <= 0) {
+            throw new IllegalArgumentException("semantic k must be positive");
+        }
+        semanticK = k;
+        return this;
+    }
+
+    public Integer semanticK() {
+        return semanticK;
     }
 
     /** Returns the field name used in this query. */
@@ -411,6 +433,7 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
     @Override
     protected boolean doEquals(MatchQueryBuilder other) {
         return Objects.equals(fieldName, other.fieldName)
+            && Objects.equals(semanticK, other.semanticK)
             && Objects.equals(value, other.value)
             && Objects.equals(operator, other.operator)
             && Objects.equals(analyzer, other.analyzer)
@@ -440,7 +463,8 @@ public class MatchQueryBuilder extends AbstractQueryBuilder<MatchQueryBuilder> {
             lenient,
             fuzzyTranspositions,
             zeroTermsQuery,
-            autoGenerateSynonymsPhraseQuery
+            autoGenerateSynonymsPhraseQuery,
+            semanticK
         );
     }
 

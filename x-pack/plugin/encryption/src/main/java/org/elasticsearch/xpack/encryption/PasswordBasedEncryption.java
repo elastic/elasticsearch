@@ -85,6 +85,18 @@ final class PasswordBasedEncryption {
      * ciphertext is corrupted (AES-GCM authentication failure).
      */
     static byte[] unwrap(EncryptedData wrapped, char[] password) {
+        SecretKey kek = deriveKek(password, saltOf(wrapped));
+        try {
+            return unwrapWithKek(wrapped, kek);
+        } catch (ElasticsearchException e) {
+            // Re-throw with a domain-specific message so callers can distinguish wrap/unwrap failures
+            // from generic decryption errors.
+            throw new ElasticsearchException("PEK unwrap failed", e);
+        }
+    }
+
+    /** Returns the salt a wrapped value was derived with, so values sharing a salt can be unwrapped with one {@link #deriveKek}. */
+    static byte[] saltOf(EncryptedData wrapped) {
         byte[] payload = wrapped.payload();
         if (payload.length < 1 + SALT_LENGTH_BYTES + AesGcm.OVERHEAD_BYTES) {
             throw new IllegalArgumentException("wrapped payload is too short");
@@ -93,15 +105,13 @@ final class PasswordBasedEncryption {
         if (version != KDF_FORMAT_VERSION) {
             throw new IllegalArgumentException("unsupported KDF version [" + version + "]");
         }
-        byte[] salt = Arrays.copyOfRange(payload, SALT_OFFSET, SALT_OFFSET + SALT_LENGTH_BYTES);
-        SecretKey kek = deriveKek(password, salt);
-        try {
-            return AesGcm.decrypt(kek, payload, SALT_OFFSET + SALT_LENGTH_BYTES, payload.length - SALT_OFFSET - SALT_LENGTH_BYTES);
-        } catch (ElasticsearchException e) {
-            // Re-throw with a domain-specific message so callers can distinguish wrap/unwrap failures
-            // from generic decryption errors.
-            throw new ElasticsearchException("PEK unwrap failed", e);
-        }
+        return Arrays.copyOfRange(payload, SALT_OFFSET, SALT_OFFSET + SALT_LENGTH_BYTES);
+    }
+
+    /** Unwraps a value produced by {@link #wrapWithKek} with the same KEK. */
+    static byte[] unwrapWithKek(EncryptedData wrapped, SecretKey kek) {
+        byte[] payload = wrapped.payload();
+        return AesGcm.decrypt(kek, payload, SALT_OFFSET + SALT_LENGTH_BYTES, payload.length - SALT_OFFSET - SALT_LENGTH_BYTES);
     }
 
     static SecretKey deriveKek(char[] password, byte[] salt) {

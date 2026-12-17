@@ -477,7 +477,7 @@ public class CreateSnapshotRequest extends MasterNodeRequest<CreateSnapshotReque
                     }
                     userMetadata((Map<String, Object>) entry.getValue());
                     break;
-                case "encrypted_data":
+                case SnapshotEncryptedData.FIELD:
                     if (SnapshotEncryptedData.FEATURE_FLAG.isEnabled() == false) {
                         throw new IllegalArgumentException("unknown parameter [encrypted_data]");
                     }
@@ -505,7 +505,7 @@ public class CreateSnapshotRequest extends MasterNodeRequest<CreateSnapshotReque
         }
         builder.field("metadata", userMetadata);
         if (encryptedData != null) {
-            builder.startObject("encrypted_data");
+            builder.startObject(SnapshotEncryptedData.FIELD);
             builder.field("type", encryptedData.type());
             if (encryptedData.passwordId() != null) {
                 builder.field("password_id", encryptedData.passwordId());

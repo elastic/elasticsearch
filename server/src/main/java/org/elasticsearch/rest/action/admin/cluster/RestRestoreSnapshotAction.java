@@ -14,6 +14,7 @@ import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.rest.BaseRestHandler;
 import org.elasticsearch.rest.RestRequest;
+import org.elasticsearch.rest.RestRequestFilter;
 import org.elasticsearch.rest.Scope;
 import org.elasticsearch.rest.ServerlessScope;
 import org.elasticsearch.rest.action.RestToXContentListener;
@@ -30,7 +31,7 @@ import static org.elasticsearch.rest.RestUtils.getMasterNodeTimeout;
  * Restores a snapshot
  */
 @ServerlessScope(Scope.INTERNAL)
-public class RestRestoreSnapshotAction extends BaseRestHandler {
+public class RestRestoreSnapshotAction extends BaseRestHandler implements RestRequestFilter {
 
     private static final Set<String> SUPPORTED_QUERY_PARAMETERS = Set.of(REST_MASTER_TIMEOUT_PARAM, "wait_for_completion");
     private static final Set<String> ALL_SUPPORTED_PARAMETERS = Sets.addToCopy(SUPPORTED_QUERY_PARAMETERS, "repository", "snapshot");
@@ -72,5 +73,15 @@ public class RestRestoreSnapshotAction extends BaseRestHandler {
         restoreSnapshotRequest.waitForCompletion(request.paramAsBoolean("wait_for_completion", false));
         request.applyContentParser(p -> restoreSnapshotRequest.source(p.mapOrdered()));
         return channel -> client.admin().cluster().restoreSnapshot(restoreSnapshotRequest, new RestToXContentListener<>(channel));
+    }
+
+    @Override
+    public Set<String> getFilteredFields() {
+        return SnapshotEncryptedDataRestFilter.FILTERED_FIELDS;
+    }
+
+    @Override
+    public RestRequest getFilteredRequest(RestRequest restRequest) {
+        return SnapshotEncryptedDataRestFilter.filter(restRequest);
     }
 }

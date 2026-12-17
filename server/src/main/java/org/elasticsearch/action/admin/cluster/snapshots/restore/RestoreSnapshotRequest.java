@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.snapshots.SnapshotEncryptedData;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -43,6 +44,7 @@ import static org.elasticsearch.common.xcontent.support.XContentMapValues.nodeBo
 public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotRequest> implements ToXContentObject {
 
     private static final TransportVersion RESTORE_OVER_EXISTING = TransportVersion.fromName("restore_over_existing");
+    static final TransportVersion RESTORE_ENCRYPTED_DATA = TransportVersion.fromName("restore_snapshot_encrypted_data");
 
     private String snapshot;
     private String repository;
@@ -65,6 +67,9 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
 
     @Nullable // if any snapshot UUID will do
     private String snapshotUuid;
+
+    @Nullable
+    private SnapshotEncryptedData encryptedData;
 
     public RestoreSnapshotRequest(TimeValue masterNodeTimeout) {
         super(masterNodeTimeout);
@@ -100,6 +105,9 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
         ignoreIndexSettings = in.readStringArray();
         snapshotUuid = in.readOptionalString();
         restoreOverExisting = in.getTransportVersion().supports(RESTORE_OVER_EXISTING) && in.readBoolean();
+        if (in.getTransportVersion().supports(RESTORE_ENCRYPTED_DATA)) {
+            encryptedData = in.readOptionalWriteable(SnapshotEncryptedData::new);
+        }
     }
 
     @Override
@@ -122,6 +130,9 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
         out.writeOptionalString(snapshotUuid);
         if (out.getTransportVersion().supports(RESTORE_OVER_EXISTING)) {
             out.writeBoolean(restoreOverExisting);
+        }
+        if (out.getTransportVersion().supports(RESTORE_ENCRYPTED_DATA)) {
+            out.writeOptionalWriteable(encryptedData);
         }
     }
 
@@ -197,6 +208,19 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
         // destination, that would delete complete live data and replace it with an incomplete copy, so reject the combination.
         if (restoreOverExisting && partial) {
             validationException = addValidationError("restore_over_existing is not supported together with partial", validationException);
+        }
+        if (encryptedData != null) {
+            if (SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedData.type()) && includeGlobalState == false) {
+                validationException = addValidationError(
+                    "encrypted_data type [password] requires include_global_state to be true",
+                    validationException
+                );
+            }
+            try {
+                encryptedData.validateForRestore();
+            } catch (IllegalArgumentException e) {
+                validationException = addValidationError(e.getMessage(), validationException);
+            }
         }
         return validationException;
     }
@@ -585,6 +609,16 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
         return featureStates(featureStates.toArray(Strings.EMPTY_ARRAY));
     }
 
+    @Nullable
+    public SnapshotEncryptedData encryptedData() {
+        return encryptedData;
+    }
+
+    public RestoreSnapshotRequest encryptedData(@Nullable SnapshotEncryptedData encryptedData) {
+        this.encryptedData = encryptedData;
+        return this;
+    }
+
     /**
      * Parses restore definition
      *
@@ -642,6 +676,8 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
                 } else {
                     throw new IllegalArgumentException("malformed ignore_index_settings section, should be an array of strings");
                 }
+            } else if (name.equals(SnapshotEncryptedData.FIELD) && SnapshotEncryptedData.FEATURE_FLAG.isEnabled()) {
+                encryptedData = entry.getValue() != null ? SnapshotEncryptedData.fromMap(entry.getValue()) : null;
             } else {
                 if (IndicesOptions.isIndicesOptions(name) == false) {
                     throw new IllegalArgumentException("Unknown parameter " + name);
@@ -714,7 +750,8 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
             && Objects.equals(indexSettings, that.indexSettings)
             && Arrays.equals(ignoreIndexSettings, that.ignoreIndexSettings)
             && Objects.equals(snapshotUuid, that.snapshotUuid)
-            && skipOperatorOnlyState == that.skipOperatorOnlyState;
+            && skipOperatorOnlyState == that.skipOperatorOnlyState
+            && Objects.equals(encryptedData, that.encryptedData);
     }
 
     @Override
@@ -733,7 +770,8 @@ public class RestoreSnapshotRequest extends MasterNodeRequest<RestoreSnapshotReq
             indexSettings,
             snapshotUuid,
             skipOperatorOnlyState,
-            restoreOverExisting
+            restoreOverExisting,
+            encryptedData
         );
         result = 31 * result + Arrays.hashCode(indices);
         result = 31 * result + Arrays.hashCode(ignoreIndexSettings);

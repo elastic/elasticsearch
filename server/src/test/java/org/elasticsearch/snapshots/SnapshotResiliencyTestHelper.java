@@ -755,7 +755,8 @@ public class SnapshotResiliencyTestHelper {
                     transportService,
                     EmptySystemIndices.INSTANCE,
                     false,
-                    SnapshotMetrics.NOOP
+                    SnapshotMetrics.NOOP,
+                    SnapshotGlobalStateTransformer.NOOP
                 );
                 nodeEnv = new NodeEnvironment(settings, environment);
                 final NamedXContentRegistry namedXContentRegistry = new NamedXContentRegistry(Collections.emptyList());
@@ -1061,7 +1062,8 @@ public class SnapshotResiliencyTestHelper {
                     IndexMetadataRestoreTransformer.NoOpRestoreTransformer.getInstance(),
                     featureService,
                     RestoreProjectCustomUpdater.NOOP,
-                    RestoreMetrics.NOOP
+                    RestoreMetrics.NOOP,
+                    SnapshotGlobalStateTransformer.NOOP
                 );
                 actions.put(
                     TransportPutMappingAction.TYPE,
@@ -1134,7 +1136,8 @@ public class SnapshotResiliencyTestHelper {
                         threadPool,
                         restoreService,
                         actionFilters,
-                        projectResolver
+                        projectResolver,
+                        featureService
                     )
                 );
                 actions.put(

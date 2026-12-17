@@ -11,11 +11,8 @@ package org.elasticsearch.rest.action.admin.cluster;
 
 import org.elasticsearch.action.admin.cluster.snapshots.create.CreateSnapshotRequest;
 import org.elasticsearch.client.internal.node.NodeClient;
-import org.elasticsearch.common.bytes.BytesArray;
-import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.rest.BaseRestHandler;
-import org.elasticsearch.rest.FilteredRestRequest;
 import org.elasticsearch.rest.RestRequest;
 import org.elasticsearch.rest.RestRequestFilter;
 import org.elasticsearch.rest.Scope;
@@ -70,31 +67,13 @@ public class RestCreateSnapshotAction extends BaseRestHandler implements RestReq
         return channel -> client.admin().cluster().createSnapshot(createSnapshotRequest, new RestToXContentListener<>(channel));
     }
 
-    private static final Set<String> FILTERED_FIELDS = Set.of("encrypted_data.password");
-
     @Override
     public Set<String> getFilteredFields() {
-        return FILTERED_FIELDS;
+        return SnapshotEncryptedDataRestFilter.FILTERED_FIELDS;
     }
 
-    /**
-     * Omits a body that cannot be parsed, rather than failing the audit event or exposing the raw bytes, which may contain credentials.
-     * {@link #prepareRequest} still rejects the original request.
-     */
     @Override
     public RestRequest getFilteredRequest(RestRequest restRequest) {
-        if (restRequest.hasContent() == false) {
-            return restRequest;
-        }
-        return new FilteredRestRequest(restRequest, FILTERED_FIELDS) {
-            @Override
-            public ReleasableBytesReference content() {
-                try {
-                    return super.content();
-                } catch (Exception e) {
-                    return ReleasableBytesReference.wrap(BytesArray.EMPTY);
-                }
-            }
-        };
+        return SnapshotEncryptedDataRestFilter.filter(restRequest);
     }
 }

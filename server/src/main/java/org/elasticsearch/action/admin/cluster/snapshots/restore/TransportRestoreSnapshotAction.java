@@ -18,8 +18,10 @@ import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.snapshots.RestoreService;
+import org.elasticsearch.snapshots.SnapshotEncryptedDataFeatures;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
@@ -31,6 +33,7 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
     public static final ActionType<RestoreSnapshotResponse> TYPE = new ActionType<>("cluster:admin/snapshot/restore");
     private final RestoreService restoreService;
     private final ProjectResolver projectResolver;
+    private final FeatureService featureService;
 
     @Inject
     public TransportRestoreSnapshotAction(
@@ -39,7 +42,8 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         ThreadPool threadPool,
         RestoreService restoreService,
         ActionFilters actionFilters,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        FeatureService featureService
     ) {
         super(
             TYPE.name(),
@@ -53,6 +57,17 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         );
         this.restoreService = restoreService;
         this.projectResolver = projectResolver;
+        this.featureService = featureService;
+    }
+
+    @Override
+    protected void doExecute(Task task, RestoreSnapshotRequest request, ActionListener<RestoreSnapshotResponse> listener) {
+        if (request.encryptedData() != null
+            && featureService.clusterHasFeature(clusterService.state(), SnapshotEncryptedDataFeatures.RESTORE_ENCRYPTED_DATA) == false) {
+            listener.onFailure(new IllegalArgumentException("[encrypted_data] is not supported until all nodes are upgraded"));
+            return;
+        }
+        super.doExecute(task, request, listener);
     }
 
     @Override

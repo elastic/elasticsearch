@@ -14,7 +14,10 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.snapshots.SnapshotEncryptedData;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -30,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase<RestoreSnapshotRequest> {
     private RestoreSnapshotRequest randomState(RestoreSnapshotRequest instance) {
@@ -102,6 +106,18 @@ public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase
 
         instance.restoreOverExisting(randomBoolean());
 
+        if (randomBoolean()) {
+            instance.encryptedData(
+                randomBoolean()
+                    ? new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null)
+                    : new SnapshotEncryptedData(
+                        SnapshotEncryptedData.TYPE_PASSWORD,
+                        new SecureString(randomAlphaOfLength(20).toCharArray()),
+                        randomBoolean() ? null : randomAlphaOfLength(5)
+                    )
+            );
+        }
+
         return instance;
     }
 
@@ -127,6 +143,7 @@ public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase
         RestoreSnapshotRequest original = createTestInstance();
         original.snapshotUuid(null); // cannot be set via the REST API
         original.quiet(false); // cannot be set via the REST API
+        original.encryptedData(null); // never written out, so that the password stays out of toString
         XContentBuilder builder = original.toXContent(XContentFactory.jsonBuilder(), new ToXContent.MapParams(Collections.emptyMap()));
         Map<String, Object> map;
         try (
@@ -146,6 +163,17 @@ public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase
         processed.source(map);
 
         assertEquals(original, processed);
+    }
+
+    public void testEncryptedDataNotSentToOlderNodes() throws IOException {
+        final RestoreSnapshotRequest original = createTestInstance().encryptedData(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null)
+        );
+        final RestoreSnapshotRequest read = copyInstance(
+            original,
+            TransportVersionUtils.getPreviousVersion(RestoreSnapshotRequest.RESTORE_ENCRYPTED_DATA)
+        );
+        assertNull(read.encryptedData());
     }
 
     public void testSkipOperatorOnlyWillNotBeSerialised() throws IOException {
@@ -225,6 +253,63 @@ public class RestoreSnapshotRequestTests extends AbstractWireSerializingTestCase
             .validate();
         assertNotNull(validation);
         assertThat(validation.getMessage(), containsString("restore_over_existing is not supported together with partial"));
+    }
+
+    public void testSourceParsesEncryptedData() {
+        assumeTrue("encrypted_data needs the feature flag", SnapshotEncryptedData.FEATURE_FLAG.isEnabled());
+        final RestoreSnapshotRequest request = new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap").source(
+            Map.of("encrypted_data", Map.of("type", "password", "password", "a-long-enough-password"))
+        );
+        assertThat(
+            request.encryptedData(),
+            equalTo(
+                new SnapshotEncryptedData(
+                    SnapshotEncryptedData.TYPE_PASSWORD,
+                    new SecureString("a-long-enough-password".toCharArray()),
+                    null
+                )
+            )
+        );
+    }
+
+    public void testEncryptedDataValidatedForRestore() {
+        final ActionRequestValidationException validation = new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap")
+            .includeGlobalState(true)
+            .encryptedData(
+                new SnapshotEncryptedData(
+                    SnapshotEncryptedData.TYPE_PASSWORD,
+                    new SecureString(randomAlphaOfLength(20).toCharArray()),
+                    "pw-1"
+                )
+            )
+            .validate();
+        assertNotNull(validation);
+        assertThat(
+            validation.validationErrors(),
+            equalTo(List.of("encrypted_data.password_id is not supported on restore for type [password]"))
+        );
+    }
+
+    public void testEncryptedDataPasswordRequiresIncludeGlobalState() {
+        final SnapshotEncryptedData password = new SnapshotEncryptedData(
+            SnapshotEncryptedData.TYPE_PASSWORD,
+            new SecureString(randomAlphaOfLength(20).toCharArray()),
+            null
+        );
+        final ActionRequestValidationException validation = new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap").encryptedData(
+            password
+        ).validate();
+        assertNotNull(validation);
+        assertThat(validation.getMessage(), containsString("encrypted_data type [password] requires include_global_state to be true"));
+
+        assertNull(
+            new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap").encryptedData(password).includeGlobalState(true).validate()
+        );
+        assertNull(
+            new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, "repo", "snap").encryptedData(
+                new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null)
+            ).validate()
+        );
     }
 
     private Map<String, Object> convertRequestToMap(RestoreSnapshotRequest request) throws IOException {

@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 public class SnapshotEncryptedDataTests extends ESTestCase {
 
@@ -95,13 +96,30 @@ public class SnapshotEncryptedDataTests extends ESTestCase {
             () -> new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_SECURE_SETTING, null, null).validate()
         );
         assertThat(e.getMessage(), containsString("not supported yet"));
-        for (String type : List.of(SnapshotEncryptedData.TYPE_NONE, "hardware_token")) {
-            e = expectThrows(
-                IllegalArgumentException.class,
-                () -> new SnapshotEncryptedData(type, new SecureString("correcthorsebatterystaple".toCharArray()), null).validate()
-            );
-            assertThat(e.getMessage(), containsString("unknown encrypted_data.type [" + type + "]"));
-        }
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new SnapshotEncryptedData("hardware_token", new SecureString("correcthorsebatterystaple".toCharArray()), null).validate()
+        );
+        assertThat(e.getMessage(), containsString("unknown encrypted_data.type [hardware_token]"));
+        e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, null).validate()
+        );
+        assertThat(e.getMessage(), containsString("encrypted_data type [none] is only supported on restore"));
+    }
+
+    public void testFromMapNone() {
+        SnapshotEncryptedData result = SnapshotEncryptedData.fromMap(Map.of("type", "none"));
+        assertEquals(SnapshotEncryptedData.TYPE_NONE, result.type());
+        result.validateForRestore();
+    }
+
+    public void testFromMapNoneWithPasswordFailsValidation() {
+        var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> SnapshotEncryptedData.fromMap(Map.of("type", "none", "password", "correcthorsebatterystaple")).validateForRestore()
+        );
+        assertThat(e.getMessage(), containsString("does not accept a password"));
     }
 
     public void testFromMapNotAnObjectThrows() {
@@ -149,6 +167,45 @@ public class SnapshotEncryptedDataTests extends ESTestCase {
         for (String template : TEMPLATES) {
             validate("prefix" + template + "suffix");
         }
+    }
+
+    public void testValidateForRestoreSkipsPasswordPolicy() {
+        for (String password : List.of("short", "::es_redacted::", TEMPLATES.get(0))) {
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, new SecureString(password.toCharArray()), null)
+                .validateForRestore();
+        }
+    }
+
+    public void testValidateForRestoreRejects() {
+        assertRestoreRejected(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, null, null),
+            "encrypted_data.password is required for type [password]"
+        );
+        assertRestoreRejected(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, new SecureString(new char[0]), null),
+            "encrypted_data.password must not be empty"
+        );
+        assertRestoreRejected(
+            new SnapshotEncryptedData(
+                SnapshotEncryptedData.TYPE_PASSWORD,
+                new SecureString("a".repeat(SnapshotEncryptedData.MAX_PASSWORD_LENGTH + 1).toCharArray()),
+                null
+            ),
+            "encrypted_data.password must be at most " + SnapshotEncryptedData.MAX_PASSWORD_LENGTH + " characters"
+        );
+        assertRestoreRejected(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_PASSWORD, new SecureString("a".repeat(20).toCharArray()), "pw-1"),
+            "encrypted_data.password_id is not supported on restore for type [password]"
+        );
+        assertRestoreRejected(
+            new SnapshotEncryptedData(SnapshotEncryptedData.TYPE_NONE, null, "pw-1"),
+            "encrypted_data type [none] does not accept a password or password_id"
+        );
+        assertRestoreRejected(new SnapshotEncryptedData("hardware_token", null, null), "unknown encrypted_data.type [hardware_token]");
+    }
+
+    private static void assertRestoreRejected(SnapshotEncryptedData encryptedData, String message) {
+        assertThat(expectThrows(IllegalArgumentException.class, encryptedData::validateForRestore).getMessage(), equalTo(message));
     }
 
     private static void validate(String password) {

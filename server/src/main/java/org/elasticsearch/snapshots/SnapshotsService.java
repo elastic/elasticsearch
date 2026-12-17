@@ -57,6 +57,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.collect.ImmutableOpenMap;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
+import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -232,7 +233,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
 
     private volatile boolean encryptedDataRequired;
 
-    private SnapshotGlobalStateTransformer snapshotGlobalStateTransformer = SnapshotGlobalStateTransformer.NOOP;
+    private final SnapshotGlobalStateTransformer snapshotGlobalStateTransformer;
 
     public SnapshotsService(
         Settings settings,
@@ -243,7 +244,8 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         TransportService transportService,
         SystemIndices systemIndices,
         boolean serializeProjectMetadata,
-        SnapshotMetrics snapshotMetrics
+        SnapshotMetrics snapshotMetrics,
+        SnapshotGlobalStateTransformer snapshotGlobalStateTransformer
     ) {
         this.clusterService = clusterService;
         this.repositoryDataMasterServiceCache = new RepositoryDataMasterServiceCache(clusterService::state);
@@ -252,6 +254,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         this.repositoriesService = repositoriesService;
         this.threadPool = transportService.getThreadPool();
         this.snapshotMetrics = snapshotMetrics;
+        this.snapshotGlobalStateTransformer = Objects.requireNonNull(snapshotGlobalStateTransformer);
 
         if (DiscoveryNode.isMasterNode(settings)) {
             // addLowPriorityApplier to make sure that Repository will be created before snapshot
@@ -292,8 +295,15 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         repositoryDataMasterServiceCache.update(new ProjectRepo(projectId, repository), data);
     }
 
-    public void setSnapshotGlobalStateTransformer(SnapshotGlobalStateTransformer transformer) {
-        this.snapshotGlobalStateTransformer = Objects.requireNonNull(transformer);
+    @Nullable
+    private static SecureString snapshotPassword(@Nullable SnapshotEncryptedData encryptedData) {
+        if (encryptedData == null) {
+            return null;
+        }
+        if (SnapshotEncryptedData.TYPE_PASSWORD.equals(encryptedData.type()) == false || encryptedData.password() == null) {
+            throw new IllegalStateException("unsupported encrypted_data type [" + encryptedData.type() + "]");
+        }
+        return encryptedData.password();
     }
 
     private boolean missingRequiredEncryptedData(ProjectId projectId, Metadata metadata, @Nullable SnapshotEncryptedData encryptedData) {
@@ -2470,7 +2480,7 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                         final Metadata transformed = snapshotGlobalStateTransformer.transformForSnapshot(
                             projectId,
                             metaForSnapshot,
-                            encryptedData
+                            snapshotPassword(encryptedData)
                         );
                         if (transformed != metaForSnapshot) {
                             recordedEncryptedData = encryptedData != null

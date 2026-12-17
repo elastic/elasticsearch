@@ -98,7 +98,7 @@ public class RowRepeaterTests extends ComputeTestCase {
 
     public void testDictionaryIsShared() {
         BlockFactory factory = blockFactory();
-        int[] rows = { 0, 0, 1, 2, 2, 2 };
+        int[] rows = { 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2 };
         try (
             BytesRefBlock dictionary = strings(factory, "a", "b");
             IntVector ordinals = factory.newIntArrayVector(new int[] { 1, 0, 1 }, 3);
@@ -118,7 +118,7 @@ public class RowRepeaterTests extends ComputeTestCase {
 
     public void testPlainStringsAreNotCopied() {
         BlockFactory factory = blockFactory();
-        int[] rows = { 0, 0, 1, 2, 2, 2 };
+        int[] rows = { 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 2, 2 };
         try (
             BytesRefBlock first = strings(factory, "a", "b", "c");
             BytesRefBlock second = strings(factory, "x", "y", "x");
@@ -138,10 +138,52 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * A dictionary is kept only when the output uses it densely, as the reader of a filtered dictionary column decides: what
+     * groups or evaluates by dictionary entry does work for every entry, used or not.
+     */
+    public void testSparseSelectionCopiesItsStrings() {
+        BlockFactory factory = blockFactory();
+        String[] values = new String[40];
+        int[] identity = new int[40];
+        for (int i = 0; i < 40; i++) {
+            values[i] = "v" + i;
+            identity[i] = i;
+        }
+        // Twice the dictionary's size is dense, one row less is not.
+        for (int outputs : new int[] { 79, 80 }) {
+            int[] rows = new int[outputs];
+            for (int i = 0; i < outputs; i++) {
+                rows[i] = i % 40;
+            }
+            Arrays.sort(rows);
+            try (
+                BytesRefBlock dictionary = strings(factory, values);
+                IntVector ordinals = factory.newIntArrayVector(identity.clone(), 40);
+                BytesRefBlock plain = strings(factory, values);
+                RowRepeater repeater = new RowRepeater(factory, rows, 40)
+            ) {
+                ordinals.incRef();
+                dictionary.asVector().incRef();
+                try (
+                    Block block = new OrdinalBytesRefBlock(ordinals.asBlock(), dictionary.asVector());
+                    Block repeated = repeater.repeat(block);
+                    Block repeatedPlain = repeater.repeat(plain)
+                ) {
+                    boolean dense = outputs == 80;
+                    assertEquals(dense, repeated instanceof OrdinalBytesRefBlock o && o.getDictionaryVector() == dictionary.asVector());
+                    assertEquals(dense, repeatedPlain instanceof OrdinalBytesRefBlock o && o.getDictionaryVector() == plain.asVector());
+                    assertMatchesFilter(repeater, block, rows);
+                    assertMatchesFilter(repeater, plain, rows);
+                }
+            }
+        }
+    }
+
     /** An optional dictionary-encoded column has null rows, and a list of strings several values in one. */
     public void testDictionaryWithNullAndMultiValuedRows() {
         BlockFactory factory = blockFactory();
-        int[] rows = { 0, 0, 1, 1, 2, 3, 3 };
+        int[] rows = { 0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3 };
         try (
             BytesRefBlock dictionary = strings(factory, "a", "b");
             IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
@@ -259,7 +301,8 @@ public class RowRepeaterTests extends ComputeTestCase {
                 Block repeated = repeater.repeat(block);
                 BytesStreamOutput out = new BytesStreamOutput()
             ) {
-                assertThat(((OrdinalBytesRefBlock) repeated).isDense(), equalTo(perRow == 10));
+                // One entry per row uses the strings too thinly for a dictionary, so they are copied.
+                assertThat(repeated instanceof OrdinalBytesRefBlock ordinal && ordinal.isDense(), equalTo(perRow == 10));
                 Block.writeTypedBlock(repeated, out);
                 try (
                     BlockStreamInput in = new BlockStreamInput(out.bytes().streamInput(), factory);

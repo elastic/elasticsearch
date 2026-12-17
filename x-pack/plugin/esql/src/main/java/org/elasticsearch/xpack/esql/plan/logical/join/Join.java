@@ -275,7 +275,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     public static List<Attribute> makeReference(List<Attribute> output) {
         List<Attribute> out = new ArrayList<>(output.size());
         for (Attribute a : output) {
-            // An exact match, as a dataset's list column is a reference that carries its field
+            // An exact match, as a nested column is a reference that carries its field
             if (a.resolved() && a.getClass() != ReferenceAttribute.class) {
                 out.add(new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic()));
             } else {

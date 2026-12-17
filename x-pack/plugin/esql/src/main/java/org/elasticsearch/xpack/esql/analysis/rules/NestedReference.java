@@ -10,14 +10,17 @@ package org.elasticsearch.xpack.esql.analysis.rules;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 /**
  * The parent of a nested object is a column of the rows it belongs to, of the nested type. {@code EVAL o = items} gives it another
- * name and a {@code RENAME} moves it, as for any column, and the copy carries the collection, see {@link NestedCollectionAttribute}.
+ * name and a {@code RENAME} moves it, as for any column, and the copy carries the collection, see {@link IndexNestedAttribute}.
  * So the collection a column stands for is read from the column itself.
  */
 public final class NestedReference {
@@ -34,7 +37,7 @@ public final class NestedReference {
      */
     @Nullable
     public static String collectionPath(Attribute attribute) {
-        return attribute instanceof NestedCollectionAttribute copy ? copy.path() : nestedPath(attribute);
+        return attribute instanceof IndexNestedAttribute copy ? copy.sourcePath() : nestedPath(attribute);
     }
 
     /**
@@ -43,7 +46,7 @@ public final class NestedReference {
      */
     public static boolean isCollectionColumn(Expression expression) {
         return nestedPath(expression) != null
-            || expression instanceof NestedCollectionAttribute
+            || expression instanceof IndexNestedAttribute
             || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
     }
 
@@ -54,6 +57,11 @@ public final class NestedReference {
      */
     @Nullable
     public static String nestedPath(Expression expression) {
-        return NestedCollectionAttribute.isMappedCollection(expression) ? ((Attribute) expression).name() : null;
+        if (expression instanceof UnsupportedAttribute unsupported) {
+            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType())
+                ? unsupported.name()
+                : null;
+        }
+        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED ? field.name() : null;
     }
 }

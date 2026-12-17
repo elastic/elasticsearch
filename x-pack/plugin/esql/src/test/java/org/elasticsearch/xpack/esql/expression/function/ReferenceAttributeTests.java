@@ -12,8 +12,8 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -133,10 +133,10 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
      * A copy of a nested collection column is written as the reference it extends: the collection it carries is only needed while
      * the plan is analyzed.
      */
-    public void testNestedCollectionAttributeIsWrittenAsReferenceAttribute() throws IOException {
+    public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
         EsField items = new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
         NameId id = new NameId();
-        ReferenceAttribute column = new NestedCollectionAttribute(Source.EMPTY, null, "o", "items", items, Nullability.TRUE, id, false);
+        ReferenceAttribute column = new IndexNestedAttribute(Source.EMPTY, null, "o", items, "items", Nullability.TRUE, id, false);
         ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "o", DataType.NESTED, Nullability.TRUE, id, false);
         assertThat(wireBytes(column, TransportVersion.current()), equalTo(wireBytes(reference, TransportVersion.current())));
         assertThat(copyInstance(column, TransportVersion.current()), equalTo(reference));

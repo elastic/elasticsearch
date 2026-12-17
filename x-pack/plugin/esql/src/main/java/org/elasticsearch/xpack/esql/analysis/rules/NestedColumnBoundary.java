@@ -11,8 +11,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -72,13 +72,13 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
             return field.withField(nested.withoutChildren());
         }
-        if (attribute instanceof NestedCollectionAttribute copy && copy.field() instanceof NestedEsField nested) {
-            return new NestedCollectionAttribute(
+        if (attribute instanceof IndexNestedAttribute copy && copy.field() instanceof NestedEsField nested) {
+            return new IndexNestedAttribute(
                 copy.source(),
                 copy.qualifier(),
                 copy.name(),
-                copy.path(),
                 nested.withoutChildren(),
+                copy.sourcePath(),
                 copy.nullable(),
                 copy.id(),
                 copy.synthetic()

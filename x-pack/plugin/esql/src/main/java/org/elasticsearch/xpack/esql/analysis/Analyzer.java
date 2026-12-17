@@ -798,19 +798,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(
-                source,
-                null,
-                field.name(),
-                field.dataType(),
-                datasetFieldNullability(field),
-                null,
-                false
-            );
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
-        };
+        return DatasetFieldAttribute.column(source, field);
     }
 
     /**
@@ -2226,14 +2214,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = element.leaves();
+            SortedMap<String, List<Attribute>> children = column.children(expand.source());
             List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
-                String childName = name + "." + leaf.getKey();
-                List<DatasetField> fields = leaf.getValue();
+            for (Map.Entry<String, List<Attribute>> child : children.entrySet()) {
+                String childName = name + "." + child.getKey();
+                List<Attribute> fields = child.getValue();
                 if (fields.size() == 1) {
-                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
-                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
+                    expanded.add(fields.getFirst());
                     continue;
                 }
                 // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
@@ -2242,7 +2229,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
         }
 
         /**

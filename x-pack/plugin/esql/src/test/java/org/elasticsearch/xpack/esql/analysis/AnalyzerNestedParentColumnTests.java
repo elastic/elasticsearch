@@ -21,7 +21,7 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -450,7 +450,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     }
 
     private static boolean carriesChildren(Attribute attribute) {
-        return (attribute instanceof NestedCollectionAttribute copy && copy.field() instanceof NestedEsField)
+        return (attribute instanceof IndexNestedAttribute copy && copy.field() instanceof NestedEsField)
             || (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField);
     }
 

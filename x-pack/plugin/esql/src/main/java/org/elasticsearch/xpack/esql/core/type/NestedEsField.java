@@ -36,7 +36,11 @@ public final class NestedEsField extends EsField {
         this.children = children;
     }
 
-    /** The children of the collection by their name relative to it: values, objects that hold their own, and nested collections. */
+    /**
+     * The children of the collection by their name relative to it: values, objects that hold their own, and nested collections. Unlike
+     * for other fields, these are not the properties.
+     */
+    @Override
     public Map<String, EsField> children() {
         return children;
     }

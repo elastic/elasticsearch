@@ -645,14 +645,11 @@ def validateVersionCatalogUsage = tasks.register("validateVersionCatalogUsage", 
   markerFile.set(layout.buildDirectory.file("markers/validateVersionCatalogUsage"))
 }
 
-tasks.named("precommit") {
-  dependsOn validateVersionCatalogUsage
-}
-
 tasks.register("checkBuildLogic").configure {
   dependsOn gradle.includedBuild('build-tools').task(':check')
   dependsOn gradle.includedBuild('build-tools-internal').task(':check')
   dependsOn tasks.named("validateBuildGradleScripts")
+  dependsOn validateVersionCatalogUsage
 }
 
 [

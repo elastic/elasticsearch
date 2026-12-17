@@ -28,6 +28,9 @@ import org.elasticsearch.core.Releasables;
  */
 public final class RowRepeater implements Releasable {
 
+    /** Positions counted between density checks in {@link #usesDensely}. */
+    private static final int DENSITY_CHUNK = 256;
+
     private final BlockFactory blockFactory;
     private final int[] rows;
     private final int rowCount;
@@ -66,7 +69,7 @@ public final class RowRepeater implements Releasable {
         if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
             if (encoded != null) {
-                if (usesDensely(encoded.getOrdinalsBlock(), encoded.getDictionaryVector())) {
+                if (usesDensely(encoded.getOrdinalsBlock(), rows, encoded.getDictionaryVector().getPositionCount())) {
                     return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
                 }
             } else {
@@ -81,25 +84,22 @@ public final class RowRepeater implements Releasable {
         return block.filter(true, rows);
     }
 
-    /** Rows counted between density checks in {@link #usesDensely}. */
-    private static final int DENSITY_CHUNK = 256;
-
     /**
-     * Whether the output has enough values for the dictionary's size, as {@link OrdinalBytesRefBlock#isDense} counts a block's.
-     * What groups by dictionary entry does work for every entry, so a dictionary that the output barely uses costs more than
-     * copying the few strings. It is the rule the Parquet reader applies to a filtered dictionary column, counted the same
-     * way: between chunks, so that it stops once the output is dense.
+     * Whether the values at {@code positions} are enough for a dictionary of {@code dictionarySize} entries, as
+     * {@link OrdinalBytesRefBlock#isDense} counts a whole block's: a null gives a dictionary nothing to work on, and a
+     * position can hold several values. What groups by dictionary entry does work for every entry, so a dictionary that the
+     * selection barely uses costs more than copying the few strings. Counted in chunks, so that the loop has no exit branch
+     * and still stops once the selection is dense.
      */
-    private boolean usesDensely(IntBlock ordinals, BytesRefVector dictionary) {
-        int dictionarySize = dictionary.getPositionCount();
+    public static boolean usesDensely(IntBlock ordinals, int[] positions, int dictionarySize) {
         if (ordinals.asVector() != null) {
-            return OrdinalBytesRefBlock.isDense(rows.length, dictionarySize);
+            return OrdinalBytesRefBlock.isDense(positions.length, dictionarySize);
         }
         long values = 0;
-        for (int start = 0; start < rows.length; start += DENSITY_CHUNK) {
-            int end = Math.min(start + DENSITY_CHUNK, rows.length);
+        for (int start = 0; start < positions.length; start += DENSITY_CHUNK) {
+            int end = Math.min(start + DENSITY_CHUNK, positions.length);
             for (int i = start; i < end; i++) {
-                values += ordinals.getValueCount(rows[i]);
+                values += ordinals.getValueCount(positions[i]);
             }
             if (OrdinalBytesRefBlock.isDense(values, dictionarySize)) {
                 return true;

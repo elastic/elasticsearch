@@ -96,7 +96,11 @@ final class RowExpansion implements RowEmitter {
 
     @Override
     public boolean owesRows() {
-        return expander != null && expander.hasMore();
+        try {
+            return expander != null && expander.hasMore();
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
     }
 
     @Override
@@ -127,14 +131,14 @@ final class RowExpansion implements RowEmitter {
             return emit(blocks, new ReadRows(1, null, 1, droppedForErrors));
         } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
-            throw failure(e);
+            throw e;
         }
     }
 
     /** The adapter above sees only output rows and shares the error budget, so those are counted, and a dropped row as its entries. */
     @Override
     public Emitted emit(Block[] blocks, ReadRows rows) {
-        try (ListExpander.Expanded expanded = expander.read(rows.kept(), rows.keptCount(), blockFactory)) {
+        try (ListExpander.Expanded expanded = readChildren(rows)) {
             droppedForErrors = rows.droppedForErrors();
             releaseHeldRow();
             if (expanded.lastRowGoesOn()) {
@@ -161,6 +165,14 @@ final class RowExpansion implements RowEmitter {
     @Override
     public boolean needsEveryPage() {
         return true;
+    }
+
+    private ListExpander.Expanded readChildren(ReadRows rows) {
+        try {
+            return expander.read(rows.kept(), rows.keptCount(), blockFactory);
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
     }
 
     private void holdRow(Block[] blocks, int position) {

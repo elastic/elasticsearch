@@ -5245,6 +5245,12 @@ public class EsqlCapabilities {
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
+         * The parent of a nested object is a column of an internal nested type in a query that uses {@code NESTED_EXPAND} or
+         * {@code NESTED_ANY}. Reading it as a value is an error, and the result, {@code DESCRIBE} and {@code DEDUP} leave it out.
+         */
+        NESTED_COLLECTION_COLUMN(NESTED_EXPAND.isEnabled()),
+
+        /**
          * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
          * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
          * new behavior.

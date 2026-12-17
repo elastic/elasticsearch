@@ -33,6 +33,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedReference;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -388,6 +390,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
+                new NestedColumnBoundary(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
@@ -795,19 +798,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        // Not synthetic: dataset columns are user-addressable, and name resolution skips synthetic attributes.
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(
-                source,
-                null,
-                field.name(),
-                field.dataType(),
-                datasetFieldNullability(field),
-                null,
-                false
-            );
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, field.name(), field, datasetFieldNullability(field), null, false);
-        };
+        return DatasetFieldAttribute.column(source, field);
     }
 
     /**
@@ -1083,7 +1074,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
+                && plan.anyMatch(NestedPredicate::usedBy) == false
+                && NestedReference.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2102,7 +2095,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     "NESTED_EXPAND cannot read [" + name + "] from a LOOKUP JOIN index; that index's documents are not the rows being read"
                 );
             }
-            if (childrenOutput.stream().anyMatch(a -> a.synthetic() == false && a.name().equals(path))) {
+            if (childrenOutput.stream()
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedReference.nestedPath(a) == null)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
@@ -2220,14 +2214,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<DatasetField>> leaves = element.leaves();
+            SortedMap<String, List<Attribute>> children = column.children(expand.source());
             List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<DatasetField>> leaf : leaves.entrySet()) {
-                String childName = name + "." + leaf.getKey();
-                List<DatasetField> fields = leaf.getValue();
+            for (Map.Entry<String, List<Attribute>> child : children.entrySet()) {
+                String childName = name + "." + child.getKey();
+                List<Attribute> fields = child.getValue();
                 if (fields.size() == 1) {
-                    // Nullable whatever the field says: a row whose list has no elements is kept with nulls
-                    expanded.add(datasetFieldAsAttribute(expand.source(), fields.getFirst().withNullability(true)).withName(childName));
+                    expanded.add(fields.getFirst());
                     continue;
                 }
                 // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
@@ -2236,7 +2229,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
                 expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
             }
-            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(leaves.keySet()));
+            return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
         }
 
         /**

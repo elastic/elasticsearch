@@ -133,9 +133,12 @@ public final class Alias extends NamedExpression {
         if (attribute == null) {
             if (resolved() == false) {
                 attribute = new UnresolvedAttribute(source(), name());
-            } else if (child instanceof DatasetFieldAttribute column) {
-                // a renamed dataset column still carries its field
-                attribute = new DatasetFieldAttribute(source(), null, name(), column.field(), nullable(), id(), synthetic());
+            } else if (child instanceof NestedAttribute column) {
+                // a renamed or copied nested column still carries its field, and stays the attribute of its source
+                attribute = column.clone(source(), null, name(), column.dataType(), nullable(), id(), synthetic());
+            } else if (child instanceof FieldAttribute parent && parent.dataType() == DataType.NESTED) {
+                // a copy of the mapped parent of nested objects carries its field and where the parent is in the index
+                attribute = new IndexNestedAttribute(source(), null, name(), parent.field(), parent.name(), nullable(), id(), synthetic());
             } else {
                 // the values analyzer carries across the aliasing boundary just like the data type: covers
                 // EVAL t = TO_TEXT(...) (child is the TO_TEXT) as well as RENAME t AS u and EVAL u = t (child is an

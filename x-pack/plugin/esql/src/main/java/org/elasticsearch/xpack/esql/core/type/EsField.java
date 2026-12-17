@@ -22,7 +22,7 @@ import java.util.Objects;
 /**
  * Information about a field in an ES index.
  */
-public class EsField implements Writeable {
+public class EsField implements Writeable, SchemaField<EsField> {
 
     private static final TransportVersion ESQL_SERIALIZE_TIMESERIES_FIELD_TYPE = TransportVersion.fromName(
         "esql_serialize_timeseries_field_type"
@@ -262,6 +262,30 @@ public class EsField implements Writeable {
      */
     public String getName() {
         return name;
+    }
+
+    /** As {@link #getName()}, for a reader that takes the field of any source. */
+    @Override
+    public String name() {
+        return name;
+    }
+
+    /** As {@link #getDataType()}, for a reader that takes the field of any source. */
+    @Override
+    public DataType dataType() {
+        return esDataType;
+    }
+
+    /** A document can lack any field of an index. */
+    @Override
+    public boolean nullable() {
+        return true;
+    }
+
+    /** As {@link #getProperties()}, and empty where that is {@code null}. */
+    @Override
+    public Map<String, EsField> children() {
+        return properties == null ? Map.of() : properties;
     }
 
     /**

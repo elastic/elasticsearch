@@ -74,35 +74,6 @@ public class ListAppliesToDocsTests extends ESTestCase {
         );
     }
 
-    record Result(int entries, List<String> problems) {}
-
-    /** Checks every entry in the list snippets under {@code docs}. */
-    static Result check(Path docs) throws IOException {
-        Path esql = docs.resolve(ESQL_DOCS.substring("docs/".length()));
-        Path lists = esql.resolve(LISTS);
-
-        List<Path> listFiles;
-        try (Stream<Path> stream = Files.list(lists)) {
-            listFiles = stream.filter(p -> p.toString().endsWith(".md")).sorted().toList();
-        }
-
-        List<String> problems = new ArrayList<>();
-        int entries = 0;
-        for (Path listFile : listFiles) {
-            List<String> lines = Files.readAllLines(listFile);
-            for (int i = 0; i < lines.size(); i++) {
-                Matcher m = ENTRY.matcher(lines.get(i));
-                if (m.matches() == false) {
-                    continue;
-                }
-                entries++;
-                String where = LISTS + "/" + listFile.getFileName() + ":" + (i + 1) + " " + m.group(1);
-                checkEntry(docs, esql, lists, where, m.group(2), m.group(3), problems);
-            }
-        }
-        return new Result(entries, problems);
-    }
-
     public void testNormalizeStackTreatsEquivalentSpellingsAsEqual() {
         assertEquals(normalizeStack("ga"), normalizeStack("ga 9.0"));
         assertEquals(normalizeStack("ga"), normalizeStack("ga 8.11.0"));
@@ -136,6 +107,31 @@ public class ListAppliesToDocsTests extends ESTestCase {
         write(docs, "commands/c.md", "---", "applies_to:", "  stack: ga 9.2", "  serverless: unavailable", "---", "", "# C");
         write(docs, "ops.md", "# Ops", "", "## D [d]", "", "```{applies_to}", "stack: preview 9.1", "serverless: preview", "```");
         assertEquals(new Result(4, List.of()), check(docsRoot(docs)));
+    }
+
+    public void testAnchoredSectionWithoutBlockInheritsFromPage() throws IOException {
+        Path docs = fixture(
+            "* [`D`](../../ops.md#d) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.3`",
+            "* [`E`](../../ops.md#e) {applies_to}`serverless: ga` {applies_to}`stack: ga`"
+        );
+        write(
+            docs,
+            "ops.md",
+            "---",
+            "applies_to:",
+            "  stack: preview 9.3",
+            "  serverless: preview",
+            "---",
+            "",
+            "# Ops",
+            "",
+            "## D [d]",
+            "",
+            "## E [e]"
+        );
+        Result result = check(docsRoot(docs));
+        assertThat(result.problems(), hasSize(1));
+        assertThat(result.problems().get(0), containsString("`E`: list says"));
     }
 
     public void testServerlessMismatchFails() throws IOException {
@@ -221,6 +217,35 @@ public class ListAppliesToDocsTests extends ESTestCase {
         assertThat(result.problems().get(0), containsString(expected));
     }
 
+    record Result(int entries, List<String> problems) {}
+
+    /** Checks every entry in the list snippets under {@code docs}. */
+    static Result check(Path docs) throws IOException {
+        Path esql = docs.resolve(ESQL_DOCS.substring("docs/".length()));
+        Path lists = esql.resolve(LISTS);
+
+        List<Path> listFiles;
+        try (Stream<Path> stream = Files.list(lists)) {
+            listFiles = stream.filter(p -> p.toString().endsWith(".md")).sorted().toList();
+        }
+
+        List<String> problems = new ArrayList<>();
+        int entries = 0;
+        for (Path listFile : listFiles) {
+            List<String> lines = Files.readAllLines(listFile);
+            for (int i = 0; i < lines.size(); i++) {
+                Matcher m = ENTRY.matcher(lines.get(i));
+                if (m.matches() == false) {
+                    continue;
+                }
+                entries++;
+                String where = LISTS + "/" + listFile.getFileName() + ":" + (i + 1) + " " + m.group(1);
+                checkEntry(docs, esql, lists, where, m.group(2), m.group(3), problems);
+            }
+        }
+        return new Result(entries, problems);
+    }
+
     private static void checkEntry(Path docs, Path esql, Path lists, String where, String link, String rest, List<String> problems)
         throws IOException {
         Map<String, String> tags = parseTags(rest);
@@ -260,6 +285,10 @@ public class ListAppliesToDocsTests extends ESTestCase {
             }
         }
         PageAppliesTo pageAppliesTo = pageAppliesTo(lines, start);
+        if (pageAppliesTo == null && start > 0) {
+            // an anchored section without its own block inherits from the page
+            pageAppliesTo = pageAppliesTo(lines, 0);
+        }
         Map<String, String> pageValues = pageAppliesTo == null ? GA : pageAppliesTo.values();
         String pageSource = pageAppliesTo == null
             ? esql.relativize(page) + " (no applies_to, so GA)"

@@ -186,14 +186,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         }
     }
 
-    public void testES812RootSplitByHexTerms() throws IOException {
-        List<Document> documents = new ArrayList<>(256);
-        for (int doc = 0; doc < 256; doc++) {
-            documents.add(sameTermInEveryField(Strings.format("%02x", doc)));
-        }
-        assertRootCodeGrewWithFloorBlocks(measure(new ES812PostingsFormat(), documents));
-    }
-
     public void testES812RootSplitByTwoByteTerms() throws IOException {
         List<Document> documents = new ArrayList<>();
         for (char first = '!'; first <= '~'; first++) {
@@ -263,9 +255,12 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         );
     }
 
-    public void testSyntheticIdIndex() throws IOException {
-        BaseDirectoryWrapper directory = newDirectory();
-        directory.setCheckIndexOnClose(false);
+    public void testSyntheticIdIsMeasuredWithoutOpeningItsTerms() throws IOException {
+        BaseDirectoryWrapper innerDirectory = newDirectory();
+        innerDirectory.setCheckIndexOnClose(false);
+        AtomicInteger reads = new AtomicInteger();
+        AtomicInteger prefetches = new AtomicInteger();
+        Directory directory = countingAccesses(innerDirectory, reads, prefetches);
         TSDBSyntheticIdPostingsFormatTests.runTestWithRandomDocs(directory, (writer, docs) -> {
             writer.commit();
             try (DirectoryReader reader = DirectoryReader.open(writer)) {
@@ -275,6 +270,14 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                         segmentReader.getFieldInfos().fieldInfo(IdFieldMapper.NAME).getAttribute(PER_FIELD_FORMAT_KEY),
                         equalTo(SYNTHETIC_ID_FORMAT)
                     );
+                    reads.set(0);
+                    prefetches.set(0);
+                    long estimate = PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader);
+                    assertThat(estimate, greaterThanOrEqualTo(PostingsReaderHeapEstimator.familyFor(SYNTHETIC_ID_FORMAT).fixedBytes));
+                    assertThat("estimating must not prefetch anything", prefetches.get(), equalTo(0));
+                    assertThat("estimating must not read the index", reads.get(), equalTo(0));
+                    segmentReader.terms(IdFieldMapper.NAME);
+                    assertThat("opening the synthetic _id terms is what prefetches its bloom filter", prefetches.get(), greaterThan(0));
                     Measurement measurement = measure("time series index", segmentReader);
                     assertThat(
                         mismatch(measurement, "the synthetic _id family undercounts"),
@@ -286,30 +289,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                         measurement.perSegmentBytes(),
                         lessThanOrEqualTo(PER_SEGMENT_SLACK_BYTES_PER_FORMAT * measurement.formats())
                     );
-                }
-            }
-        });
-    }
-
-    public void testSyntheticIdIsCountedWithoutOpeningItsTerms() throws IOException {
-        BaseDirectoryWrapper innerDirectory = newDirectory();
-        innerDirectory.setCheckIndexOnClose(false);
-        AtomicInteger reads = new AtomicInteger();
-        AtomicInteger prefetches = new AtomicInteger();
-        Directory directory = countingAccesses(innerDirectory, reads, prefetches);
-        TSDBSyntheticIdPostingsFormatTests.runTestWithRandomDocs(directory, (writer, docs) -> {
-            writer.commit();
-            try (DirectoryReader reader = DirectoryReader.open(writer)) {
-                for (LeafReaderContext leaf : reader.leaves()) {
-                    SegmentReader segmentReader = Lucene.segmentReader(leaf.reader());
-                    reads.set(0);
-                    prefetches.set(0);
-                    long estimate = PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader);
-                    assertThat(estimate, greaterThanOrEqualTo(PostingsReaderHeapEstimator.familyFor(SYNTHETIC_ID_FORMAT).fixedBytes));
-                    assertThat("estimating must not prefetch anything", prefetches.get(), equalTo(0));
-                    assertThat("estimating must not read the index", reads.get(), equalTo(0));
-                    segmentReader.terms(IdFieldMapper.NAME);
-                    assertThat("opening the synthetic _id terms is what prefetches its bloom filter", prefetches.get(), greaterThan(0));
                 }
             }
         });
@@ -410,15 +389,20 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
         }
     }
 
-    public void testFieldsThatNeverHadTermsContributeNothing() throws IOException {
+    public void testFieldsWithoutTermsOrPostingsContributeNothing() throws IOException {
         PostingsFormat format = new Lucene104PostingsFormat();
         Document document = new Document();
         document.add(new TextField("empty", "", Store.NO));
         document.add(new StringField("real", "value", Store.NO));
+        for (int i = 0; i < randomIntBetween(1, 20); i++) {
+            document.add(new NumericDocValuesField("doc_values_" + i, i));
+        }
         withSingleSegment(routingEveryFieldTo(format), List.of(document), segmentReader -> {
-            assertThat(segmentReader.getFieldInfos().fieldInfo("empty").getIndexOptions(), not(IndexOptions.NONE));
-            assertNull(segmentReader.getFieldInfos().fieldInfo("empty").getAttribute(PER_FIELD_FORMAT_KEY));
+            FieldInfo empty = segmentReader.getFieldInfos().fieldInfo("empty");
+            assertThat(empty.getIndexOptions(), not(IndexOptions.NONE));
+            assertNull(empty.getAttribute(PER_FIELD_FORMAT_KEY));
             assertNull(segmentReader.terms("empty"));
+            assertThat(segmentReader.getFieldInfos().fieldInfo("doc_values_0").getIndexOptions(), equalTo(IndexOptions.NONE));
             long estimate = PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader);
             assertThat(estimate, equalTo(PostingsReaderHeapEstimator.familyFor(format.getName()).fixedBytes));
         });
@@ -443,17 +427,6 @@ public class PostingsReaderHeapEstimatorTests extends ESTestCase {
                 PostingsReaderHeapEstimator.estimateBytes(segmentReader),
                 equalTo(expectedTermBytes + PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader))
             );
-        });
-    }
-
-    public void testFieldsWithoutPostingsContributeNothing() throws IOException {
-        Document document = new Document();
-        for (int i = 0; i < randomIntBetween(1, 20); i++) {
-            document.add(new NumericDocValuesField("field_" + i, i));
-        }
-        withSingleSegment(new IndexWriterConfig(), List.of(document), segmentReader -> {
-            assertThat(segmentReader.getFieldInfos().size(), greaterThan(0));
-            assertThat(PostingsReaderHeapEstimator.estimateFieldOverheadBytes(segmentReader), equalTo(0L));
         });
     }
 

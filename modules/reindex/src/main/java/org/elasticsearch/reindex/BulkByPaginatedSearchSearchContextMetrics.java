@@ -25,7 +25,10 @@ public class BulkByPaginatedSearchSearchContextMetrics {
 
     public static final String SEARCH_CONTEXT_KEEPALIVE_EXPIRED_COUNTER = "es.bulk_by_scroll.search_context.keepalive_expired.total";
 
-    /** The number of bulks a page of search hits was sent as, recorded once when the page's last bulk is sent. */
+    /**
+     * The number of bulks a page of search hits was sent as, recorded once per page, when its last bulk is sent, or when the page ends
+     * on a chunk of noops after sending at least one bulk.
+     */
     public static final String BULKS_PER_PAGE_HISTOGRAM = "es.bulk_by_paginated_search.bulks_per_page.histogram";
 
     /** The estimated size in bytes of each bulk sent, recorded once per bulk and not per retry. */
@@ -55,7 +58,7 @@ public class BulkByPaginatedSearchSearchContextMetrics {
         );
         this.bulksPerPageHistogram = meterRegistry.registerLongHistogram(
             BULKS_PER_PAGE_HISTOGRAM,
-            "Number of bulks a page of search hits was split into by the bulk max size",
+            "Number of bulks a page of search hits was sent as",
             "unit"
         );
         this.bulkSizeHistogram = meterRegistry.registerLongHistogram(
@@ -93,7 +96,7 @@ public class BulkByPaginatedSearchSearchContextMetrics {
 
     /**
      * Records how many bulks a page of search hits was sent as, tagged with the {@link TaskKind}. Called once per page, when its last
-     * bulk is sent.
+     * bulk is sent, or when the page ends on a chunk of noops after sending at least one bulk.
      */
     public void recordBulksPerPage(TaskKind taskKind, int bulks) {
         bulksPerPageHistogram.record(bulks, Map.of(ATTRIBUTE_NAME_TASK_KIND, taskKind.attributeValue()));
@@ -111,5 +114,4 @@ public class BulkByPaginatedSearchSearchContextMetrics {
         );
         bulkSizeHistogram.record(bytes, attributes);
     }
-
 }

@@ -728,7 +728,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             }
             request.timeout(mainRequest.getTimeout());
             request.waitForActiveShards(mainRequest.getWaitForActiveShards());
-            recordBulkSent(asyncResponse, request, pageHasMoreHits);
+            countAndRecordBulkSent(asyncResponse, request, pageHasMoreHits);
             sendBulkRequest(request, cleanup, () -> notifyDone(thisBatchStartTimeNS, asyncResponse, request.requests().size()));
             cleanupHandedOff = true;
         } finally {
@@ -742,9 +742,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      * Counts a bulk about to be sent for its page and records its size, and records the page's bulk count when this is its last bulk.
      * It must run before {@code sendBulkRequest}, because the next prepare step for the page can start on another thread as soon as the
      * bulk completes. {@code pageHasMoreHits} is the flag captured before the page's reference was restored, since a concurrent
-     * {@code finishHim} release can make a later read report no hits left.
+     * {@code finishHim} release can make a later read report no hits left. A bulk that {@code sendBulkRequest} then drops because the
+     * task was cancelled is still recorded, so the values mean "about to be sent".
      */
-    private void recordBulkSent(PaginatedSearchConsumableHitsResponse asyncResponse, BulkRequest request, boolean pageHasMoreHits) {
+    private void countAndRecordBulkSent(PaginatedSearchConsumableHitsResponse asyncResponse, BulkRequest request, boolean pageHasMoreHits) {
         final int bulksSent = asyncResponse.countBulkSent();
         if (bulkByPaginatedSearchSearchContextMetrics == null) {
             return;
@@ -761,7 +762,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
     /**
      * Records the bulk count of a page that ended on a chunk whose docs were all noops, if the page sent any bulk. A page that sent
-     * nothing records nothing. It must run before {@code notifyDone}, which can start the next prepare step.
+     * nothing records nothing. It runs before {@code notifyDone}, which can complete the job, so the count is recorded
+     * before the response is returned.
      */
     private void recordBulksPerPageIfSent(PaginatedSearchConsumableHitsResponse asyncResponse) {
         final int bulksSent = asyncResponse.bulksSent();
@@ -1470,9 +1472,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
          */
         private volatile int consumedOffset = 0;
         /**
-         * The number of bulks sent for this page. Only the prepare step that owns the page writes it, and it does so before handing
-         * its bulk to the send path, because the next prepare step can start as soon as that bulk completes. A plain increment is
-         * enough with a single writer, and {@code volatile} makes the value visible to the next step on another thread.
+         * The number of bulks sent for this page. Prepare steps for one page run one at a time, because each is scheduled by the bulk
+         * before it completing, so the plain increment has one writer. Each step counts before handing its bulk to the send path,
+         * because the next step can start as soon as that bulk completes. {@code volatile} makes the value visible to that next step
+         * on another thread.
          */
         private volatile int bulksSent = 0;
         private final Releasable releaseRemainingHitsOnce;

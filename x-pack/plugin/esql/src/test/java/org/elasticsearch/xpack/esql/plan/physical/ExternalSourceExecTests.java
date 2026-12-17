@@ -40,9 +40,8 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
 /**
- * Focused tests for {@link ExternalSourceExec#withAttributes(List)}: the attribute swap used by
- * {@code InsertExternalFieldExtraction} to narrow the source's projection while preserving every
- * other transient field (pushed filter, pushed limit, splits, etc.).
+ * Tests for the scan's copy methods, such as {@link ExternalSourceExec#withAttributes(List)}, and for the columns the scan
+ * expands.
  */
 public class ExternalSourceExecTests extends ESTestCase {
 

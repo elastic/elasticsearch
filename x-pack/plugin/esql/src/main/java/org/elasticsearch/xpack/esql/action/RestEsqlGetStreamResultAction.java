@@ -63,7 +63,7 @@ public class RestEsqlGetStreamResultAction extends BaseRestHandler {
             );
             new RestCancellableNodeClient(client, request.getHttpChannel()).execute(
                 EsqlStreamGetResultAction.INSTANCE,
-                get.withResultStreamListener(restListener.resultStreamListener()),
+                get.withStreamListener(restListener),
                 restListener
             );
         };

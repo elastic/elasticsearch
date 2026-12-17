@@ -32,6 +32,7 @@ import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.indices.cluster.ClusterStateChanges;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -268,6 +269,92 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
         assertThat(shard.toString(), replicaAllocationIds(shard), equalTo(replicaAllocationIds(replicas, leaving)));
     }
 
+    /**
+     * One update sets different numbers of replicas, and a reduction removes the copy on a node marked for removal.
+     */
+    public void testUpdateDifferentNumbersOfReplicasTogether() {
+        final AllocationService allocation = createAllocationService();
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("fewer").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(3))
+            .put(IndexMetadata.builder("more").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(1))
+            .build();
+        final DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
+        for (int i = 0; i < 4; i++) {
+            nodes.add(newNode("data-" + i));
+        }
+        ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(metadata)
+            .routingTable(
+                RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+                    .addAsNew(metadata.getProject().index("fewer"))
+                    .addAsNew(metadata.getProject().index("more"))
+                    .build()
+            )
+            .nodes(nodes)
+            .build();
+        state = allocation.reroute(state, "start", ActionListener.noop());
+        state = applyStartedShardsUntilNoChange(state, allocation);
+
+        // without a leaving node, the first started replica would go
+        final List<ShardRouting> replicas = state.routingTable().index("fewer").shard(0).replicaShards();
+        final ShardRouting leaving = replicas.get(replicas.size() - 1);
+        final ClusterState before = markForRemoval(state, leaving.currentNodeId());
+        final ClusterState after = allocation.updateNumberOfReplicas(
+            before,
+            Metadata.DEFAULT_PROJECT_ID,
+            Map.of(2, List.of("fewer"), 3, List.of("more"))
+        );
+
+        final IndexShardRoutingTable fewer = after.routingTable().index("fewer").shard(0);
+        assertThat(fewer.toString(), replicaAllocationIds(fewer), equalTo(replicaAllocationIds(replicas, leaving)));
+        assertThat(after.routingTable().index("more").shard(0).replicaShards().size(), equalTo(3));
+        for (var expected : Map.of("fewer", 2, "more", 3).entrySet()) {
+            final IndexMetadata updated = after.metadata().getProject().index(expected.getKey());
+            assertThat(updated.getNumberOfReplicas(), equalTo(expected.getValue()));
+            assertThat(
+                updated.getSettingsVersion(),
+                equalTo(1 + before.metadata().getProject().index(expected.getKey()).getSettingsVersion())
+            );
+        }
+    }
+
+    /**
+     * Indices that already have their number of replicas are skipped, and an index listed under two numbers is rejected.
+     */
+    public void testUpdateNumberOfReplicasSkipsUnchangedAndRejectsDuplicates() {
+        final AllocationService allocation = createAllocationService();
+        final Metadata metadata = Metadata.builder()
+            .put(IndexMetadata.builder("index").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(1))
+            .put(IndexMetadata.builder("other").settings(settings(IndexVersion.current())).numberOfShards(1).numberOfReplicas(1))
+            .build();
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .metadata(metadata)
+            .routingTable(
+                RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY)
+                    .addAsNew(metadata.getProject().index("index"))
+                    .addAsNew(metadata.getProject().index("other"))
+                    .build()
+            )
+            .nodes(DiscoveryNodes.builder().add(newNode("data-0")).add(newNode("data-1")))
+            .build();
+
+        assertSame(state, allocation.updateNumberOfReplicas(state, Metadata.DEFAULT_PROJECT_ID, Map.of(1, List.of("index", "other"))));
+
+        final ClusterState updated = allocation.updateNumberOfReplicas(
+            state,
+            Metadata.DEFAULT_PROJECT_ID,
+            Map.of(1, List.of("index"), 2, List.of("other"))
+        );
+        assertThat(updated.metadata().getProject().index("other").getNumberOfReplicas(), equalTo(2));
+        assertSame(state.metadata().getProject().index("index"), updated.metadata().getProject().index("index"));
+
+        final var e = expectThrows(
+            IllegalArgumentException.class,
+            () -> allocation.updateNumberOfReplicas(state, Metadata.DEFAULT_PROJECT_ID, Map.of(1, List.of("index"), 2, List.of("index")))
+        );
+        assertThat(e.getMessage(), equalTo("index [index] is listed more than once"));
+    }
+
     /** The allocation ids of the replicas, which a copy keeps while it moves. */
     private static Set<String> replicaAllocationIds(IndexShardRoutingTable shard) {
         return shard.replicaShards().stream().map(r -> r.allocationId().getId()).collect(Collectors.toSet());
@@ -289,10 +376,12 @@ public class UpdateNumberOfReplicasTests extends ESAllocationTestCase {
     }
 
     private static ClusterState markForRemoval(ClusterState state, String nodeId) {
+        final var type = randomFrom(SingleNodeShutdownMetadata.Type.REMOVE, SingleNodeShutdownMetadata.Type.SIGTERM);
         final SingleNodeShutdownMetadata shutdown = SingleNodeShutdownMetadata.builder()
             .setNodeId(nodeId)
             .setNodeEphemeralId(state.nodes().get(nodeId).getEphemeralId())
-            .setType(SingleNodeShutdownMetadata.Type.REMOVE)
+            .setType(type)
+            .setGracePeriod(type == SingleNodeShutdownMetadata.Type.SIGTERM ? TimeValue.ONE_MINUTE : null)
             .setReason("test")
             .setStartedAtMillis(0)
             .build();

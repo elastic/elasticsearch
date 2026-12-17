@@ -4553,23 +4553,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 desc = descByDottedPath.get(attr.name());
             }
             if (desc != null) {
-                LogicalTypeAnnotation logicalType = desc.getPrimitiveType().getLogicalTypeAnnotation();
                 // Declared per-column date format, keyed by the physical name the reader sees (the attribute name at
                 // this point). Resolved once per iterator; consumed only by the string->datetime coerced decode.
                 String declaredPattern = dateFormats.get(attr.name());
-                columnInfos[i] = new ColumnInfo(
-                    desc,
-                    desc.getPrimitiveType().getPrimitiveTypeName(),
-                    attr.dataType(),
-                    desc.getMaxDefinitionLevel(),
-                    desc.getMaxRepetitionLevel(),
-                    logicalType,
-                    declaredPattern != null ? DateFormatter.forPattern(declaredPattern) : null,
-                    // The file's own ESQL rendering of the leaf primitive (the element type for LIST
-                    // columns) — the physical half of a declared-type coercion. When it differs from
-                    // the attribute's declared type, the decode paths read at this type and coerce.
-                    convertParquetTypeToEsql(desc.getPrimitiveType())
-                );
+                DateFormatter formatter = declaredPattern != null ? DateFormatter.forPattern(declaredPattern) : null;
+                columnInfos[i] = ColumnInfo.of(desc, attr.dataType(), formatter);
             }
         }
         return columnInfos;
@@ -5089,7 +5077,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return schema.list(name, true, describe(field, name, depth + 1, true, schema));
     }
 
-    private static boolean isStruct(Type field) {
+    static boolean isStruct(Type field) {
         return field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
     }
 
@@ -5107,7 +5095,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return single(keyAndValue.getType(0)) && single(keyAndValue.getType(1)) ? keyAndValue : null;
     }
 
-    private static boolean single(Type field) {
+    static boolean single(Type field) {
         return field.isRepetition(Type.Repetition.REPEATED) == false;
     }
 
@@ -5132,7 +5120,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is not a LIST with a single repeated field.
      */
     @Nullable
-    private static Type listElement(GroupType group) {
+    static Type listElement(GroupType group) {
         if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
             || group.getFieldCount() != 1) {
             return null;

@@ -75,9 +75,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testDatafeedWithCcsRemoteUnavailable
   issue: https://github.com/elastic/elasticsearch/issues/150541
-- class: org.elasticsearch.xpack.eql.qa.ccs_rolling_upgrade.EqlCcsRollingUpgradeIT
-  method: testSequences
-  issue: https://github.com/elastic/elasticsearch/issues/150762
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Double test}
   issue: https://github.com/elastic/elasticsearch/issues/151793
@@ -159,11 +156,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUploadedCommitPrefetchNeverHitsIndexingNode
   issue: https://github.com/elastic/elasticsearch/issues/157813
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testMixedOperationsDuringSplit
-  issue: https://github.com/elastic/elasticsearch/issues/157847
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:generativeTests
@@ -189,11 +181,6 @@ tests:
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testMixedOperationsDuringSplitWithDisruption
-  issue: https://github.com/elastic/elasticsearch/issues/159143
 - class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:generativeTests
@@ -543,28 +530,11 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyManualExecution
   issue: https://github.com/elastic/elasticsearch/issues/169983
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.renameParentBeforeExpand}
-  issue: https://github.com/elastic/elasticsearch/issues/170044
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
-  issue: https://github.com/elastic/elasticsearch/issues/170050
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
-# The two ip entries below have no public issue here: the batch path does not yet support ip fields that index points.
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=true,*}"
-  issue: ""
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=absent,*index.index_disabled_by_default=false,*}"
-  issue: ""
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
@@ -646,23 +616,23 @@ tests:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
   method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
   issue: https://github.com/elastic/elasticsearch/issues/170505
-- class: org.elasticsearch.xpack.stateless.engine.SearchEngineTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSegmentGenerationListenerNotLeakedOnConcurrentClose
-  issue: https://github.com/elastic/elasticsearch/issues/170510
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCancellationOfSplitRightBeforeHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/170524
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testLimitTenListsOnePage
-  issue: https://github.com/elastic/elasticsearch/issues/170527
 - class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
+- class: org.elasticsearch.xpack.esql.action.TransportEsqlStreamQueryActionIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testConsumerFailureAfterTheQueryFinishedFailsTheAction
+  issue: https://github.com/elastic/elasticsearch/issues/170706
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
+  issue: https://github.com/elastic/elasticsearch/issues/170716
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testStartStopStatus
+  issue: https://github.com/elastic/elasticsearch/issues/170740

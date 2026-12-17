@@ -24,8 +24,8 @@ import java.util.TreeMap;
  * copies it.
  * <p>
  * It is an interface because having children says nothing about what else a column is. A dataset's list or map is a
- * {@link DatasetFieldAttribute}. A rename or a copy of the parent of an index's nested objects is an
- * {@link IndexNestedReference}; that parent as a relation gives it stays a {@link FieldAttribute} whose field is a
+ * {@link DatasetNestedAttribute}. A rename or a copy of the parent of an index's nested objects is an
+ * {@link IndexNestedAttribute}; that parent as a relation gives it stays a {@link FieldAttribute} whose field is a
  * {@link NestedEsField}, and {@link #of} gives its nested view.
  * <p>
  * A source says its field and where that is, whether the column can be expanded, the fields below one element,
@@ -33,7 +33,7 @@ import java.util.TreeMap;
  *
  * @param <F> the field class of the source
  */
-public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexNestedReference, DatasetFieldAttribute {
+public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexNestedAttribute, DatasetNestedAttribute {
 
     /** The name of the column in the query. */
     String name();
@@ -80,7 +80,7 @@ public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexN
      * and the child's path, not the column's name.
      * <p>
      * A path that more than one field has cannot be told apart by its name. It is an unsupported attribute that names the
-     * types and says why, as a field whose type conflicts across indices is. Each call gives new attributes.
+     * types and says why. Each call gives new attributes.
      */
     default SortedMap<String, Attribute> children(Source source) {
         SortedMap<String, Attribute> children = new TreeMap<>();
@@ -118,7 +118,7 @@ public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexN
             return nested;
         }
         if (attribute instanceof FieldAttribute parent && parent.field() instanceof NestedEsField field) {
-            return new IndexNestedReference(
+            return new IndexNestedAttribute(
                 parent.source(),
                 parent.qualifier(),
                 parent.name(),

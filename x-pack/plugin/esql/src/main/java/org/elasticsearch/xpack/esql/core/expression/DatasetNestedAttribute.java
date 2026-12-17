@@ -27,12 +27,12 @@ import java.util.SortedMap;
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
  * the field.
  */
-public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
+public final class DatasetNestedAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;
     private final String fieldPath;
     private volatile SortedMap<String, List<DatasetField>> lazyChildFields;
 
-    public DatasetFieldAttribute(
+    public DatasetNestedAttribute(
         Source source,
         @Nullable String qualifier,
         String name,
@@ -65,7 +65,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
         Nullability nullability = nullability(field);
         return switch (field.kind()) {
             case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, name, field, fieldPath, nullability, null, false);
+            case LIST, MAP -> new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false);
         };
     }
 
@@ -85,7 +85,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
     }
 
     /**
-     * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetFieldAttribute} for a
+     * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetNestedAttribute} for a
      * list or a map. It is nullable whatever the field says: a row whose list has no elements has no value for it.
      */
     @Override
@@ -117,7 +117,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
 
     @Override
     public Attribute withDataType(DataType type) {
-        throw new UnsupportedOperationException("DatasetFieldAttribute obtains its type from the contained DatasetField.");
+        throw new UnsupportedOperationException("DatasetNestedAttribute obtains its type from the contained DatasetField.");
     }
 
     @Override
@@ -127,7 +127,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
-        var other = (DatasetFieldAttribute) o;
+        var other = (DatasetNestedAttribute) o;
         return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(fieldPath, other.fieldPath);
     }
 
@@ -141,11 +141,11 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
         NameId id,
         boolean synthetic
     ) {
-        return new DatasetFieldAttribute(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
+        return new DatasetNestedAttribute(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, DatasetFieldAttribute::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, DatasetNestedAttribute::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
     }
 }

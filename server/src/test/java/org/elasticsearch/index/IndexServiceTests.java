@@ -532,7 +532,7 @@ public class IndexServiceTests extends ESSingleNodeTestCase {
             // The close is done with every reference but ours, which is what the details of the lock say. Which event is the latest depends
             // on the executor, as the shard closer closes the store right after it has queued the engine close.
             final var e = expectThrows(ShardLockObtainFailedException.class, () -> nodeEnvironment.shardLock(shardId, "test", 0L));
-            assertThat(e.getMessage(), containsString("has been in state [closing shard: "));
+            assertThat(e.getMessage(), containsString("has been in state [closing shard: events so far ["));
             assertThat(e.getMessage(), containsString(", 1 store reference(s) held, "));
 
             extraReferenceReleased = true;

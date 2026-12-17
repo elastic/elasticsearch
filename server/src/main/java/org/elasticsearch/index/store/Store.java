@@ -179,12 +179,11 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
 
     private final AbstractRefCounted refCounter = AbstractRefCounted.of(this::closeInternal); // close us once we are done
 
-    /// Guards the state below. The shard lock must only be updated by its holder, so [#recordCloseEvent] only updates it while
-    /// `shardLockReleased` is false, and [#closeInternal()] sets that before it releases the lock, under the same monitor.
+    /// Guards the state below. Events are only recorded between [#beforeClose()] and the release of the shard lock.
     private final Object closeEventsMutex = new Object();
     private long closeStartedNanos; // guarded by closeEventsMutex, zero until beforeClose
     private boolean closeStarted; // guarded by closeEventsMutex
-    private boolean shardLockReleased; // guarded by closeEventsMutex
+    private final List<String> closeEvents = new ArrayList<>(); // guarded by closeEventsMutex
 
     private boolean hasIndexSort;
 
@@ -498,7 +497,6 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     private void closeInternal() {
-        markShardLockReleased();
         // Leverage try-with-resources to close the shard lock for us
         try (Closeable c = shardLock) {
             try {
@@ -806,36 +804,26 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
                 closeStarted = true;
                 closeStartedNanos = System.nanoTime();
             }
-            shardLock.setDetails("closing shard");
         }
+        shardLock.setDetails(this::closeDetails);
     }
 
     /// Records progress of closing the shard that owns this store, for diagnosing a close that keeps the shard lock for a long time.
-    /// Updates the details of the shard lock, which are included in the message of a [ShardLockObtainFailedException] when another
-    /// copy of the shard cannot get the lock, so that it says how far the close got and how many references to this store are still held.
+    /// The events are included, in the order they happened, in the details of the shard lock after [#beforeClose()] has been called. These
+    /// details are included in the message of a [ShardLockObtainFailedException] when another copy of the shard cannot get the lock, along
+    /// with the number of references to this store that are still held and the time since the close began, both as they are when the
+    /// message is built. Events can be recorded by different threads, and the details list all of them, so that a thread that is waiting
+    /// or stuck is not hidden by another that has since moved on.
     ///
-    /// The age that [ShardLockObtainFailedException] reports is the time since the last update, so the time since [#beforeClose()] is
-    /// included in the details.
-    ///
-    /// Does nothing unless [#beforeClose()] has been called, and after the shard lock was released. Never throws.
+    /// Does nothing unless [#beforeClose()] has been called. Never throws.
     ///
     /// @param event a short description of what has just happened, for example `"engine close queued"`
     public void recordCloseEvent(String event) {
         try {
             synchronized (closeEventsMutex) {
-                if (closeStarted == false || shardLockReleased) {
-                    return;
+                if (closeStarted) {
+                    closeEvents.add(Strings.format("%s (%s)", event, TimeValue.timeValueNanos(System.nanoTime() - closeStartedNanos)));
                 }
-                final int refCount = refCounter.refCount();
-                final long now = System.nanoTime();
-                shardLock.setDetails(
-                    Strings.format(
-                        "closing shard: %s, %d store reference(s) held, %s after the close began",
-                        event,
-                        refCount,
-                        TimeValue.timeValueNanos(now - closeStartedNanos)
-                    )
-                );
             }
         } catch (Exception e) {
             assert false : e;
@@ -843,10 +831,25 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         }
     }
 
-    /// Called when the last reference is released, just before the shard lock is. Stops [#recordCloseEvent] from touching the lock.
-    private void markShardLockReleased() {
-        synchronized (closeEventsMutex) {
-            shardLockReleased = true;
+    /// The details of the shard lock while it is held for closing. Called when another attempt to get the lock fails, possibly after the
+    /// lock was released, so it only reads state. Never throws.
+    private String closeDetails() {
+        try {
+            final String events;
+            final long elapsedNanos;
+            synchronized (closeEventsMutex) {
+                events = closeEvents.isEmpty() ? "none" : String.join(", ", closeEvents);
+                elapsedNanos = System.nanoTime() - closeStartedNanos;
+            }
+            return Strings.format(
+                "closing shard: events so far [%s], %d store reference(s) held, %s after the close began",
+                events,
+                refCounter.refCount(),
+                TimeValue.timeValueNanos(elapsedNanos)
+            );
+        } catch (Exception e) {
+            assert false : e;
+            return "closing shard";
         }
     }
 

@@ -61,4 +61,12 @@ public final class ExpansionRequest {
     public boolean produces(String name) {
         return name.equals(column) || children.containsKey(name);
     }
+
+    /**
+     * Whether {@code name} is the list or a name below it, read or not. A name below the list means a field of an element,
+     * so nothing outside the expanding read can answer for it, not even a column of the file that has that name.
+     */
+    public boolean covers(String name) {
+        return name.equals(column) || name.startsWith(column + ".");
+    }
 }

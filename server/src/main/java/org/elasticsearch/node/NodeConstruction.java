@@ -604,8 +604,6 @@ class NodeConstruction {
         );
         modules.add(settingsModule);
 
-        // creating `NodeEnvironment` breaks the ability to rollback to 7.x on an 8.0 upgrade (`upgradeLegacyNodeFolders`) so do this
-        // after settings validation.
         nodeEnvironment = new NodeEnvironment(envSettings, environment);
         logger.info(
             "node name [{}], node ID [{}], cluster name [{}], roles {}",

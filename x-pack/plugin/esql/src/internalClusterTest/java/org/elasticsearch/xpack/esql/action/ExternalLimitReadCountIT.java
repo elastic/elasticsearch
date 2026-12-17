@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
@@ -30,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -101,6 +103,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     @Before
+    @After
     public void resetCountingStorageProvider() {
         CountingStorageProvider.reset();
     }
@@ -517,6 +520,296 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * Cold CSV {@code WHERE _file.name LIKE 'a*' | LIMIT} pages Phase-2 discovery, starts reading Page 1
+     * while Page-2 LIST is parked on {@link CountingStorageProvider#holdOnResume()}, and matches eager on full drain.
+     */
+    public void testFileMetadataHintPagesAndStartsGetBeforePageTwoList() throws Exception {
+        // Page 1: a0, a1; Page 2: a2, b0; Page 3: b1, b2 (2 rows each, sample=2 -> truncated Phase 1).
+        String dataset = registerCsvNamedDataset(
+            "file_meta_paged_limit",
+            List.of("a0.csv", "a1.csv", "a2.csv", "b0.csv", "b1.csv", "b2.csv"),
+            2,
+            2
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        // Warm schema only (unfiltered LIMIT 1), leaving UNBOUNDED _file.name-hinted listing cold.
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        String baseQuery = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\"";
+
+        // 1. Page 1 satisfies LIMIT 3 (a0.csv + a1.csv = 4 rows; failOnResume proves Page 2 is not requested).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.failOnResume();
+        try (EsqlQueryResponse response = query(coordinator, baseQuery + " | LIMIT 3")) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat(CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat(CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat(CountingStorageProvider.backendListingPages(), equalTo(2L));
+        assertThat(CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat(CountingStorageProvider.keysVisited(), equalTo(4L));
+        assertThat(CountingStorageProvider.pathsRead().size(), lessThanOrEqualTo(2));
+        assertThat(CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(2L)));
+        assertThat(CountingStorageProvider.bytesRead(), greaterThan(0L));
+        assertThat(CountingStorageProvider.pathsRead().stream().anyMatch(p -> p.endsWith("/a0.csv")), is(true));
+        assertThat(CountingStorageProvider.pathsRead().stream().noneMatch(p -> p.endsWith("/a2.csv")), is(true));
+
+        // 2. LIMIT 5 needs a0.csv + a1.csv (Page 1, 4 rows) + a2.csv (Page 2): hold Page-2 LIST and verify Page-1 GET started first.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.holdOnResume();
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(
+            EsqlQueryAction.INSTANCE,
+            syncEsqlQueryRequest(baseQuery + " | LIMIT 5")
+        );
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertBusy(
+                () -> assertThat(
+                    "Page-1 split must start reading while Page-2 LIST is parked, read=" + CountingStorageProvider.pathsRead(),
+                    CountingStorageProvider.pathsRead().stream().anyMatch(p -> p.endsWith("/a0.csv")),
+                    is(true)
+                )
+            );
+            assertThat(
+                "Page-2 file must not have been read while Page-2 LIST is parked",
+                CountingStorageProvider.pathsRead().stream().noneMatch(p -> p.endsWith("/a2.csv")),
+                is(true)
+            );
+        } finally {
+            CountingStorageProvider.resumeRelease().countDown();
+        }
+        try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat(CountingStorageProvider.listingPages(), both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L)));
+        assertThat(CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat(CountingStorageProvider.rangeRequests(), both(greaterThan(0L)).and(lessThanOrEqualTo(3L)));
+        assertThat(CountingStorageProvider.bytesRead(), greaterThan(0L));
+
+        // 3. Full drain parity: force opposite paths on identical fresh datasets (paged via reducer pragma vs eager).
+        // Fresh datasets keep Steps 1/2's S2b-1 prefix cache from eliding Pages 1-2 on the paged drain.
+        if (Build.current().isSnapshot()) {
+            List<String> drainFiles = List.of("a0.csv", "a1.csv", "a2.csv", "b0.csv", "b1.csv", "b2.csv");
+            String pagedDataset = registerCsvNamedDataset("file_meta_drain_paged", drainFiles, 2, 2);
+            String eagerDataset = registerCsvNamedDataset("file_meta_drain_eager", drainFiles, 2, 2);
+            query(coordinator, "FROM " + pagedDataset + " | LIMIT 1").close();
+            query(coordinator, "FROM " + eagerDataset + " | LIMIT 1").close();
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(2);
+            List<List<Object>> pagedRows;
+            try (
+                EsqlQueryResponse response = query(
+                    coordinator,
+                    "FROM " + pagedDataset + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | KEEP id | SORT id ASC",
+                    reducerPragmas(true)
+                )
+            ) {
+                pagedRows = getValuesList(response);
+            }
+            assertThat(pagedRows.size(), equalTo(6));
+            assertThat(CountingStorageProvider.listingPages(), equalTo(3L));
+            long pagedBackendPages = CountingStorageProvider.backendListingPages();
+            long pagedDelimiters = CountingStorageProvider.childListings();
+            assertThat(pagedBackendPages, equalTo(4L));
+            assertThat(pagedDelimiters, equalTo(0L));
+            long pagedGets = CountingStorageProvider.rangeRequests();
+            long pagedBytes = CountingStorageProvider.bytesRead();
+            assertThat(pagedGets, equalTo(3L));
+            assertThat(pagedBytes, greaterThan(0L));
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(2);
+            try (
+                EsqlQueryResponse eager = query(
+                    coordinator,
+                    "FROM " + eagerDataset + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | KEEP id | SORT id ASC",
+                    reducerPragmas(false)
+                )
+            ) {
+                assertThat(pagedRows, equalTo(getValuesList(eager)));
+            }
+            assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+            assertThat(CountingStorageProvider.backendListingPages(), equalTo(pagedBackendPages));
+            assertThat(CountingStorageProvider.childListings(), equalTo(pagedDelimiters));
+            assertThat(CountingStorageProvider.rangeRequests(), equalTo(pagedGets));
+            assertThat(CountingStorageProvider.bytesRead(), equalTo(pagedBytes));
+        }
+    }
+
+    /** P1 pin: TEMPLATE partition_path effective-pattern rewrite stays eager so sibling folders are not returned. */
+    public void testTemplatePartitionPathRewriteWithFileMetadataHintMatchesEager() throws Exception {
+        Path dir = createTempDir();
+        Files.createDirectories(dir.resolve("a/events"));
+        Files.createDirectories(dir.resolve("b/archive"));
+        Files.createDirectories(dir.resolve("b/events"));
+        Files.writeString(dir.resolve("a/events/a.csv"), "id\n0\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("a/events/hit.csv"), "id\n1\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("b/archive/hit.csv"), "id\n99\n", StandardCharsets.UTF_8);
+        Files.writeString(dir.resolve("b/events/hit.csv"), "id\n2\n", StandardCharsets.UTF_8);
+
+        String dataset = registerDataset(
+            "file_meta_template_rewrite",
+            CountingStorageProvider.location(dir) + "/*/*/*.csv",
+            Map.of(
+                "format",
+                "csv",
+                "schema_resolution",
+                "first_file_wins",
+                "partition_detection",
+                "template",
+                "partition_path",
+                "{tenant}/events",
+                "partition_sample_size",
+                2
+            )
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        String q = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` == \"hit.csv\" | KEEP id";
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> limitRows;
+        try (EsqlQueryResponse r = query(coordinator, q + " | LIMIT 10")) {
+            limitRows = getValuesList(r);
+        }
+        long limitPages = CountingStorageProvider.listingPages();
+        List<Long> limitIds = limitRows.stream().map(r -> ((Number) r.get(0)).longValue()).sorted().toList();
+        assertThat("LIMIT with TEMPLATE rewrite must return exact non-archive IDs", limitIds, equalTo(List.of(1L, 2L)));
+        try (EsqlQueryResponse eager = query(coordinator, q + " | SORT id ASC")) {
+            assertThat(
+                "eager TEMPLATE query must return exact non-archive IDs",
+                getValuesList(eager).stream().map(r -> ((Number) r.get(0)).longValue()).toList(),
+                equalTo(limitIds)
+            );
+        }
+        assertThat("TEMPLATE effective-pattern rewrite must stay eager", limitPages, equalTo(0L));
+    }
+
+    /** B3 pins for {@code _file.*} hints: complete Phase-1 and warm cache hits stay eager with 0 Phase-2 LISTs. */
+    public void testFileMetadataHintCompleteAndWarmCacheStayZeroPhase2Lists() throws Exception {
+        String small = registerCsvNamedDataset("file_meta_small", List.of("a0.csv", "b0.csv", "a1.csv", "b1.csv"), 1000, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (
+            EsqlQueryResponse r = query(coordinator, "FROM " + small + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | LIMIT 2")
+        ) {
+            assertThat(getValuesList(r).size(), equalTo(2));
+        }
+        assertThat(CountingStorageProvider.listingPasses(), equalTo(1L));
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+
+        String large = registerCsvNamedDataset("file_meta_warm", List.of("a0.csv", "b0.csv", "a1.csv", "b1.csv", "a2.csv", "b2.csv"), 2, 2);
+        String filter = "FROM " + large + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\"";
+        query(coordinator, filter + " | STATS c = COUNT(*)").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse r = query(coordinator, filter + " | LIMIT 2")) {
+            assertThat(getValuesList(r).size(), equalTo(2));
+        }
+        assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(CountingStorageProvider.listingPasses(), lessThanOrEqualTo(1L));
+
+        if (Build.current().isSnapshot()) {
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(2);
+            try (EsqlQueryResponse r = query(coordinator, filter + " | STATS c = COUNT(*)", reducerPragmas(true))) {
+                assertThat(getValuesList(r).get(0).get(0), equalTo(6L));
+            }
+            assertThat(CountingStorageProvider.listingPasses(), equalTo(0L));
+            assertThat(CountingStorageProvider.listingPages(), equalTo(0L));
+        }
+    }
+
+    /**
+     * Cold-repeat terminal-first-page pin: two identical {@code _file.*}-{@code LIMIT} queries with
+     * {@code listPageSize(12)} hit EOF on Page 1, promote the hinted listing via S2b-2 EOF promotion,
+     * and pay zero backend LISTs on the repeat query.
+     */
+    public void testFileMetadataHintColdRepeatLimitPaysZeroListsOnSecondQuery() throws Exception {
+        String dataset = registerCsvNamedDataset(
+            "file_meta_cold_repeat",
+            List.of("a0.csv", "a1.csv", "a2.csv", "b0.csv", "b1.csv", "b2.csv"),
+            2,
+            2
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        String q = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` LIKE \"a*\" | LIMIT 3";
+
+        // Cold first query: Phase-1 sample LIST + terminal Phase-2 Page-1 LIST.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, q)) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold query pays Phase-1 + terminal Page-1 LIST", CountingStorageProvider.listingPasses(), equalTo(2L));
+        assertThat("cold query issues terminal Page-1 LIST", CountingStorageProvider.listingPages(), equalTo(1L));
+
+        // Identical repeat query from cold start: must pay 0 LISTs via S2b-2 hinted EOF promotion.
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(12);
+        try (EsqlQueryResponse response = query(coordinator, q)) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        assertThat("cold-repeat _file.* LIMIT must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("cold-repeat _file.* LIMIT must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("cold-repeat _file.* LIMIT must pay 0 backend LIST pages", CountingStorageProvider.backendListingPages(), equalTo(0L));
+    }
+
+    /**
+     * Full-drain repeat pin for pure {@code _file.*} hints: a multi-page drain reaching EOF across
+     * multiple pages promotes the hinted listing on EOF, so the repeat query pays zero backend LISTs.
+     */
+    public void testFileMetadataHintFullDrainPromotesAndRepeatPaysZeroLists() throws Exception {
+        String dataset = registerCsvNamedDataset(
+            "file_meta_full_drain",
+            List.of("0-hit.csv", "1-hit.csv", "2-skip.csv", "3-skip.csv", "4-hit.csv"),
+            2,
+            2
+        );
+        String coordinator = internalCluster().getNodeNames()[0];
+        // 0-hit + 1-hit saturate Phase-1 sample=2 (truncated); Phase-2 needs 4-hit on Page 3 (EOF) to reach LIMIT 5.
+        String q = "FROM " + dataset + " METADATA _file.name | WHERE `_file.name` LIKE \"?-hit.csv\" | LIMIT 5";
+
+        // 5 sorted files, listPageSize=2 -> Page 1 (0-hit, 1-hit: 4 rows) + Page 2 (2-skip, 3-skip: 0) + Page 3 (4-hit: 2 rows, EOF).
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, q)) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("cold full drain pays Phase-1 + 3 Phase-2 pages", CountingStorageProvider.listingPasses(), equalTo(4L));
+        assertThat("cold full drain issues 3 Phase-2 LIST pages", CountingStorageProvider.listingPages(), equalTo(3L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, q)) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+        assertThat("repeat after hinted full drain EOF must pay 0 LISTs", CountingStorageProvider.listingPasses(), equalTo(0L));
+        assertThat("repeat after hinted full drain EOF must not page-list", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat(
+            "repeat after hinted full drain EOF must pay 0 backend LIST pages",
+            CountingStorageProvider.backendListingPages(),
+            equalTo(0L)
+        );
+    }
+
+    private static QueryPragmas reducerPragmas(boolean pagedReducers) {
+        return new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), pagedReducers)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+    }
+
+    /**
      * After schema is warm, a coordinator LIMIT the first page covers issues one LIST page.
      * NOAA LIMIT 10 is the same gate against a large glob; this fixture is the in-tree pin.
      */
@@ -540,7 +833,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(warm).get(0).get(0), equalTo(600L));
         }
         var breaker = internalCluster().getInstance(CircuitBreakerService.class, coordinator).getBreaker(CircuitBreaker.REQUEST);
-        long before = breaker.getUsed();
         for (int pass = 0; pass < 2; pass++) {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(2);
@@ -558,7 +850,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 equalTo(0L)
             );
         }
-        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
     }
 
     public void testWarmLimitSucceedsAfterLoweringMaxDiscoveredFilesWhenLivePageOneFits() throws Exception {
@@ -1374,6 +1666,24 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1)
         );
         return new RegisteredDataset(registered, location);
+    }
+
+    private String registerCsvNamedDataset(String name, List<String> fileNames, int sampleSize, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileNames.size(); f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(",row_").append(id).append('\n');
+            }
+            Files.writeString(dir.resolve(fileNames.get(f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(
+            name,
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", sampleSize)
+        );
     }
 
     /**

@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversi
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
@@ -138,6 +139,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
@@ -1229,8 +1231,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
-     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
+     * class. Hive, template, globstar-with-literal-prefix, and pure {@code _file.*} hints on text globs
+     * page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks/fan-out stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1266,8 +1268,9 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (hints.isEmpty() == false) {
-            LOGGER.debug("paged listing declined: listing hints");
+        if (GlobExpander.partitionPruningHints(hints).isEmpty() == false
+            || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
+            LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
             return false;
         }
         FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
@@ -1279,18 +1282,32 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
+        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(glob)) {
+            LOGGER.debug("paged listing declined: hinted recursive glob");
+            return false;
+        }
+        if (hints.isEmpty() == false && hasCompleteListing(context, "hinted")) {
+            return false;
+        }
         if (isRangeAwareShape(context)) {
-            if (context.reducingScan() || context.filteredLimit() == false) {
-                LOGGER.debug("paged listing declined: range-aware format without non-reducing filtered LIMIT");
+            if (hints.isEmpty() == false || context.reducingScan() || context.filteredLimit() == false) {
+                LOGGER.debug("paged listing declined: range-aware format with hints, reducing scan, or without filtered LIMIT");
                 return false;
             }
-            FileList files = context.fileList();
-            if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
-                LOGGER.debug("paged listing declined: range-aware listing already complete");
+            if (hasCompleteListing(context, "range-aware")) {
                 return false;
             }
         }
         return true;
+    }
+
+    private boolean hasCompleteListing(SplitDiscoveryContext context, String reason) {
+        FileList files = context.fileList();
+        if (files != null && files.isResolved() && DatasetDiscovery.shared(files).schemaListingIsComplete()) {
+            LOGGER.debug("paged listing declined: {} listing already complete", reason);
+            return true;
+        }
+        return false;
     }
 
     private boolean isRangeAwareShape(SplitDiscoveryContext context) {
@@ -1308,9 +1325,18 @@ public class FileSplitProvider implements SplitProvider {
             || rangeAwareReader(context) instanceof RangeAwareFormatReader;
     }
 
+    private boolean hasListingHints(SplitDiscoveryContext context) {
+        return listingHintsForQuery(
+            context.filterHints(),
+            context.metadataColumnNames(),
+            context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(context.config())
+        ).isEmpty() == false;
+    }
+
     private boolean shouldFallbackToCachedEager(SplitDiscoveryContext context) {
-        if (isRangeAwareShape(context) && hasCachedUnboundedListing(context)) {
-            LOGGER.debug("paged listing declined: range-aware listing cached");
+        if ((isRangeAwareShape(context) || hasListingHints(context)) && hasCachedUnboundedListing(context)) {
+            LOGGER.debug("paged listing declined: unbounded listing cached");
             return true;
         }
         return false;
@@ -1760,10 +1786,14 @@ public class FileSplitProvider implements SplitProvider {
                 ? null
                 : new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount(), ListingResume.NO_SLOT, null, chainId);
             boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
+            boolean eofNarrowingAllowed = listing.narrowing() == null
+                || (recursive == false
+                    && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty()
+                    && GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig).equals(pattern));
             ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
                 && prefixKey != null
                 && eligibleRoute
-                && listing.narrowing() == null
+                && eofNarrowingAllowed
                 && listing.folderRange() == null
                 && FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT)
                     ? new ExternalSliceQueue.EofPromotion(prefixKey, filtered.listed(), startGen, token, chainId)
@@ -4206,6 +4236,7 @@ public class FileSplitProvider implements SplitProvider {
             // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
             // the whole-file fallback carries no count, so a partition aggregate would scan the file.
             if (zeroRows(file.statistics())) {
+                FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
                 return new PlanResult.Splits(
                     List.of(
                         harvestSplit(
@@ -4221,8 +4252,9 @@ public class FileSplitProvider implements SplitProvider {
                             file.inferredFileTypes(),
                             file.statistics(),
                             file.foldedSourceMetadata(),
-                            implicitNullsFor(file),
-                            file.unknownNativeTypes()
+                            reader != null && implicitNullsFor(reader),
+                            file.unknownNativeTypes(),
+                            DeclaredTypeCoercions.coercionSupport(reader)
                         )
                     )
                 );
@@ -4241,6 +4273,7 @@ public class FileSplitProvider implements SplitProvider {
                 )
             );
         }
+        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
         List<ExternalSplit> splits = new ArrayList<>(ranges.size());
         addRangeAwareSplits(
             file.filePath(),
@@ -4256,15 +4289,11 @@ public class FileSplitProvider implements SplitProvider {
             ranges,
             splits,
             file.foldedSourceMetadata(),
-            implicitNullsFor(file),
-            file.unknownNativeTypes()
+            reader != null && implicitNullsFor(reader),
+            file.unknownNativeTypes(),
+            DeclaredTypeCoercions.coercionSupport(reader)
         );
         return new PlanResult.Splits(splits);
-    }
-
-    private boolean implicitNullsFor(ResolvedFile file) {
-        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
-        return reader != null && implicitNullsFor(reader);
     }
 
     /**
@@ -5748,7 +5777,8 @@ public class FileSplitProvider implements SplitProvider {
                         fileStatistics,
                         foldedSourceMetadata,
                         implicitNullsFor(reader),
-                        unknownNativeTypes
+                        unknownNativeTypes,
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 );
                 return true;
@@ -5777,7 +5807,8 @@ public class FileSplitProvider implements SplitProvider {
                     splits,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
-                    unknownNativeTypes
+                    unknownNativeTypes,
+                    DeclaredTypeCoercions.coercionSupport(reader)
                 );
                 return true;
             } catch (IOException e) {
@@ -5813,7 +5844,8 @@ public class FileSplitProvider implements SplitProvider {
         SourceStatistics fileStatistics,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = normalizeSplitStats(
             SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
@@ -5823,7 +5855,8 @@ public class FileSplitProvider implements SplitProvider {
             inferredFileTypes,
             foldedSourceMetadata,
             implicitNulls,
-            unknownNativeTypes
+            unknownNativeTypes,
+            coercionSupport
         );
         return FileSplit.withStatisticsAndReadSchema(
             "file",
@@ -5893,7 +5926,8 @@ public class FileSplitProvider implements SplitProvider {
                         task.statistics(),
                         task.foldedSourceMetadata(),
                         implicitNullsFor(reader),
-                        task.unknownNativeTypes()
+                        task.unknownNativeTypes(),
+                        DeclaredTypeCoercions.coercionSupport(reader)
                     )
                 )
             );
@@ -5925,7 +5959,8 @@ public class FileSplitProvider implements SplitProvider {
                             splits,
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
-                            task.unknownNativeTypes()
+                            task.unknownNativeTypes(),
+                            DeclaredTypeCoercions.coercionSupport(reader)
                         );
                         closing.onResponse(splits);
                     } catch (Exception e) {
@@ -5961,7 +5996,8 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> splitConfig = new HashMap<>(config);
         splitConfig.put(RANGE_SPLIT_KEY, "true");
@@ -5981,7 +6017,8 @@ public class FileSplitProvider implements SplitProvider {
                 fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
-                unknownNativeTypes && fileTypes == null
+                unknownNativeTypes && fileTypes == null,
+                coercionSupport
             );
             // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
             // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
@@ -6036,7 +6073,8 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
-        boolean unknownNativeTypes
+        boolean unknownNativeTypes,
+        BiPredicate<DataType, DataType> coercionSupport
     ) {
         Map<String, Object> stats = rawStats == null || rawStats.isEmpty() ? null : rawStats;
         if (stats == null) {
@@ -6057,7 +6095,8 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 readSchema != null ? attributesToTypeMap(readSchema) : null,
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
@@ -6124,7 +6163,8 @@ public class FileSplitProvider implements SplitProvider {
                 statsFileTypes,
                 attributesToTypeMap(readSchema),
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                declaredReadSpec.declaredTypeColumns(),
+                coercionSupport
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
@@ -6147,7 +6187,8 @@ public class FileSplitProvider implements SplitProvider {
             statsFileTypes,
             attributesToTypeMap(readSchema),
             implicitNulls,
-            declaredReadSpec.declaredTypeColumns()
+            declaredReadSpec.declaredTypeColumns(),
+            coercionSupport
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
     }

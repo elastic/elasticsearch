@@ -249,15 +249,14 @@ public class KnnIndexTester {
                         int bits = args.quantizeBits() != null ? args.quantizeBits() : 2;
                         suffix.add(Integer.toString(bits));
                     }
-                    if (args.queryQuantizeBits() != null && args.queryQuantizeBits() != 4) {
-                        suffix.add("q" + args.queryQuantizeBits());
-                    }
                     if (args.projectedDimsFraction() != null && args.projectedDimsFraction() != 0.5f) {
                         suffix.add("p" + String.format(Locale.ROOT, "%.2f", args.projectedDimsFraction()));
                     }
                     if (args.maxProjectedDims() != null && args.maxProjectedDims() != 1024) {
                         suffix.add("m" + args.maxProjectedDims());
                     }
+                    // keep indices built with the bit-plane codes apart from those in the FastScan and D4Q8 layouts
+                    suffix.add("codes-v2");
                 } else {
                     suffix.add(
                         Integer.toString(
@@ -302,14 +301,12 @@ public class KnnIndexTester {
     }
 
     static AshConfigResolver ashConfigResolver(TestConfiguration args) {
-        int queryBits = Objects.requireNonNullElse(args.queryQuantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
         if (usesDimsDerivedAsh(args)) {
-            return AshConfigResolver.dimsDerived(args.quantizeBits(), queryBits);
+            return AshConfigResolver.dimsDerived(args.quantizeBits());
         }
         return AshConfigResolver.fixed(
             IvfSegmentConfig.AshConfig.of(
                 Objects.requireNonNullElse(args.quantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM),
-                queryBits,
                 Objects.requireNonNullElse(args.projectedDimsFraction(), IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION),
                 Objects.requireNonNullElse(args.maxProjectedDims(), IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS)
             )
@@ -907,7 +904,7 @@ public class KnnIndexTester {
         switch (args.indexType()) {
             case IVF:
                 if (QuantizationType.fromString(args.quantizationType()) == QuantizationType.ASH) {
-                    // resolving validates bitsPerDim, queryBitsPerDim and, when configured, the projection; the dimension may
+                    // resolving validates bitsPerDim and, when configured, the projection; the dimension may
                     // only be known from the vector file (-1), and any dimension validates the bits
                     ashConfigResolver(args).resolve(Math.max(1, args.dimensions()));
                 } else {

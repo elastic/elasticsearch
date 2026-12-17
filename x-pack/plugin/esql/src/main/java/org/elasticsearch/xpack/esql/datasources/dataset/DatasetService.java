@@ -114,8 +114,8 @@ public class DatasetService {
         if (parent.enabled() == false && joinsParent) {
             throw new IllegalArgumentException("cannot create dataset against closed data source [" + request.dataSource() + "]");
         }
-        // Everything that is about the definition rather than about occupying a name lives in the validator, which a
-        // query reading a definition inline runs too.
+        // Everything that is about the definition rather than about occupying a name lives in the validator, whose
+        // validateInline runs the same checks on a definition that is never registered.
         final Dataset validated = definitionValidator.validate(projectMetadata, request);
         // PUT create defaults to open; PUT replace preserves the existing state (the close and open APIs change it).
         return validated.withEnabled(existing == null || existing.enabled());

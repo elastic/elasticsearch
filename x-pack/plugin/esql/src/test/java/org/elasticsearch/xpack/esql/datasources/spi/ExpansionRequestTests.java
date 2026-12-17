@@ -80,7 +80,10 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField tags = DatasetField.list("tags", true, DatasetField.value("element", DataType.KEYWORD, true));
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("qty", QTY, "tags", tags)));
         Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(listOf(Map.of("parts", parts))));
-        assertEquals("cannot expand [orders.items.parts]: [orders.items.parts.tags] is a list or a map", e.getMessage());
+        assertEquals(
+            "cannot expand [orders.items.parts]: [orders.items.parts.tags] is a list of values or of lists, or a map",
+            e.getMessage()
+        );
         DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField both = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("a", a, "b", b)));
@@ -123,7 +126,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField inner = DatasetField.list("element", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField column = listOf(Map.of("grid", DatasetField.list("grid", true, inner)));
         Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(column));
-        assertEquals("cannot expand [orders.items]: [orders.items.grid] is a list or a map", e.getMessage());
+        assertEquals("cannot expand [orders.items]: [orders.items.grid] is a list of values or of lists, or a map", e.getMessage());
     }
 
     /** A field with a dot in its name can have the path of a child of the list inside the element. */

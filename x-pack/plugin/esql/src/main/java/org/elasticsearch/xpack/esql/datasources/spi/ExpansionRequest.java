@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Nullable;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
@@ -78,9 +79,9 @@ public final class ExpansionRequest {
      *                                  an element holds two lists of structs, or two children have the same path
      */
     public static ExpansionRequest ofChain(DatasetField list) {
-        ExpansionRequest request = chain(list);
+        ExpansionRequest request = chainOf(list);
         Set<String> names = new HashSet<>();
-        for (ExpansionRequest step = request; step != null; step = step.inner) {
+        for (ExpansionRequest step : request.chain()) {
             checkOnce(list, step.column, names);
             for (String child : step.children.keySet()) {
                 checkOnce(list, child, names);
@@ -96,9 +97,9 @@ public final class ExpansionRequest {
         }
     }
 
-    private static ExpansionRequest chain(DatasetField list) {
+    private static ExpansionRequest chainOf(DatasetField list) {
         DatasetField element = list.element();
-        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+        if (isListOfStructs(list) == false) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
@@ -112,14 +113,16 @@ public final class ExpansionRequest {
             if (child.kind() == DatasetField.Kind.VALUE) {
                 children.put(name, child.withName(name));
             } else if (isListOfStructs(child) == false) {
-                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
+                throw new IllegalArgumentException(
+                    "cannot expand [" + list.name() + "]: [" + name + "] is a list of values or of lists, or a map"
+                );
             } else if (inner != null) {
                 // One row per pair of their elements is a cross product, which no order of the file's entries gives.
                 throw new IllegalArgumentException(
                     "cannot expand [" + list.name() + "]: [" + inner.column + "] and [" + name + "] are both lists of structs"
                 );
             } else {
-                inner = chain(child.withName(name));
+                inner = chainOf(child.withName(name));
             }
         }
         return new ExpansionRequest(list.name(), children, inner);
@@ -162,6 +165,15 @@ public final class ExpansionRequest {
         return inner;
     }
 
+    /** This list and every list inside it, outermost first. */
+    public List<ExpansionRequest> chain() {
+        List<ExpansionRequest> chain = new ArrayList<>();
+        for (ExpansionRequest list = this; list != null; list = list.inner) {
+            chain.add(list);
+        }
+        return chain;
+    }
+
     /** The {@link #children()} of this list and of every list inside it. */
     public SortedMap<String, DatasetField> allChildren() {
         return allChildren;
@@ -173,12 +185,7 @@ public final class ExpansionRequest {
      * a read refuses.
      */
     public boolean produces(String name) {
-        for (ExpansionRequest step = this; step != null; step = step.inner) {
-            if (name.equals(step.column)) {
-                return true;
-            }
-        }
-        return allChildren.containsKey(name);
+        return chain().stream().anyMatch(list -> name.equals(list.column)) || allChildren.containsKey(name);
     }
 
     /**

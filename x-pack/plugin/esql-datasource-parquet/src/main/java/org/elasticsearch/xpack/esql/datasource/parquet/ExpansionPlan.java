@@ -121,7 +121,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         String scopeName = null;
         // The depth of that element as inference counts it, which describes fields only up to a depth.
         int describedDepth = 0;
-        for (ExpansionRequest list = request; list != null; list = list.inner()) {
+        for (ExpansionRequest list : request.chain()) {
             String column = list.column();
             int listDepth = steps.size() + 1;
             // In an element a repeated group is a list without the annotation. At the top of a file it is a struct.
@@ -161,7 +161,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
                     info = resolveField(
                         fileSchema,
                         append(elementPath, childPath),
-                        step,
+                        listDepth,
                         elementDepth + childPath.length,
                         child,
                         nullReasons
@@ -291,7 +291,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
     private static ColumnInfo resolveField(
         MessageType fileSchema,
         String[] path,
-        Step step,
+        int listDepth,
         int depth,
         DatasetField requested,
         List<String> nullReasons
@@ -301,7 +301,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             return null;
         }
         Type type = fileSchema.getType(path);
-        boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == step.depth() && depth <= DatasetField.MAX_DEPTH;
+        boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == listDepth && depth <= DatasetField.MAX_DEPTH;
         DataType fileType = value ? ParquetFormatReader.convertParquetTypeToEsql(type) : DataType.UNSUPPORTED;
         if (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(wanted, fileType) == false) {
             nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));

@@ -538,6 +538,15 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Whether this reader runs the predicates a {@link NestedPredicateFilter} carries, and drops the rows they reject. Such a
+     * predicate is left in no {@code FilterExec}, so the default is {@code false} and a reader that ignores one is refused the
+     * plan rather than returning every row.
+     */
+    default boolean appliesNestedPredicates() {
+        return false;
+    }
+
+    /**
      * Whether this reader still drops rows for {@link ErrorPolicy.Mode#SKIP_ROW} on the decode path it
      * takes once a filter has been pushed into it.
      * <p>

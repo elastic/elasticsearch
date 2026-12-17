@@ -44,7 +44,6 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
@@ -407,44 +406,6 @@ public class ListExpanderTests extends ListReadTestCase {
         for (int batch : new int[] { 1, 64, 1000 }) {
             Map<String, PageReader> pages = Map.of("x", pages(page(reps, xs, 1)), "y", pages(page(reps, ys, 1)));
             assertMalformed("have no element in row [" + (101 + agreed) + "] for different reasons", pages, agreed + 1, batch);
-        }
-    }
-
-    /** A batch has as many entries as it is given room for, however small the pages are. */
-    public void testBatchIsFilledOverPages() {
-        int pageCount = between(20, 40);
-        int perPage = between(3, 9);
-        DataPage[] x = new DataPage[pageCount];
-        DataPage[] y = new DataPage[pageCount];
-        int total = pageCount * perPage;
-        for (int p = 0; p < pageCount; p++) {
-            int[] reps = new int[perPage];
-            int[] defs = new int[perPage];
-            Arrays.fill(defs, VALUE);
-            // A row of two entries now and then, also over the end of a page.
-            for (int i = 0; i < perPage; i++) {
-                reps[i] = (p * perPage + i) % 5 == 4 ? 1 : 0;
-            }
-            x[p] = page(reps, defs, p * perPage + 1);
-            y[p] = page(reps, defs, p * perPage + 1);
-        }
-        int rows = total - total / 5;
-        int max = between(2 * perPage, total - 1);
-        List<Integer> sizes = new ArrayList<>();
-        Map<String, PageReader> pages = Map.of("x", pages(x), "y", pages(y));
-        Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
-        try (ListExpander expander = expander(plan(), byName, rows, 100, blockFactory)) {
-            while (expander.nextBatch(max)) {
-                try (ListExpander.Expanded expanded = expander.read(blockFactory)) {
-                    sizes.add(expanded.rows().length);
-                    assertFalse("a batch that ends where a row does", expanded.lastRowGoesOn());
-                }
-            }
-        }
-        assertEquals(total, sizes.stream().mapToInt(Integer::intValue).sum());
-        for (int i = 0; i < sizes.size() - 1; i++) {
-            // One less when the entry after it goes on in the last row.
-            assertThat("batch " + i + " of " + sizes, sizes.get(i), greaterThanOrEqualTo(max - 1));
         }
     }
 

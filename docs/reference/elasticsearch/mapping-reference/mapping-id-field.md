@@ -46,14 +46,9 @@ The `_id` field is restricted from use in aggregations, sorting, and scripting. 
 
 ## Parameters for `_id` fields [mapping-id-field-params]
 
-```{applies_to}
-stack: preview 9.5
-serverless: preview
-```
+The `_id` field accepts the following mapping parameters:
 
-The `_id` field accepts the following mapping parameter:
-
-`mode`
+`mode` {applies_to}`stack: preview 9.5` {applies_to}`serverless: preview`
 :   Controls how the `_id` value is stored and retrieved. Accepted values are:
 
     - `document` — The `_id` is stored as a stored field and indexed. This is the standard behaviour. This is default for document based index modes.
@@ -65,6 +60,32 @@ The `_id` field accepts the following mapping parameter:
       "mappings": {
         "_id": {
           "mode": "columnar"
+        }
+      }
+    }
+    ```
+
+`bloom_filter` {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga`
+:   Controls whether {{es}} builds a bloom filter for the `_id` field. An indexing request that provides an explicit `_id` must look up that `_id` in the segments of the shard, and the bloom filter makes this lookup faster. The bloom filter uses additional disk space. Accepted values are `true` and `false`.
+
+    If the parameter is not set, the default depends on the index:
+
+    - Indices in the `time_series` index mode: enabled. The `_id` field is not configurable in this index mode, so these indices reject this parameter.
+    - Other indices that enable the `_data_stream_timestamp` field in their mapping, including data stream backing indices: disabled in {{stack}}, enabled in {{serverless-short}}.
+    - All other indices: enabled.
+
+    After the index has a mapping, you can't set, change, or remove this parameter. To change it for an existing data stream, update the index template and then roll over the data stream. Only the new backing indices use the new value.
+
+    ```console
+    PUT _index_template/my-template
+    {
+      "index_patterns": ["my-data-stream*"],
+      "data_stream": {},
+      "template": {
+        "mappings": {
+          "_id": {
+            "bloom_filter": true
+          }
         }
       }
     }

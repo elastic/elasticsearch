@@ -115,8 +115,16 @@ public class GradleRunner {
             exitCode = EXIT_BUILD_FAILURE;
         } catch (GradleConnectionException e) {
             // The build could not be run at all, e.g. because of an argument the Tooling API does not
-            // support (such as --no-daemon). Gradle prints nothing in this case, so report the cause.
+            // support (such as --no-daemon) or because the daemon died. Gradle prints nothing in this case,
+            // so we print the root cause.
             System.err.println("Gradle runner failed: " + e.getMessage());
+            Throwable rootCause = e;
+            while (rootCause.getCause() != null) {
+                rootCause = rootCause.getCause();
+            }
+            if (rootCause != e) {
+                System.err.println("Caused by: " + rootCause);
+            }
             exitCode = EXIT_BUILD_FAILURE;
         } catch (Exception e) {
             System.err.println("Gradle runner failed: " + e.getMessage());

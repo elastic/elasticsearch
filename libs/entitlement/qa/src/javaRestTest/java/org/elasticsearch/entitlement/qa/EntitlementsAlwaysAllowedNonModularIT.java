@@ -20,13 +20,13 @@ public class EntitlementsAlwaysAllowedNonModularIT extends AbstractEntitlementsI
     @ClassRule
     public static EntitlementsTestRule testRule = new EntitlementsTestRule(false, null);
 
-    public EntitlementsAlwaysAllowedNonModularIT(@Name("actionName") String actionName) {
-        super(actionName, true);
+    public EntitlementsAlwaysAllowedNonModularIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getAlwaysAllowedCheckActions().stream().map(action -> new Object[] { action }).toList();
+        return parameters(RestEntitlementsCheckAction.ALWAYS_ALLOWED_ACTIONS);
     }
 
     @Override

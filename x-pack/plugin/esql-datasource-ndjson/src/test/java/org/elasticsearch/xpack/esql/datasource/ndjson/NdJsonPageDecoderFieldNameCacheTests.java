@@ -13,8 +13,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.hamcrest.Matchers;
 import org.junit.Before;
@@ -45,7 +45,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
     private static final int COLUMNS = 4;
     private static final int ROWS = 32;
 
-    private static final List<Attribute> SCHEMA = List.of(
+    private static final List<DatasetField> SCHEMA = List.of(
         NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
         NdJsonSchemaInferrer.attribute("name", DataType.KEYWORD, false),
         NdJsonSchemaInferrer.attribute("age", DataType.INTEGER, false),
@@ -214,7 +214,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
      * regardless of record count.
      */
     public void testNestedProjectionCachesPerSubtree() throws IOException {
-        List<Attribute> nestedSchema = List.of(
+        List<DatasetField> nestedSchema = List.of(
             NdJsonSchemaInferrer.attribute("user.id", DataType.INTEGER, false),
             NdJsonSchemaInferrer.attribute("user.name", DataType.KEYWORD, false),
             NdJsonSchemaInferrer.attribute("other", DataType.KEYWORD, false)
@@ -262,7 +262,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
     public void testDynamicKeyInputCapsIdentityCacheSize() throws IOException {
         int uniquePerRecordExtras = 512;
         int rows = 4;
-        List<Attribute> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
+        List<DatasetField> schema = List.of(NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false));
         List<String> projection = List.of("id");
         byte[] ndjson = dynamicKeyFixture(rows, uniquePerRecordExtras);
         try (
@@ -310,7 +310,7 @@ public class NdJsonPageDecoderFieldNameCacheTests extends ESTestCase {
      */
     public void testFlatDottedKeyDecodesAfterIdentityCacheIsFull() throws IOException {
         int extras = NdJsonPageDecoder.IDENTITY_CACHE_MIN_CAP + 16;
-        List<Attribute> schema = List.of(
+        List<DatasetField> schema = List.of(
             NdJsonSchemaInferrer.attribute("id", DataType.INTEGER, false),
             NdJsonSchemaInferrer.attribute("a.b", DataType.INTEGER, false)
         );

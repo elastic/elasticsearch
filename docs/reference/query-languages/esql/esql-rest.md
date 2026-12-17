@@ -127,7 +127,7 @@ Compact binary encoding. To be used by applications.
 | --- | --- | --- |
 | `cbor` | `application/cbor` | [Concise Binary Object Representation](https://cbor.io/) |
 | `smile` | `application/smile` | [Smile](https://en.wikipedia.org/wiki/Smile_(data_interchange_format)) binary data format similarto CBOR |
-| `arrow` | `application/vnd.apache.arrow.stream` | **Experimental.** [Apache Arrow](https://arrow.apache.org/) dataframes, [IPC streaming format](https://arrow.apache.org/docs/format/Columnar.html#ipc-streaming-format) |
+| `arrow` | `application/vnd.apache.arrow.stream` | [Apache Arrow](https://arrow.apache.org/) dataframes. See [Arrow response format](/reference/query-languages/esql/esql-arrow.md). {applies_to}`stack: experimental 9.0-9.6, ga 9.7+` {applies_to}`serverless: ga` |
 
 
 ## Filter using {{es}} Query DSL [esql-rest-filtering]
@@ -657,6 +657,84 @@ POST /_query?format=txt
 
 1. `??field` is an identifier parameter (field name), `?value` is a value parameter (filter value)
 2. Both parameter types can be named and provided together
+
+### Parameters that match everything [esql-rest-any-params]
+```{applies_to}
+stack: ga 9.7+
+serverless: ga
+```
+
+Use "Any" parameters to make filters optional without changing the query text. When a parameter has the reserved value `"__ANY__"`, a supported `WHERE` condition containing it evaluates to `true`. For example, a form can send this value when no filter is selected.
+
+A query parameter is treated as "Any" when its value is the reserved string or a list containing only that string. Lists with more than one element, parameters declared as patterns, and string literals written directly in the query are not treated as "Any". Parameters used as `SET` values are also treated as ordinary values.
+
+To use a different reserved string, configure the [`param_any_value`](directives/set.md#esql-param_any_value) setting in the request body (`settings.param_any_value`) or with `SET`. If your data contains the string `__ANY__` and you want to search for it using a parameter, set `param_any_value` to a different string first.
+
+#### Supported WHERE conditions
+
+The following conditions evaluate to `true` when the parameter is "Any", including for documents where the field is missing. These conditions can appear alone in `WHERE` or be combined with `AND` and `OR`.
+
+| Condition | Example |
+| --- | --- |
+| Equality | `emp_no == ?id` |
+| `IN` | `languages IN (?lang, 5)` |
+| `MV_CONTAINS` and `MV_INTERSECTS` | `MV_CONTAINS(job_positions, ?job)` or `MV_INTERSECTS(job_positions, ?job)` |
+| `IS NULL` applied to the parameter | `?id IS NULL` |
+
+#### Optional grouping keys
+
+In `STATS` and `INLINE STATS`, an identifier parameter with the "Any" value is removed from `BY` if it has no explicit alias, as in `BY ??group`. At least one aggregate expression or another grouping key must remain. If a later `SORT` command uses the same parameter to sort by the removed key, the query fails.
+
+A grouping key with an explicit alias, such as `BY name = ??group`, cannot use "Any". A value parameter such as `?group` also cannot use "Any" as a grouping key.
+
+#### Example
+
+This query filters by `languages` and counts the matching rows. The "Any" values make the `emp_no` condition match all documents and remove the grouping key.
+
+```console
+POST /_query?format=txt
+{
+  "query": """
+    FROM employees
+    | WHERE emp_no == ?id AND languages == ?lang <1>
+    | STATS count = COUNT(*) BY ??group <2>
+  """,
+  "params": [{"id": "__ANY__"}, {"lang": 3}, {"group": "__ANY__"}]
+}
+```
+% TEST[skip:no employees index]
+
+1. `emp_no == ?id` evaluates to `true`, so only `languages == 3` filters the rows
+2. The `BY` key is removed, so `count` is the number of rows that pass the filter
+
+#### Unsupported uses
+
+Using an "Any" parameter outside the supported conditions and grouping keys causes the query to fail. Unsupported uses include:
+
+- Comparisons such as `>` and negated conditions that use `NOT` or `!=`.
+- Expressions in `EVAL`, aggregate filters, and function arguments other than the supported `MV_CONTAINS` and `MV_INTERSECTS` forms.
+- Grouping keys with an explicit alias, and value parameters used as grouping keys.
+- Join conditions in `LOOKUP JOIN` or a `JOIN` with a subquery.
+- Patterns in `LIKE`, parameters in `PROMQL` queries, and other positions that require an identifier or a constant.
+
+The following request uses the reserved value with an unsupported comparison:
+
+```console
+POST /_query
+{
+  "query": "FROM employees | WHERE emp_no > ?x",
+  "params": [{"x": "__ANY__"}]
+}
+```
+% TEST[skip:no employees index]
+
+The request returns an error containing:
+
+```text
+Query parameter [?x] has the value [__ANY__], which stands for "Any" and can't be used here
+```
+
+The message varies depending on where the parameter is used.
 
 ## Run an async {{esql}} query [esql-rest-async-query]
 

@@ -200,7 +200,6 @@ public class SelectSlicesFromFilterTests extends AbstractLogicalPlanOptimizerTes
      * The shards of a plan are resolved together, so a plan only selects slices when all its sources agree on them.
      */
     public void testPlanSelectsSlicesWhenItsSourcesAgree() {
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertThat(
             PlannerUtils.sliceSelection(new FragmentExec(plan("from test metadata _slice | where _slice == \"acme\" | limit 3"))),
             equalTo(named("acme"))
@@ -223,7 +222,6 @@ public class SelectSlicesFromFilterTests extends AbstractLogicalPlanOptimizerTes
      * Each subquery is a source of its own: a filter inside one says nothing about the others.
      */
     public void testFilterInsideSubqueryOnlySelectsForThatSubquery() {
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan plan = planSubquery("""
             from (from test metadata _slice | where _slice == "acme"), (from test metadata _slice | where emp_no > 10)
             | keep emp_no, _slice
@@ -242,7 +240,6 @@ public class SelectSlicesFromFilterTests extends AbstractLogicalPlanOptimizerTes
      * combines with the filter of a subquery like any two filters do.
      */
     public void testFilterOverSubqueriesSelectsForEachSubqueryItReaches() {
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan plan = planSubquery("""
             from (from test metadata _slice), (from test metadata _slice | where emp_no > 10)
             | where _slice == "acme"

@@ -1288,6 +1288,71 @@ book_no:keyword | author:text
 9896            | William Faulkner
 ;
 
+matchAfterInSubqueryWithCoordinatorLookupJoin
+required_capability: where_in_subquery_without_view
+required_capability: match_function
+required_capability: join_lookup_v12
+required_capability: subquery_main_query_checks_scope_fix
+
+FROM books
+| WHERE book_no IN (
+    FROM books
+    | EVAL language_code = year % 4
+    | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+    | WHERE language_name == "English"
+    | KEEP book_no
+  )
+| WHERE MATCH(author, "Faulkner")
+| SORT book_no
+| KEEP book_no, author
+;
+
+book_no:keyword | author:text
+2847            | Colleen Faulkner
+2883            | William Faulkner
+;
+
+matchAfterMvExpandAndInSubqueryWithUnion
+required_capability: where_in_subquery_without_view
+required_capability: subquery_in_from_command
+required_capability: match_function
+required_capability: subquery_main_query_checks_scope_fix
+
+FROM books
+| WHERE book_no IN (FROM books, (FROM books) | WHERE book_no >= "4000" | KEEP book_no)
+| MV_EXPAND publisher
+| WHERE MATCH(author, "Faulkner")
+| SORT book_no
+| KEEP book_no, author
+| LIMIT 3
+;
+
+book_no:keyword | author:text
+4502            | Colleen Faulkner
+4724            | William Faulkner
+4977            | William Faulkner
+;
+
+mmrAfterInSubqueryWithLimitBefore
+required_capability: where_in_subquery_without_view
+required_capability: mmr_v2
+required_capability: subquery_main_query_checks_scope_fix
+
+FROM mmr_text_vector_keyword
+| SORT keyword_field
+| LIMIT 10
+| WHERE keyword_field IN (FROM mmr_text_vector_keyword | WHERE NOT keyword_field LIKE "*_dup" | KEEP keyword_field)
+| MMR [0.1, 0.2, 0.3] ON text_vector LIMIT 3 WITH { "lambda": 0.1 }
+| KEEP keyword_field, text_body
+| SORT keyword_field
+;
+
+keyword_field:keyword | text_body:text
+test3                 | third text
+test6                 | sixth text
+test8                 | eighth text
+;
+
 forkAfterInSubquery
 required_capability: where_in_subquery_without_view
 required_capability: fork_v9

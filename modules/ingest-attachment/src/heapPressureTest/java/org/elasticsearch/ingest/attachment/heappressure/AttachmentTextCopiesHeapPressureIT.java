@@ -16,12 +16,12 @@ import org.elasticsearch.test.rest.ObjectPath;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * A document whose extracted text fits on the heap (45M chars, 90 MB as UTF-16) must be indexed. Today the redundant copies of the text
- * the processor keeps run the node out of memory.
+ * A document whose extracted text fits on the heap (35M chars, 70 MB as UTF-16) must be indexed. The request breaker charges the text
+ * twice while it is joined, so a larger text is rejected on this node rather than running it out of memory.
  */
 public class AttachmentTextCopiesHeapPressureIT extends AttachmentHeapPressureTestCase {
 
-    private static final long TEXT_CHARS = 45_000_000;
+    private static final long TEXT_CHARS = 35_000_000;
 
     public void testTextFittingOnHeapIsIndexed() throws Exception {
         assertSmallSpreadsheetIndexed("small");

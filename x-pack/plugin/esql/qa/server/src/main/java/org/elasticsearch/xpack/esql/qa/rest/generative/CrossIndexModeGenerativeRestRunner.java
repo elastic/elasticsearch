@@ -58,6 +58,7 @@ import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.availableDatasetsF
  * dataset survives so coverage is never silently lost. Datasets in {@link #EXCLUDED_DATASETS} are
  * excluded up front because they create successfully in columnar mode but produce legitimately
  * different results (e.g. {@code index:false} fields are no-ops in columnar mode).
+ * Mappings with a parameter that columnar modes ignore with a deprecation warning (e.g. {@code dynamic: false}) also fail creation.
  *
  * <p>Comparison is three-layered, applied at every pipeline step:
  * <ol>
@@ -114,25 +115,11 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // wide wildcards like FROM ref_* large enough to close the REST connection / kill the
         // test cluster mid-suite.
         "many_numbers",
+        // 240 000 documents in 40 000 time series, like many_numbers. See reasoning as above.
+        "many_series",
         // cartesian_shape cannot be stored via doc values for synthetic source, leaving the cand
         // index with 0 documents while ref has the full dataset.
-        "cartesian_multipolygons",
-        // Unmapped-source fixtures: all are dynamic:false with only `id` mapped, so everything else in the
-        // document lands in _source / _ignored_source. Strict columnar drops that content at ingest (it
-        // reconstructs _source from doc values), so the ref side surfaces those fields and the cand side
-        // cannot - a legitimate mode difference, not a bug. Same reasoning and same list as
-        // CsvColumnarIT#EXCLUDED_DATASETS, which skips them for the columnar csv-spec run.
-        "unmapped_multi_stored_foo",
-        "unmapped_multi_stored_bar",
-        "unmapped_multi_synthetic",
-        "unmapped_multi_stored_mixed",
-        "unmapped_array_data",
-        "unmapped_object_data",
-        // all_types_unmapped* drop every typed column from mapping-all-types.json so each ES scalar type lands in _source only.
-        // Same dynamic:false reasoning as the datasets exclusions above.
-        "all_types_unmapped",
-        "all_types_unmapped_synthetic",
-        "logsdb_partial_mapping"
+        "cartesian_multipolygons"
     );
 
     /**
@@ -330,17 +317,22 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
                     surviving.add(REF_PREFIX + dataset.indexName());
                     logger.info("Cross-mode: loaded dataset [{}] as ref+cand", dataset.indexName());
                 } catch (Exception e) {
-                    // Delete the ref_ index so it does not appear in wildcard patterns like
-                    // ref_* and cause schema divergences with the cand_ side.
+                    // Delete both indices so neither appears in wildcard patterns like ref_* / cand_* and causes schema divergences.
+                    // The cand_ index can exist despite the failure: the client rejects a response carrying a deprecation warning (e.g.
+                    // dynamic:false or doc_values:false being ignored in columnar modes) after the index was already created.
                     logger.info(
-                        "Cross-mode: skipping dataset [{}] (cand creation failed), deleting orphaned ref index: {}",
+                        "Cross-mode: skipping dataset [{}] (cand creation failed), deleting orphaned indices: {}",
                         dataset.indexName(),
                         e.getMessage()
                     );
-                    try {
-                        deleteIndex(ref.indexName());
-                    } catch (Exception de) {
-                        logger.warn("Cross-mode: failed to delete orphaned ref index [{}]: {}", ref.indexName(), de.getMessage());
+                    for (String index : List.of(ref.indexName(), cand.indexName())) {
+                        try {
+                            if (indexExists(index)) {
+                                deleteIndex(index);
+                            }
+                        } catch (Exception de) {
+                            logger.warn("Cross-mode: failed to delete orphaned index [{}]: {}", index, de.getMessage());
+                        }
                     }
                 }
             }
@@ -526,11 +518,13 @@ public abstract class CrossIndexModeGenerativeRestRunner extends GenerativeRestT
         // elements in field order — all produce different output when the input ordering differs.
         // See also: ints.csv-spec:795+, string.csv-spec:696+, mv_expand.csv-spec:104+
         // (skip_columnar markers that document the same ordering divergence for each function).
+        // MV_ZIP pairs values by position, so the pairing itself differs between the modes.
         if (cmdText.contains("MV_SLICE(")
             || cmdText.contains("MV_FIRST(")
             || cmdText.contains("MV_LAST(")
             || cmdText.contains("MV_CONCAT(")
-            || cmdText.contains("MV_DIFFERENCE(")) {
+            || cmdText.contains("MV_DIFFERENCE(")
+            || cmdText.contains("MV_ZIP(")) {
             return false;
         }
         // LEAST / GREATEST applied to multi-value fields are element-wise: they pair up values by

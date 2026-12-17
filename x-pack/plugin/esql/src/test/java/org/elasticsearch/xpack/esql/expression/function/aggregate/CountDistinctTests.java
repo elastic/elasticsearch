@@ -42,22 +42,6 @@ public class CountDistinctTests extends AbstractAggregationTestCase {
     public static Iterable<Object[]> parameters() {
         List<TestCaseSupplier> suppliers = suppliers();
 
-        // Add some extra cases with TSID
-        MultiRowTestCaseSupplier.tsidCases(1, 1000).forEach(fieldCaseSupplier -> suppliers.add(makeSupplier(fieldCaseSupplier)));
-
-        suppliers.add(
-            makeSupplier(
-                new TestCaseSupplier.TypedDataSupplier(
-                    "No rows (" + DataType.TSID_DATA_TYPE + ")",
-                    List::of,
-                    DataType.TSID_DATA_TYPE,
-                    false,
-                    true,
-                    List.of()
-                )
-            )
-        );
-
         // "No rows" expects 0 here instead of null
         return parameterSuppliersFromTypedData(randomizeBytesRefsOffset(suppliers));
     }

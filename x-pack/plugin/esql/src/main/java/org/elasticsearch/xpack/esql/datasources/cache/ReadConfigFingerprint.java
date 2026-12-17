@@ -9,9 +9,9 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -111,7 +111,7 @@ public final class ReadConfigFingerprint {
      * reader will bind, in <b>logical</b> names as the resolution produced them; renames are applied here so both
      * sides agree on a physical-name encoding. Returns {@link #UNKNOWN} when there is no schema to describe.
      */
-    public static String of(@Nullable List<Attribute> readSchema, @Nullable DeclaredReadSpec spec) {
+    public static String of(@Nullable List<DatasetField> readSchema, @Nullable DeclaredReadSpec spec) {
         if (readSchema == null || readSchema.isEmpty()) {
             return UNKNOWN;
         }
@@ -125,14 +125,14 @@ public final class ReadConfigFingerprint {
      * has no configuration to describe, which is {@link #UNKNOWN}, and only {@link #of} can decide what to return
      * in its place.
      */
-    private static MurmurHash3.Hash128 hash128(List<Attribute> readSchema, @Nullable DeclaredReadSpec spec) {
+    private static MurmurHash3.Hash128 hash128(List<DatasetField> readSchema, @Nullable DeclaredReadSpec spec) {
         DeclaredReadSpec readSpec = spec == null ? DeclaredReadSpec.NONE : spec;
         Map<String, String> renames = readSpec.renames();
         Map<String, String> dateFormats = readSpec.dateFormats();
 
         StringBuilder encoded = new StringBuilder();
         appendLengthPrefixed(encoded, Integer.toString(DECODE_SEMANTICS_REVISION));
-        for (Attribute attribute : readSchema) {
+        for (DatasetField attribute : readSchema) {
             String logicalName = attribute.name();
             // Physicalize both the name and the date-format lookup with the same mapping the reader boundary uses
             // (FileSourceFactory#physicalDateFormats), so a rename shifts nothing in the encoding.

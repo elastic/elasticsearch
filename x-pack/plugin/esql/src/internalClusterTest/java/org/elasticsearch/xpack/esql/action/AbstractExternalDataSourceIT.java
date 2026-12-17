@@ -26,6 +26,7 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -43,6 +44,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
 import org.elasticsearch.xpack.esql.execution.PlanExecutor;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
 
@@ -66,6 +68,7 @@ import java.util.function.ObjIntConsumer;
 import java.util.zip.GZIPOutputStream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -578,5 +581,15 @@ public abstract class AbstractExternalDataSourceIT extends AbstractEsqlIntegTest
             }
         }
         return statuses;
+    }
+
+    /** Executes {@code query} on {@code coordinator} with {@code profile(true)}. */
+    protected EsqlQueryResponse queryWithProfile(String coordinator, String query, @Nullable QueryPragmas pragmas) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        if (pragmas != null) {
+            request.pragmas(pragmas).acceptedPragmaRisks(true);
+        }
+        request.profile(true);
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet();
     }
 }

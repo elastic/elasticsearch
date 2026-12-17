@@ -43,9 +43,9 @@ public final class AutoPartitionDetector implements PartitionDetector {
         String template = partitionConfig.pathTemplate();
         boolean templateUsable = template != null && TemplatePartitionDetector.parseTemplateColumns(template).isEmpty() == false;
         List<String> hiveWarnings = new ArrayList<>();
-        PartitionMetadata hiveResult = HivePartitionDetector.INSTANCE.detect(files, hiveWarnings::add);
+        PartitionMetadata hiveResult = HivePartitionDetector.of(partitionConfig.declaredTypes()).detect(files, hiveWarnings::add);
         if (hiveResult.isEmpty() == false && templateUsable && hiveKeysOnlyOutsideTemplate(files, template)) {
-            PartitionMetadata templated = new TemplatePartitionDetector(template).detect(files, warningSink);
+            PartitionMetadata templated = templateDetector(template).detect(files, warningSink);
             if (templated.isEmpty() == false) {
                 return templated;
             }
@@ -59,10 +59,14 @@ public final class AutoPartitionDetector implements PartitionDetector {
         // Same grammar guard as GlobExpander.resolveDetector: TemplatePartitionDetector's constructor rejects a
         // template naming no whole-segment {name} placeholders, and this fallback is reachable with any stored value.
         if (templateUsable) {
-            return new TemplatePartitionDetector(template).detect(files, warningSink);
+            return templateDetector(template).detect(files, warningSink);
         }
 
         return PartitionMetadata.EMPTY;
+    }
+
+    private TemplatePartitionDetector templateDetector(String template) {
+        return new TemplatePartitionDetector(template, partitionConfig.declaredTypes());
     }
 
     /**

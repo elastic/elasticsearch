@@ -414,19 +414,19 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
      * ({@code WildcardLike}) with a Pushability.RECHECK conjunct that does translate AND
      * is satisfied by row-group statistics for every row ({@code status = 200}).
      *
-     * <p>Without the {@code hasYesConjunctOutsideFilterPredicate} guard in
+     * <p>Without the {@code TranslatedFilter#allConjunctsExact()} guard in
      * {@link ParquetFormatReader}, the trivially-passes shortcut would skip late-mat for
      * every row group (because the FilterPredicate translation only contains {@code status = 200}
      * and stats prove it). With LIKE pushed as YES, {@code FilterExec} no longer re-applies
      * the predicate downstream, so the unfiltered rows would leak to the user. The guard
-     * suppresses the shortcut whenever a YES conjunct is absent from the FilterPredicate,
-     * forcing late-mat to evaluate the LIKE itself.
+     * suppresses the shortcut whenever any conjunct is absent from the FilterPredicate or
+     * carries looser bounds, forcing late-mat to evaluate the LIKE itself.
      *
      * <p><b>DO NOT WEAKEN OR REMOVE THIS TEST.</b> The combination of (LIKE as YES, status as
      * RECHECK, status stats-trivial across every row group) is the exact shape that produced
      * silent wrong-results when the YES promotion of {@code WildcardLike} landed without an
-     * audit of the trivially-passes shortcut. Changes that "simplify" the shortcut, the
-     * helper {@link ParquetPushedExpressions#hasYesConjunctOutsideFilterPredicate}, or the
+     * audit of the trivially-passes shortcut. Changes that "simplify" the shortcut,
+     * {@link ParquetPushedExpressions#toTranslatedFilter}, or the
      * guard call site in {@link ParquetFormatReader} MUST keep this test passing — the
      * symptom is silent over-inclusion (returns {@code rows} instead of {@code rows / 2}).
      * Companion planner-layer tests in {@code ParquetFilterPushdownSupportTests} and unit

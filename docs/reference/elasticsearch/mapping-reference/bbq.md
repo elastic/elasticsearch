@@ -239,6 +239,34 @@ POST bbq_disk-index/_search
 
 A lower `visit_percentage` can further reduce memory use and speed up queries, while a higher value can improve recall. Learn more about [top-level parameters for knn](/reference/query-languages/query-dsl/query-dsl-knn-query.md#knn-query-top-level-parameters) queries.
 
+#### Byte vectors [bbq-disk-byte]
+```{applies_to}
+stack: ga 9.7
+```
+
+`bbq_disk` supports `dense_vector` fields with an `element_type` of `byte`, in addition to `float` and `bfloat16`. Byte vectors are only supported with `bbq_disk` in indices created in 9.7 or later.
+
+Byte vectors with `bbq_disk` do not support `cosine` similarity. Use `dot_product`, `l2_norm`, or `max_inner_product` instead. If you don't set `similarity`, it defaults to `dot_product` for byte vectors that use `bbq_disk`.
+
+```console
+PUT bbq_disk-byte-index
+{
+  "mappings": {
+    "properties": {
+      "my_vector": {
+        "type": "dense_vector",
+        "element_type": "byte",
+        "dims": 3,
+        "similarity": "l2_norm",
+        "index_options": {
+          "type": "bbq_disk"
+        }
+      }
+    }
+  }
+}
+```
+
 #### Quantize bits [bbq-bits]
 ```{applies_to}
 stack: ga 9.4

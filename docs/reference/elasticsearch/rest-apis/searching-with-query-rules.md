@@ -156,6 +156,8 @@ There is a limit of 100 rules per ruleset. This can be increased up to 1000 usin
 ```
 % TEST[continued]
 
+If a ruleset with the same ID already exists, this call replaces the whole ruleset and deletes any rules that aren't in the request body. To add or update one rule without changing the others, use the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call.
+
 You can use the [Get query ruleset](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-get-ruleset) call to retrieve the ruleset you just created, the [List query rulesets](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-list-rulesets) call to retrieve a summary of all query rulesets, and the [Delete query ruleset](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-delete-ruleset) call to delete a query ruleset.
 
 To manage rules using the Query Rules UI, refer to [Manage query rules](https://www.elastic.co/docs/solutions/search/query-rules-ui#manage-existing-rules).
@@ -198,9 +200,11 @@ This rule query will match against `rule1` in the defined query ruleset, and wil
 
 It’s possible to have multiple rules in a ruleset match a single [rule query](/reference/query-languages/query-dsl/query-dsl-rule-query.md). In this case, the rules are applied in the following order:
 
-* Where the matching rule appears in the ruleset
+* By `priority`, in ascending order, for rules that have one. Rules without a `priority` come next, in the order they appear in the ruleset.
 * If multiple documents are specified in a single rule, in the order they are specified
 * If a document is matched by both a `pinned` rule and an `exclude` rule, the `exclude` rule will take precedence
+
+If a rule has no `priority`, updating it with the [Create or update query rule](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-query-rules-put-rule) call moves it to the end of the ruleset. If the order of these rules matters, set a `priority` on them.
 
 You can specify reranking retrievers such as [rrf](/reference/elasticsearch/rest-apis/retrievers/rrf-retriever.md) or [text_similarity_reranker](/reference/elasticsearch/rest-apis/retrievers/text-similarity-reranker-retriever.md) in the rule query to apply query rules on already-reranked results. Here is an example:
 

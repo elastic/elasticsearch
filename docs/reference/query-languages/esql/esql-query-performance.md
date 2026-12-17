@@ -316,7 +316,7 @@ Common reductions include: bucketing timestamps with [`DATE_TRUNC`](/reference/q
 
 ### Prefer fields backed by doc values
 
-{{esql}} reads field values through a block-loading system that strongly prefers [doc values](/reference/elasticsearch/mapping-reference/doc-values.md). Fields with doc values, such as `keyword`, [numeric](/reference/elasticsearch/mapping-reference/number.md), `date`, `ip`, `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` types, are read in fast columnar batches. Fields without doc values, such as `text` and `match_only_text`, fall back to reading [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), which requires decompressing and parsing the full JSON document per row. This applies to any operation that reads the field value, including filtering, grouping, sorting, and returning fields through [`KEEP`](/reference/query-languages/esql/commands/keep.md).
+{{esql}} reads field values through a block-loading system that strongly prefers [doc values](/reference/elasticsearch/mapping-reference/doc-values.md). Fields with doc values, such as `keyword`, [numeric](/reference/elasticsearch/mapping-reference/number.md), `date`, `ip`, `geo_point`, and `cartesian_point`, are read in fast columnar batches. `geo_point` and `cartesian_point` are read from doc values only when spatial functions or aggregations consume them and the original field is not returned, as described in [Return spatial fields only when you need source precision](#return-spatial-fields-only-when-you-need-source-precision). Fields without doc values, such as `text` and `match_only_text`, fall back to reading [`_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md), which requires decompressing and parsing the full JSON document per row. This applies to any operation that reads the field value, including filtering, grouping, sorting, and returning fields through [`KEEP`](/reference/query-languages/esql/commands/keep.md).
 
 If an exact `.keyword` subfield exists, the query planner automatically rewrites expressions to use it, so `message` and `message.keyword` perform the same in that case. However, if the `text` field has no `keyword` subfield, or if the subfield is not exact (for example, it uses `ignore_above`), the planner cannot rewrite and falls back to reading from `_source`, which is significantly slower. When no exact subfield is available, filter aggressively to limit the number of documents that require `_source` reads.
 
@@ -347,7 +347,9 @@ FROM logs-*
 
 ### Return spatial fields only when you need source precision
 
-The spatial types `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` are maintained at source precision in the original documents, but indexed at reduced precision by Lucene for performance. Reading spatial values from doc values is fast and usually precise enough. Returning the original spatial field preserves source precision, but requires reading from `_source`, which is slower. To prioritize performance, drop original spatial fields from the result unless the query consumer needs the exact original value.
+The spatial types `geo_point`, `geo_shape`, `cartesian_point`, and `cartesian_shape` are maintained at source precision in the original documents, but indexed at reduced precision by Lucene for performance. For `geo_point` and `cartesian_point`, reading the value from doc values is fast and usually precise enough. Returning the original field preserves source precision, but requires reading from `_source`, which is slower. To prioritize performance, drop the original point field from the result unless the query needs the exact original value.
+
+{applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` For `geo_shape` and `cartesian_shape` in indices created on 9.7 or later, doc values can reconstruct the geometry as indexed, at index precision. Reading that value is faster than returning the original field, which still comes from `_source`. `ST_SIMPLIFY`, `ST_SIMPLIFYPRESERVETOPOLOGY`, and `ST_BUFFER` read their input from doc values even when the query also returns the original field, which is then read from `_source` separately. In older indices, doc values cannot reconstruct the geometry, so functions that need the full shape read it from `_source`. Functions that only need the shape's bounds, centroid, or grid cells still read from doc values in older indices: `ST_EXTENT_AGG` and `ST_CENTROID_AGG`, and for `geo_shape`, `ST_GEOHASH`, `ST_GEOTILE`, and `ST_GEOHEX`.
 
 To learn more, refer to [Spatial precision](/reference/query-languages/esql/limitations.md#esql-limitations-spatial-precision).
 
@@ -456,6 +458,28 @@ When running an {{esql}} query through the [ES|QL query API](https://www.elastic
 {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` An operator that reads values reports `bytes_decoded`, the bytes the values it decoded spell, next to `bytes_read`, the bytes they were read from. The ratio is how far the stored bytes expanded into values, and dividing `bytes_decoded` by that operator's `process_nanos` gives the rate they were read at. Both the field value read and an external dataset read report it.
 
 {applies_to}`stack: preview 9.6` Bytes read from indices are only measured on nodes where the `indices.store.metrics.enabled` node setting is `true`. It's `false` by default, and the bytes that aren't measured are reported as `0`. To get complete totals, enable it on every node that holds the data. This setting applies to all searches on the node, not only profiled queries.
+
+### Cost of an external-source query
+
+```{applies_to}
+stack: preview 9.7+
+serverless: preview
+```
+
+When a query reads an external source, the `profile` object has a `cost` object. It reports the CPU time that the query used, in federated query seconds (`fqs`), next to the four counted components, in nanoseconds:
+
+- `planning_cpu_nanos`: CPU time spent planning the query, such as parsing, analyzing, resolving the source, and optimizing the plan.
+- `split_discovery_cpu_nanos`: CPU time spent discovering the splits of the source, such as listing files and pruning the ones the query doesn't need.
+- `cpu_nanos`: CPU time spent by the compute drivers that run the query.
+- `read_cpu_nanos`: CPU time spent reading the data of the source, including decompressing and decoding it.
+
+The time a query waits for I/O isn't counted.
+
+Use the sum, not `cpu_nanos` alone, as the cost. Reading, decompressing, and decoding external files run on I/O threads that are counted in `read_cpu_nanos`, so for a Parquet query `cpu_nanos` can be a small fraction of the total.
+
+The bill adds up the CPU time of all queries in a reporting period and truncates the total to whole milliseconds. The cost of a single query is therefore its share of that total, not a separate charge.
+
+A query that fails or is cancelled returns an error and no `profile`, so it has no `cost`.
 
 ### Query logging
 

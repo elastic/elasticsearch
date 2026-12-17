@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169467
+summary: "ESQL:DS: Fold partition-column aggregates and partition-filtered stats"
+type: enhancement

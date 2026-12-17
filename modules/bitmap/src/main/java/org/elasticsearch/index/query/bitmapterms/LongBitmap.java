@@ -13,6 +13,7 @@ import org.apache.lucene.util.NumericUtils;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.roaringbitmap.ArrayContainer;
 import org.roaringbitmap.BitmapContainer;
+import org.roaringbitmap.CharIterator;
 import org.roaringbitmap.Container;
 import org.roaringbitmap.ContainerPointer;
 import org.roaringbitmap.PeekableIntIterator;
@@ -54,6 +55,7 @@ public final class LongBitmap implements BitmapValues {
     private static final long ARRAY_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(ArrayContainer.class);
     private static final long BITMAP_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BitmapContainer.class);
     private static final long RUN_CONTAINER_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(RunContainer.class);
+    private static final int FULL_HASH_MAX_CARDINALITY = 16;
 
     // From the RoaringBitmap format spec; the library keeps these private.
     private static final int SERIAL_COOKIE_NO_RUNCONTAINER = 12346;
@@ -86,12 +88,24 @@ public final class LongBitmap implements BitmapValues {
         long bucketBytes = 0;
         int hashCode = 0;
         int i = 0;
-        for (Map.Entry<Integer, RoaringBitmap> bucket : bucketsByHigh.entrySet()) {
-            highs[i] = bucket.getKey();
-            buckets[i++] = bucket.getValue();
-            cardinality += bucket.getValue().getLongCardinality();
-            bucketBytes += ramBytesUsed(bucket.getValue());
-            hashCode = 31 * hashCode + hash(bucket.getKey(), bucket.getValue());
+        for (Map.Entry<Integer, RoaringBitmap> entry : bucketsByHigh.entrySet()) {
+            int high = entry.getKey();
+            RoaringBitmap bucket = entry.getValue();
+            highs[i] = high;
+            buckets[i++] = bucket;
+            int containers = bucket.getContainerCount();
+            bucketBytes += BUCKET_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * containers) + arrayBytes(
+                (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * containers
+            );
+            int bucketHash = high;
+            for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
+                Container container = pointer.getContainer();
+                int containerCardinality = container.getCardinality();
+                cardinality += containerCardinality;
+                bucketBytes += ramBytesUsed(container, containerCardinality);
+                bucketHash = hashContainer(31 * bucketHash + pointer.key(), container, containerCardinality);
+            }
+            hashCode = 31 * hashCode + bucketHash;
         }
         this.cardinality = cardinality;
         if (cardinality == 0) {
@@ -107,29 +121,21 @@ public final class LongBitmap implements BitmapValues {
     }
 
     /**
-     * The heap one bucket retains: the bitmap, its container index and every container with its
-     * backing array. {@link RoaringBitmap#getLongSizeInBytes()} counts only the payload, which in a
+     * Counts the container and its backing array. {@link RoaringBitmap#getLongSizeInBytes()} counts only the payload, which in a
      * sparse bucket of a few values per container is a small part of the total. Assumes arrays sized
      * to their contents, as deserialization and {@link RoaringBitmap#trim()} leave them.
      */
     // TODO: use the library's figure once RoaringBitmap#getLongSizeInBytes() counts containers and their arrays
     // (https://github.com/RoaringBitmap/RoaringBitmap/issues/258).
-    private static long ramBytesUsed(RoaringBitmap bucket) {
-        int containers = bucket.getContainerCount();
-        long bytes = BUCKET_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * containers) + arrayBytes(
-            (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * containers
-        );
-        for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
-            if (pointer.isBitmapContainer()) {
-                bytes += BITMAP_CONTAINER_SHALLOW_SIZE + arrayBytes(BitmapContainer.MAX_CAPACITY / Byte.SIZE);
-            } else if (pointer.isRunContainer()) {
-                // getArraySizeInBytes includes the run count, which the array does not hold.
-                bytes += RUN_CONTAINER_SHALLOW_SIZE + arrayBytes(pointer.getContainer().getArraySizeInBytes() - Character.BYTES);
-            } else {
-                bytes += ARRAY_CONTAINER_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * pointer.getCardinality());
-            }
+    private static long ramBytesUsed(Container container, int cardinality) {
+        if (container instanceof BitmapContainer) {
+            return BITMAP_CONTAINER_SHALLOW_SIZE + arrayBytes(BitmapContainer.MAX_CAPACITY / Byte.SIZE);
         }
-        return bytes;
+        if (container instanceof RunContainer) {
+            // getArraySizeInBytes includes the run count, which the array does not hold.
+            return RUN_CONTAINER_SHALLOW_SIZE + arrayBytes(container.getArraySizeInBytes() - Character.BYTES);
+        }
+        return ARRAY_CONTAINER_SHALLOW_SIZE + arrayBytes((long) Character.BYTES * cardinality);
     }
 
     private static long arrayBytes(long payload) {
@@ -137,25 +143,20 @@ public final class LongBitmap implements BitmapValues {
     }
 
     /**
-     * Hashes a bucket by each container's key, cardinality, and first and last value.
-     * {@link RoaringBitmap#hashCode()} differs between the array, bitmap and run encodings of the
-     * same values, which {@link RoaringBitmap#equals} treats as equal. The values matter too: Lucene's
-     * caching policy counts uses by hash, so if distinct small bitmaps collided, one-off filters would
-     * look frequent. Each container's bounds are cheap to read, so this costs a few steps per
-     * container, not one per value.
+     * Equal containers must hash alike across array, bitmap, and run encodings.
      */
     // TODO: use RoaringBitmap#hashCode() once it agrees across the array, bitmap and run encodings
     // (https://github.com/RoaringBitmap/RoaringBitmap/pull/878).
-    private static int hash(int high, RoaringBitmap bucket) {
-        int hash = high;
-        for (ContainerPointer pointer = bucket.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
-            Container container = pointer.getContainer();
-            hash = 31 * hash + pointer.key();
-            hash = 31 * hash + pointer.getCardinality();
-            hash = 31 * hash + container.first();
-            hash = 31 * hash + container.last();
+    private static int hashContainer(int hash, Container container, int cardinality) {
+        hash = 31 * hash + cardinality;
+        if (cardinality <= FULL_HASH_MAX_CARDINALITY) {
+            for (CharIterator values = container.getCharIterator(); values.hasNext();) {
+                hash = 31 * hash + values.next();
+            }
+            return hash;
         }
-        return hash;
+        hash = 31 * hash + container.first();
+        return 31 * hash + container.last();
     }
 
     private static SortedMap<Integer, RoaringBitmap> newBuckets() {

@@ -21,15 +21,27 @@ import org.elasticsearch.test.rest.ObjectPath;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
+/**
+ * Rolls a strict columnar data stream over before and after the upgrade, and reads every backing index back, alone and through the
+ * data stream.
+ *
+ * <p>Every document holds nulls in a keyword array. A backing index created while an older node is in the cluster gets the older
+ * index version, so it keeps them unless the old cluster already dropped nulls. The one created by the upgraded cluster drops them.
+ */
 public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTestCase {
 
     private static final String DATA_STREAM = "rolling-columnar";
@@ -48,6 +60,7 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
             "host.name": { "type": "keyword" },
             "method": { "type": "keyword" },
             "tags": { "type": "keyword" },
+            "labels": { "type": "keyword" },
             "message": { "type": "text" },
             "body": { "type": "match_only_text" },
             "length": { "type": "long" }
@@ -61,6 +74,9 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
     private static final Instant BASE_TIMESTAMP = Instant.parse("2024-01-01T00:00:00Z");
 
     private static boolean oldBackingIndexHasColumnarFiles;
+
+    /** Whether the old cluster already dropped null array elements, which an index created before the upgrade then does too. */
+    private static boolean oldClusterDropsNulls;
 
     private final int upgradedNodes;
 
@@ -82,26 +98,27 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
 
         int docs = (OLD_CLUSTER_BULKS + upgradedNodes - 1) * DOCS_PER_BULK;
         ensureGreen(DATA_STREAM);
-        verify(DATA_STREAM, 0, docs);
+        verify(DATA_STREAM, 0, docs, oldClusterDropsNulls);
         if (isFirstMixedCluster()) {
             rollover();
         }
         assertThat(bulkIndex(DATA_STREAM, docs, DOCS_PER_BULK), equalTo(getDataStreamBackingIndexNames(DATA_STREAM).getLast()));
         docs += DOCS_PER_BULK;
-        verify(DATA_STREAM, 0, docs);
+        verify(DATA_STREAM, 0, docs, oldClusterDropsNulls);
         if (isUpgradedCluster()) {
             mergeRolloverAndVerify(docs);
         }
     }
 
     private void createDataStream() throws IOException {
+        oldClusterDropsNulls = clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false);
         putTemplate();
         assertOK(client().performRequest(new Request("PUT", "/_data_stream/" + DATA_STREAM)));
         for (int bulk = 0; bulk < OLD_CLUSTER_BULKS; bulk++) {
             bulkIndex(DATA_STREAM, bulk * DOCS_PER_BULK, DOCS_PER_BULK);
         }
         ensureGreen(DATA_STREAM);
-        verify(DATA_STREAM, 0, OLD_CLUSTER_BULKS * DOCS_PER_BULK);
+        verify(DATA_STREAM, 0, OLD_CLUSTER_BULKS * DOCS_PER_BULK, oldClusterDropsNulls);
         // Read off a merged control index rather than the backing index, whose unmerged segments are compound files that hide the
         // codec's files, and which the upgraded cluster merges later.
         oldBackingIndexHasColumnarFiles = controlIndexHasColumnarFiles();
@@ -116,8 +133,8 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
         assertEsqlText(DATA_STREAM, 0);
         forceMerge(oldBackingIndex);
         forceMerge(mixedBackingIndex);
-        verify(oldBackingIndex, 0, firstMixedDoc);
-        verify(mixedBackingIndex, firstMixedDoc, docs);
+        verify(oldBackingIndex, 0, firstMixedDoc, oldClusterDropsNulls);
+        verify(mixedBackingIndex, firstMixedDoc, docs, oldClusterDropsNulls);
         assertColumnarFiles(oldBackingIndex, oldBackingIndexHasColumnarFiles);
         assertColumnarFiles(mixedBackingIndex, oldBackingIndexHasColumnarFiles);
 
@@ -131,15 +148,16 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
         }
         final int totalDocs = docs + NEW_INDEX_BULKS * DOCS_PER_BULK;
         ensureGreen(DATA_STREAM);
-        verify(newBackingIndex, docs, totalDocs);
+        verify(newBackingIndex, docs, totalDocs, true);
 
         forceMerge(newBackingIndex);
         assertTrue("ColumNAR files in a control index created by the upgraded cluster", controlIndexHasColumnarFiles());
         assertColumnarFiles(newBackingIndex, true);
-        verify(oldBackingIndex, 0, firstMixedDoc);
-        verify(mixedBackingIndex, firstMixedDoc, docs);
-        verify(newBackingIndex, docs, totalDocs);
-        verify(DATA_STREAM, 0, totalDocs);
+        verify(oldBackingIndex, 0, firstMixedDoc, oldClusterDropsNulls);
+        verify(mixedBackingIndex, firstMixedDoc, docs, oldClusterDropsNulls);
+        verify(newBackingIndex, docs, totalDocs, true);
+        verify(DATA_STREAM, 0, totalDocs, oldClusterDropsNulls);
+        assertNullElements(DATA_STREAM, docs, true);
         assertEsqlText(oldBackingIndex, 0);
         assertEsqlText(mixedBackingIndex, firstMixedDoc);
         assertEsqlText(newBackingIndex, docs);
@@ -152,7 +170,7 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
             updateIndexSettings(index, Settings.builder().put("index.number_of_replicas", 1));
         }
         ensureGreen(DATA_STREAM);
-        verify(DATA_STREAM, 0, docs);
+        verify(DATA_STREAM, 0, docs, oldClusterDropsNulls);
     }
 
     private static void rollover() throws IOException {
@@ -210,16 +228,18 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
         return index;
     }
 
+    /** An even document holds a null between the values of {@code labels}, an odd one only a null. */
     private static String doc(int doc) {
         return Strings.format(
             """
-                {"@timestamp":"%s","host.name":"host%d","method":"m%d","tags":["tag-a%d","tag-b%d"],\
+                {"@timestamp":"%s","host.name":"host%d","method":"m%d","tags":["tag-a%d","tag-b%d"],"labels":%s,\
                 "message":"line%d alpha beta","body":"body%d gamma delta","length":%d}""",
             BASE_TIMESTAMP.plusSeconds(doc),
             doc % HOSTS,
             doc % METHODS,
             doc % 3,
             doc % 7,
+            doc % 2 == 0 ? "[\"a\",null,\"b\"]" : "[null]",
             doc,
             doc,
             doc * 1000L
@@ -251,12 +271,47 @@ public class ColumnarIndexModeRollingUpgradeIT extends AbstractRollingUpgradeTes
         return entityAsMap(client().performRequest(request));
     }
 
-    private static void verify(String target, int firstDoc, int lastDoc) throws IOException {
+    /** Verifies documents {@code firstDoc} to {@code lastDoc - 1}, where the index holding {@code firstDoc} drops nulls if {@code dropsNulls}. */
+    private static void verify(String target, int firstDoc, int lastDoc, boolean dropsNulls) throws IOException {
         assertDocCount(client(), target, lastDoc - firstDoc);
         assertTermsAggregation(target, firstDoc, lastDoc);
         assertSortedSearch(target, firstDoc, lastDoc);
         assertTextSearch(target, firstDoc, lastDoc);
         assertEsqlAggregation(target, firstDoc, lastDoc);
+        assertNullElements(target, firstDoc, dropsNulls);
+    }
+
+    /**
+     * Reads back the {@code labels} of the first even document from {@code firstDoc} and of the odd one after it, which hold a null
+     * between values and only a null.
+     */
+    private static void assertNullElements(String target, int firstDoc, boolean dropsNulls) throws IOException {
+        final int valued = firstWithRemainder(firstDoc, 2, 0);
+        final int nullOnly = valued + 1;
+        final Map<String, Object> response = search(target, Strings.format("""
+            { "query": { "match": { "message": "line%d line%d" } } }""", valued, nullOnly));
+        assertThat(ObjectPath.evaluate(response, "hits.total.value"), equalTo(2));
+        final List<Object> hits = ObjectPath.evaluate(response, "hits.hits");
+        for (Object hit : hits) {
+            final Map<String, Object> source = ObjectPath.evaluate(hit, "_source");
+            final String label = target + " " + source.get("message");
+            if (source.get("message").equals("line" + valued + " alpha beta")) {
+                assertThat(
+                    label,
+                    asStrings(source.get("labels")),
+                    dropsNulls ? containsInAnyOrder("a", "b") : containsInAnyOrder("a", null, "b")
+                );
+            } else {
+                assertThat(label, source.get("message"), equalTo("line" + nullOnly + " alpha beta"));
+                if (dropsNulls) {
+                    assertThat(label, source, not(hasKey("labels")));
+                } else {
+                    // A lone null may read back as a null rather than as an array holding one.
+                    assertThat(label, source, hasKey("labels"));
+                    assertThat(label, source.get("labels"), anyOf(nullValue(), equalTo(Collections.singletonList(null))));
+                }
+            }
+        }
     }
 
     private static void assertEsqlAggregation(String target, int firstDoc, int lastDoc) throws IOException {

@@ -302,7 +302,11 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
      *       — each serialised via {@link CountingStreamOutput} then multiplied by
      *       {@link #SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR} to account for Java object overhead
      *       beyond wire bytes (collection nodes in suggest/profile structures, Text shells in
-     *       highlights). CCS clusters are only counted when per-cluster tracking is active
+     *       highlights). Completion option hits are left out of the suggest results when the fetch phase charged them. A
+     *       cross-cluster search that minimizes roundtrips doesn't run that phase for its remote clusters, so their option hits
+     *       are counted here. If it also searched the local cluster, the local option hits are counted twice, since the merged
+     *       response doesn't record which option hits its charge covers.
+     *       CCS clusters are only counted when per-cluster tracking is active
      *       ({@link SearchResponse.Clusters#hasClusterObjects()} is true); for non-CCS searches the
      *       Clusters object holds only three integers already absorbed by {@link #BASE_RESPONSE_OVERHEAD}.
      *       For CCS, per-cluster {@link ShardSearchFailure} entries may overlap with top-level shard
@@ -358,11 +362,12 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
 
         Suggest suggest = response.getSuggest();
         if (suggest != null) {
-            bytes += SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * tryCountSerializedBytes(
-                counter,
-                suggest,
-                "msearch circuit breaker: failed to estimate suggest bytes"
-            );
+            // The fetch phase charges the completion options with the other hits. A cross-cluster search that minimizes roundtrips doesn't
+            // fetch its remote clusters' hits here, so their option hits are counted. The local ones are counted too, even though they
+            // are already charged.
+            boolean optionHitsCharged = response.hasCoordinatorFetchCharge()
+                && Boolean.TRUE.equals(response.getClusters().isCcsMinimizeRoundtrips()) == false;
+            bytes += estimateSuggestBytes(counter, suggest, optionHitsCharged);
         }
 
         SearchProfileResults profileResults = response.getSearchProfileResults();
@@ -386,6 +391,33 @@ public class TransportMultiSearchAction extends HandledTransportAction<MultiSear
         }
 
         return bytes;
+    }
+
+    /**
+     * Estimates the suggest results like {@link #tryCountSerializedBytes}, leaving out the completion option hits if
+     * {@code optionHitsCharged}, since the coordinating node's fetch charge already covers them.
+     */
+    private static long estimateSuggestBytes(CountingStreamOutput counter, Suggest suggest, boolean optionHitsCharged) {
+        // Counts the suggestion and its option hits in one try, so a hit that fails to count never subtracts the fallback.
+        try {
+            counter.reset();
+            suggest.writeTo(counter);
+            long bytes = counter.position();
+            if (optionHitsCharged) {
+                // Null when there are no completion option hits.
+                List<SearchHit> optionHits = suggest.collectCompletionOptionHits(false);
+                for (SearchHit hit : optionHits == null ? List.<SearchHit>of() : optionHits) {
+                    counter.reset();
+                    hit.writeTo(counter);
+                    bytes -= counter.position();
+                }
+            }
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * Math.max(0L, bytes);
+        } catch (Exception e) {
+            counter.reset();
+            logger.warn("msearch circuit breaker: failed to estimate suggest bytes", e);
+            return SERIALISED_BYTES_HEAP_OVERHEAD_FACTOR * SERIALISED_BYTES_FAILURE_FALLBACK;
+        }
     }
 
     /**

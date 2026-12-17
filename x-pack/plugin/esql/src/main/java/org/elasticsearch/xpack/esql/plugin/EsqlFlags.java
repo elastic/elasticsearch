@@ -52,11 +52,10 @@ public class EsqlFlags {
     );
 
     /**
-     * Builds that carry the fetch phase. It is on in snapshot builds and off in release builds unless the
-     * {@code es.esql_fetch_phase_feature_flag_enabled} system property turns it on. It decides whether
-     * {@link #ESQL_FETCH_PHASE} and the {@code fetch_phase} pragma can take effect, and the default of the setting.
+     * Whether a query that reads its indices in more than one execution reads them through one snapshot, see
+     * {@link QuerySnapshots}. On in snapshot builds.
      */
-    public static final FeatureFlag FETCH_PHASE_FEATURE_FLAG = new FeatureFlag("esql_fetch_phase");
+    public static final FeatureFlag QUERY_SNAPSHOT_FEATURE_FLAG = new FeatureFlag("esql_query_snapshot");
 
     /**
      * Lets the coordinator load the columns a query only needs after a {@code TopN} for the rows that survive it, instead
@@ -64,25 +63,22 @@ public class EsqlFlags {
      * {@link FetchPhaseMode#AUTO}. Read on the coordinator when it plans a query, the plan carries the decision to the
      * data nodes. The {@code fetch_phase} pragma overrides it for one query.
      * <p>
-     * The default follows {@link #FETCH_PHASE_FEATURE_FLAG}, so builds with the fetch phase, such as the snapshot builds of
-     * the nightly benchmarks, run it without any configuration. A release build without the flag reports {@code false},
-     * which matches what it does.
+     * On by default. Turning it off on a running cluster makes the queries planned after that load their columns eagerly,
+     * so a cluster can stop the fetch phase without a restart.
      */
     public static final Setting<Boolean> ESQL_FETCH_PHASE = Setting.boolSetting(
         "esql.query.fetch_phase.enabled",
-        FETCH_PHASE_FEATURE_FLAG.isEnabled(),
+        true,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
 
     /**
      * Whether the coordinator may plan the fetch phase: load the columns a query only needs after a {@code TopN} for the
-     * rows that survive it, instead of on every data node for every candidate row. The build and the cluster setting
-     * decide the mode of the cluster. The {@code fetch_phase} pragma of a query overrides it, except {@link #UNAVAILABLE}.
+     * rows that survive it, instead of on every data node for every candidate row. The cluster setting decides the mode
+     * of the cluster. The {@code fetch_phase} pragma of a query overrides it.
      */
     public enum FetchPhaseMode {
-        /** The build does not carry the fetch phase. Nothing turns it on, not even the {@code fetch_phase} pragma. */
-        UNAVAILABLE,
         /** Every plan loads its columns eagerly. */
         DISABLED,
         /** The fetch phase for the plans that can use it and are likely faster with it. */
@@ -151,31 +147,36 @@ public class EsqlFlags {
      * breaker tracks that grows with columns times page width, and consecutive FILLNULLs chain into one pipeline, so they add up.
      */
     // Dynamic, like every other esql.query.* guard. The untracked page-array cost noted above is real, but esql-planning#2419
-    // measured headroom at the default of 1,000 (no OOM, within benchmark noise, flat to 8 concurrent queries), and the hard maximum
-    // of 100,000 bounds the worst case whoever raises it. The sharper parenthesis and binary-operator caps that guard untracked
-    // ANTLR heap are Dynamic too, so there is no safety case for operator-only here; Serverless gates cluster-settings changes anyway.
+    // measured headroom at the default of 1,000 (no OOM, within benchmark noise, flat to 8 concurrent queries). The hard maximum is
+    // 10,000, one order of magnitude above the default: HeapAttackFillNullSweepIT lost both nodes of a small test cluster at 8,000
+    // columns with a SORT, so raising the cap that far is at the cluster admin's own risk. Raise the maximum only once
+    // esql-planning#2725 removes the per-column page-array copies and wider widths have been measured. The sharper parenthesis and
+    // binary-operator caps that guard untracked ANTLR heap are Dynamic too, so there is no safety case for operator-only here;
+    // Serverless gates cluster-settings changes anyway.
     public static final Setting<Integer> ESQL_MAX_FILLNULL_FIELDS = Setting.intSetting(
         "esql.query.max_fillnull_fields",
         // the default of index.mapping.total_fields.limit; HeapAttackFillNullSweepIT measures the cost
         1000,
         1,
-        100_000,
+        10_000,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
 
     /**
-     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. When specified, the time range of
-     * these commands is narrowed to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
+     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. The time range of these commands is narrowed
+     * to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
      * requested range {@code [t1, t2]}, and {@code [now - cap, now]} when no range is requested. The requested range is the one
      * of the request filter and of a {@code WHERE} on {@code @timestamp} ahead of the command, or what both allow if the
      * request has both. A requested range with no upper bound ends now, and the cap of one that ends later than now is
-     * counted back from now.
-     * A warning is returned if the time range is narrowed. Defaults to uncapped.
+     * counted back from now. The cap only moves the start of the range: a range with no upper bound also reads what is
+     * later than now.
+     * A warning is returned if the time range is narrowed. Defaults to one day, as these commands read every time series in
+     * their time range, which is slow over a wide range. {@code -1} removes the cap.
      */
     public static final Setting<TimeValue> ESQL_METRICS_INFO_MAX_TIME_RANGE = Setting.timeSetting(
         "esql.query.metrics_info_max_time_range",
-        TimeValue.MINUS_ONE,
+        TimeValue.timeValueDays(1),
         TimeValue.MINUS_ONE,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
@@ -260,7 +261,7 @@ public class EsqlFlags {
         ESQL_MAX_COMMAND_COUNT.getDefault(Settings.EMPTY),
         ESQL_METRICS_INFO_MAX_TIME_RANGE.getDefault(Settings.EMPTY),
         ESQL_TIME_SERIES_REDUCE_PER_INDEX.getDefault(Settings.EMPTY),
-        fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled(), ESQL_FETCH_PHASE.getDefault(Settings.EMPTY)),
+        fetchPhaseMode(ESQL_FETCH_PHASE.getDefault(Settings.EMPTY)),
         ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getDefault(Settings.EMPTY),
         ESQL_MAX_PARENTHESES_COUNT.getDefault(Settings.EMPTY)
     );
@@ -488,7 +489,7 @@ public class EsqlFlags {
             settings.get(ESQL_MAX_COMMAND_COUNT),
             settings.get(ESQL_METRICS_INFO_MAX_TIME_RANGE),
             settings.get(ESQL_TIME_SERIES_REDUCE_PER_INDEX),
-            fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled(), settings.get(ESQL_FETCH_PHASE)),
+            fetchPhaseMode(settings.get(ESQL_FETCH_PHASE)),
             settings.get(ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION),
             settings.get(ESQL_MAX_PARENTHESES_COUNT)
         );
@@ -533,8 +534,7 @@ public class EsqlFlags {
     }
 
     /**
-     * Test helper that leaves the other flags at their defaults. It sets the mode whatever the feature flag of the test
-     * JVM says, so planner tests behave the same on release builds.
+     * Test helper that leaves the other flags at their defaults.
      */
     public static EsqlFlags withFetchPhase(FetchPhaseMode fetchPhaseMode) {
         return new EsqlFlags(
@@ -593,19 +593,15 @@ public class EsqlFlags {
     }
 
     /**
-     * The only place the feature flag is read for planning. A build without the flag ignores the setting. The setting
-     * turns on {@link FetchPhaseMode#AUTO}: a cluster plans the fetch phase only where it is likely faster.
+     * The setting turns on {@link FetchPhaseMode#AUTO}: a cluster plans the fetch phase only where it is likely faster.
      */
-    static FetchPhaseMode fetchPhaseMode(boolean featureFlagEnabled, boolean settingEnabled) {
-        if (featureFlagEnabled == false) {
-            return FetchPhaseMode.UNAVAILABLE;
-        }
+    static FetchPhaseMode fetchPhaseMode(boolean settingEnabled) {
         return settingEnabled ? FetchPhaseMode.AUTO : FetchPhaseMode.DISABLED;
     }
 
     /**
-     * Whether the coordinator may plan the fetch phase, as far as the build and the cluster setting are concerned. The
-     * {@code fetch_phase} pragma of a query can override it. See {@link FetchPhaseMode}.
+     * Whether the coordinator may plan the fetch phase, as far as the cluster setting is concerned. The {@code fetch_phase}
+     * pragma of a query can override it. See {@link FetchPhaseMode}.
      */
     public FetchPhaseMode fetchPhaseMode() {
         return fetchPhaseMode;

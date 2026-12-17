@@ -91,14 +91,15 @@ public final class ExpandedListFields {
      * Fails for a scan that would read an element field it has no column for, or the list itself as a column beside its
      * expansion, which no query can cause.
      *
-     * @throws IllegalStateException when {@code expandedList} is not a list, has such a field, or is itself a column
+     * @throws IllegalStateException when {@code expandedList} is not a list of structs, has such a field, or is itself a column
      */
     public static void check(@Nullable DatasetField expandedList, List<Attribute> columns, Map<String, String> renames) {
         if (expandedList == null) {
             return;
         }
-        if (expandedList.kind() != DatasetField.Kind.LIST) {
-            throw new IllegalStateException("a scan cannot expand [" + expandedList.name() + "], which is not a list");
+        DatasetField element = expandedList.element();
+        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+            throw new IllegalStateException("a scan cannot expand [" + expandedList.name() + "], which is not a list of structs");
         }
         for (Attribute column : columns) {
             if (PhysicalNames.translate(column.name(), renames).equals(expandedList.name())) {

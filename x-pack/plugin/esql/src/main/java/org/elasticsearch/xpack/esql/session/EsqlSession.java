@@ -4033,20 +4033,23 @@ public class EsqlSession {
             flags
         );
         Analyzer analyzer = new Analyzer(analyzerContext, verifier);
-        LogicalPlan plan = analyzer.analyze(parsed);
         ExemplarsSettings exemplarsSettings = QuerySettings.EXEMPLARS.get(configuration.resolvedSettings());
+        // With exemplars, an INTO is not part of the metrics query: it writes the exemplars, so it is left out of the analysis of the
+        // metrics query, whose columns it would otherwise be checked against, and goes on top of the exemplars query.
+        Into exemplarsInto = exemplarsSettings.enabled() && parsed instanceof Into into ? into : null;
+        LogicalPlan plan = analyzer.analyze(exemplarsInto == null ? parsed : exemplarsInto.child());
         if (exemplarsSettings.enabled()) {
             // The analyzed metrics query is not executed. It is replaced with a query over the resolved exemplar data streams for the
-            // metrics it aggregates; that query is analyzed in turn to resolve its fields.
-            plan = analyzer.analyze(
-                ExemplarsRewriter.exemplarsQuery(
-                    plan,
-                    r.indexResolution().values(),
-                    r.exemplarsResolution(),
-                    exemplarsSettings,
-                    configuration.unlimitedResults()
-                )
+            // metrics it aggregates; that query is analyzed in turn to resolve its fields. An INTO writes every row it is given, with
+            // no default limit, so the exemplars are then unlimited unless the setting limits them.
+            LogicalPlan exemplars = ExemplarsRewriter.exemplarsQuery(
+                plan,
+                r.indexResolution().values(),
+                r.exemplarsResolution(),
+                exemplarsSettings,
+                configuration.unlimitedResults() || exemplarsInto != null
             );
+            plan = analyzer.analyze(exemplarsInto == null ? exemplars : exemplarsInto.replaceChild(exemplars));
         }
         plan.setAnalyzed();
         if (plan instanceof Into into) {

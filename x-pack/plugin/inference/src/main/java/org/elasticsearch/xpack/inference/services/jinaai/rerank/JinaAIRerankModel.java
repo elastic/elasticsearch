@@ -14,7 +14,6 @@ import org.elasticsearch.inference.ModelSecrets;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.xpack.inference.external.action.ExecutableAction;
 import org.elasticsearch.xpack.inference.services.ConfigurationParseContext;
-import org.elasticsearch.xpack.inference.services.ServiceUtils;
 import org.elasticsearch.xpack.inference.services.jinaai.JinaAIModel;
 import org.elasticsearch.xpack.inference.services.jinaai.JinaAIService;
 import org.elasticsearch.xpack.inference.services.jinaai.action.JinaAIActionVisitor;
@@ -22,9 +21,6 @@ import org.elasticsearch.xpack.inference.services.jinaai.request.JinaAIUtils;
 import org.elasticsearch.xpack.inference.services.settings.DefaultSecretSettings;
 
 import java.util.Map;
-import java.util.Objects;
-
-import static org.elasticsearch.xpack.inference.external.request.RequestUtils.buildUri;
 
 public class JinaAIRerankModel extends JinaAIModel {
 
@@ -66,12 +62,16 @@ public class JinaAIRerankModel extends JinaAIModel {
         super(
             new ModelConfigurations(modelId, TaskType.RERANK, JinaAIService.NAME, serviceSettings, taskSettings),
             new ModelSecrets(secretSettings),
-            Objects.requireNonNullElse(ServiceUtils.createOptionalUri(uri), buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build))
+            resolveUri(uri, serviceSettings, DEFAULT_URI_BUILDER)
         );
     }
 
     public JinaAIRerankModel(ModelConfigurations modelConfigurations, ModelSecrets modelSecrets) {
-        super(modelConfigurations, modelSecrets, buildUri(JinaAIService.NAME, DEFAULT_URI_BUILDER::build));
+        super(
+            modelConfigurations,
+            modelSecrets,
+            resolveUri(null, (JinaAIRerankServiceSettings) modelConfigurations.getServiceSettings(), DEFAULT_URI_BUILDER)
+        );
     }
 
     private JinaAIRerankModel(JinaAIRerankModel model, JinaAIRerankTaskSettings taskSettings) {

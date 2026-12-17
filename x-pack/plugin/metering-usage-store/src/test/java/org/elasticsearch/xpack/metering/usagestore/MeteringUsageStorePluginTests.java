@@ -51,16 +51,16 @@ public class MeteringUsageStorePluginTests extends ESTestCase {
         assertThat(plugin.getSettings(), empty());
     }
 
-    public void testRegistersTheStoreUsageApiWithTheFeatureFlagOn() {
+    public void testRegistersTheUsageApisWithTheFeatureFlagOn() {
         MeteringUsageStorePlugin plugin = new MeteringUsageStorePlugin(true);
         assertThat(
             plugin.getActions().stream().map(handler -> handler.getAction()).toList(),
-            contains(sameInstance(StoreUsageAction.INSTANCE))
+            contains(sameInstance(StoreUsageAction.INSTANCE), sameInstance(GetUsageTotalsAction.INSTANCE))
         );
         ActionPlugin.RestHandlersServices services = new ActionPlugin.RestHandlersServices(Settings.EMPTY, null, null, null);
         assertThat(
             plugin.getRestHandlers(services, () -> DiscoveryNodes.EMPTY_NODES, feature -> true),
-            contains(instanceOf(RestStoreUsageAction.class))
+            contains(instanceOf(RestStoreUsageAction.class), instanceOf(RestGetUsageTotalsAction.class))
         );
     }
 

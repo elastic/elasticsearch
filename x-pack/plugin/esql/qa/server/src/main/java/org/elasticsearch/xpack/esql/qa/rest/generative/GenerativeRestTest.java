@@ -147,7 +147,12 @@ public abstract class GenerativeRestTest extends ESRestTestCase implements Query
             // CHANGE_POINT + STATS + INLINE STATS causes the physical plan optimizer to lose the
             // $$field$converted_to$type reference that ExternalSourceResolver introduces when merging
             // schemas across heterogeneous sources (external parquet dataset + ES index).
-            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*"
+            ".*Plan \\[AggregateExec\\[.*optimized incorrectly due to missing references.*\\$\\$.*\\$converted_to\\$.*",
+            // GenerativeIT randomizes esql.query.settings.wildcards_match_datasets. With it off, a wildcard such as
+            // "parque*" matches no dataset, and the generator cannot know that. A LOOKUP JOIN after a FROM that matches
+            // nothing then reports "Unknown index" for its lookup index, although that index exists: the lookup index is
+            // not resolved when the source resolved to nothing.
+            "Unknown index \\[[^\\]]*_lookup\\]"
         ),
         GenerativeFeature.EQL,
         Set.of(

@@ -42,14 +42,9 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
         }
         final BlockStates states = cache.states(key);
         // No room for an entry, or nothing to skip or emit in what has been seen of this segment: the wrapped iterator alone.
-        if (states == null || states.blockCount() == 0) {
+        if (states == null || states.blockCount() == 0 || states.worthReading() == false) {
             return matches;
         }
-        if (states.worthReading() == false) {
-            Counters.QUERIES_BYPASSED.increment();
-            return matches;
-        }
-        Counters.QUERIES_WRAPPED.increment();
         TwoPhaseIterator inner = TwoPhaseIterator.unwrap(matches);
         if (inner == null) {
             inner = new EveryCandidate(matches);
@@ -136,38 +131,31 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
         while (doc < upTo) {
             final int block = doc >>> shift;
             final int segmentEnd = Math.min(states.blockEnd(block), upTo);
-            final byte blockState = states.get(block);
-            // The block the iterator was moved into has been counted by that move, unless a bulk read moved it.
-            if (approximation.firstVisit(block)) {
-                Counters.visited(blockState);
-            }
-            switch (blockState) {
+            switch (states.get(block)) {
                 case BlockStates.ALL -> {
                     bitSet.set(doc - offset, segmentEnd - offset);
-                    doc = approximation.skipTo(segmentEnd);
+                    doc = approximation.advance(segmentEnd);
                 }
                 // Another search may have decided the block since this one stopped on a candidate in it.
-                case BlockStates.NONE -> doc = approximation.skipTo(segmentEnd);
+                case BlockStates.NONE -> doc = approximation.advance(segmentEnd);
                 case BlockStates.UNKNOWN, BlockStates.MIXED -> {
                     // The blocks that have to be read are read together, in one call: a wrapped iterator that can hop over
                     // a stretch it has no use for does so once, and not once a block, and a call a block is most of what
                     // the cache would cost on a column the wrapped iterator scans for next to nothing.
                     int lastBlock = block;
                     int end = segmentEnd;
-                    boolean undecided = blockState == BlockStates.UNKNOWN;
+                    boolean undecided = states.get(block) == BlockStates.UNKNOWN;
                     while (end < upTo) {
                         final byte next = states.get(lastBlock + 1);
                         if (next == BlockStates.ALL || next == BlockStates.NONE) {
                             break;
                         }
-                        Counters.visited(next);
                         undecided |= next == BlockStates.UNKNOWN;
                         lastBlock++;
                         end = Math.min(states.blockEnd(lastBlock), upTo);
                     }
-                    approximation.firstVisit(lastBlock);
                     readRun(doc, end, block, lastBlock, undecided, bitSet, offset);
-                    doc = approximation.skipTo(end);
+                    doc = approximation.advance(end);
                 }
                 default -> throw new AssertionError("unknown block state");
             }
@@ -216,10 +204,6 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
          */
         private int stateBlock = -1;
         private byte state;
-        /** Whether landing in a block is counted: not when a bulk read moves the iterator, which counts the blocks it goes through itself. */
-        private boolean counting = true;
-        /** The block whose visit was last counted, so that a block the iterator stays in, or that a bulk read begins in, is counted once. */
-        private int countedBlock = -1;
 
         Approximation(DocIdSetIterator in, BlockStates states, BlockRecorder recorder) {
             this.in = in;
@@ -243,31 +227,6 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
             return state;
         }
 
-        /** Whether {@code block} has not been counted as visited yet, and if so counts it as the one that was. */
-        boolean firstVisit(int block) {
-            if (block == countedBlock) {
-                return false;
-            }
-            countedBlock = block;
-            return true;
-        }
-
-        private void landedIn(int block, byte blockState) {
-            if (counting && firstVisit(block)) {
-                Counters.visited(blockState);
-            }
-        }
-
-        /** As {@link #advance}, for a bulk read that counts the block it lands in itself; a block skipped on the way is still counted. */
-        int skipTo(int target) throws IOException {
-            counting = false;
-            try {
-                return advance(target);
-            } finally {
-                counting = true;
-            }
-        }
-
         @Override
         public int nextDoc() throws IOException {
             // Asked again once it has run out, as a conjunction does, and one more than the last document overflows.
@@ -284,12 +243,10 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
                 final int block = at >>> shift;
                 final byte blockState = stateOf(block);
                 if (blockState == BlockStates.NONE) {
-                    Counters.visited(BlockStates.NONE);
                     at = states.blockEnd(block);
                     continue;
                 }
                 if (blockState == BlockStates.ALL) {
-                    landedIn(block, BlockStates.ALL);
                     return doc = at;
                 }
                 int candidate = in.docID();
@@ -305,20 +262,16 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
                 final int limit = candidate == NO_MORE_DOCS ? maxDoc : candidate;
                 final int allStart = states.anyAll() ? firstAllBlockStart(block + 1, limit) : -1;
                 if (allStart >= 0) {
-                    landedIn(allStart >>> shift, BlockStates.ALL);
                     return doc = allStart;
                 }
                 if (candidate == NO_MORE_DOCS) {
                     return doc = NO_MORE_DOCS;
                 }
                 final int candidateBlock = candidate >>> shift;
-                final byte candidateState = stateOf(candidateBlock);
-                if (candidateState == BlockStates.NONE) {
-                    Counters.visited(BlockStates.NONE);
+                if (stateOf(candidateBlock) == BlockStates.NONE) {
                     at = states.blockEnd(candidateBlock);
                     continue;
                 }
-                landedIn(candidateBlock, candidateState);
                 return doc = candidate;
             }
         }

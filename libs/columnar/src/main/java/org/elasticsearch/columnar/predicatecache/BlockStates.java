@@ -89,7 +89,6 @@ public final class BlockStates {
             }
             if (words.compareAndSet(word, before, (before & ~(3L << at)) | ((long) state << at))) {
                 (state == MIXED ? mixedBlocks : usefulBlocks).incrementAndGet();
-                Counters.decided(state);
                 break;
             }
         }

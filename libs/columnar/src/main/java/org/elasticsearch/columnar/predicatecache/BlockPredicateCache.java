@@ -65,28 +65,6 @@ public final class BlockPredicateCache implements Releasable {
         maxTotalBytes = bytes;
     }
 
-    /** What the caches of this process hold and have done; see {@link BlockPredicateCacheStats}. */
-    public static BlockPredicateCacheStats stats() {
-        return new BlockPredicateCacheStats(
-            Counters.CACHES_OPENED.sum() - Counters.CACHES_CLOSED.sum(),
-            Counters.ENTRIES_CREATED.sum() - Counters.ENTRIES_REMOVED.sum(),
-            totalBytes.get(),
-            Counters.ENTRY_HITS.sum(),
-            Counters.ENTRIES_CREATED.sum(),
-            Counters.ENTRIES_REFUSED.sum(),
-            Counters.EVICTIONS.sum(),
-            Counters.QUERIES_WRAPPED.sum(),
-            Counters.QUERIES_BYPASSED.sum(),
-            Counters.BLOCKS_DECIDED_NONE.sum(),
-            Counters.BLOCKS_DECIDED_ALL.sum(),
-            Counters.BLOCKS_DECIDED_MIXED.sum(),
-            Counters.BLOCKS_SKIPPED.sum(),
-            Counters.BLOCKS_EMITTED.sum(),
-            Counters.BLOCKS_READ_MIXED.sum(),
-            Counters.BLOCKS_READ_UNKNOWN.sum()
-        );
-    }
-
     /** What every cache of the node holds, as it has charged itself for it. */
     public static long totalRamBytesUsed() {
         return totalBytes.get();
@@ -148,7 +126,6 @@ public final class BlockPredicateCache implements Releasable {
         this.blockShift = blockShift;
         this.maxEntries = maxEntries;
         this.maxBytes = maxBytes;
-        Counters.CACHES_OPENED.increment();
     }
 
     public BlockPredicateCache(int maxDoc, int blockShift, int maxEntries) {
@@ -168,16 +145,13 @@ public final class BlockPredicateCache implements Releasable {
     public synchronized BlockStates states(Object key) {
         final BlockStates found = entries.get(key);
         if (found != null) {
-            Counters.ENTRY_HITS.increment();
             return found;
         }
         if (closed) {
-            Counters.ENTRIES_REFUSED.increment();
             return null;
         }
         final long entryBytes = BlockStates.ramBytesUsed(BlockStates.blockCount(maxDoc, blockShift)) + ENTRY_OVERHEAD_BYTES;
         if (entryBytes > maxBytes) {
-            Counters.ENTRIES_REFUSED.increment();
             return null;
         }
         while (entries.isEmpty() == false && (entries.size() >= maxEntries || bytes + entryBytes > maxBytes)) {
@@ -186,7 +160,6 @@ public final class BlockPredicateCache implements Releasable {
         // The node's ceiling is shared, so this cache gives up its own least recently used for room before it refuses.
         while (reserve(entryBytes) == false) {
             if (entries.isEmpty()) {
-                Counters.ENTRIES_REFUSED.increment();
                 return null;
             }
             evictEldest();
@@ -194,7 +167,6 @@ public final class BlockPredicateCache implements Releasable {
         bytes += entryBytes;
         final BlockStates created = new BlockStates(maxDoc, blockShift);
         entries.put(key, created);
-        Counters.ENTRIES_CREATED.increment();
         return created;
     }
 
@@ -203,8 +175,6 @@ public final class BlockPredicateCache implements Releasable {
         final BlockStates states = eldest.next();
         eldest.remove();
         release(states.ramBytesUsed() + ENTRY_OVERHEAD_BYTES);
-        Counters.EVICTIONS.increment();
-        Counters.ENTRIES_REMOVED.increment();
     }
 
     private void release(long entryBytes) {
@@ -214,7 +184,6 @@ public final class BlockPredicateCache implements Releasable {
 
     /** Forgets everything, so the next query of each kind starts with every block unknown. */
     public synchronized void clear() {
-        Counters.ENTRIES_REMOVED.add(entries.size());
         entries.clear();
         totalBytes.addAndGet(-bytes);
         bytes = 0;
@@ -224,9 +193,6 @@ public final class BlockPredicateCache implements Releasable {
     @Override
     public synchronized void close() {
         clear();
-        if (closed == false) {
-            Counters.CACHES_CLOSED.increment();
-        }
         closed = true;
     }
 

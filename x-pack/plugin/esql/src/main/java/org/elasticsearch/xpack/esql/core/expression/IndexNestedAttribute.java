@@ -89,8 +89,8 @@ public final class IndexNestedAttribute extends ReferenceAttribute implements Ne
         if (child instanceof NestedEsField inner) {
             return new IndexNestedAttribute(source, null, name, inner, fieldPath + "." + path, Nullability.TRUE, null, false);
         }
-        String childPath = fieldPath + "." + path;
-        String parentPath = childPath.substring(0, childPath.lastIndexOf('.'));
+        String parent = field.childParent(path);
+        String parentPath = parent == null ? fieldPath : fieldPath + "." + parent;
         FieldAttribute mapped = FieldAttribute.ofMappedField(source, parentPath, name, child, false);
         return mapped instanceof UnsupportedAttribute || mapped.hasTypeConflicts()
             ? mapped

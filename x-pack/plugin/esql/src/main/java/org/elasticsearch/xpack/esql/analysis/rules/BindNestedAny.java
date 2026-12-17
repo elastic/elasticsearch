@@ -543,7 +543,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             column = list;
             String relative = attribute.name().substring(list.name().length() + 1);
             DatasetField read = datasetField(list, relative, nested);
-            requireValue(nested, attribute.name(), read != null && read.dataType() != DataType.UNSUPPORTED);
+            requireValue(nested, attribute.name(), read != null && read.kind() == DatasetField.Kind.VALUE);
             Attribute channel = list.field().name().equals(list.name())
                 ? attribute
                 : attribute.withName(list.field().name() + "." + relative);

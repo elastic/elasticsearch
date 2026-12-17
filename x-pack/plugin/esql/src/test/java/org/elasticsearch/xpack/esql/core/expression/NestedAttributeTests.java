@@ -360,6 +360,9 @@ public class NestedAttributeTests extends ESTestCase {
         assertTrue(child.hasTypeConflicts());
         assertThat(field.childType("v"), equalTo(child.dataType()));
         assertThat(child.parentName(), equalTo("orders.items"));
+        // A known gap: before a cast, the child of a renamed column names its field by the column's new name, which is no
+        // field of the index. The planning of the read has to take the field from the column's field path and the child's
+        assertThat(child.fieldName().string(), equalTo("i.v"));
         assertThat(((FieldAttribute) items.children(Source.EMPTY).get("dims.w")).parentName(), equalTo("orders.items.dims"));
         // the same child of the column under its own name in the index
         IndexNestedAttribute unrenamed = new IndexNestedAttribute(

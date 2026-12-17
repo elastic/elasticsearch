@@ -101,6 +101,23 @@ public class NestedEsFieldTests extends ESTestCase {
         assertNotEquals(parent(Map.of()), field);
     }
 
+    /** What holds a child field is what the walk of the mapping gave, also for a name that holds a dot. */
+    public void testChildParent() {
+        EsField dims = new EsField(
+            "dims",
+            DataType.OBJECT,
+            Map.of("w", value("w", DataType.DOUBLE)),
+            false,
+            EsField.TimeSeriesFieldType.NONE
+        );
+        NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "dims", dims, "a.b", value("a.b", DataType.KEYWORD)));
+        assertThat(field.childFields().keySet(), contains("a.b", "dims.w", "qty"));
+        assertNull(field.childParent("qty"));
+        assertThat(field.childParent("dims.w"), equalTo("dims"));
+        assertNull(field.childParent("a.b"));
+        assertNull(field.childParent("nope"));
+    }
+
     /** It is written as a plain {@link EsField}, so the bytes are those of the field without the nested fields. */
     public void testIsWrittenAsEsField() throws IOException {
         EsField plain = parent(Map.of());

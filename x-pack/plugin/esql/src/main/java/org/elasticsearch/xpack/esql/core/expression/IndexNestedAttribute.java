@@ -42,9 +42,10 @@ public final class IndexNestedAttribute extends NestedAttribute {
     }
 
     /**
-     * One field attribute for each field of a nested object, holding that field as the shards load it. An object is walked
-     * into, a field indexed in more than one way gives its other forms too, as {@code note.keyword} below {@code note}, and a
-     * nested object below another is not told apart from the other fields.
+     * One field attribute for each field of a nested object, holding that field as the shards load it, built as the columns
+     * of an index are: a small number is widened, and a field of an unsupported type is an unsupported attribute. An object is
+     * walked into, a field indexed in more than one way gives its other forms too, as {@code note.keyword} below {@code note},
+     * and a nested object below another is not told apart from the other fields.
      * <p>
      * Each is named by where it is in the index, {@code items.qty}, and not after this column: the name of a field attribute
      * is the field a shard loads, so a column the query renamed to {@code i} still gives {@code items.qty}. Naming the
@@ -57,18 +58,24 @@ public final class IndexNestedAttribute extends NestedAttribute {
         return children;
     }
 
+    /** As {@code Analyzer.mappingAsAttributes} gives the columns of an index: by the mapping's keys, widened, with what is unsupported saying so. */
     private void collect(Source source, String prefix, Map<String, EsField> fields, SortedMap<String, List<Attribute>> children) {
-        for (EsField child : fields.values()) {
-            String path = prefix + child.getName();
-            if (child.getDataType() == DataType.OBJECT) {
-                collect(source, path + ".", child.children(), children);
+        for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+            EsField child = entry.getValue();
+            if (child == null) {
                 continue;
             }
-            String childName = sourcePath() + "." + path;
-            String parentName = childName.substring(0, childName.lastIndexOf('.'));
-            children.put(path, List.of(new FieldAttribute(source, parentName, null, childName, child)));
-            // A field indexed in more than one way has its other forms below it, as a text field has its keyword
-            collect(source, path + ".", child.children(), children);
+            // The key and not the field's own name, which is the full path for some unsupported fields
+            String path = prefix + entry.getKey();
+            Map<String, EsField> below = child.children();
+            child = child.withWidenedSmallNumeric();
+            // An object is no column. Its fields are, and so are the other forms of a field indexed in more than one way
+            if (DataType.isPrimitive(child.getDataType())) {
+                String childName = sourcePath() + "." + path;
+                String parentName = childName.substring(0, childName.lastIndexOf('.'));
+                children.put(path, List.of(FieldAttribute.ofMappedField(source, parentName, childName, child, false)));
+            }
+            collect(source, path + ".", below, children);
         }
     }
 

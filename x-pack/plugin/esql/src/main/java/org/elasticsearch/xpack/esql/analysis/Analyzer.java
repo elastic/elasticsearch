@@ -806,16 +806,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
-        if (field instanceof UnsupportedEsField uef) {
-            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
-        }
-        if (field instanceof InvalidMappedTsField imtf) {
-            // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
-            // The original types don't matter. We pass a custom error message, anyway, which will fail the query in the verifier.
-            var carrier = new UnsupportedEsField(imtf.getName(), List.of(), null, imtf.getProperties());
-            return new UnsupportedAttribute(source, name, carrier, imtf.errorMessage());
-        }
-        return new FieldAttribute(source, parentName, null, name, field, synthetic);
+        return FieldAttribute.ofMappedField(source, parentName, name, field, synthetic);
     }
 
     private static void mappingAsAttributes(List<Attribute> list, Source source, String parentName, Map<String, EsField> mapping) {

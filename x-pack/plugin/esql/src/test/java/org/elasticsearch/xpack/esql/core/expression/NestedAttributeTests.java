@@ -11,6 +11,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
@@ -159,5 +160,33 @@ public class NestedAttributeTests extends ESTestCase {
         FieldAttribute qty = (FieldAttribute) items.children(Source.EMPTY).get("qty").getFirst();
         assertThat(qty.fieldName().string(), equalTo("orders.items.qty"));
         assertThat(qty.parentName(), equalTo("orders.items"));
+    }
+
+    /** A child is built as a column of an index is: a small number is widened, and an unsupported type says so. */
+    public void testChildrenAreWidenedAndUnsupportedOnesSaySo() {
+        EsField field = new EsField(
+            "items",
+            DataType.UNSUPPORTED,
+            Map.of("n", leaf("n", DataType.SHORT), "shape", new UnsupportedEsField("shape", List.of("some_type"))),
+            false,
+            EsField.TimeSeriesFieldType.NONE
+        );
+        SortedMap<String, List<Attribute>> children = attribute(field).children(Source.EMPTY);
+        assertThat(children.get("n").getFirst().dataType(), equalTo(DataType.INTEGER));
+        assertThat(children.get("shape").getFirst(), instanceOf(UnsupportedAttribute.class));
+    }
+
+    /** The path of a child is the key it is mapped under, also where the field's own name is something else. */
+    public void testChildrenAreNamedByTheKeysOfTheMapping() {
+        EsField field = new EsField(
+            "items",
+            DataType.UNSUPPORTED,
+            Map.of("qty", leaf("items.qty", DataType.LONG)),
+            false,
+            EsField.TimeSeriesFieldType.NONE
+        );
+        SortedMap<String, List<Attribute>> children = attribute(field).children(Source.EMPTY);
+        assertThat(children.keySet(), contains("qty"));
+        assertThat(((FieldAttribute) children.get("qty").getFirst()).fieldName().string(), equalTo("items.qty"));
     }
 }

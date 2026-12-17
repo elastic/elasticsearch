@@ -965,8 +965,8 @@ public enum RangeType {
 
     /**
      * Encodes the ranges in the order given, duplicates included, in the same layout as {@link #encodeRanges}. Strict columnar indices
-     * use it so a document's ranges come back in source order. Readers that need the ranges sorted, such as the range histograms, sort
-     * them after decoding.
+     * use it so a document's ranges come back in source order. Aggregations and scripts read the ranges sorted and deduplicated anyway,
+     * through the field's fielddata.
      */
     public abstract BytesRef encodeRangesInOrder(List<RangeFieldMapper.Range> ranges) throws IOException;
 

@@ -15,13 +15,16 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
  * A dataset column that is a list or a map: the {@link NestedAttribute} whose field is a {@link DatasetField}.
  */
-public final class DatasetFieldAttribute extends NestedAttribute {
+public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute {
+    private final DatasetField field;
+    private final String sourcePath;
 
     public DatasetFieldAttribute(
         Source source,
@@ -33,7 +36,9 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         @Nullable NameId id,
         boolean synthetic
     ) {
-        super(source, qualifier, name, field, sourcePath, nullability, id, synthetic);
+        super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
+        this.field = field;
+        this.sourcePath = sourcePath;
         assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
     }
 
@@ -80,9 +85,38 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         return children;
     }
 
+    /** The field keeps its own name when the attribute is renamed. */
     @Override
     public DatasetField field() {
-        return (DatasetField) super.field();
+        return field;
+    }
+
+    @Override
+    public String sourcePath() {
+        return sourcePath;
+    }
+
+    @Override
+    public ReferenceAttribute copy(Source source, String name, Nullability nullability, @Nullable NameId id, boolean synthetic) {
+        return (ReferenceAttribute) clone(source, null, name, dataType(), nullability, id, synthetic);
+    }
+
+    @Override
+    public Attribute withDataType(DataType type) {
+        throw new UnsupportedOperationException(
+            getClass().getSimpleName() + " obtains its type from the contained " + field.getClass().getSimpleName() + "."
+        );
+    }
+
+    @Override
+    protected int innerHashCode(boolean ignoreIds) {
+        return Objects.hash(super.innerHashCode(ignoreIds), field, sourcePath);
+    }
+
+    @Override
+    protected boolean innerEquals(Object o, boolean ignoreIds) {
+        var other = (DatasetFieldAttribute) o;
+        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(sourcePath, other.sourcePath);
     }
 
     @Override

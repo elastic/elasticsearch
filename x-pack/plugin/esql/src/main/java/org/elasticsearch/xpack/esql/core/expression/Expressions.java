@@ -99,15 +99,16 @@ public final class Expressions {
                     ua.isAlwaysNull()
                 );
                 case NestedAttribute na when keepNestedFields == false -> new ReferenceAttribute(
-                    na.source(),
-                    na.qualifier(),
-                    na.name(),
-                    na.dataType(),
-                    na.nullable(),
+                    exp.source(),
+                    exp.toAttribute().qualifier(),
+                    exp.name(),
+                    exp.dataType(),
+                    exp.nullable(),
                     id,
-                    na.synthetic()
+                    exp.synthetic()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
+                case NestedFieldAttribute nf -> nf.copy(nf.source(), nf.name(), nf.nullable(), id, nf.synthetic());
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(
                     xa.source(),
                     xa.name(),

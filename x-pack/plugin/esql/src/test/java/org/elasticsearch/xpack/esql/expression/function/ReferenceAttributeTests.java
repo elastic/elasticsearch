@@ -12,8 +12,8 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -129,10 +129,10 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     }
 
     /** The column of an index's nested parent is written the same way, so a peer reads a reference without the field. */
-    public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
+    public void testNestedReferenceAttributeIsWrittenAsReferenceAttribute() throws IOException {
         EsField field = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
         NameId id = new NameId();
-        ReferenceAttribute column = new IndexNestedAttribute(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);
+        ReferenceAttribute column = new NestedReferenceAttribute(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);
         ReferenceAttribute reference = new ReferenceAttribute(
             Source.EMPTY,
             null,

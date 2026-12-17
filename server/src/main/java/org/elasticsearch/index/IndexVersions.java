@@ -323,6 +323,7 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_VERSION_AND_POINT_ARRAY_ORDER = def(9_148_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_IGNORES_ENABLED_FALSE = def(9_149_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_MEMBERSHIP_FILTER = def(9_150_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion ID_FIELD_OWN_POSTINGS_FILES = def(9_151_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

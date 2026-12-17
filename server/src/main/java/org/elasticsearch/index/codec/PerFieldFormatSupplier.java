@@ -32,6 +32,9 @@ import org.elasticsearch.index.codec.bloomfilter.ES87BloomFilterPostingsFormat;
 import org.elasticsearch.index.codec.bloomfilter.ES94BloomFilterDocValuesFormat;
 import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdES812PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdLucene104PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.codec.tsdb.TSDBDocValuesFormatSelector;
 import org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormat;
 import org.elasticsearch.index.codec.tsdb.es819.ES819Version3TSDBDocValuesFormat;
@@ -101,11 +104,14 @@ public class PerFieldFormatSupplier {
 
     private final ES87BloomFilterPostingsFormat bloomFilterPostingsFormat;
     static final PostingsFormat DEFAULT_POSTINGS_FORMAT = new Lucene104PostingsFormat();
+    private static final IdPostingsFormat ID_ES812_POSTINGS_FORMAT = new IdES812PostingsFormat();
+    private static final IdPostingsFormat ID_LUCENE104_POSTINGS_FORMAT = new IdLucene104PostingsFormat();
 
     private final MapperService mapperService;
     private final ThreadPool threadPool;
 
     private final PostingsFormat defaultPostingsFormat;
+    private final PostingsFormat idPostingsFormat;
     private final TSDBSyntheticIdPostingsFormat syntheticIdPostingsFormat;
     private final ES94BloomFilterDocValuesFormat idBloomFilterDocValuesFormat;
     private final DocValuesFormat tsdbDocValuesFormat;
@@ -121,6 +127,14 @@ public class PerFieldFormatSupplier {
         this.bloomFilterPostingsFormat = new ES87BloomFilterPostingsFormat(bigArrays, this::internalGetPostingsFormatForField);
         this.threadPool = threadPool;
         this.defaultPostingsFormat = getDefaultPostingsFormat(mapperService);
+        this.idPostingsFormat = switch (defaultPostingsFormat) {
+            case ES812PostingsFormat ignored -> ID_ES812_POSTINGS_FORMAT;
+            case Lucene104PostingsFormat ignored -> ID_LUCENE104_POSTINGS_FORMAT;
+            default -> {
+                assert false : "no id postings format for the default postings format [" + defaultPostingsFormat.getName() + "]";
+                yield defaultPostingsFormat;
+            }
+        };
         this.knnVectorsFormat = getDefaultKnnVectorsFormat(mapperService, threadPool);
         this.syntheticIdPostingsFormat = new TSDBSyntheticIdPostingsFormat();
         // NOTE: built once per supplier and reused across every getDocValuesFormatForField
@@ -219,14 +233,22 @@ public class PerFieldFormatSupplier {
             }
             IndexSettings indexSettings = mapperService.getIndexSettings();
             IndexVersion indexVersion = indexSettings.getIndexVersionCreated();
-            if (mapper instanceof IdFieldMapper
-                && (indexVersion.between(
+            if (mapper instanceof IdFieldMapper) {
+                if (indexSettings.isStateless() && indexVersion.onOrAfter(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES)) {
+                    // Uses the same underlying postings format as the one by the default postings format, however using the id postings
+                    // format, so the `_id`s land in files of their own (see `IdPostingsFormat`). Only stateless needs this so it can
+                    // prewarm the `_id` terms dictionary after a relocation.
+                    return idPostingsFormat;
+                }
+                if (indexVersion.between(
                     IndexVersions.ID_FIELD_USE_ES812_POSTINGS_FORMAT,
                     IndexVersions.ID_FIELD_USE_DEFAULT_POSTINGS_FORMAT
-                ) || IndexSettings.createdInStateful95(indexVersion, indexSettings.isStateless()))) {
-                // The default posting format doesn't handle randomly generated IDs well during merging. Several cases have been reported
-                // where a single merge thread uses disproportionate jvm heap memory just for Lucene103BlockTreeTermsWriter.TermsWriter.
-                return es812PostingsFormat;
+                ) || IndexSettings.createdInStateful95(indexVersion, indexSettings.isStateless())) {
+                    // The default posting format doesn't handle randomly generated IDs well during merging. Several cases
+                    // have been reported where a single merge thread uses disproportionate jvm heap memory just
+                    // for Lucene103BlockTreeTermsWriter.TermsWriter.
+                    return es812PostingsFormat;
+                }
             }
         }
 

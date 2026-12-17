@@ -277,7 +277,7 @@ final class PageColumnReader implements Releasable {
         // response Warning, a null sink (fail_fast) fails the read.
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        if (DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
+        if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
             Block physical = decodeBatchAs(fileType, maxRows, blockFactory);
             try {
                 return DeclaredTypeCoercions.castBlock(
@@ -590,7 +590,7 @@ final class PageColumnReader implements Releasable {
         }
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        boolean castSurvivors = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        boolean castSurvivors = ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null);
         assert castSurvivors == false || failedPositionSink == null : "cast failures would be reported in survivor coordinates";
         Block full = castSurvivors ? decodeBatchAs(fileType, maxRows, blockFactory) : readBatch(maxRows, blockFactory);
         Block survivors = filterAndRelease(full, survivorPositions, survivorCount, blockFactory);
@@ -675,7 +675,7 @@ final class PageColumnReader implements Releasable {
         // policy the same value fails, after the whole batch has decoded rather than at its own run.
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        boolean coerceOnce = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        boolean coerceOnce = ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null);
 
         List<Block> chunks = new ArrayList<>();
         int cursor = 0;

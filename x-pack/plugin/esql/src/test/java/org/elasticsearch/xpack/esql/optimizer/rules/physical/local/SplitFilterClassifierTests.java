@@ -461,6 +461,17 @@ public class SplitFilterClassifierTests extends ESTestCase {
 
     // --- IS NOT NULL ---
 
+    /** An unsupported column reads as null in every row, also from a file whose statistics count values for it. */
+    public void testNullChecksOnAnUnsupportedColumnIgnoreTheStatistics() {
+        ReferenceAttribute unsupported = referenceAttribute(COL, DataType.UNSUPPORTED);
+        for (long nulls : new long[] { 0L, 50L, 100L }) {
+            SplitStats stats = colStats(COL, 30L, 50L, 100L, nulls);
+            boolean implicitNulls = randomBoolean();
+            assertEquals(MATCH, classifyExpression(isNull(unsupported), stats, implicitNulls));
+            assertEquals(MISS, classifyExpression(isNotNull(unsupported), stats, implicitNulls));
+        }
+    }
+
     public void testIsNotNullMatchWhenNoNulls() {
         assertEquals(MATCH, classify(isNotNull(AGE), STATS_30_50));
     }

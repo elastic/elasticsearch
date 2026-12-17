@@ -566,6 +566,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertThat(
+                "Page 1 must be served from the prefix cache, so the parked Page-2 LIST is the only LIST so far",
+                CountingStorageProvider.listingPages(),
+                equalTo(1L)
+            );
             assertBusy(
                 () -> assertThat(
                     "Page-1 split must start reading while Page-2 LIST is parked, read=" + CountingStorageProvider.pathsRead(),

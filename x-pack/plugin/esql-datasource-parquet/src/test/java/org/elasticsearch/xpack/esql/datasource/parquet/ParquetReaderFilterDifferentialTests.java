@@ -99,7 +99,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -2402,15 +2401,16 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
 
     /**
      * <b>Guard test</b> for the physical type matrix of declared {@code ip} columns:
-     * {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, {@code BINARY DECIMAL}, {@code LIST<string>},
-     * and bare {@code repeated BINARY}.
+     * raw {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, raw {@code FIXED_LEN_BYTE_ARRAY(4)},
+     * unannotated {@code BINARY} text, {@code BINARY DECIMAL}, {@code LIST<string>}, and bare
+     * {@code repeated BINARY}.
      *
      * <p>Scenario: each physical representation is read with declared {@code DataType.IP} under
      * {@link ErrorPolicy#PERMISSIVE}. Asserts that the pushed path matches the unpushed path and
      * fixed expected ID sets for {@code ==}, {@code IN}, and {@code IS NULL}. An ungated
-     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} either mis-prunes ASCII-in-FLBA16,
-     * falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/{@code BINARY DECIMAL},
-     * or throws / drops rows on repeated/list columns.
+     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} mis-prunes raw binary or text
+     * encodings, falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/
+     * {@code BINARY DECIMAL}, or throws / drops rows on repeated/list columns.
      */
     public void testDeclaredIpPhysicalTypeMatrixGuard() throws IOException {
         List<Expression> uncoercibleFilters = List.of(
@@ -2432,12 +2432,13 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip")),
                 3,
                 (i, g) -> {
-                    String[] vals = { "2001:0db8:0:0::1", "2001:0db8:0:0::2", "not-an-ip-16byte" };
-                    byte[] bytes = vals[i].getBytes(StandardCharsets.US_ASCII);
-                    assertEquals(16, bytes.length);
-                    g.add("src_ip", Binary.fromConstantByteArray(bytes));
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("fe80::ff").bytes));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("::ffff:192.168.1.1").bytes));
+                    }
                 },
-                List.of(eq(SRC_IP, "2001:db8::1", DataType.IP), in(SRC_IP, DataType.IP, "2001:db8::1", "2001:db8::2"), isNull(SRC_IP)),
+                List.of(eq(SRC_IP, "fe80::ff", DataType.IP), in(SRC_IP, DataType.IP, "fe80::ff", "192.168.1.1"), isNull(SRC_IP)),
                 List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
             ),
             new PhysicalIpCase(
@@ -2448,15 +2449,41 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                         .as(LogicalTypeAnnotation.uuidType())
                         .named("src_ip")
                 ),
-                2,
+                3,
                 (i, g) -> {
-                    byte[] uuidBytes = new byte[16];
-                    uuidBytes[0] = (byte) (i + 1);
-                    uuidBytes[15] = (byte) (0x10 + i);
-                    g.add("src_ip", Binary.fromConstantByteArray(uuidBytes));
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("fe80::1").bytes));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("::ffff:10.0.0.1").bytes));
+                    }
                 },
-                uncoercibleFilters,
-                uncoercibleExpected
+                List.of(eq(SRC_IP, "fe80::1", DataType.IP), in(SRC_IP, DataType.IP, "fe80::1", "10.0.0.1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
+            ),
+            new PhysicalIpCase(
+                "FIXED_LEN_BYTE_ARRAY(4)",
+                ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(4).named("src_ip")),
+                3,
+                (i, g) -> {
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(new byte[] { 10, 0, 0, 1 }));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(new byte[] { (byte) 192, (byte) 168, 1, 1 }));
+                    }
+                },
+                List.of(eq(SRC_IP, "10.0.0.1", DataType.IP), in(SRC_IP, DataType.IP, "10.0.0.1", "192.168.1.1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
+            ),
+            new PhysicalIpCase(
+                "BINARY_UNANNOTATED_TEXT",
+                ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named("src_ip")),
+                5,
+                (i, g) -> {
+                    String[] vals = { "1::1", "2001:0db8:0:0::1", "10.0.0.1", "2001:db8::1", "not-an-ip" };
+                    g.add("src_ip", Binary.fromString(vals[i]));
+                },
+                List.of(eq(SRC_IP, "1::1", DataType.IP), in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(1L, 2L, 3L), Set.of(4L))
             ),
             new PhysicalIpCase(
                 "BINARY_DECIMAL",

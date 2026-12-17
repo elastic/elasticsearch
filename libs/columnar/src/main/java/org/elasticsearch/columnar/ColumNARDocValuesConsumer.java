@@ -84,6 +84,7 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
     private final int blockSize;
     private final StringColumnOptionsSelector stringSelector;
     private final FormatVersion writeVersion;
+    private final int blockWindowSize;
 
     private boolean closed = false;
 
@@ -95,13 +96,15 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         ColumnarFieldTypeSelector typeSelector,
         int blockSize,
         StringColumnOptionsSelector stringSelector,
-        FormatVersion writeVersion
+        FormatVersion writeVersion,
+        int blockWindowSize
     ) throws IOException {
         this.pipelineSelector = pipelineSelector;
         this.typeSelector = typeSelector;
         this.blockSize = blockSize;
         this.stringSelector = stringSelector;
         this.writeVersion = writeVersion;
+        this.blockWindowSize = blockWindowSize;
         this.maxDoc = state.segmentInfo.maxDoc();
         this.directory = state.directory;
         this.context = state.context;
@@ -806,7 +809,8 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             directory,
             context,
             outputs,
-            skipIndex
+            skipIndex,
+            blockWindowSize
         );
         fields.add(new FieldEntry(field.number, type, options.singleValued(), metadata));
     }

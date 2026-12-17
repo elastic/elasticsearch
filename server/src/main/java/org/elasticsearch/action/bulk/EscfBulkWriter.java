@@ -25,6 +25,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -108,9 +109,9 @@ public final class EscfBulkWriter implements Releasable {
         int count();
 
         /**
-         * Appends the rows to partition {@code 0} of {@code batch}.
+         * Appends the rows to {@code batch}.
          */
-        void append(EscfBatchBuilder batch) throws IOException;
+        void append(Batch batch) throws IOException;
 
         /**
          * The request that indexes row {@code row}. The writer sets its source.
@@ -123,6 +124,70 @@ public final class EscfBulkWriter implements Releasable {
          */
         default boolean refresh() {
             return false;
+        }
+    }
+
+    /**
+     * The batch of one bulk. Its rows are written either row by row, to partition {@code 0} of {@link #byRow()}, or column by
+     * column, to {@link #byColumn()}, but not both.
+     */
+    public static final class Batch implements Releasable {
+        private final Recycler<BytesRef> recycler;
+        @Nullable
+        private EscfBatchBuilder byRow;
+        @Nullable
+        private EscfColumnBatchBuilder byColumn;
+
+        Batch(Recycler<BytesRef> recycler) {
+            this.recycler = recycler;
+        }
+
+        /**
+         * The builder for rows that are written one at a time, which keeps the shape of their {@code _source}.
+         */
+        public EscfBatchBuilder byRow() {
+            if (byColumn != null) {
+                throw new IllegalStateException("rows written by row to a batch written by column");
+            }
+            if (byRow == null) {
+                byRow = new EscfBatchBuilder(recycler);
+            }
+            return byRow;
+        }
+
+        /**
+         * The builder for rows that are held by column, which only keeps their values, see {@link EscfColumnBatchBuilder}.
+         */
+        public EscfColumnBatchBuilder byColumn() {
+            if (byRow != null) {
+                throw new IllegalStateException("rows written by column to a batch written by row");
+            }
+            if (byColumn == null) {
+                byColumn = new EscfColumnBatchBuilder(recycler);
+            }
+            return byColumn;
+        }
+
+        long ramBytesUsed() {
+            if (byRow != null) {
+                return byRow.ramBytesUsed();
+            }
+            return byColumn == null ? 0 : byColumn.ramBytesUsed();
+        }
+
+        EscfBatch build() {
+            if (byRow != null) {
+                return byRow.buildPartition(0);
+            }
+            if (byColumn != null) {
+                return byColumn.build();
+            }
+            throw new IllegalStateException("no rows written");
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(byRow, byColumn);
         }
     }
 
@@ -150,7 +215,7 @@ public final class EscfBulkWriter implements Releasable {
      * The rows of one bulk and the memory charged for them.
      */
     private final class Chunk implements Releasable {
-        private final EscfBatchBuilder builder = new EscfBatchBuilder(recycler);
+        private final Batch builder = new Batch(recycler);
         private final List<IndexRequest> requests = new ArrayList<>();
         private final IndexingPressure.Coordinating pressure = service.indexingPressure().createCoordinatingOperation(false);
         // the rows counted after indexing pressure rejected them
@@ -228,7 +293,7 @@ public final class EscfBulkWriter implements Releasable {
          */
         private synchronized boolean append(Rows rows, boolean newBulk) throws IOException {
             assert closed == false : "rows added to a closed producer";
-            if (failure != null) {
+            if (abandoned()) {
                 drop();
                 return false;
             }
@@ -350,6 +415,8 @@ public final class EscfBulkWriter implements Releasable {
     private boolean done;
 
     private volatile Exception failure;
+    // set by stop(): the rows not sent are dropped as for a failure, but the writer finishes without one
+    private volatile boolean stopped;
 
     EscfBulkWriter(
         EscfBulkService service,
@@ -408,7 +475,7 @@ public final class EscfBulkWriter implements Releasable {
      * See {@link Producer#hasCapacity()}.
      */
     synchronized boolean hasCapacity() {
-        if (failure != null) {
+        if (abandoned()) {
             return true;
         }
         // otherwise a bulk of this writer settles first
@@ -502,7 +569,7 @@ public final class EscfBulkWriter implements Releasable {
     private void handOver(Chunk chunk) {
         boolean dropped;
         synchronized (this) {
-            dropped = failure != null;
+            dropped = abandoned();
             if (dropped == false) {
                 chunks.add(chunk);
                 if (chunk.tripped) {
@@ -534,7 +601,7 @@ public final class EscfBulkWriter implements Releasable {
             Chunk chunk;
             synchronized (this) {
                 int slots = nodeBelowLimit() ? policy.maxBulksInFlight() : 1;
-                if (chunks.isEmpty() || failure != null || bulksInFlight >= slots) {
+                if (chunks.isEmpty() || abandoned() || bulksInFlight >= slots) {
                     return;
                 }
                 chunk = chunks.poll();
@@ -566,7 +633,7 @@ public final class EscfBulkWriter implements Releasable {
         // the rows are counted in indexing pressure already
         bulk.incrementalState(new BulkRequest.IncrementalState(Map.of(), true));
         try (chunk) {
-            EscfBatch batch = chunk.builder.buildPartition(0);
+            EscfBatch batch = chunk.builder.build();
             // the bulk owns the batch from here on
             bulk.setPreBuiltBatches(Map.of(index, batch));
             for (int i = 0; i < chunk.requests.size(); i++) {
@@ -650,7 +717,7 @@ public final class EscfBulkWriter implements Releasable {
     private void takeBack() {
         List<Producer> holding;
         synchronized (this) {
-            if (failure != null) {
+            if (abandoned()) {
                 return;
             }
             holding = new ArrayList<>(producers);
@@ -686,14 +753,38 @@ public final class EscfBulkWriter implements Releasable {
      * called under a producer's monitor.
      */
     private void fail(Exception e) {
+        abandon(e);
+    }
+
+    /**
+     * Drops the rows not sent yet and takes no more, for a task that was asked to stop and return what it has. Unlike
+     * {@link #close}, this is not a failure: the bulks already sent still index their rows, and {@link #finish} completes
+     * normally once they settle. Does nothing once the writer is done or has failed.
+     */
+    public void stop() {
+        abandon(null);
+    }
+
+    private boolean abandoned() {
+        return failure != null || stopped;
+    }
+
+    /**
+     * Drops every batch not sent, with the failure {@code e} or, if that is {@code null}, without one.
+     */
+    private void abandon(@Nullable Exception e) {
         long dropped = 0;
         List<Releasable> pressure = new ArrayList<>();
         List<Producer> holding;
         synchronized (this) {
-            if (done || failure != null) {
+            if (done || failure != null || (e == null && stopped)) {
                 return;
             }
-            failure = e;
+            if (e == null) {
+                stopped = true;
+            } else {
+                failure = e;
+            }
             for (Chunk chunk : chunks) {
                 dropped += chunk.bytes();
                 pressure.add(chunk.releasePressure());

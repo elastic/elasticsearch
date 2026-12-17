@@ -250,10 +250,8 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         assertAbsent(missingCapacity.id);
         for (int percentile : PERCENTILES) {
             assertClose(
-                measurementForNode(
-                    measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)),
-                    reportedCapacity.id
-                ).getDouble(),
+                measurementForNode(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)), reportedCapacity.id)
+                    .getDouble(),
                 reported.share
             );
         }
@@ -328,8 +326,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         assertAbsent(destination.id);
         for (int percentile : PERCENTILES) {
             assertClose(
-                measurementForNode(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)), source.id)
-                    .getDouble(),
+                measurementForNode(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile)), source.id).getDouble(),
                 sourceDemand.share
             );
         }
@@ -417,10 +414,7 @@ public class SearchLoadUtilizationMetricsTests extends ESTestCase {
         assertThat(nodeIds(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
         assertThat(nodeIds(measurements(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
         for (int percentile : PERCENTILES) {
-            assertThat(
-                nodeIds(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile))),
-                not(hasItem(nodeId))
-            );
+            assertThat(nodeIds(measurements(Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile))), not(hasItem(nodeId)));
         }
     }
 

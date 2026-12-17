@@ -21,9 +21,6 @@ public sealed interface AshConfigResolver {
     /** Returns the configuration to write a field with {@code dims} dimensions. */
     IvfSegmentConfig.AshConfig resolve(int dims);
 
-    /** Query quantization bits, which do not depend on the dimension. */
-    int queryBitsPerDim();
-
     /** Always uses the given configuration, whatever the dimension. */
     static AshConfigResolver fixed(IvfSegmentConfig.AshConfig config) {
         return new Fixed(config);
@@ -34,8 +31,8 @@ public sealed interface AshConfigResolver {
      *
      * @param bitsPerDim the bits per projected dimension the user configured, or {@code null} to derive them
      */
-    static AshConfigResolver dimsDerived(@Nullable Integer bitsPerDim, int queryBitsPerDim) {
-        return new DimsDerived(bitsPerDim, queryBitsPerDim);
+    static AshConfigResolver dimsDerived(@Nullable Integer bitsPerDim) {
+        return new DimsDerived(bitsPerDim);
     }
 
     record Fixed(IvfSegmentConfig.AshConfig config) implements AshConfigResolver {
@@ -43,14 +40,9 @@ public sealed interface AshConfigResolver {
         public IvfSegmentConfig.AshConfig resolve(int dims) {
             return config;
         }
-
-        @Override
-        public int queryBitsPerDim() {
-            return config.queryBitsPerDim();
-        }
     }
 
-    record DimsDerived(@Nullable Integer bitsPerDim, int queryBitsPerDim) implements AshConfigResolver {
+    record DimsDerived(@Nullable Integer bitsPerDim) implements AshConfigResolver {
         public DimsDerived {
             if (bitsPerDim != null) {
                 IvfSegmentConfig.AshConfig.validateBitsPerDim(bitsPerDim);
@@ -59,7 +51,7 @@ public sealed interface AshConfigResolver {
 
         @Override
         public IvfSegmentConfig.AshConfig resolve(int dims) {
-            IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(dims, bitsPerDim, queryBitsPerDim);
+            IvfSegmentConfig.AshConfig config = IvfSegmentConfig.AshConfig.forDims(dims, bitsPerDim);
             // the config fixes the projected dims for exactly this dimension, see AshConfig#forDims
             assert config.projectedDims(dims) == IvfSegmentConfig.AshConfig.defaultProjectedDims(dims)
                 : "config " + config + " projects " + dims + " dims to " + config.projectedDims(dims);

@@ -25,6 +25,7 @@ import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnSource;
@@ -48,6 +49,7 @@ import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.found;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodecForField;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
@@ -367,6 +369,18 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
                 assertEquals("through an overlay", alphaAndBravo, found(new IndexSearcher(hidden), query));
             }
         }
+    }
+
+    public void testAnyOfQueryReportsMemoryThatGrowsWithItsTerms() {
+        final boolean singleValued = randomBoolean();
+        final long one = ((Accountable) anyOf(singleValued, "a")).ramBytesUsed();
+        final String[] many = new String[1_000];
+        for (int i = 0; i < many.length; i++) {
+            many[i] = "a-term-of-some-length-" + i;
+        }
+        final long thousand = ((Accountable) anyOf(singleValued, many)).ramBytesUsed();
+        assertThat(one, greaterThan(0L));
+        assertThat(thousand, greaterThan(one + many.length * 40L));
     }
 
     public void testAnyOfQueryIdentityIsByTermValue() {

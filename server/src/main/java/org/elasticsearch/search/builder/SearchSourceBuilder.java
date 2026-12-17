@@ -38,6 +38,7 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.aggregations.AggregationBuilder;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.PipelineAggregationBuilder;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.collapse.CollapseBuilder;
 import org.elasticsearch.search.fetch.StoredFieldsContext;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
@@ -75,7 +76,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
-import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -2300,7 +2300,7 @@ public final class SearchSourceBuilder implements Writeable, ToXContentObject, R
         return copy;
     }
 
-    public boolean supportsParallelCollection(ToLongFunction<String> fieldCardinality) {
+    public boolean supportsParallelCollection(FieldCardinalityResolver fieldCardinality) {
         if (profile) return false;
 
         if (sorts != null) {

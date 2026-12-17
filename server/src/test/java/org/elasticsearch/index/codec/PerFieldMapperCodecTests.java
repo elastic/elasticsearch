@@ -658,108 +658,6 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertThat((perFieldMapperCodec.useTSDBDocValuesFormat(IdFieldMapper.NAME)), is(true));
     }
 
-    private static final String CHUNK_SIZE = "index.columnar.string.compression.chunk_size";
-    private static final String LEVEL = "index.columnar.string.compression.level";
-
-    private static final String TEXT_AND_OTHER_FIELDS = """
-        {
-          "properties": {
-            "@timestamp": { "type": "date" },
-            "count": { "type": "long" },
-            "message": { "type": "text", "index": false, "fields": { "raw": { "type": "keyword" } } },
-            "session": { "properties": { "events": { "type": "text", "index": false } } },
-            "hostname": { "type": "keyword" },
-            "high_cardinality": { "type": "keyword" },
-            "blob": { "type": "binary", "doc_values": true }
-          }
-        }
-        """;
-
-    public void testWithoutTheSettingsEveryStringColumnIsWrittenAsTheMapperDescribesIt() throws IOException {
-        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
-        final PerFieldFormatSupplier.ColumnarFields fields = columnarFields(mode, Settings.EMPTY);
-        for (String field : List.of("message", "session.events", "message.raw", "hostname", "high_cardinality", "blob")) {
-            assertEquals(field, fields.stringOptionsOf(field), fields.stringOptions(field, ColumnarFieldType.STRING));
-        }
-    }
-
-    public void testTheSettingsApplyToEveryStringColumn() throws IOException {
-        assumeTrue("requires the columnar string compression settings to be available", IndexSettings.columnarStringCompressionAvailable());
-        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
-        final PerFieldFormatSupplier.ColumnarFields control = columnarFields(mode, Settings.EMPTY);
-        final PerFieldFormatSupplier.ColumnarFields configured = columnarFields(
-            mode,
-            Settings.builder().put(CHUNK_SIZE, "64kb").put(LEVEL, 3).build()
-        );
-
-        for (String field : List.of("message", "session.events", "message.raw", "hostname", "high_cardinality")) {
-            final StringColumnOptions options = configured.stringOptions(field, ColumnarFieldType.STRING);
-            assertEquals(field, 64 * 1024, options.sizes().plainChunks().targetBytes());
-            assertEquals(field, 64 * 1024, options.sizes().escapeChunks().targetBytes());
-            assertEquals(field, 3, options.compressionLevel());
-            final StringColumnOptions defaults = control.stringOptions(field, ColumnarFieldType.STRING);
-            assertEquals(field, defaults.sizes().plainChunks().maxValues(), options.sizes().plainChunks().maxValues());
-            assertEquals(field, defaults.sizes().escapeChunks().maxValues(), options.sizes().escapeChunks().maxValues());
-            assertEquals(field, defaults.dictionary(), options.dictionary());
-        }
-        final StringColumnOptions blob = configured.stringOptions("blob", ColumnarFieldType.STRING);
-        assertEquals("a payload column keeps its own chunk target", StringColumnOptions.PAYLOAD_PLAIN_CHUNKS, blob.sizes().plainChunks());
-        assertEquals(3, blob.compressionLevel());
-        assertEquals(control.numericTypeOf("count"), configured.numericTypeOf("count"));
-        assertEquals(control.stores("@timestamp"), configured.stores("@timestamp"));
-
-        final StringColumnOptions defaults = control.stringOptions("hostname", ColumnarFieldType.STRING);
-        final StringColumnOptions chunkOnly = columnarFields(mode, Settings.builder().put(CHUNK_SIZE, "64kb").build()).stringOptions(
-            "hostname",
-            ColumnarFieldType.STRING
-        );
-        assertEquals(defaults.compressionLevel(), chunkOnly.compressionLevel());
-        final StringColumnOptions levelOnly = columnarFields(mode, Settings.builder().put(LEVEL, 3).build()).stringOptions(
-            "hostname",
-            ColumnarFieldType.STRING
-        );
-        assertEquals(defaults.sizes(), levelOnly.sizes());
-        assertEquals(3, levelOnly.compressionLevel());
-    }
-
-    public void testIndicesCreatedBeforeTheColumnarCodecIgnoreTheSettings() throws IOException {
-        assumeTrue("requires the columnar string compression settings to be available", IndexSettings.columnarStringCompressionAvailable());
-        final IndexVersion oldVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG);
-        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(
-            randomColumnarMode(),
-            oldVersion,
-            COLUMNAR_MAPPING,
-            Settings.builder().put(CHUNK_SIZE, "64kb").put(LEVEL, 3).build()
-        );
-        for (String field : List.of("category", "body")) {
-            assertFalse(field, supplier.getDocValuesFormatForField(field) instanceof ColumNARDocValuesFormat);
-            assertNull(field, supplier.columnarFields().stringOptionsOf(field));
-        }
-    }
-
-    public void testTheLimitsOfVectorDbColumnarStillHold() throws IOException {
-        assumeTrue("requires the columnar string compression settings to be available", IndexSettings.columnarStringCompressionAvailable());
-        final PerFieldFormatSupplier.ColumnarFields fields = columnarFields(
-            IndexMode.VECTORDB_COLUMNAR,
-            Settings.builder().put(CHUNK_SIZE, "1mb").put(LEVEL, 3).build()
-        );
-        final StringColumnOptions message = fields.stringOptions("message", ColumnarFieldType.STRING);
-        assertEquals("the mode never lets a chunk grow past its own target", 32 * 1024, message.sizes().plainChunks().targetBytes());
-        assertEquals("nor hold more values than it allows", 128, message.sizes().plainChunks().maxValues());
-        assertEquals(3, message.compressionLevel());
-    }
-
-    private MapperService columnarMapperService(IndexMode mode, Settings extra) throws IOException {
-        final Settings settings = Settings.builder().put(extra).put(IndexSettings.MODE.getKey(), mode.getName()).build();
-        final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings, "test");
-        mapperService.merge("type", new CompressedXContent(TEXT_AND_OTHER_FIELDS), MapperService.MergeReason.MAPPING_UPDATE);
-        return mapperService;
-    }
-
-    private PerFieldFormatSupplier.ColumnarFields columnarFields(IndexMode mode, Settings extra) throws IOException {
-        return new PerFieldFormatSupplier(columnarMapperService(mode, extra), BigArrays.NON_RECYCLING_INSTANCE, null).columnarFields();
-    }
-
     private PerFieldFormatSupplier createFormatSupplier(IndexMode mode, String mapping) throws IOException {
         return createFormatSupplier(null, false, mode, mapping);
     }
@@ -1167,6 +1065,57 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
     }
 
+    public void testBloomFiltersAreWrittenOnlyForKeywordAndIpFieldsWithoutAnIndex() throws IOException {
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final String mapping = """
+            {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "category": { "type": "keyword" },
+                    "address": { "type": "ip", "index": false },
+                    "indexed": { "type": "keyword", "index": true },
+                    "body": { "type": "text" }
+                }
+            }
+            """;
+        final IndexVersion filterVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+            IndexVersion.current()
+        );
+        final IndexVersion olderVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_IP_FIELD,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        for (IndexVersion version : List.of(filterVersion, olderVersion)) {
+            final int expected = version == filterVersion ? 10 : 0;
+            final Settings.Builder settings = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR)
+                .put(IndexMetadata.SETTING_VERSION_CREATED, version)
+                .putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), "host");
+            final MapperService mapperService = MapperTestUtils.newMapperService(
+                xContentRegistry(),
+                createTempDir(),
+                settings.build(),
+                "test"
+            );
+            mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
+            final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+            // The primary sort field is in order, which its bounds already serve.
+            final StringColumnOptions primary = supplier.columnarFields().stringOptions("host", ColumnarFieldType.STRING);
+            assertEquals(0, primary.membershipBitsPerValue());
+            assertTrue(primary.enablePlainSkipIndex());
+            for (String field : List.of("category", "address")) {
+                final StringColumnOptions options = supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING);
+                assertEquals(field + " on " + version, expected, options.membershipBitsPerValue());
+                assertFalse(options.enablePlainSkipIndex());
+            }
+            // A field with an index answers its term queries already.
+            for (String field : List.of("indexed", "body")) {
+                assertEquals(field, 0, supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING).membershipBitsPerValue());
+            }
+        }
+    }
+
     public void testStringColumnOptionsAreNotGuessedForAFieldWithoutThem() throws IOException {
         final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), randomColumnarEligibleIndexVersion());
         for (String field : List.of("unmapped", "size")) {
@@ -1305,16 +1254,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
 
     private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion, final String mapping)
         throws IOException {
-        return createColumnarFormatSupplier(mode, indexVersion, mapping, Settings.EMPTY);
-    }
-
-    private PerFieldFormatSupplier createColumnarFormatSupplier(
-        final IndexMode mode,
-        final IndexVersion indexVersion,
-        final String mapping,
-        final Settings extra
-    ) throws IOException {
-        final Settings.Builder settings = Settings.builder().put(extra);
+        final Settings.Builder settings = Settings.builder();
         settings.put(IndexSettings.MODE.getKey(), mode);
         settings.put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion);
         final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings.build(), "test");

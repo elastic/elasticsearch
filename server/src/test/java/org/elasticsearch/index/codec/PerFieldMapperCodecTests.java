@@ -1268,6 +1268,109 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         return IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersion.current());
     }
 
+    /** What the skip regions of a string column are, as the codec decides them from the field, the index sort and the version. */
+    private enum Regions {
+        /** The separators of a column in term order, which serve every query kind. */
+        SEPARATORS,
+        /** The Bloom filters of the chunks, for term and terms queries. */
+        FILTERS,
+        /** The bounds of the chunks, for range and prefix queries. */
+        BOUNDS,
+        /** Both of the above, each for the queries the other does not serve. */
+        FILTERS_AND_BOUNDS,
+        NONE
+    }
+
+    private static Regions regionsOf(final StringColumnOptions options) {
+        if (options.enablePlainSkipIndex()) {
+            assertEquals("separators take no filters", 0, options.membershipBitsPerValue());
+            assertFalse("separators take no bounds", options.enableAdaptivePlainSkipIndex());
+            return Regions.SEPARATORS;
+        }
+        final boolean filters = options.membershipBitsPerValue() > 0;
+        final boolean bounds = options.enableAdaptivePlainSkipIndex();
+        return filters ? (bounds ? Regions.FILTERS_AND_BOUNDS : Regions.FILTERS) : (bounds ? Regions.BOUNDS : Regions.NONE);
+    }
+
+    private static final String SKIP_REGIONS_MAPPING = """
+        {
+          "properties": {
+            "group": { "type": "keyword", "index": false },
+            "sorted_kw": { "type": "keyword", "index": false },
+            "indexed_kw": { "type": "keyword", "index": true },
+            "unsorted_kw": { "type": "keyword", "index": false },
+            "unsorted_ip": { "type": "ip", "index": false }
+          }
+        }
+        """;
+
+    private StringColumnOptions skipRegionOptions(
+        final IndexMode mode,
+        final IndexVersion version,
+        final List<String> sortFields,
+        final String field
+    ) throws IOException {
+        final Settings.Builder settings = Settings.builder();
+        settings.put(IndexSettings.MODE.getKey(), mode);
+        settings.put(IndexMetadata.SETTING_VERSION_CREATED, version);
+        if (sortFields.isEmpty() == false) {
+            settings.putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), sortFields);
+        }
+        final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings.build(), "test");
+        mapperService.merge("type", new CompressedXContent(SKIP_REGIONS_MAPPING), MapperService.MergeReason.MAPPING_UPDATE);
+        final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+        return supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING);
+    }
+
+    /**
+     * A field gets the separators when it is the primary sort field. Otherwise it gets the Bloom filters when it has no
+     * index, and the bounds of its chunks when it also takes part in the index sort, which is what makes its values local.
+     * Each is behind a feature flag and needs an index created at or after its version.
+     */
+    public void testTheSkipRegionsOfAStringColumnFollowTheFieldTheSortAndTheVersion() throws IOException {
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled());
+        final IndexMode mode = IndexMode.COLUMNAR;
+        final IndexVersion both = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
+            IndexVersion.current()
+        );
+        final IndexVersion filtersOnly = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+        );
+        final IndexVersion neither = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        final List<String> sort = List.of("group", "sorted_kw");
+
+        assertEquals("the primary sort field", Regions.SEPARATORS, regionsOf(skipRegionOptions(mode, both, sort, "group")));
+        assertEquals("a later sort field", Regions.FILTERS_AND_BOUNDS, regionsOf(skipRegionOptions(mode, both, sort, "sorted_kw")));
+        assertEquals("a field outside the sort", Regions.FILTERS, regionsOf(skipRegionOptions(mode, both, sort, "unsorted_kw")));
+        assertEquals("an ip field outside the sort", Regions.FILTERS, regionsOf(skipRegionOptions(mode, both, sort, "unsorted_ip")));
+        assertEquals("a field with an index", Regions.NONE, regionsOf(skipRegionOptions(mode, both, sort, "indexed_kw")));
+        assertEquals("no index sort", Regions.FILTERS, regionsOf(skipRegionOptions(mode, both, List.of(), "sorted_kw")));
+
+        assertEquals("before the bounds", Regions.FILTERS, regionsOf(skipRegionOptions(mode, filtersOnly, sort, "sorted_kw")));
+        assertEquals("before the filters", Regions.NONE, regionsOf(skipRegionOptions(mode, neither, sort, "sorted_kw")));
+        assertEquals(
+            "the primary field before the filters",
+            Regions.SEPARATORS,
+            regionsOf(skipRegionOptions(mode, neither, sort, "group"))
+        );
+    }
+
+    public void testASortFieldWithAnIndexKeepsNeitherFiltersNorBounds() throws IOException {
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled());
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
+            IndexVersion.current()
+        );
+        assertEquals(Regions.NONE, regionsOf(skipRegionOptions(IndexMode.COLUMNAR, version, List.of("group", "indexed_kw"), "indexed_kw")));
+    }
+
     private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion) throws IOException {
         return createColumnarFormatSupplier(mode, indexVersion, COLUMNAR_MAPPING);
     }

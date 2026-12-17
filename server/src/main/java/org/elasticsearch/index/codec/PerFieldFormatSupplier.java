@@ -75,6 +75,9 @@ public class PerFieldFormatSupplier {
     /** Gates the Bloom filters of columnar string columns while they are under development. */
     public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
 
+    /** Gates the bounds of the chunks of columnar string columns while they are under development. */
+    public static final FeatureFlag COLUMNAR_CHUNK_RANGE_FEATURE_FLAG = new FeatureFlag("columnar_chunk_range_skip");
+
     private static final Set<String> INCLUDE_META_FIELDS;
     private static final Set<String> EXCLUDE_MAPPER_TYPES;
 
@@ -504,6 +507,23 @@ public class PerFieldFormatSupplier {
         }
 
         /**
+         * Whether a string column keeps the bounds of its chunks, which serve range and prefix queries: a keyword field
+         * without an index that is part of the index sort but is not its primary field, on an index that supports them. Its
+         * values are in order only within a run of the fields that sort before it, which is the locality the bounds use. The
+         * primary field is in order and has separators instead. A field outside the sort has no such locality.
+         */
+        private boolean writesChunkRanges(final String field) {
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            return COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled()
+                && indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
+                && mapperService.mappingLookup().getMapper(field) instanceof KeywordFieldMapper keyword
+                && keyword.fieldType().indexType().hasDenseIndex() == false
+                && indexSettings.getIndexSortConfig().hasSortOnField(field)
+                && indexSettings.getIndexSortConfig().hasPrimarySortOnField(field) == false;
+        }
+
+        /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
          * has its plain column bounded by block, because the sort puts its values in order.
@@ -516,10 +536,11 @@ public class PerFieldFormatSupplier {
                 );
             }
             // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
-            final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
+            final StringColumnOptions withRegion = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
                 : writesBloomFilters(field) ? fieldOptions.withMembershipFilter(BLOOM_FILTER_BITS_PER_VALUE)
                 : fieldOptions;
+            final StringColumnOptions options = writesChunkRanges(field) ? withRegion.withAdaptivePlainSkipIndex(true) : withRegion;
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

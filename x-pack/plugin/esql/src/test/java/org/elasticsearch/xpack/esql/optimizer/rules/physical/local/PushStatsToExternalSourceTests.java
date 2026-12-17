@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -770,6 +771,35 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
         assertEquals(1000L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
     }
+
+    public void testCountDoesNotFoldWhenAPushedNestedPredicateSitsBesideARecheckComparison() {
+        SplitStats split1 = buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L);
+        SplitStats split2 = buildSplitStatsWithMinMax("age", 60L, 80L, 500L, 0L);
+        Expression filterCondition = greaterThanOf(AGE, of(20));
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
+            new CountedNestedFilter(1),
+            List.of(filterCondition)
+        );
+        var agg = aggregateExec(new FilterExec(Source.EMPTY, ext, filterCondition), countStarAlias());
+
+        as(applyRule(agg), AggregateExec.class);
+    }
+
+    public void testCountFoldsWhenTheNestedFilterHoldsNoPredicate() {
+        SplitStats split1 = buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L);
+        SplitStats split2 = buildSplitStatsWithMinMax("age", 60L, 80L, 500L, 0L);
+        Expression filterCondition = greaterThanOf(AGE, of(20));
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
+            new CountedNestedFilter(0),
+            List.of(filterCondition)
+        );
+        var agg = aggregateExec(new FilterExec(Source.EMPTY, ext, filterCondition), countStarAlias());
+
+        LocalSourceExec local = as(applyRule(agg), LocalSourceExec.class);
+        assertEquals(1000L, as(local.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    private record CountedNestedFilter(int nestedPredicateCount) implements NestedPredicateFilter {}
 
     public void testCoveringMatchPlusCountWhereStaysAggregateExec() {
         assertCoveringMatchRefusesPerAggFilter(countStarWhere(greaterThanOf(AGE, of(0))));

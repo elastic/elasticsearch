@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
@@ -119,11 +118,6 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
         // out of range [0, 0)". Resolve the policy against the reader's own default, exactly as the
         // factory does, so the two cannot reach different verdicts for the same read.
         if (externalSource.declaredReadSpec().dropsRowsOnCoercionFailure(ErrorPolicy.forReader(externalSource.config(), reader))) {
-            return topN;
-        }
-
-        // A NESTED_ANY the reader took reads list elements no plan expression names, so the eager set cannot cover them.
-        if (externalSource.pushedFilter() instanceof NestedPredicateFilter nestedFilter && nestedFilter.nestedPredicateCount() > 0) {
             return topN;
         }
 

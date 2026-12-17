@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -27,13 +28,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
@@ -264,37 +266,6 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         assertEquals(1, narrowed.pushedExpressions().size());
     }
 
-    public void testBailsWhenNestedFilterHasNoPushedExpressions() {
-        ExternalSourceExec source = parquetSource(sixColumnSchema(), new CountedNestedFilter(1));
-        TopNExec topN = topN(source.output().get(0), 100, source);
-
-        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
-    }
-
-    public void testBailsWhenNestedFilterSitsBesideOrdinaryPushedExpressions() {
-        List<Attribute> schema = sixColumnSchema();
-        ExternalSourceExec source = parquetSource(schema, null).withPushedFilterAndExpressions(
-            new CountedNestedFilter(1),
-            List.of((Expression) schema.get(1))
-        );
-        TopNExec topN = topN(schema.get(0), 100, source);
-
-        assertSame(topN, applyRule(topN, columnExtractorAwareRegistry()));
-    }
-
-    public void testFiresWhenNestedFilterHoldsNoPredicate() {
-        List<Attribute> schema = sixColumnSchema();
-        ExternalSourceExec source = parquetSource(schema, null).withPushedFilterAndExpressions(
-            new CountedNestedFilter(0),
-            List.of((Expression) schema.get(1))
-        );
-        TopNExec topN = topN(schema.get(0), 100, source);
-
-        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
-
-        assertEquals(List.of("b", "c", "d", "e"), extract.attributesToExtract().stream().map(Attribute::name).toList());
-    }
-
     public void testBailsWhenFilterColumnRefsLeaveTooFewDeferred() {
         // 1 sort key + 5 projection-only columns: if 3 of the projection-only columns are referenced
         // by the pushed filter, only 2 remain deferred — below DEFERRED_COLUMN_MIN of 3, so bail.
@@ -335,6 +306,32 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         ExternalSourceExec narrowed = (ExternalSourceExec) rewrittenFilter.child();
         List<String> narrowedNames = narrowed.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("id", "a", ColumnExtractor.ROW_POSITION_COLUMN), narrowedNames);
+    }
+
+    /**
+     * A NESTED_ANY waits in the filter until a later rule moves it into the scan. It reads elements of a list, not columns of the
+     * scan, so no scan column has to stay eager for it.
+     */
+    public void testNestedAnyInTheFilterKeepsNoColumnEager() {
+        List<Attribute> schema = sixColumnSchema();
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        NestedPredicate nested = new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            null,
+            EsqlTestUtils.TEST_CFG
+        );
+        FilterExec filter = new FilterExec(Source.EMPTY, parquetSource(schema, null), nested);
+        TopNExec topN = topN(schema.get(0), 100, filter);
+
+        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
+
+        assertEquals(List.of("a", "b", "c", "d", "e"), extract.attributesToExtract().stream().map(Attribute::name).toList());
+        FilterExec rewrittenFilter = (FilterExec) ((TopNExec) extract.child()).child();
+        assertSame(nested, rewrittenFilter.condition());
     }
 
     public void testNoOpWhenRowPositionNameAlreadyUsed() {
@@ -596,8 +593,6 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
     private static PhysicalPlan applyRule(TopNExec topN, FormatReaderRegistry registry) {
         return new InsertExternalFieldExtraction().apply(topN, contextWith(registry));
     }
-
-    private record CountedNestedFilter(int nestedPredicateCount) implements NestedPredicateFilter {}
 
     /** Format-reader stub that <em>does</em> implement {@link ColumnExtractorAware}. */
     private static final class ColumnExtractorAwareStub extends StubReader implements ColumnExtractorAware {}

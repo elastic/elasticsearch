@@ -24,12 +24,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -39,6 +40,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPred
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -50,152 +52,151 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * What {@link PushFiltersToSource} does with a {@code NESTED_ANY} over a dataset: it reaches the source's pushdown, and only a
- * translation the source answers exactly takes it out of the {@code FilterExec}, because nothing else evaluates it there.
+ * What {@link PushNestedAnyToExternalSource} does with a {@code NESTED_ANY} over a dataset: a predicate the source answers
+ * exactly moves from the {@code FilterExec} into the scan, and every other one stays where it is.
  */
 public class PushNestedAnyToExternalSourceTests extends ESTestCase {
 
-    public void testExactTranslationIsRemovedFromTheFilterAndCarriedOnTheSource() {
+    public void testExactPredicateMovesIntoTheScanAndTheFilterGoes() {
         NestedPredicate predicate = predicate();
-        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), predicate), registry(Pushability.YES, true));
 
-        ExternalSourceExec source = as(planned, ExternalSourceExec.class);
-        NestedFilter filter = as(source.pushedFilter(), NestedFilter.class);
-        assertThat(filter.predicates(), equalTo(List.of(predicate)));
-        assertThat(source.pushedExpressions(), equalTo(List.of()));
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), predicate), registry(Pushability.YES));
+
+        ExternalSourceExec scan = as(planned, ExternalSourceExec.class);
+        assertThat(scan.nestedFilters(), equalTo(List.of(NestedFilter.of(predicate, false))));
     }
 
-    public void testNegatedExactTranslationIsAlsoRemoved() {
-        Expression negated = new Not(SRC, predicate());
-        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), negated), registry(Pushability.YES, true));
-
-        ExternalSourceExec source = as(planned, ExternalSourceExec.class);
-        assertThat(as(source.pushedFilter(), NestedFilter.class).predicates(), equalTo(List.of(((Not) negated).field())));
-    }
-
-    public void testRecheckFailsThePlan() {
-        assertRefuses(Pushability.RECHECK, true, "NESTED_ANY over [answers] cannot be pushed to the [parquet] source");
-    }
-
-    public void testRefusedTranslationFailsThePlan() {
-        assertRefuses(Pushability.NO, true, "NESTED_ANY over [answers] cannot be pushed to the [parquet] source");
-    }
-
-    /** A format with no pushdown at all leaves the predicate where nothing evaluates it, so it is refused the same way. */
-    public void testSourceWithoutPushdownFailsThePlan() {
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), predicate());
-        FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        registry.registerLazy("parquet", (settings, blockFactory) -> new StubReader(null, false), null, null);
-
-        Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(e.getMessage(), containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source"));
-    }
-
-    /** The guard: a reader that does not run what it was handed must not have the predicate dropped from the plan. */
-    public void testReaderThatDoesNotRunNestedPredicatesFailsThePlan() {
-        assertRefuses(Pushability.YES, false, "the [parquet] source does not run the predicates its pushdown took");
-    }
-
-    /**
-     * The second half of the guard: a reader may answer {@code appliesNestedPredicates()} and still mint a filter that
-     * carries no predicate to run. The predicate is then out of the plan with nothing evaluating it, so this is refused too.
-     */
-    public void testReaderThatCarriesNoNestedPredicateFailsThePlan() {
-        FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        FilterPushdownSupport swallows = filters -> new FilterPushdownSupport.PushdownResult("opaque", List.of(), List.of());
-        FormatReader reader = new StubReader(swallows, true);
-        registry.registerLazy("parquet", (settings, blockFactory) -> reader, null, null);
-
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), predicate());
-        Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(
-            e.getMessage(),
-            containsString("[parquet] pushdown dropped NESTED_ANY over [answers] from the plan without putting it on its filter")
-        );
-    }
-
-    /**
-     * A source that takes one {@code NESTED_ANY} and drops the other leaves the second with nothing evaluating it, so the
-     * count of predicates that reached the source has to cover every one dropped.
-     */
-    public void testNestedPredicateDroppedWithoutReachingTheSourceFailsThePlan() {
-        NestedPredicate answers = predicate();
-        NestedPredicate tags = new NestedPredicate(
-            SRC,
-            "tags",
-            new Equals(SRC, TAG, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD)),
-            List.of(TAG),
-            List.of("name"),
-            null,
-            EsqlTestUtils.TEST_CFG
-        );
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), new And(SRC, answers, tags));
-
-        FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        FilterPushdownSupport takesFirst = filters -> new FilterPushdownSupport.PushdownResult(
-            new NestedFilter(List.of(answers), List.of()),
-            List.of(),
-            List.of()
-        );
-        FormatReader reader = new StubReader(takesFirst, true);
-        registry.registerLazy("parquet", (settings, blockFactory) -> reader, null, null);
-
-        Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(e.getMessage(), containsString("[parquet] pushdown dropped NESTED_ANY over [answers] from the plan"));
-    }
-
-    /**
-     * A source that already carries a pushed filter is not pushed into again, so the predicate stays in the {@code FilterExec}.
-     * Its own predicates cover the count, which is why the kept-conjunct check cannot be left to the count alone.
-     */
-    public void testSourceThatAlreadyHasAPushedFilterFailsThePlan() {
+    public void testNegatedExactPredicateMovesWithTheNegation() {
         NestedPredicate predicate = predicate();
-        ExternalSourceExec pushed = externalSource().withPushedFilter(new NestedFilter(List.of(predicate), List.of()));
 
-        Exception e = expectThrows(
-            IllegalArgumentException.class,
-            () -> applyRule(new FilterExec(SRC, pushed, predicate), registry(Pushability.YES, true))
-        );
-        assertThat(e.getMessage(), containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source"));
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new Not(SRC, predicate)), registry(Pushability.YES));
+
+        NestedFilter moved = as(planned, ExternalSourceExec.class).nestedFilters().getFirst();
+        assertThat(moved.negated(), equalTo(true));
+        assertThat(moved.predicate(), equalTo(predicate));
     }
 
-    public void testNestedPredicateBesideOrdinaryConjuncts() {
-        NestedPredicate predicate = predicate();
+    public void testRecheckStaysInTheFilter() {
+        FilterExec filter = new FilterExec(SRC, externalSource(), predicate());
+
+        assertThat(applyRule(filter, registry(Pushability.RECHECK)), sameInstance(filter));
+    }
+
+    public void testRefusedPredicateStaysInTheFilter() {
+        FilterExec filter = new FilterExec(SRC, externalSource(), predicate());
+
+        assertThat(applyRule(filter, registry(Pushability.NO)), sameInstance(filter));
+    }
+
+    public void testSourceWithoutPushdownLeavesThePredicateInTheFilter() {
+        FilterExec filter = new FilterExec(SRC, externalSource(), predicate());
+        FormatReaderRegistry registry = new FormatReaderRegistry(null);
+        registry.registerLazy("parquet", (settings, blockFactory) -> new StubReader(null, true), null, null);
+
+        assertThat(applyRule(filter, registry), sameInstance(filter));
+    }
+
+    public void testOrdinaryConjunctStaysInTheFilterBesideAMovedPredicate() {
         Expression ordinary = new Equals(SRC, SALARY, new Literal(SRC, 100, DataType.INTEGER));
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), new And(SRC, predicate, ordinary));
 
-        PhysicalPlan planned = applyRule(filterExec, registry(Pushability.YES, true));
-
-        ExternalSourceExec source = as(planned, ExternalSourceExec.class);
-        NestedFilter filter = as(source.pushedFilter(), NestedFilter.class);
-        assertThat(filter.predicates(), equalTo(List.of(predicate)));
-        assertThat(filter.expressions(), equalTo(List.of(ordinary)));
-        assertThat(source.pushedExpressions(), equalTo(List.of(ordinary)));
-    }
-
-    /** The ordinary conjunct is kept, the nested one is taken: the remaining filter holds the ordinary conjunct alone. */
-    public void testOrdinaryConjunctIsKeptBesideATakenNestedPredicate() {
-        NestedPredicate predicate = predicate();
-        Expression ordinary = new Equals(SRC, SALARY, new Literal(SRC, 100, DataType.INTEGER));
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), new And(SRC, predicate, ordinary));
-
-        PhysicalPlan planned = applyRule(filterExec, registry(Pushability.YES, true, List.of(ordinary)));
+        PhysicalPlan planned = applyRule(
+            new FilterExec(SRC, externalSource(), new And(SRC, predicate(), ordinary)),
+            registry(Pushability.YES)
+        );
 
         FilterExec kept = as(planned, FilterExec.class);
         assertThat(kept.condition(), equalTo(ordinary));
-        assertThat(as(kept.child(), ExternalSourceExec.class).pushedFilter(), instanceOf(NestedFilter.class));
+        assertThat(as(kept.child(), ExternalSourceExec.class).nestedFilters().size(), equalTo(1));
+    }
+
+    public void testUnmovedPredicateStaysBesideAMovedOne() {
+        NestedPredicate answers = predicate();
+        NestedPredicate tags = tagsPredicate();
+        FormatReaderRegistry registry = registry(filter -> filter.equals(answers) ? Pushability.YES : Pushability.RECHECK, true);
+
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new And(SRC, answers, tags)), registry);
+
+        FilterExec kept = as(planned, FilterExec.class);
+        assertThat(kept.condition(), equalTo(tags));
+        assertThat(as(kept.child(), ExternalSourceExec.class).nestedFilters(), equalTo(List.of(NestedFilter.of(answers, false))));
+    }
+
+    public void testTwoExactPredicatesBothMoveInOrder() {
+        NestedPredicate answers = predicate();
+        NestedPredicate tags = tagsPredicate();
+
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, externalSource(), new And(SRC, answers, tags)), registry(Pushability.YES));
+
+        assertThat(
+            as(planned, ExternalSourceExec.class).nestedFilters(),
+            equalTo(List.of(NestedFilter.of(answers, false), NestedFilter.of(tags, false)))
+        );
+    }
+
+    public void testFiltersAlreadyOnTheScanAreKept() {
+        NestedPredicate answers = predicate();
+        ExternalSourceExec scan = externalSource().withNestedFilters(List.of(NestedFilter.of(answers, false)));
+        NestedPredicate tags = tagsPredicate();
+
+        PhysicalPlan planned = applyRule(new FilterExec(SRC, scan, tags), registry(Pushability.YES));
+
+        assertThat(
+            as(planned, ExternalSourceExec.class).nestedFilters(),
+            equalTo(List.of(NestedFilter.of(answers, false), NestedFilter.of(tags, false)))
+        );
+    }
+
+    /** A predicate under an {@code OR} is no conjunct of the filter, so nothing moves and the verifier refuses it later. */
+    public void testPredicateUnderAnOrStaysInTheFilter() {
+        FilterExec filter = new FilterExec(
+            SRC,
+            externalSource(),
+            new Or(SRC, predicate(), new Equals(SRC, SALARY, new Literal(SRC, 100, DataType.INTEGER)))
+        );
+
+        assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
+    }
+
+    public void testRuleSettlesAfterTheMove() {
+        PhysicalPlan moved = applyRule(new FilterExec(SRC, externalSource(), predicate()), registry(Pushability.YES));
+        Expression ordinary = new Equals(SRC, SALARY, new Literal(SRC, 100, DataType.INTEGER));
+        FilterExec kept = new FilterExec(SRC, as(moved, ExternalSourceExec.class), ordinary);
+
+        assertThat(applyRule(kept, registry(Pushability.YES)), sameInstance(kept));
+    }
+
+    /** A reader that cannot drop a row on a coercion failure in its filtered decode path would keep a row the filter rejects. */
+    public void testScanWhoseReaderKeepsRowsOnCoercionFailureIsLeftAlone() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            SRC,
+            "file:///test.parquet",
+            "parquet",
+            List.of(SALARY),
+            Map.of(ErrorPolicy.CONFIG_ERROR_MODE, "skip_row"),
+            Map.of(),
+            null,
+            null
+        ).withDeclaredReadSpec(DeclaredReadSpec.of(Map.of(), Map.of(), Set.of("salary")));
+        FilterExec filter = new FilterExec(SRC, scan, predicate());
+
+        assertThat(applyRule(filter, registry(filterOf -> Pushability.YES, false)), sameInstance(filter));
+    }
+
+    public void testFilterNotDirectlyOverTheScanIsLeftAlone() {
+        FilterExec inner = new FilterExec(SRC, externalSource(), new Equals(SRC, SALARY, new Literal(SRC, 1, DataType.INTEGER)));
+        FilterExec filter = new FilterExec(SRC, inner, predicate());
+
+        assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
     }
 
     /** The rule only reads a dataset's pushdown, so a predicate over an index is left to the Lucene rules untouched. */
@@ -206,22 +207,47 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
             predicate()
         );
 
-        LocalPhysicalOptimizerContext ctx = new LocalPhysicalOptimizerContext(
-            PlannerSettings.DEFAULTS,
-            new EsqlFlags(true),
-            EsqlTestUtils.TEST_CFG,
-            FoldContext.small(),
-            SearchStats.EMPTY
-        );
-        assertThat(new PushFiltersToSource().apply(filterExec, ctx), sameInstance(filterExec));
+        assertThat(new PushNestedAnyToExternalSource().apply(filterExec, context(null)), sameInstance(filterExec));
     }
 
-    private static void assertRefuses(Pushability pushability, boolean appliesNested, String message) {
-        FilterExec filterExec = new FilterExec(SRC, externalSource(), predicate());
-        FormatReaderRegistry registry = registry(pushability, appliesNested);
+    public void testTheListIsBuiltFromTheFieldsTheBodyReads() {
+        NestedFilter filter = NestedFilter.of(predicate(), false);
 
-        Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(e.getMessage(), containsString(message));
+        DatasetField element = filter.list().element();
+        assertThat(filter.list().name(), equalTo("answers"));
+        assertThat(element.kind(), equalTo(DatasetField.Kind.STRUCT));
+        assertThat(element.children().keySet(), equalTo(Set.of("type", "ttl")));
+        assertThat(element.children().get("ttl").dataType(), equalTo(DataType.LONG));
+    }
+
+    public void testNestedFieldsOfTheBodyBecomeNestedStructs() {
+        Attribute code = new ReferenceAttribute(SRC, "answers.meta.code", DataType.KEYWORD);
+        NestedPredicate predicate = new NestedPredicate(
+            SRC,
+            "answers",
+            new StartsWith(SRC, code, new Literal(SRC, new BytesRef("a"), DataType.KEYWORD)),
+            List.of(code),
+            List.of("meta.code"),
+            null,
+            EsqlTestUtils.TEST_CFG
+        );
+
+        DatasetField meta = NestedFilter.of(predicate, false).list().element().children().get("meta");
+
+        assertThat(meta.kind(), equalTo(DatasetField.Kind.STRUCT));
+        assertThat(meta.children().get("code").dataType(), equalTo(DataType.KEYWORD));
+    }
+
+    public void testFilterOfRowsBelowAnExpansionIsNotSupportedYet() {
+        DatasetField list = NestedFilter.of(predicate(), false).list();
+
+        expectThrows(IllegalArgumentException.class, () -> new NestedFilter("items", list, predicate(), false));
+    }
+
+    public void testFilterNeedsAList() {
+        DatasetField value = DatasetField.value("answers", DataType.KEYWORD, true);
+
+        expectThrows(IllegalArgumentException.class, () -> new NestedFilter(NestedFilter.FILE_ROWS, value, predicate(), false));
     }
 
     private static final Source SRC = Source.EMPTY;
@@ -244,6 +270,11 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         return new NestedPredicate(SRC, "answers", body, List.of(TYPE, TTL), List.of("type", "ttl"), null, EsqlTestUtils.TEST_CFG);
     }
 
+    private static NestedPredicate tagsPredicate() {
+        Expression body = new Equals(SRC, TAG, new Literal(SRC, new BytesRef("x"), DataType.KEYWORD));
+        return new NestedPredicate(SRC, "tags", body, List.of(TAG), List.of("name"), null, EsqlTestUtils.TEST_CFG);
+    }
+
     private static ExternalSourceExec externalSource() {
         return new ExternalSourceExec(
             SRC,
@@ -257,8 +288,8 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         ).withDeclaredReadSpec(DeclaredReadSpec.of(Map.of(), Map.of(), Set.of()));
     }
 
-    private static PhysicalPlan applyRule(FilterExec filterExec, FormatReaderRegistry registry) {
-        LocalPhysicalOptimizerContext ctx = new LocalPhysicalOptimizerContext(
+    private static LocalPhysicalOptimizerContext context(FormatReaderRegistry registry) {
+        return new LocalPhysicalOptimizerContext(
             PlannerSettings.DEFAULTS,
             new EsqlFlags(true),
             EsqlTestUtils.TEST_CFG,
@@ -266,78 +297,49 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
             SearchStats.EMPTY,
             new ExternalOptimizerContext(registry)
         );
-        return new PushFiltersToSource().apply(filterExec, ctx);
     }
 
-    private static FormatReaderRegistry registry(Pushability nested, boolean appliesNested) {
-        return registry(nested, appliesNested, List.of());
+    private static PhysicalPlan applyRule(FilterExec filterExec, FormatReaderRegistry registry) {
+        return new PushNestedAnyToExternalSource().apply(filterExec, context(registry));
     }
 
-    private static FormatReaderRegistry registry(Pushability nested, boolean appliesNested, List<Expression> kept) {
+    private static FormatReaderRegistry registry(Pushability nested) {
+        return registry(predicate -> nested, true);
+    }
+
+    /**
+     * A registry whose reader answers {@code canPush} for a {@code NESTED_ANY}, bare or negated, with {@code nested} and for
+     * anything else with {@code NO}.
+     */
+    private static FormatReaderRegistry registry(Function<Expression, Pushability> nested, boolean dropsRowsUnderPushedFilter) {
         FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        FormatReader reader = new StubReader(support(nested, kept), appliesNested);
+        FilterPushdownSupport support = new FilterPushdownSupport() {
+            @Override
+            public PushdownResult pushFilters(List<Expression> filters) {
+                return PushdownResult.none(filters);
+            }
+
+            @Override
+            public Pushability canPush(Expression expr) {
+                Expression inner = expr instanceof Not not ? not.field() : expr;
+                return inner instanceof NestedPredicate ? nested.apply(inner) : Pushability.NO;
+            }
+        };
+        FormatReader reader = new StubReader(support, dropsRowsUnderPushedFilter);
         registry.registerLazy("parquet", (settings, blockFactory) -> reader, null, null);
         return registry;
     }
 
     /**
-     * The pushdown of a format that takes {@code NESTED_ANY} at {@code nested} and every other conjunct exactly, keeping the
-     * conjuncts of {@code kept} in the remainder as a recheck would. It stands in for the parquet support, which lives in a
-     * plugin this module cannot depend on.
+     * A reader whose only interesting answers are the pair the rule consults: the pushdown it offers, and whether it drops rows
+     * under a pushed filter. It stands in for the parquet reader, which lives in a plugin this module cannot depend on.
+     * Everything else stays unimplemented so accidental use during a rule pass is loud.
      */
-    private static FilterPushdownSupport support(Pushability nested, List<Expression> kept) {
-        return filters -> {
-            List<NestedPredicate> predicates = new ArrayList<>();
-            List<Expression> pushed = new ArrayList<>();
-            List<Expression> remainder = new ArrayList<>();
-            for (Expression filter : filters) {
-                Expression inner = filter instanceof Not not ? not.field() : filter;
-                if (inner instanceof NestedPredicate predicate) {
-                    if (nested == Pushability.YES) {
-                        predicates.add(predicate);
-                    } else {
-                        remainder.add(filter);
-                    }
-                } else {
-                    pushed.add(filter);
-                    if (kept.contains(filter)) {
-                        remainder.add(filter);
-                    }
-                }
-            }
-            if (predicates.isEmpty() && pushed.isEmpty()) {
-                return FilterPushdownSupport.PushdownResult.none(filters);
-            }
-            return new FilterPushdownSupport.PushdownResult(new NestedFilter(predicates, pushed), pushed, remainder);
-        };
-    }
-
-    /**
-     * The smallest pushed filter that carries a {@code NESTED_ANY}: the predicates the reader runs and the ordinary conjuncts
-     * beside them. It counts them for the rule's guard, which the opaque filters of the other pushdown tests cannot do.
-     */
-    private record NestedFilter(List<NestedPredicate> predicates, List<Expression> expressions) implements NestedPredicateFilter {
-
-        @Override
-        public int nestedPredicateCount() {
-            return predicates.size();
-        }
-    }
-
-    /**
-     * A reader whose only interesting answers are the pair the rule consults: the pushdown it offers, and whether it runs the
-     * nested predicates it is handed. Everything else stays unimplemented so accidental use during a rule pass is loud.
-     */
-    private record StubReader(FilterPushdownSupport support, boolean appliesNestedPredicates) implements NoConfigFormatReader {
+    private record StubReader(FilterPushdownSupport support, boolean dropsRowsUnderPushedFilter) implements NoConfigFormatReader {
 
         @Override
         public FilterPushdownSupport filterPushdownSupport() {
             return support;
-        }
-
-        @Override
-        public boolean dropsRowsUnderPushedFilter() {
-            return true;
         }
 
         @Override

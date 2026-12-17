@@ -94,7 +94,6 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     @Override
     public PushdownResult pushFilters(List<Expression> filters) {
-        List<ParquetNestedQuery> nested = new ArrayList<>();
         List<Expression> pushed = new ArrayList<>();
         // Only RECHECK conjuncts need to remain in FilterExec; YES conjuncts are guaranteed
         // TVL-correct by the late-mat evaluator and can be dropped from the plan entirely
@@ -102,14 +101,8 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         // motivation: avoiding double LIKE evaluation on every surviving row).
         List<Expression> remainder = new ArrayList<>();
         for (Expression filter : filters) {
-            ParquetNestedQuery.Translation translation = translateNested(filter);
-            if (translation != null) {
-                // Only an exact translation is taken: a recheck would leave it in a FilterExec that cannot evaluate it.
-                if (translation.pushability() == Pushability.YES) {
-                    nested.add(translation.filter());
-                } else {
-                    remainder.add(filter);
-                }
+            if (translateNested(filter) != null) {
+                remainder.add(filter);
                 continue;
             }
             // Rewrite only the pushed side so late-mat / FilterPredicate see column-typed bounds.
@@ -126,7 +119,7 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             }
         }
 
-        if (pushed.isEmpty() && nested.isEmpty()) {
+        if (pushed.isEmpty()) {
             return PushdownResult.none(filters);
         }
 
@@ -136,9 +129,7 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             filters.size(),
             remainder.size()
         );
-        ParquetPushedExpressions pushedFilter = new ParquetPushedExpressions(pushed);
-        // Kept out of the pushed expressions, which are re-translated per file and carry no element fields.
-        return new PushdownResult(nested.isEmpty() ? pushedFilter : pushedFilter.withNestedQueries(nested), pushed, remainder);
+        return new PushdownResult(new ParquetPushedExpressions(pushed), pushed, remainder);
     }
 
     @Override
@@ -153,6 +144,9 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
     /**
      * The translation of a bare or negated {@code NESTED_ANY}, or {@code null} for any other expression. A body holding
      * another one is left alone: the reader runs one evaluator per element, and an inner predicate has no elements there.
+     * <p>
+     * {@link #canPush} answers with it, so a rule can ask whether the reader takes the predicate exactly. {@link #pushFilters}
+     * never takes it: a {@code NESTED_ANY} stays in its {@code FilterExec} until a later rule moves it into the scan.
      */
     private static ParquetNestedQuery.Translation translateNested(Expression expr) {
         Expression inner = expr instanceof Not not ? not.field() : expr;

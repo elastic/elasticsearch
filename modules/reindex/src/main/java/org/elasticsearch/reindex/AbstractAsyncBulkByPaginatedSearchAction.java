@@ -698,7 +698,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         // If there are unconsumed hits (the rest of the page, or hits past the request max docs), restore the reference so finishHim
         // can release them if the operation ends before the next prepareBulkRequest runs.
-        if (asyncResponse.hasRemainingHits()) {
+        final boolean pageHasMoreHits = asyncResponse.hasRemainingHits();
+        if (pageHasMoreHits) {
             currentPaginatedSearchResponse.set(asyncResponse);
         }
 
@@ -719,17 +720,53 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                  */
                 cleanup.close();
                 cleanupHandedOff = true;
+                if (pageHasMoreHits == false) {
+                    recordBulksPerPageIfSent(asyncResponse);
+                }
                 notifyDone(thisBatchStartTimeNS, asyncResponse, 0);
                 return;
             }
             request.timeout(mainRequest.getTimeout());
             request.waitForActiveShards(mainRequest.getWaitForActiveShards());
+            recordBulkSent(asyncResponse, request, pageHasMoreHits);
             sendBulkRequest(request, cleanup, () -> notifyDone(thisBatchStartTimeNS, asyncResponse, request.requests().size()));
             cleanupHandedOff = true;
         } finally {
             if (cleanupHandedOff == false) {
                 cleanup.close();
             }
+        }
+    }
+
+    /**
+     * Counts a bulk about to be sent for its page and records its size, and records the page's bulk count when this is its last bulk.
+     * It must run before {@code sendBulkRequest}, because the next prepare step for the page can start on another thread as soon as the
+     * bulk completes. {@code pageHasMoreHits} is the flag captured before the page's reference was restored, since a concurrent
+     * {@code finishHim} release can make a later read report no hits left.
+     */
+    private void recordBulkSent(PaginatedSearchConsumableHitsResponse asyncResponse, BulkRequest request, boolean pageHasMoreHits) {
+        final int bulksSent = asyncResponse.countBulkSent();
+        if (bulkByPaginatedSearchSearchContextMetrics == null) {
+            return;
+        }
+        bulkByPaginatedSearchSearchContextMetrics.recordBulkSize(
+            bulkByPaginatedSearchTaskKind,
+            remoteBulkByPaginatedSearch,
+            request.estimatedSizeInBytes()
+        );
+        if (pageHasMoreHits == false) {
+            bulkByPaginatedSearchSearchContextMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);
+        }
+    }
+
+    /**
+     * Records the bulk count of a page that ended on a chunk whose docs were all noops, if the page sent any bulk. A page that sent
+     * nothing records nothing. It must run before {@code notifyDone}, which can start the next prepare step.
+     */
+    private void recordBulksPerPageIfSent(PaginatedSearchConsumableHitsResponse asyncResponse) {
+        final int bulksSent = asyncResponse.bulksSent();
+        if (bulkByPaginatedSearchSearchContextMetrics != null && bulksSent > 0) {
+            bulkByPaginatedSearchSearchContextMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);
         }
     }
 

@@ -11,6 +11,8 @@ import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
@@ -27,9 +29,8 @@ import java.util.List;
  * or 40kb if that is more, whatever the limit: a {@code LIMIT 10000000} that receives four rows
  * reserves 40kb, not 40mb.
  * <p>
- * Any {@code topCount} is accepted, up to {@link Integer#MAX_VALUE}: the memory follows the rows
- * that arrive, and the circuit breaker stops a queue that really fills, long before the array
- * could reach {@link #MAX_CAPACITY}.
+ * A {@code topCount} whose full array could never fit under the breaker's limit is rejected when
+ * the queue is built, so an absurd {@code LIMIT} fails at once instead of after reading rows.
  */
 class TopNQueue implements Accountable, Releasable {
     /**
@@ -62,6 +63,27 @@ class TopNQueue implements Accountable, Releasable {
     static TopNQueue build(CircuitBreaker breaker, int topCount) {
         if (topCount < 0) {
             throw new IllegalArgumentException("topCount must be >= 0; got: " + topCount);
+        }
+        long fullBytes = SHALLOW_SIZE + arrayBytes(topCount);
+        long limit = breaker.getLimit();
+        // A negative limit means the breaker has none.
+        if (limit >= 0 && fullBytes > limit) {
+            throw new CircuitBreakingException(
+                "["
+                    + BREAKER_LABEL
+                    + "] a queue for ["
+                    + topCount
+                    + "] rows would need ["
+                    + ByteSizeValue.ofBytes(fullBytes)
+                    + "], more than the ["
+                    + breaker.getName()
+                    + "] breaker's limit of ["
+                    + ByteSizeValue.ofBytes(limit)
+                    + "]",
+                fullBytes,
+                limit,
+                CircuitBreaker.Durability.PERMANENT
+            );
         }
         int capacity = Math.min(topCount, INITIAL_CAPACITY);
         breaker.addEstimateBytesAndMaybeBreak(SHALLOW_SIZE + arrayBytes(capacity), BREAKER_LABEL);
@@ -264,8 +286,9 @@ class TopNQueue implements Accountable, Releasable {
     }
 
     private static long arrayBytes(int capacity) {
+        // In longs: the full array for a topCount near Integer.MAX_VALUE overflows an int.
         return RamUsageEstimator.alignObjectSize(
-            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * slots(capacity)
+            RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * ((long) Math.max(capacity, 1) + 1)
         );
     }
 }

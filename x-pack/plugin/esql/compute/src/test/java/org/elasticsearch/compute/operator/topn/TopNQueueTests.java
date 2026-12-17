@@ -13,6 +13,8 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
@@ -36,23 +38,28 @@ public class TopNQueueTests extends ESTestCase {
     private final CircuitBreaker rowBreaker = newLimitedBreaker(ByteSizeValue.ofMb(256));
     private CircuitBreaker queueBreaker = newLimitedBreaker(ByteSizeValue.ofMb(256));
 
+    private final List<Releasable> fillers = new ArrayList<>();
+
     @After
     public void assertNothingLeaked() {
+        Releasables.close(fillers);
         assertThat(rowBreaker.getUsed(), equalTo(0L));
         assertThat(queueBreaker.getUsed(), equalTo(0L));
     }
 
     /**
-     * A huge limit reserves no more than the initial capacity until rows arrive. With the 1mb
-     * breaker here, reserving ten million slots (40mb) up front would trip it.
+     * A huge limit that fits under the breaker's limit reserves no more than the initial capacity
+     * until rows arrive. With only 1mb free here, reserving all ten million slots (40mb) up front
+     * would trip the breaker.
      */
     public void testHugeTopCountReservesInitialCapacityOnly() {
-        queueBreaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
-        try (TopNQueue queue = TopNQueue.build(queueBreaker, randomBoolean() ? 10_000_000 : Integer.MAX_VALUE)) {
-            assertThat(queueBreaker.getUsed(), equalTo(queueBytes(INITIAL_CAPACITY)));
+        queueBreaker = breakerWithRoom(queueBytes(10_000_000), ByteSizeValue.ofMb(1).getBytes());
+        long filler = queueBreaker.getUsed();
+        try (TopNQueue queue = TopNQueue.build(queueBreaker, 10_000_000)) {
+            assertThat(queueBreaker.getUsed() - filler, equalTo(queueBytes(INITIAL_CAPACITY)));
             assertThat(queue.ramBytesUsed(), equalTo(queueBytes(INITIAL_CAPACITY)));
             queue.add(row(1));
-            assertThat(queueBreaker.getUsed(), equalTo(queueBytes(INITIAL_CAPACITY)));
+            assertThat(queueBreaker.getUsed() - filler, equalTo(queueBytes(INITIAL_CAPACITY)));
         }
     }
 
@@ -155,7 +162,8 @@ public class TopNQueueTests extends ESTestCase {
      */
     public void testBreakerTripsWhileGrowing() {
         // Room for the first array, but not for the first and the doubled one together.
-        queueBreaker = newLimitedBreaker(ByteSizeValue.ofBytes(queueBytes(2 * INITIAL_CAPACITY)));
+        queueBreaker = breakerWithRoom(queueBytes(10 * INITIAL_CAPACITY), queueBytes(2 * INITIAL_CAPACITY));
+        long filler = queueBreaker.getUsed();
         try (TopNQueue queue = TopNQueue.build(queueBreaker, 10 * INITIAL_CAPACITY)) {
             for (int i = 0; i < INITIAL_CAPACITY; i++) {
                 queue.add(row(randomLong()));
@@ -167,7 +175,7 @@ public class TopNQueueTests extends ESTestCase {
                 extra.close();
             }
             assertThat(queue.size(), equalTo(INITIAL_CAPACITY));
-            assertThat(queueBreaker.getUsed(), equalTo(queueBytes(INITIAL_CAPACITY)));
+            assertThat(queueBreaker.getUsed() - filler, equalTo(queueBytes(INITIAL_CAPACITY)));
             assertPopsInOrder(queue, INITIAL_CAPACITY);
         }
     }
@@ -193,7 +201,7 @@ public class TopNQueueTests extends ESTestCase {
      */
     public void testPopAllIntoQueueThatFailsToGrow() {
         int rows = between(INITIAL_CAPACITY + 1, 3 * INITIAL_CAPACITY);
-        CircuitBreaker targetBreaker = newLimitedBreaker(ByteSizeValue.ofBytes(queueBytes(2 * INITIAL_CAPACITY)));
+        CircuitBreaker targetBreaker = breakerWithRoom(queueBytes(10 * INITIAL_CAPACITY), queueBytes(2 * INITIAL_CAPACITY));
         try (
             TopNQueue source = TopNQueue.build(queueBreaker, rows);
             TopNQueue target = TopNQueue.build(targetBreaker, 10 * INITIAL_CAPACITY)
@@ -203,6 +211,24 @@ public class TopNQueueTests extends ESTestCase {
             }
             expectThrows(CircuitBreakingException.class, () -> source.popAllInto(target));
             assertThat(target.size(), equalTo(INITIAL_CAPACITY));
+        }
+    }
+
+    public void testRejectsTopCountThatCouldNeverFit() {
+        queueBreaker = breaker(ByteSizeValue.ofMb(1).getBytes());
+        int topCount = randomBoolean() ? 10_000_000 : Integer.MAX_VALUE;
+        CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> TopNQueue.build(queueBreaker, topCount));
+        assertThat(e.getDurability(), equalTo(CircuitBreaker.Durability.PERMANENT));
+        assertThat(queueBreaker.getUsed(), equalTo(0L));
+    }
+
+    public void testTopCountThatJustFits() {
+        int topCount = between(INITIAL_CAPACITY + 1, 8 * INITIAL_CAPACITY);
+        CircuitBreaker tooSmall = breaker(queueBytes(topCount) - 1);
+        expectThrows(CircuitBreakingException.class, () -> TopNQueue.build(tooSmall, topCount));
+        queueBreaker = breaker(queueBytes(topCount));
+        try (TopNQueue queue = TopNQueue.build(queueBreaker, topCount)) {
+            assertThat(queueBreaker.getUsed(), equalTo(queueBytes(INITIAL_CAPACITY)));
         }
     }
 
@@ -243,6 +269,30 @@ public class TopNQueueTests extends ESTestCase {
         }
         row.keys.append(new BytesRef(bytes));
         return row;
+    }
+
+    /**
+     * A breaker whose limit is {@code limit} bytes, of which only {@code room} are free, so a queue
+     * can pass the up-front check against the limit and still fail to grow.
+     */
+    private CircuitBreaker breakerWithRoom(long limit, long room) {
+        CircuitBreaker breaker = breaker(limit);
+        breaker.addWithoutBreaking(limit - room);
+        fillers.add(() -> breaker.addWithoutBreaking(-(limit - room)));
+        return breaker;
+    }
+
+    /**
+     * A {@link LimitedBreaker} that reports its limit. {@link LimitedBreaker} reports none, which
+     * would skip {@link TopNQueue}'s up-front check; the request breaker reports its limit.
+     */
+    private static CircuitBreaker breaker(long limit) {
+        return new LimitedBreaker("topn-queue-test", ByteSizeValue.ofBytes(limit)) {
+            @Override
+            public long getLimit() {
+                return limit;
+            }
+        };
     }
 
     /**

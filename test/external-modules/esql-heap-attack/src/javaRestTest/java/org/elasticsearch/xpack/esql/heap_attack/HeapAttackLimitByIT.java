@@ -338,13 +338,15 @@ public class HeapAttackLimitByIT extends HeapAttackTestCase {
 
     /**
      * Like {@code testStupidTopN} in {@link HeapAttackIT}, but for {@code SORT | LIMIT BY}.
+     * A near-{@code Integer.MAX_VALUE} per-group limit would need a ~16 GB heap array for the
+     * first {@code TopNQueue}, which must trip the circuit breaker immediately.
      */
-    public void testTopNByLargePerGroupCount() throws IOException {
+    public void testTopNByLargePerGroupCountTooMuchMemory() throws IOException {
         initManyLongs(1);
-        StringBuilder query = startQuery();
-        query.append("FROM manylongs | SORT a | LIMIT 2147483630 BY a | KEEP a\"}");
-        Map<String, Object> result = responseAsMap(query(query.toString(), null));
-        ListMatcher columns = matchesList().item(matchesMap().entry("name", "a").entry("type", "long"));
-        assertResultMap(result, columns, matchesList().item(List.of(0)));
+        assertCircuitBreaks(attempt -> {
+            StringBuilder query = startQuery();
+            query.append("FROM manylongs | SORT a | LIMIT 2147483630 BY a | KEEP a\"}");
+            return responseAsMap(query(query.toString(), null));
+        });
     }
 }

@@ -34,10 +34,8 @@ import org.elasticsearch.simdvec.internal.Int8VectorScorer;
 import org.elasticsearch.simdvec.internal.Int8VectorScorerSupplier;
 import org.elasticsearch.simdvec.internal.MemorySegmentES92NativeInt7VectorsScorer;
 import org.elasticsearch.simdvec.internal.PanamaFlatVectorScorer;
-import org.elasticsearch.simdvec.internal.vectorization.ES970AshBBQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.MemorySegmentES940OSQVectorsScorer;
 import org.elasticsearch.simdvec.internal.vectorization.NativeAshFastScanScorer;
-import org.elasticsearch.simdvec.internal.vectorization.NativeBBQDotProduct;
 import org.elasticsearch.simdvec.internal.vectorization.NativeBinaryQuantizedVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.NativeD4Q8PackedScorer;
 import org.elasticsearch.simdvec.internal.vectorization.PanamaAshSphericalScalarQuantizer;
@@ -98,21 +96,6 @@ final class Native22VectorScorerFactory implements VectorScorerFactory {
             return new MemorySegmentES92NativeInt7VectorsScorer(unwrappedInput, dimension, bulkSize);
         }
         return new ES92Int7VectorsScorer(input, dimension, bulkSize);
-    }
-
-    @Override
-    public AshScorer<float[]> newES970AshFloatVectorsScorer(IndexInput input, int nDims, int bitsPerDim) throws IOException {
-        return new PanamaVectorScorerFactory().newES970AshFloatVectorsScorer(input, nDims, bitsPerDim);
-    }
-
-    @Override
-    public AshScorer<ScoringQuery> newES970AshIntegerVectorsScorer(IndexInput input, int nDims, int bitsPerDim, int queryBitsPerDim)
-        throws IOException {
-        IndexInput unwrappedInput = FilterIndexInput.unwrapOnlyTest(input);
-        unwrappedInput = MemorySegmentAccessInputAccess.unwrap(unwrappedInput);
-        return new ES970AshBBQVectorsScorer(
-            NativeBBQDotProduct.create(unwrappedInput, nDims, new BBQEncoding(bitsPerDim, queryBitsPerDim))
-        );
     }
 
     @Override

@@ -4930,10 +4930,13 @@ public class StatelessCommitServiceTests extends ESTestCase {
         return segmentId;
     }
 
+    /** Source of unique segment names, so that two merge blobs of a same shard never claim the same files. */
+    private static final AtomicInteger MERGED_SEGMENT_ORDINAL = new AtomicInteger(10_000);
+
     /** The files of a merged segment that are stored back to back in the merge blob. */
     private static Map<String, BlobLocation> randomMergeBlobLocations(MergeBlob mergeBlob) {
         final var locations = new HashMap<String, BlobLocation>();
-        final String segmentName = "_" + randomIntBetween(100, 1000);
+        final String segmentName = "_" + Integer.toString(MERGED_SEGMENT_ORDINAL.getAndIncrement(), Character.MAX_RADIX);
         long offset = 0L;
         for (String extension : List.of(".cfs", ".cfe", ".si")) {
             final long length = randomLongBetween(1L, 1024L);

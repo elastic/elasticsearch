@@ -96,6 +96,13 @@ public class TestEntitlementBootstrap {
     private static TestPolicyManager createPolicyManager(PathLookup pathLookup) throws IOException {
         var pluginsTestBuildInfo = TestBuildInfoParser.parseAllPluginTestBuildInfo();
         var serverTestBuildInfo = TestBuildInfoParser.parseServerTestBuildInfo();
+        var testServerPolicy = parseTestServerPolicy();
+        Set<Path> classPathEntries = classPathEntries();
+        if (testServerPolicy != null) {
+            // Libs' dependencies granted entitlements by a test server policy must be attributable to the server component
+            var moduleNames = testServerPolicy.scopes().stream().map(Scope::moduleName).collect(toSet());
+            serverTestBuildInfo = TestBuildInfoParser.withClasspathModules(serverTestBuildInfo, moduleNames, classPathEntries);
+        }
         List<String> pluginNames = pluginsTestBuildInfo.stream().map(TestBuildInfo::component).toList();
 
         var pluginDescriptors = parsePluginsDescriptors(pluginNames);
@@ -111,19 +118,6 @@ public class TestEntitlementBootstrap {
 
         String separator = System.getProperty("path.separator");
 
-        // In production, plugins would have access to their respective bundle directories,
-        // and so they'd be able to read from their jars. In testing, we approximate this
-        // by considering the entire classpath to be "source paths" of all plugins. This
-        // also has the effect of granting read access to everything on the test-only classpath,
-        // which is fine, because any entitlement errors there could only be false positives.
-        String classPathProperty = System.getProperty("java.class.path");
-
-        Set<Path> classPathEntries;
-        if (classPathProperty == null) {
-            classPathEntries = Set.of();
-        } else {
-            classPathEntries = Arrays.stream(classPathProperty.split(separator)).map(PathUtils::get).collect(toCollection(TreeSet::new));
-        }
         FilesEntitlementsValidation.validate(pluginPolicies, pathLookup);
 
         String testOnlyPathString = System.getenv("es.entitlement.testOnlyPath");
@@ -138,13 +132,29 @@ public class TestEntitlementBootstrap {
         }
 
         return new TestPolicyManager(
-            HardcodedEntitlements.serverPolicy(null, parseTestServerPolicy()),
+            HardcodedEntitlements.serverPolicy(null, testServerPolicy),
             pluginPolicies,
             scopeResolver,
             pathLookup,
             classPathEntries,
             testOnlyClassPath
         );
+    }
+
+    /**
+     * In production, plugins would have access to their respective bundle directories,
+     * and so they'd be able to read from their jars. In testing, we approximate this
+     * by considering the entire classpath to be "source paths" of all plugins. This
+     * also has the effect of granting read access to everything on the test-only classpath,
+     * which is fine, because any entitlement errors there could only be false positives.
+     */
+    private static Set<Path> classPathEntries() {
+        String classPathProperty = System.getProperty("java.class.path");
+        if (classPathProperty == null) {
+            return Set.of();
+        }
+        String separator = System.getProperty("path.separator");
+        return Arrays.stream(classPathProperty.split(separator)).map(PathUtils::get).collect(toCollection(TreeSet::new));
     }
 
     private static PolicyCheckerImpl createPolicyChecker(

@@ -19,9 +19,19 @@ import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.module.FindException;
+import java.lang.module.ModuleFinder;
+import java.lang.module.ModuleReader;
+import java.lang.module.ModuleReference;
 import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 
 public class TestBuildInfoParser {
 
@@ -99,6 +109,60 @@ public class TestBuildInfoParser {
         }
         try (var stream = getStream(resource); var parser = xContent.createParser(XContentParserConfiguration.EMPTY, stream)) {
             return fromXContent(parser);
+        }
+    }
+
+    /**
+     * Returns a copy of {@code serverBuildInfo} that additionally has a location for each of the given {@code moduleNames} whose jar is
+     * on the test classpath but is not a server dependency, so not already part of {@code serverBuildInfo}.
+     * <p>
+     * Libs (unlike server and plugins) do not generate test build info. Their dependencies therefore cannot be attributed to any
+     * component and are denied entitlements granted to them by a lib's {@code META-INF/test-server-entitlement-policy.yaml}.
+     * Attributing these jars to the server component makes such per-lib grants effective.
+     */
+    public static TestBuildInfo withClasspathModules(TestBuildInfo serverBuildInfo, Set<String> moduleNames, Collection<Path> classpath)
+        throws IOException {
+        if (serverBuildInfo == null || moduleNames.isEmpty()) {
+            return serverBuildInfo;
+        }
+        Set<String> missing = new HashSet<>(moduleNames);
+        serverBuildInfo.locations().forEach(location -> missing.remove(location.module()));
+        if (missing.isEmpty()) {
+            return serverBuildInfo;
+        }
+        List<TestBuildInfoLocation> locations = new ArrayList<>(serverBuildInfo.locations());
+        for (Path entry : classpath) {
+            if (missing.isEmpty()) {
+                break;
+            }
+            if (Files.isRegularFile(entry) == false || entry.toString().endsWith(".jar") == false) {
+                continue;
+            }
+            Set<ModuleReference> modules;
+            try {
+                // Each jar is inspected on its own: a ModuleFinder over the whole classpath fails on any jar it cannot make a module of
+                modules = ModuleFinder.of(entry).findAll();
+            } catch (FindException e) {
+                continue;
+            }
+            for (ModuleReference module : modules) {
+                String moduleName = module.descriptor().name();
+                if (missing.contains(moduleName)) {
+                    representativeClass(module).ifPresent(className -> {
+                        locations.add(new TestBuildInfoLocation(className, moduleName));
+                        missing.remove(moduleName);
+                    });
+                }
+            }
+        }
+        return new TestBuildInfo(serverBuildInfo.component(), locations);
+    }
+
+    private static Optional<String> representativeClass(ModuleReference module) throws IOException {
+        try (ModuleReader reader = module.open(); var entries = reader.list()) {
+            return entries.filter(name -> name.endsWith(".class"))
+                .filter(name -> name.equals("module-info.class") == false && name.startsWith("META-INF/") == false)
+                .findFirst();
         }
     }
 

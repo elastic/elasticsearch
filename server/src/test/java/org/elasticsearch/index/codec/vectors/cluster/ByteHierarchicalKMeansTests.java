@@ -11,6 +11,7 @@ package org.elasticsearch.index.codec.vectors.cluster;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -100,6 +101,31 @@ public class ByteHierarchicalKMeansTests extends AbstractHierarchicalKMeansTestC
         // Expect at least 70% of vectors assigned to their correct cluster
         float accuracy = (float) correctCount / nVectors;
         assertTrue("Byte KMeans accuracy too low: " + accuracy, accuracy >= 0.7f);
+    }
+
+    public void testSplitOfWellSeparatedGroupsDoesNotCollapse() throws IOException {
+        // The initial split samples the two negative vectors and their byte centroids converge to the same point.
+        var vectors = KMeansByteVectorValues.build(
+            List.of(new byte[] { -48, -47 }, new byte[] { 50, 50 }, new byte[] { 51, 51 }, new byte[] { -47, -48 }),
+            null,
+            2
+        );
+        var result = HierarchicalKMeans.ofSerial(CentroidOps.BYTE, 2).cluster(vectors, 2);
+
+        assertEquals(2, result.centroids().length);
+        int[] assignments = result.assignments();
+        assertEquals(assignments[0], assignments[3]);
+        assertEquals(assignments[1], assignments[2]);
+        assertNotEquals(assignments[0], assignments[1]);
+    }
+
+    public void testIdenticalVectorsSkipSplitRetry() throws IOException {
+        var vectors = KMeansByteVectorValues.build(Collections.nCopies(300, new byte[] { 3, -5 }), null, 2);
+        assertNull(KMeansLocal.pickBinarySplitCentroids(vectors, CentroidOps.BYTE));
+
+        var result = HierarchicalKMeans.ofSerial(CentroidOps.BYTE, 2).cluster(vectors, 16);
+        assertArrayEquals(new int[] { vectors.size() }, result.result().clusterCounts());
+        assertArrayEquals(new int[vectors.size()], result.assignments());
     }
 
     public void testRemoveEmptyClusters() throws IOException {

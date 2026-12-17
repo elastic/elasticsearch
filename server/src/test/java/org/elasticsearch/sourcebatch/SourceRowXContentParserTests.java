@@ -442,6 +442,31 @@ public class SourceRowXContentParserTests extends ESTestCase {
         }
     }
 
+    /**
+     * A scalar double that is the midpoint between two floats reads as the float the JSON parser parses from the client's text,
+     * not the even float a cast gives (https://github.com/elastic/elasticsearch/issues/165790).
+     */
+    public void testFloatValueOfMidpointDouble() throws IOException {
+        String[] texts = { "1.0000001788139343261718749", "1.0000001788139343261718751", "1.0000001788139343" };
+        StringBuilder json = new StringBuilder("{");
+        for (int i = 0; i < texts.length; i++) {
+            json.append(i > 0 ? "," : "").append("\"f").append(i).append("\":").append(texts[i]);
+        }
+        BytesReference source = new BytesArray(json.append('}').toString());
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+                assertToken(parser, Token.START_OBJECT);
+                for (int i = 0; i < texts.length; i++) {
+                    assertFieldName(parser, "f" + i);
+                    assertToken(parser, Token.VALUE_NUMBER);
+                    assertEquals(texts[i], Float.parseFloat(texts[i]), parser.floatValue(), 0f);
+                }
+                assertToken(parser, Token.END_OBJECT);
+            }
+        }
+    }
+
     public void testNestedObject() throws IOException {
         BytesReference source = new BytesArray("""
             {"user": {"name": "alice", "age": 30}, "status": "ok"}""");
@@ -856,6 +881,31 @@ public class SourceRowXContentParserTests extends ESTestCase {
                 assertToken(parser, Token.VALUE_STRING);
                 assertEquals("x", parser.text());
                 assertToken(parser, Token.END_OBJECT);
+            }
+        }
+    }
+
+    /** An array element keeps the client's spelling for text consumers too; a value exact as a float still renders canonically. */
+    public void testArrayElementsKeepSpelling() throws IOException {
+        BytesReference source = new BytesArray("{\"arr\": [12.40, 2.5, 123.41999816894531]}");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+                assertToken(parser, Token.START_OBJECT);
+                assertFieldName(parser, "arr");
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals(XContentParser.NumberType.DOUBLE, parser.numberType());
+                assertEquals("12.40", parser.text());
+                assertEquals(12.4, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("2.5", parser.text());
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("123.41999816894531", parser.text());
+                assertEquals(123.41999816894531, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.END_ARRAY);
+                assertToken(parser, Token.END_OBJECT);
+                assertNull(parser.nextToken());
             }
         }
     }

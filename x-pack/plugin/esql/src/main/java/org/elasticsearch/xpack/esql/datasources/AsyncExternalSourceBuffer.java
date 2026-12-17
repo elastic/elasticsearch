@@ -31,11 +31,11 @@ import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.ToLongFunction;
 
 /**
@@ -86,7 +86,12 @@ public final class AsyncExternalSourceBuffer {
 
     private final SubscribableListener<Void> completionFuture = new SubscribableListener<>();
 
-    private final AtomicBoolean noMoreInputs = new AtomicBoolean(false);
+    private static final int OPEN = 0;
+    private static final int FINISHED = 1;
+    /** Finished by {@link #stop()} while the producer was still running. */
+    private static final int STOPPED = 2;
+    /** {@link #OPEN} until the first finish or failure, which also records how it ended. See {@link #noMoreInputs()}. */
+    private final AtomicInteger inputState = new AtomicInteger(OPEN);
     private final Object failureLock = new Object();
     private volatile Throwable failure = null;
     /** Raw (pre-classify) first failure, kept for same-instance deduplication in {@link #onFailure}. */
@@ -249,11 +254,11 @@ public final class AsyncExternalSourceBuffer {
     }
 
     /**
-     * Whether the background read dropped data under a lenient policy (see {@link #partial}). Read on the
-     * driver thread when assembling the operator {@code Status}.
+     * Whether the background read dropped data under a lenient policy (see {@link #partial}), or async STOP cut a
+     * running producer (see {@link #stop()}). Read on the driver thread when assembling the operator {@code Status}.
      */
     public boolean isPartial() {
-        return partial;
+        return partial || inputState.get() == STOPPED;
     }
 
     /**
@@ -316,7 +321,7 @@ public final class AsyncExternalSourceBuffer {
             // when a consumer drained and blocked on notEmptyFuture between our getAndAdd and queue.add.
             // notifyNotEmpty() is a no-op when no listener is registered, so unconditional fire is cheap.
             notifyNotEmpty();
-            if (noMoreInputs.get()) {
+            if (noMoreInputs()) {
                 // O(N) but acceptable because it only occurs with finish(), and the queue size should be very small.
                 if (queue.removeIf(p -> p == page)) {
                     page.releaseBlocks();
@@ -344,11 +349,23 @@ public final class AsyncExternalSourceBuffer {
      * @return the next page, or {@code null} if no pages available
      */
     public Page pollPage() {
+        return pollPage(null);
+    }
+
+    /**
+     * Like {@link #pollPage()}, then runs {@code beforeVisibleEmpty} after the page leaves the
+     * queue and before {@link #size()} drops. Outstanding-emitted can increment while
+     * caught-up still sees this page in the buffer.
+     */
+    public Page pollPage(@Nullable Consumer<Page> beforeVisibleEmpty) {
         Page page = queue.poll();
         if (page == null) {
             signalCompletionIfDrained();
             assert invariantsHold() : "buffer invariants violated after pollPage (empty)";
             return null;
+        }
+        if (beforeVisibleEmpty != null) {
+            beforeVisibleEmpty.accept(page);
         }
         queueSize.decrementAndGet();
         long pageBytes = page.ramBytesUsedByBlocks();
@@ -367,7 +384,7 @@ public final class AsyncExternalSourceBuffer {
      * Safe to call repeatedly; no-ops if completion was already signaled.
      */
     private void signalCompletionIfDrained() {
-        if (noMoreInputs.get() == false || queueSize.get() != 0 || completionFuture.isDone()) {
+        if (noMoreInputs() == false || queueSize.get() != 0 || completionFuture.isDone()) {
             return;
         }
         if (failure != null) {
@@ -407,11 +424,11 @@ public final class AsyncExternalSourceBuffer {
      * @return a listener that completes when space is available, or an already-completed listener if space exists
      */
     public SubscribableListener<Void> waitForSpace() {
-        if (bytesInBuffer.get() < maxBufferBytes || noMoreInputs.get()) {
+        if (bytesInBuffer.get() < maxBufferBytes || noMoreInputs()) {
             return SubscribableListener.newSucceeded(null);
         }
         synchronized (notFullLock) {
-            if (bytesInBuffer.get() < maxBufferBytes || noMoreInputs.get()) {
+            if (bytesInBuffer.get() < maxBufferBytes || noMoreInputs()) {
                 return SubscribableListener.newSucceeded(null);
             }
             if (notFullFuture == null) {
@@ -426,11 +443,11 @@ public final class AsyncExternalSourceBuffer {
      * Used by operator to signal driver when waiting for data.
      */
     public IsBlockedResult waitForReading() {
-        if (size() > 0 || noMoreInputs.get()) {
+        if (size() > 0 || noMoreInputs()) {
             return Operator.NOT_BLOCKED;
         }
         synchronized (notEmptyLock) {
-            if (size() > 0 || noMoreInputs.get()) {
+            if (size() > 0 || noMoreInputs()) {
                 return Operator.NOT_BLOCKED;
             }
             if (notEmptyFuture == null) {
@@ -479,7 +496,7 @@ public final class AsyncExternalSourceBuffer {
         SubscribableListener<Void> previous = parkedProducer.getAndSet(park);
         assert previous == null || previous.isDone() : "producer parked twice";
         signal.addListener(park);
-        if (noMoreInputs.get()) {
+        if (noMoreInputs()) {
             notifyParkedProducer();
         }
         return park;
@@ -525,7 +542,25 @@ public final class AsyncExternalSourceBuffer {
      *         (honestly complete result).
      */
     public boolean finish(boolean drainingPages) {
-        boolean transitioned = noMoreInputs.compareAndSet(false, true);
+        return finish(drainingPages, FINISHED);
+    }
+
+    /**
+     * Async STOP: {@link #finish(boolean) finish(false)} that records the cut, which {@link #isPartial()} then reports.
+     * <p>
+     * The cut is recorded by the same transition that sets {@link #noMoreInputs()}, so a driver that sees the buffer
+     * finished also sees the cut, and the query result and its stored async response carry it. STOP's own
+     * {@code markPartial} runs after the hooks return and can lose the race with that store. A STOP that loses the
+     * transition to natural EOF records nothing.
+     *
+     * @return {@code true} if this call cut a running producer, as {@link #finish(boolean)}
+     */
+    public boolean stop() {
+        return finish(false, STOPPED);
+    }
+
+    private boolean finish(boolean drainingPages, int finishedState) {
+        boolean transitioned = inputState.compareAndSet(OPEN, finishedState);
         // A draining finish that actually made the transition is a hard cut of a still-running producer
         // (cancel / DELETE / LIMIT teardown), never natural EOF (producer's own finish(false) wins first) nor
         // STOP (drainingPages == false). Only then arm the read-cancellation signal so an in-flight storage
@@ -541,7 +576,7 @@ public final class AsyncExternalSourceBuffer {
         notifyNotFull(); // wake producers so they observe noMoreInputs and exit
         // Unconditional, like notifyNotFull(): a park published concurrently with this call is woken
         // here, one published after it self-wakes on its own re-check; do not tie it to `transitioned`
-        // (onFailure sets noMoreInputs without a CAS and wakes the same way).
+        // (onFailure finishes the buffer without going through here and wakes the same way).
         notifyParkedProducer();
         signalCompletionIfDrained();
         assert invariantsHold() : "buffer invariants violated after finish";
@@ -571,7 +606,7 @@ public final class AsyncExternalSourceBuffer {
             // exactly once and status() / propagateFailure() read an already-typed exception.
             failure = (t instanceof Error) ? t : ExternalFailures.classify(t);
         }
-        noMoreInputs.set(true);
+        inputState.compareAndSet(OPEN, FINISHED);
         notifyNotEmpty();
         notifyNotFull();
         notifyParkedProducer();
@@ -584,7 +619,7 @@ public final class AsyncExternalSourceBuffer {
     }
 
     public boolean noMoreInputs() {
-        return noMoreInputs.get();
+        return inputState.get() != OPEN;
     }
 
     /**
@@ -709,7 +744,10 @@ public final class AsyncExternalSourceBuffer {
         }
     }
 
-    /** Sets the total number of splits the producer expects to process; callable once when known. */
+    /**
+     * Sets the number of splits the producer has discovered so far. Paged listing bumps this as
+     * later pages append; the last value is the final total when the listing is exhausted.
+     */
     public void setSplitsTotal(int total) {
         this.splitsTotal = total;
     }
@@ -864,7 +902,7 @@ public final class AsyncExternalSourceBuffer {
      */
     private boolean invariantsHold() {
         if (completionFuture.isDone() && failure == null) {
-            assert noMoreInputs.get() : "completionFuture done with no failure but noMoreInputs is false";
+            assert noMoreInputs() : "completionFuture done with no failure but noMoreInputs is false";
         }
         return true;
     }

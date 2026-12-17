@@ -8,15 +8,19 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.example.GroupReadSupport;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
@@ -24,8 +28,10 @@ import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
@@ -37,7 +43,10 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
@@ -45,19 +54,27 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvRLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvRegexMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -67,27 +84,38 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.junit.Before;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.regex.Pattern;
 
 /**
@@ -355,6 +383,44 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         runDifferential(and(mvInRange(ID, DataType.LONG, 100L, 400L), like(URL, "*google*")));
     }
 
+    /**
+     * A prefix-bearing mv_like / mv_rlike beside the range it implies -- the conjunct pair PushFiltersToSource hands the
+     * reader. description is ordered by id within a row group, so the prefix prunes. Row 13 holds the derived upper
+     * bound itself ("..._row_13" for the prefix "..._row_12"): the range is pushed inclusive, a superset, and the row
+     * must not survive the pattern. The range is only handed to the reader; every path filters with the pattern alone,
+     * as FilterExec does, so a range narrower than the pattern shows up as missing rows.
+     */
+    public void testMvPatternWithImpliedPrefixRangeKeepsEveryMatch() throws IOException {
+        String prefix = "padding_" + "p".repeat(50) + "_row_12";
+        for (Expression pattern : List.of(
+            mvLike(DESCRIPTION, prefix + "*"),
+            mvLike(DESCRIPTION, prefix + "*5"),
+            mvRLike(DESCRIPTION, prefix + ".*"),
+            mvLike(URL, "https://google*")
+        )) {
+            runDifferential(withImpliedRange(pattern), pattern);
+        }
+    }
+
+    /**
+     * The planner derives the implied range for top-level conjuncts only, so this shape is defensive: should a nested
+     * range ever be handed over, under OR it is the AND's translatable arm, and the OR of supersets is still a superset.
+     */
+    public void testMvPatternWithImpliedPrefixRangeUnderOr() throws IOException {
+        Expression pattern = mvLike(DESCRIPTION, "padding_" + "p".repeat(50) + "_row_12*");
+        Expression other = lt(ID, 10L, DataType.LONG);
+        runDifferential(or(withImpliedRange(pattern), other), or(pattern, other));
+    }
+
+    /**
+     * Defensive, as the planner never derives a range under NOT: should one be handed over, the superset range must
+     * build no statistics predicate, as it would become an under-match.
+     */
+    public void testNotOverMvPatternWithImpliedPrefixRangeKeepsEveryRow() throws IOException {
+        Expression pattern = mvLike(DESCRIPTION, "padding_" + "p".repeat(50) + "_row_12*");
+        runDifferential(not(withImpliedRange(pattern)), not(pattern));
+    }
+
     public void testNotOverMvContainsDoesNotPush() throws IOException {
         // mv_ is absent from isExactlyTranslatable, so the Not branch builds no FilterPredicate. The conjunct is
         // still pushed as RECHECK and still evaluated by the retained filter — what is absent is the statistics
@@ -386,7 +452,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         // status = 200 for every row in our dataset). This was the trivially-passes shortcut
         // bug — the reader would skip late-mat for every row group on the strength of
         // status = 200's stats and silently leak rows that don't match LIKE. The fix relies
-        // on hasYesConjunctOutsideFilterPredicate to suppress the shortcut here.
+        // on TranslatedFilter#allConjunctsExact() to suppress the shortcut here.
         runDifferential(and(like(URL, "*google*"), eq(STATUS, 200L, DataType.LONG)));
     }
 
@@ -486,7 +552,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * Regression: {@code NOT(AND(LIKE, X))} where {@code LIKE} is YES-eligible but does not
      * translate to a {@link FilterPredicate} and {@code X} does. Without the
      * {@code isExactlyTranslatable} guard in
-     * {@link ParquetPushedExpressions#translateExpression}, the {@code AND} arm silently
+     * {@link ParquetPushedExpressions#toTranslatedFilter}, the {@code AND} arm silently
      * dropped the LIKE and produced just {@code translate(X)}; the outer {@code NOT} then
      * negated that, yielding a predicate {@code NOT(X)} that is STRICTER than the true
      * {@code NOT(AND(LIKE, X)) = NOT(LIKE) OR NOT(X)} (because the latter accepts every
@@ -637,6 +703,12 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             new MvInRange(Source.EMPTY, v, lit(2, DataType.INTEGER), lit(6, DataType.INTEGER)),
             Set.of(0L, 1L, 2L, 3L)
         );
+
+        // mv_like beside the range it implies, over the list column: rows 0 and 1 each hold a value starting with
+        // "Sen", and row 1 is multivalued. The list has no statistics and the row arms decline, so no row is lost
+        // inside the reader -- every row reaches the retained filter, which computes the any-value answer.
+        assertMvSurvivors(bytes, withImpliedRange(mvLike(tags, "Sen*")), Set.of(0L, 1L, 2L, 3L));
+        assertMvSurvivors(bytes, withImpliedRange(mvRLike(tags, "Sen.*")), Set.of(0L, 1L, 2L, 3L));
     }
 
     /**
@@ -805,6 +877,104 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
     }
 
+    /**
+     * Differential oracle test for {@code CIDR_MATCH} on string-backed declared {@link DataType#IP}
+     * columns across footer-verified {@code DICT}/{@code PLAIN} layouts and {@code STRICT}/{@code PERMISSIVE}
+     * error policies. Reuses PR1's {@link #buildDeclaredIpDataset}, {@link #readDeclaredIp}, and
+     * {@link #evalIpPureJava}, checking raw reader survivors (including {@code 10.0.0.0/29} boundary
+     * rows) without {@code FilterExec} recheck on deterministic exact cases.
+     */
+    public void testCidrMatchDifferential() throws IOException {
+        String[] datasetLabels = { "clean-web-alpha", "clean-api-beta", "web-alpha", "api-beta", "db-gamma", "cache-delta" };
+        List<Expression> deterministicFilters = List.of(
+            cidrMatch(SRC_IP, "0.0.0.0/0"),
+            cidrMatch(SRC_IP, "::/0"),
+            cidrMatch(SRC_IP, "10.0.0.0/32"),
+            cidrMatch(SRC_IP, "10.0.0.0/29"),
+            cidrMatch(SRC_IP, "::1/128"),
+            cidrMatch(SRC_IP, "10.0.0.1"),
+            new CIDRMatch(Source.EMPTY, SRC_IP, List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/16"), DataType.TEXT))),
+            not(cidrMatch(SRC_IP, "::/0")),
+            not(cidrMatch(SRC_IP, "10.0.0.0/16", "2001:db8::/32"))
+        );
+
+        ParquetFilterPushdownSupport support = new ParquetFilterPushdownSupport();
+        for (boolean dictionary : List.of(true, false)) {
+            String layoutTag = dictionary ? "DICT_CIDR" : "PLAIN_CIDR";
+            for (ErrorPolicy errorPolicy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+                IpDataset dataset = buildDeclaredIpDataset(dictionary, errorPolicy == ErrorPolicy.STRICT);
+                List<Expression> allFilters = new ArrayList<>(deterministicFilters);
+                int randomCases = scaledRandomIntBetween(10, 20);
+                for (int iter = 0; iter < randomCases; iter++) {
+                    allFilters.add(randomCidrExpression(SRC_IP, IP_LABEL, datasetLabels));
+                }
+
+                for (int f = 0; f < allFilters.size(); f++) {
+                    Expression filter = allFilters.get(f);
+                    assertTrue("CIDR_MATCH filter must push: " + describe(filter), support.pushFilters(List.of(filter)).hasPushedFilter());
+
+                    List<Long> pushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true);
+                    List<Long> unpushedIds = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, false);
+                    List<Long> pureJavaIds = evalIpPureJava(dataset.rows(), filter, false);
+
+                    String caseTag = layoutTag + ",case=" + f;
+                    if (f < deterministicFilters.size()) {
+                        List<Long> rawSurvivors = readDeclaredIp(dataset.parquetBytes(), filter, IP_READ_SCHEMA, errorPolicy, true, false);
+                        checkIp(caseTag, errorPolicy, filter, "cidr-raw-vs-pureJava", rawSurvivors, pureJavaIds);
+                    }
+                    checkIp(caseTag, errorPolicy, filter, "cidr-unpushed-vs-pureJava", unpushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-pureJava", pushedIds, pureJavaIds);
+                    checkIp(caseTag, errorPolicy, filter, "cidr-pushed-vs-unpushed", pushedIds, unpushedIds);
+                }
+            }
+        }
+    }
+
+    private Expression randomCidrExpression(ReferenceAttribute ipAttr, ReferenceAttribute labelAttr, String[] labels) {
+        Expression leaf = randomCidrLeaf(ipAttr);
+        return switch (randomIntBetween(0, 4)) {
+            case 0 -> leaf;
+            case 1 -> not(leaf);
+            case 2 -> and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD));
+            case 3 -> or(
+                and(leaf, eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+            default -> or(
+                and(not(leaf), eq(labelAttr, randomFrom(labels), DataType.KEYWORD)),
+                eq(labelAttr, randomFrom(labels), DataType.KEYWORD)
+            );
+        };
+    }
+
+    private Expression randomCidrLeaf(ReferenceAttribute ipAttr) {
+        int argCount = randomIntBetween(1, 3);
+        List<Expression> args = new ArrayList<>(argCount);
+        for (int i = 0; i < argCount; i++) {
+            String spec = switch (randomIntBetween(0, 4)) {
+                case 0 -> randomIntBetween(0, 255) + "." + randomIntBetween(0, 255) + ".0.0/" + randomIntBetween(0, 32);
+                case 1 -> "2001:db8:"
+                    + Integer.toHexString(randomIntBetween(0, 3))
+                    + "::/"
+                    + randomFrom(new Integer[] { 0, 32, 48, 64, 96, 128 });
+                case 2 -> "::/" + (randomBoolean() ? 0 : 128);
+                case 3 -> "10.0." + randomIntBetween(0, 3) + "." + randomIntBetween(0, 10);
+                default -> "2001:db8::" + Integer.toHexString(randomIntBetween(1, 10));
+            };
+            DataType litType = randomBoolean() ? DataType.KEYWORD : DataType.TEXT;
+            args.add(new Literal(Source.EMPTY, new BytesRef(spec), litType));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
+    private static Expression cidrMatch(ReferenceAttribute ipAttr, String... specs) {
+        List<Expression> args = new ArrayList<>(specs.length);
+        for (String spec : specs) {
+            args.add(lit(spec, DataType.KEYWORD));
+        }
+        return new CIDRMatch(Source.EMPTY, ipAttr, args);
+    }
+
     // ---------------------------------------------------------------------------------------
     // Differential harness
     // ---------------------------------------------------------------------------------------
@@ -815,9 +985,18 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * having to enumerate them manually.
      */
     private void runDifferential(Expression filter) throws IOException {
+        runDifferential(filter, filter);
+    }
+
+    /**
+     * {@link #runDifferential(Expression)} where the reader is handed {@code pushed} -- {@code filter} plus pruning
+     * hints it implies -- while every path filters rows with {@code filter} alone, as the planner keeps only the
+     * original in FilterExec. A hint is thus checked rather than trusted: one that prunes a match loses rows.
+     */
+    private void runDifferential(Expression pushed, Expression filter) throws IOException {
         for (Layout layout : Layout.values()) {
             DatasetAndBytes dataset = buildDataset(layout);
-            assertOracleAgreement(dataset, filter, layout, "fixed case");
+            assertOracleAgreement(dataset, pushed, filter, layout, "fixed case");
         }
     }
 
@@ -848,8 +1027,17 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * </ul>
      */
     private void assertOracleAgreement(DatasetAndBytes dataset, Expression filter, Layout layout, String iterationTag) throws IOException {
-        Set<Long> production = productionReaderEvaluate(dataset.parquetBytes, filter);
-        Set<Long> apacheMr = oracleA_apacheMr(dataset.parquetBytes, filter);
+        assertOracleAgreement(dataset, filter, filter, layout, iterationTag);
+    }
+
+    /**
+     * {@link #assertOracleAgreement(DatasetAndBytes, Expression, Layout, String)} with {@code pushed} handed only to the
+     * readers that prune -- production and apache-mr -- and {@code filter} the one every path evaluates per row.
+     */
+    private void assertOracleAgreement(DatasetAndBytes dataset, Expression pushed, Expression filter, Layout layout, String iterationTag)
+        throws IOException {
+        Set<Long> production = productionReaderEvaluate(dataset.parquetBytes, pushed, filter);
+        Set<Long> apacheMr = oracleA_apacheMr(dataset.parquetBytes, pushed, filter);
         Set<Long> noPushdown = oracleB_pushdownDisabled(dataset.parquetBytes, filter);
         Set<Long> pureJava = oracleC_pureJava(dataset.rows, filter);
 
@@ -869,21 +1057,27 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         check(layout, iterationTag, filter, "production-vs-apacheMr", production, apacheMr);
     }
 
-    private static void check(Layout layout, String iterationTag, Expression filter, String pair, Set<Long> a, Set<Long> b) {
+    private static void check(
+        @Nullable Layout layout,
+        String iterationTag,
+        Expression filter,
+        String pair,
+        Collection<Long> a,
+        Collection<Long> b
+    ) {
         if (a.equals(b)) {
             return;
         }
-        Set<Long> aOnly = new TreeSet<>(a);
-        aOnly.removeAll(b);
-        Set<Long> bOnly = new TreeSet<>(b);
-        bOnly.removeAll(a);
+        List<Long> aOnly = multisetDiff(a, b);
+        List<Long> bOnly = multisetDiff(b, a);
+        String layoutPart = layout != null ? " on layout=" + layout : "";
         throw new AssertionError(
             String.format(
                 Locale.ROOT,
-                "Pair disagreement [%s] on layout=%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
+                "Pair disagreement [%s]%s [%s]%n  filter: %s%n  left.size=%d, right.size=%d%n"
                     + "  in left only (sample 20): %s%n  in right only (sample 20): %s",
                 pair,
-                layout,
+                layoutPart,
                 iterationTag,
                 describe(filter),
                 a.size(),
@@ -892,6 +1086,24 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 sampled(bOnly, 20)
             )
         );
+    }
+
+    private static List<Long> multisetDiff(Collection<Long> a, Collection<Long> b) {
+        Map<Long, Integer> counts = new HashMap<>();
+        for (Long v : b) {
+            counts.merge(v, 1, Integer::sum);
+        }
+        List<Long> diff = new ArrayList<>();
+        for (Long v : a) {
+            Integer remaining = counts.get(v);
+            if (remaining != null && remaining > 0) {
+                counts.put(v, remaining - 1);
+            } else {
+                diff.add(v);
+            }
+        }
+        Collections.sort(diff);
+        return diff;
     }
 
     /**
@@ -906,27 +1118,33 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         if (expr instanceof IsNull isNull) return ((ReferenceAttribute) isNull.field()).name() + " IS NULL";
         if (expr instanceof IsNotNull isNotNull) return ((ReferenceAttribute) isNotNull.field()).name() + " IS NOT NULL";
         if (expr instanceof Range range) {
-            String name = ((ReferenceAttribute) range.value()).name();
+            ReferenceAttribute attr = (ReferenceAttribute) range.value();
+            String name = attr.name();
             String lo = range.includeLower() ? ">=" : ">";
             String hi = range.includeUpper() ? "<=" : "<";
-            return name + lo + ((Literal) range.lower()).value() + " AND " + name + hi + ((Literal) range.upper()).value();
+            return name
+                + lo
+                + literalToString(((Literal) range.lower()).value(), attr.dataType())
+                + " AND "
+                + name
+                + hi
+                + literalToString(((Literal) range.upper()).value(), attr.dataType());
         }
-        if (expr instanceof Equals e) return ((ReferenceAttribute) e.left()).name() + "=" + literalToString(((Literal) e.right()).value());
-        if (expr instanceof NotEquals e) return ((ReferenceAttribute) e.left()).name()
-            + "!="
-            + literalToString(((Literal) e.right()).value());
-        if (expr instanceof GreaterThan e) return ((ReferenceAttribute) e.left()).name()
-            + ">"
-            + literalToString(((Literal) e.right()).value());
-        if (expr instanceof GreaterThanOrEqual e) {
-            return ((ReferenceAttribute) e.left()).name() + ">=" + literalToString(((Literal) e.right()).value());
+        if (expr instanceof In in) {
+            ReferenceAttribute attr = (ReferenceAttribute) in.value();
+            StringBuilder sb = new StringBuilder(attr.name()).append(" IN (");
+            for (int i = 0; i < in.list().size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(literalToString(((Literal) in.list().get(i)).value(), attr.dataType()));
+            }
+            return sb.append(")").toString();
         }
-        if (expr instanceof LessThan e) return ((ReferenceAttribute) e.left()).name()
-            + "<"
-            + literalToString(((Literal) e.right()).value());
-        if (expr instanceof LessThanOrEqual e) {
-            return ((ReferenceAttribute) e.left()).name() + "<=" + literalToString(((Literal) e.right()).value());
-        }
+        if (expr instanceof Equals e) return describeCmp(e.left(), e.right(), "=");
+        if (expr instanceof NotEquals e) return describeCmp(e.left(), e.right(), "!=");
+        if (expr instanceof GreaterThan e) return describeCmp(e.left(), e.right(), ">");
+        if (expr instanceof GreaterThanOrEqual e) return describeCmp(e.left(), e.right(), ">=");
+        if (expr instanceof LessThan e) return describeCmp(e.left(), e.right(), "<");
+        if (expr instanceof LessThanOrEqual e) return describeCmp(e.left(), e.right(), "<=");
         if (expr instanceof StartsWith sw) {
             String name = ((ReferenceAttribute) sw.singleValueField()).name();
             return name + " STARTS_WITH '" + ((BytesRef) ((Literal) sw.prefix()).value()).utf8ToString() + "'";
@@ -936,15 +1154,28 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             String op = wl.caseInsensitive() ? " LIKE/i " : " LIKE ";
             return name + op + "'" + wl.pattern().asLuceneWildcard() + "'";
         }
+        if (expr instanceof CIDRMatch cm) {
+            return "CIDR_MATCH(" + ((ReferenceAttribute) cm.ipField()).name() + ", " + cm.matches() + ")";
+        }
         return expr.toString();
     }
 
-    private static String literalToString(Object v) {
-        if (v instanceof BytesRef br) return "'" + br.utf8ToString() + "'";
+    private static String describeCmp(Expression left, Expression right, String op) {
+        ReferenceAttribute attr = (ReferenceAttribute) left;
+        return attr.name() + op + literalToString(((Literal) right).value(), attr.dataType());
+    }
+
+    private static String literalToString(Object v, DataType type) {
+        if (v instanceof BytesRef br) {
+            if (type == DataType.IP) {
+                return EsqlDataTypeConverter.ipToString(br);
+            }
+            return "'" + br.utf8ToString() + "'";
+        }
         return String.valueOf(v);
     }
 
-    private static String sampled(Set<Long> set, int max) {
+    private static String sampled(Collection<Long> set, int max) {
         StringBuilder b = new StringBuilder("[");
         int n = 0;
         for (Long v : set) {
@@ -975,10 +1206,24 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     /**
+     * Sentinel placed in row maps for multivalued cells in {@code LIST<string>} / bare
+     * {@code repeated BINARY} columns: {@code IS NULL} sees non-null ({@code false}), while scalar
+     * comparisons treat it as UNKNOWN ({@code null}) per ES|QL scalar-over-multivalue semantics.
+     */
+    private static final Object MULTIVALUE_CELL = new Object();
+
+    /**
      * Returns {@code Boolean.TRUE}, {@code Boolean.FALSE}, or {@code null} (UNKNOWN under TVL).
      * The reader's late-mat evaluator collapses {@code null} to "no match" via the per-row
      * mask, but that collapse happens at {@link #oracleC_pureJava} (which only retains rows
      * that evaluated to {@code TRUE}).
+     *
+     * <p>For {@code DataType.IP} columns, values in {@code row} are stored as 16-byte
+     * {@link BytesRef}s (never converted with {@code utf8ToString()}), compared via unsigned
+     * {@link BytesRef#compareTo}. The pure-Java IP oracle parses input strings with
+     * {@link StringUtils#parseIP}, the same parser used by {@code DeclaredTypeCoercions.castBlock}
+     * ({@code DeclaredTypeCoercions.java:692}), so this differential harness catches pushdown,
+     * pruning, and coercion-wiring bugs rather than IP parser bugs.
      */
     private static Boolean evalNode(Expression expr, Map<String, Object> row) {
         if (expr instanceof And and) {
@@ -1011,9 +1256,18 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         if (expr instanceof Range range) {
             String name = ((ReferenceAttribute) range.value()).name();
             Object v = row.get(name);
-            if (v == null) return null;
-            Number lower = (Number) ((Literal) range.lower()).value();
-            Number upper = (Number) ((Literal) range.upper()).value();
+            if (v == null || v == MULTIVALUE_CELL) return null;
+            Object lowerVal = ((Literal) range.lower()).value();
+            Object upperVal = ((Literal) range.upper()).value();
+            if (v instanceof BytesRef br && lowerVal instanceof BytesRef lo && upperVal instanceof BytesRef hi) {
+                int cmpLo = br.compareTo(lo);
+                int cmpHi = br.compareTo(hi);
+                boolean lOk = range.includeLower() ? cmpLo >= 0 : cmpLo > 0;
+                boolean uOk = range.includeUpper() ? cmpHi <= 0 : cmpHi < 0;
+                return lOk && uOk;
+            }
+            Number lower = (Number) lowerVal;
+            Number upper = (Number) upperVal;
             double dv = ((Number) v).doubleValue();
             double dl = lower.doubleValue();
             double du = upper.doubleValue();
@@ -1024,9 +1278,13 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         if (expr instanceof In in) {
             String name = ((ReferenceAttribute) in.value()).name();
             Object v = row.get(name);
-            if (v == null) return null;
+            if (v == null || v == MULTIVALUE_CELL) return null;
             for (Expression item : in.list()) {
                 Object literal = ((Literal) item).value();
+                if (v instanceof BytesRef vBr && literal instanceof BytesRef lBr) {
+                    if (vBr.equals(lBr)) return true;
+                    continue;
+                }
                 Object comparable = literal instanceof BytesRef br ? br.utf8ToString() : literal;
                 if (comparable instanceof Number n && v instanceof Number nv) {
                     if (Double.compare(n.doubleValue(), nv.doubleValue()) == 0) return true;
@@ -1059,14 +1317,14 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         if (expr instanceof StartsWith sw) {
             String name = ((ReferenceAttribute) sw.singleValueField()).name();
             Object v = row.get(name);
-            if (v == null) return null;
+            if (v == null || v == MULTIVALUE_CELL) return null;
             BytesRef prefix = (BytesRef) ((Literal) sw.prefix()).value();
             return ((String) v).startsWith(prefix.utf8ToString());
         }
         if (expr instanceof WildcardLike wl) {
             String name = ((ReferenceAttribute) wl.field()).name();
             Object v = row.get(name);
-            if (v == null) return null;
+            if (v == null || v == MULTIVALUE_CELL) return null;
             String regex = wl.pattern().asJavaRegex();
             int flags = wl.caseInsensitive() ? Pattern.CASE_INSENSITIVE : 0;
             return Pattern.compile(regex, flags).matcher((String) v).matches();
@@ -1113,6 +1371,18 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             Boolean upper = cmpOrdered(row, mvInRange.field(), mvInRange.upper(), -1, boundOption(mvInRange.options(), "include_upper"));
             return Boolean.TRUE.equals(lower) && Boolean.TRUE.equals(upper);
         }
+        if (expr instanceof MvLike || expr instanceof MvRLike) {
+            // Two-valued like the other mv_ forms: a null column has no value to match, so FALSE rather than null.
+            MvRegexMatch match = (MvRegexMatch) expr;
+            Object v = row.get(((ReferenceAttribute) match.left()).name());
+            if (v == null) {
+                return Boolean.FALSE;
+            }
+            String pattern = ((BytesRef) ((Literal) match.right()).value()).utf8ToString();
+            // Only plain RLIKE patterns are used here, whose Lucene and Java regex syntaxes coincide.
+            String regex = expr instanceof MvLike ? new WildcardPattern(pattern).asJavaRegex() : pattern;
+            return Pattern.compile(regex).matcher((String) v).matches();
+        }
         if (expr instanceof MvGreater mvGreater) {
             if (row.get(((ReferenceAttribute) mvGreater.field()).name()) == null) {
                 return Boolean.FALSE;
@@ -1127,15 +1397,43 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             }
             return cmpOrdered(row, mvLess.field(), mvLess.bound(), -1, false);
         }
+        if (expr instanceof CIDRMatch cm) {
+            String name = ((ReferenceAttribute) cm.ipField()).name();
+            Object v = row.get(name);
+            if (v == null) {
+                return null;
+            }
+            byte[] ipBytes;
+            if (v instanceof BytesRef br) {
+                ipBytes = Arrays.copyOfRange(br.bytes, br.offset, br.offset + br.length);
+            } else {
+                BytesRef parsed = StringUtils.parseIP((String) v);
+                ipBytes = Arrays.copyOfRange(parsed.bytes, parsed.offset, parsed.offset + parsed.length);
+            }
+            for (Expression m : cm.matches()) {
+                Object litVal = ((Literal) m).value();
+                if (litVal == null) {
+                    return null;
+                }
+                String cidr = litVal instanceof BytesRef br ? br.utf8ToString() : String.valueOf(litVal);
+                if (CIDRUtils.isInRange(ipBytes, cidr)) {
+                    return true;
+                }
+            }
+            return false;
+        }
         throw new AssertionError("oracle does not handle expression: " + expr.getClass());
     }
 
     private static Boolean cmpEq(Map<String, Object> row, Expression leftExpr, Expression rightExpr) {
         String name = ((ReferenceAttribute) leftExpr).name();
         Object v = row.get(name);
-        if (v == null) return null;
+        if (v == null || v == MULTIVALUE_CELL) return null;
         Object literal = ((Literal) rightExpr).value();
         if (literal instanceof BytesRef br) {
+            if (v instanceof BytesRef vBr) {
+                return vBr.equals(br);
+            }
             return ((String) v).equals(br.utf8ToString());
         }
         if (literal instanceof Number n && v instanceof Number nv) {
@@ -1147,10 +1445,12 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     private static Boolean cmpOrdered(Map<String, Object> row, Expression leftExpr, Expression rightExpr, int sign, boolean orEqual) {
         String name = ((ReferenceAttribute) leftExpr).name();
         Object v = row.get(name);
-        if (v == null) return null;
+        if (v == null || v == MULTIVALUE_CELL) return null;
         Object literal = ((Literal) rightExpr).value();
         int cmp;
-        if (literal instanceof BytesRef br && v instanceof String s) {
+        if (literal instanceof BytesRef br && v instanceof BytesRef vBr) {
+            cmp = vBr.compareTo(br);
+        } else if (literal instanceof BytesRef br && v instanceof String s) {
             cmp = s.compareTo(br.utf8ToString());
         } else if (literal instanceof Number n && v instanceof Number nv) {
             cmp = Double.compare(nv.doubleValue(), n.doubleValue());
@@ -1182,16 +1482,18 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * silently drops (the trivially-passes leak) has no FilterExec safety net here, so the
      * test catches it. A RECHECK conjunct that the reader over-includes is fine because the
      * post-filter cleans it up — and that mirrors production semantics exactly.
+     *
+     * <p>The reader is handed the conjuncts of {@code pushedFilter}, the remainder is drawn from those of
+     * {@code filter}: a pruning hint the planner adds beside a conjunct is never kept in {@code FilterExec}.
      */
-    private Set<Long> productionReaderEvaluate(byte[] parquetBytes, Expression filter) throws IOException {
-        List<Expression> conjuncts = splitTopLevelAnd(filter);
-        ParquetPushedExpressions pushed = new ParquetPushedExpressions(conjuncts);
+    private Set<Long> productionReaderEvaluate(byte[] parquetBytes, Expression pushedFilter, Expression filter) throws IOException {
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(splitTopLevelAnd(pushedFilter));
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
 
         // Determine the FilterExec remainder using the same classifier the planner uses.
         ParquetFilterPushdownSupport pushdownSupport = new ParquetFilterPushdownSupport();
         List<Expression> remainder = new ArrayList<>();
-        for (Expression conjunct : conjuncts) {
+        for (Expression conjunct : splitTopLevelAnd(filter)) {
             if (pushdownSupport.canPush(conjunct) != FilterPushdownSupport.Pushability.YES) {
                 remainder.add(conjunct);
             }
@@ -1209,14 +1511,32 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      */
     private Set<Long> collectIdsWithRowMaterialization(ParquetFormatReader reader, byte[] parquetBytes, List<Expression> remainder)
         throws IOException {
+        return new TreeSet<>(
+            collectIds(
+                reader,
+                parquetBytes,
+                FormatReadContext.of(null, READ_BATCH_SIZE),
+                remainder,
+                ParquetReaderFilterDifferentialTests::pageRowToMap
+            )
+        );
+    }
+
+    private List<Long> collectIds(
+        ParquetFormatReader reader,
+        byte[] parquetBytes,
+        FormatReadContext ctx,
+        List<Expression> remainder,
+        BiFunction<Page, Integer, Map<String, Object>> rowMapper
+    ) throws IOException {
         StorageObject storageObject = inMemoryStorageObject(parquetBytes);
-        Set<Long> ids = new TreeSet<>();
-        try (CloseableIterator<Page> iter = reader.read(storageObject, FormatReadContext.of(null, READ_BATCH_SIZE))) {
+        List<Long> ids = new ArrayList<>();
+        try (CloseableIterator<Page> iter = reader.read(storageObject, ctx)) {
             while (iter.hasNext()) {
                 Page page = iter.next();
                 try {
                     for (int i = 0; i < page.getPositionCount(); i++) {
-                        Map<String, Object> row = pageRowToMap(page, i);
+                        Map<String, Object> row = rowMapper.apply(page, i);
                         boolean keep = true;
                         for (Expression conj : remainder) {
                             if (Boolean.TRUE.equals(evalNode(conj, row)) == false) {
@@ -1233,6 +1553,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 }
             }
         }
+        Collections.sort(ids);
         return ids;
     }
 
@@ -1259,7 +1580,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * in one of our optimization layers shows up here as a disagreement.
      *
      * <p><b>Why "conservatively translated".</b> Our production
-     * {@code ParquetPushedExpressions#translateExpression} silently drops untranslatable
+     * {@code ParquetPushedExpressions} silently drops untranslatable
      * sub-expressions inside nested {@code AND}/{@code OR}/{@code NOT}, which can produce a
      * predicate that is <em>stricter</em> than the original ESQL filter (e.g.
      * {@code NOT(AND(LIKE, id<N))} translates to {@code NOT(id<N)} = {@code id>=N}, which
@@ -1278,9 +1599,12 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
      * row and the Java post-filter applies the original expression. This costs us the
      * cross-stack check on the apache-mr filter machinery for those cases — acceptable, the
      * point of this oracle is to catch bugs in our reader, not to validate apache-mr.
+     *
+     * <p>The predicate is translated from {@code pushedFilter}, which may carry pruning hints beside {@code filter};
+     * the post-filter applies {@code filter} alone, so a hint that drops a matching record loses it here too.
      */
-    private Set<Long> oracleA_apacheMr(byte[] parquetBytes, Expression filter) throws IOException {
-        FilterPredicate filterPredicate = safeTranslateForApacheMr(filter);
+    private Set<Long> oracleA_apacheMr(byte[] parquetBytes, Expression pushedFilter, Expression filter) throws IOException {
+        FilterPredicate filterPredicate = safeTranslateForApacheMr(pushedFilter);
         GroupReaderBuilder builder = new GroupReaderBuilder(
             new ParquetStorageObjectAdapter(inMemoryStorageObject(parquetBytes), footerByteCache, blockFactory.breaker())
         );
@@ -1576,6 +1900,9 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         if (type == DataType.KEYWORD && value instanceof String s) {
             return new Literal(Source.EMPTY, new BytesRef(s), type);
         }
+        if (type == DataType.IP && value instanceof String s) {
+            return new Literal(Source.EMPTY, StringUtils.parseIP(s), type);
+        }
         return new Literal(Source.EMPTY, value, type);
     }
 
@@ -1618,6 +1945,21 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         return true;
     }
 
+    private static Expression mvLike(ReferenceAttribute a, String pattern) {
+        return new MvLike(Source.EMPTY, a, lit(pattern, DataType.KEYWORD));
+    }
+
+    private static Expression mvRLike(ReferenceAttribute a, String pattern) {
+        return new MvRLike(Source.EMPTY, a, lit(pattern, DataType.KEYWORD));
+    }
+
+    /** {@code pattern} beside the range it implies, as {@code PushFiltersToSource} hands the pair to the reader. */
+    private static Expression withImpliedRange(Expression pattern) {
+        MvInRange bound = PatternPrefixBound.of(pattern);
+        assertNotNull(pattern + " must imply a range", bound);
+        return and(bound, pattern);
+    }
+
     private static Expression mvGreater(ReferenceAttribute a, Object v, DataType t) {
         return new MvGreater(Source.EMPTY, a, lit(v, t));
     }
@@ -1657,6 +1999,10 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
 
     private static Expression lt(ReferenceAttribute a, Object v, DataType t) {
         return new LessThan(Source.EMPTY, a, lit(v, t), null);
+    }
+
+    private static Expression lte(ReferenceAttribute a, Object v, DataType t) {
+        return new LessThanOrEqual(Source.EMPTY, a, lit(v, t), null);
     }
 
     private static Expression and(Expression l, Expression r) {
@@ -1935,4 +2281,944 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         };
     }
 
+    // ---------------------------------------------------------------------------------------
+    // Declared IP guard & differential tests (elastic/esql-planning#2862)
+    // ---------------------------------------------------------------------------------------
+
+    private static final ReferenceAttribute SRC_IP = attr("src_ip", DataType.IP);
+    private static final ReferenceAttribute IP_LABEL = attr("label", DataType.KEYWORD);
+    private static final List<Attribute> IP_READ_SCHEMA = List.of(ID, SRC_IP, IP_LABEL);
+    private static final List<Attribute> IP_ONLY_READ_SCHEMA = List.of(ID, SRC_IP);
+
+    private static final ErrorPolicy SKIP_ROW_POLICY = new ErrorPolicy(ErrorPolicy.Mode.SKIP_ROW, Long.MAX_VALUE, 1.0, false);
+
+    private static final MessageType IP_SCHEMA = new MessageType(
+        "declared_ip_test_schema",
+        Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip"),
+        Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("label")
+    );
+
+    private static final List<Expression> IP_FILTERS = List.of(
+        eq(SRC_IP, "10.0.0.1", DataType.IP),
+        eq(SRC_IP, "2001:db8::1", DataType.IP),
+        eq(SRC_IP, "::1", DataType.IP),
+        eq(SRC_IP, "::ffff:10.0.0.1", DataType.IP),
+        neq(SRC_IP, "10.0.0.1", DataType.IP),
+        in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1", "192.168.1.1"),
+        not(in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1")),
+        lt(SRC_IP, "192.168.1.1", DataType.IP),
+        lte(SRC_IP, "192.168.1.1", DataType.IP),
+        gt(SRC_IP, "10.0.0.1", DataType.IP),
+        gte(SRC_IP, "10.0.0.1", DataType.IP),
+        new Range(Source.EMPTY, SRC_IP, lit("10.0.0.1", DataType.IP), true, lit("2001:db8::1", DataType.IP), false, ZoneOffset.UTC),
+        isNull(SRC_IP),
+        isNotNull(SRC_IP),
+        or(eq(SRC_IP, "10.0.0.1", DataType.IP), eq(IP_LABEL, "api-beta", DataType.KEYWORD)),
+        not(and(eq(SRC_IP, "10.0.0.1", DataType.IP), like(IP_LABEL, "*web*"))),
+        and(eq(SRC_IP, "10.0.0.1", DataType.IP), eq(IP_LABEL, "clean-web-alpha", DataType.KEYWORD))
+    );
+
+    private record IpRow(Map<String, Object> rowMap, boolean validIp) {}
+
+    private record IpDataset(List<IpRow> rows, byte[] parquetBytes) {}
+
+    private record PhysicalIpCase(
+        String tag,
+        MessageType schema,
+        int rowCount,
+        BiConsumer<Integer, Group> populateRow,
+        List<Expression> filters,
+        List<Set<Long>> expectedIds
+    ) {}
+
+    /**
+     * Differential suite for declared {@code ip} filters over UTF-8 string Parquet files across both
+     * dictionary-encoded and {@code PLAIN} layouts ({@code >= 3} row groups) and all three
+     * {@link ErrorPolicy} modes ({@code STRICT}, {@code PERMISSIVE}, {@code SKIP_ROW}).
+     *
+     * <p>Runs the full operator table against a clean fixture under {@link ErrorPolicy#STRICT} (both
+     * pushed and unpushed must succeed) and against a dirty fixture (canonical IPv4/IPv6,
+     * IPv4-mapped IPv6, non-canonical {@code 0:0::1}, uppercase hex {@code 2001:DB8::1},
+     * leading-zero {@code 010.0.0.1}, unparseable tokens, and physical {@code null}s) under
+     * {@link ErrorPolicy#PERMISSIVE} and {@code SKIP_ROW}. Also pins explicit dirty {@code STRICT}
+     * coercion failure vs permitted keyword-pruned success.
+     *
+     * <p>Compares surviving row {@code id} sets only (never {@code Warning} headers). Under
+     * {@link ErrorPolicy.Mode#SKIP_ROW}, filter pushdown is withheld whenever
+     * {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false} (mirroring
+     * {@code PushFiltersToSource}), so the production path compares against the unpushed path
+     * rather than pushing into late materialization. Note on oracle aliasing: the pure-Java oracle
+     * parses strings with {@link StringUtils#parseIP}, the same parser used by
+     * {@code DeclaredTypeCoercions.castBlock} ({@code DeclaredTypeCoercions.java:692}), so this
+     * harness catches pushdown, pruning, and coercion-wiring bugs rather than IP parser bugs.
+     */
+    public void testDeclaredIpFilterShapesDifferential() throws IOException {
+        for (boolean dictionary : new boolean[] { true, false }) {
+            String layoutTag = dictionary ? "DICT" : "PLAIN";
+            IpDataset clean = buildDeclaredIpDataset(dictionary, true);
+            for (Expression filter : IP_FILTERS) {
+                assertIpOracleAgreement(clean, filter, IP_READ_SCHEMA, ErrorPolicy.STRICT, layoutTag + "_CLEAN");
+            }
+
+            IpDataset dirty = buildDeclaredIpDataset(dictionary, false);
+            for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, SKIP_ROW_POLICY)) {
+                for (Expression filter : IP_FILTERS) {
+                    assertIpOracleAgreement(dirty, filter, IP_READ_SCHEMA, policy, layoutTag);
+                }
+            }
+
+            assertStrictDirtyBehavior(
+                dirty,
+                eq(SRC_IP, "10.0.0.1", DataType.IP),
+                and(eq(SRC_IP, "10.0.0.1", DataType.IP), eq(IP_LABEL, "clean-web-alpha", DataType.KEYWORD)),
+                null,
+                layoutTag
+            );
+        }
+    }
+
+    /**
+     * <b>Guard test</b> for {@code WHERE ip IS NULL} over a declared {@code ip} column with zero
+     * physical nulls in Parquet footer statistics.
+     *
+     * <p>Scenario: a single row group containing {@code "10.0.0.1"} (id=0) and
+     * {@code "AWS Internal"} (id=1), with zero physical nulls. Under {@link ErrorPolicy#PERMISSIVE},
+     * {@code "AWS Internal"} fails IP coercion at decode time and becomes {@code null}, so
+     * {@code WHERE src_ip IS NULL} must return exactly {@code id = 1}. Any {@code IS NULL}
+     * pushdown that trusts Parquet footer {@code nullCount == 0} prunes the row group and returns
+     * 0 rows.
+     */
+    public void testDeclaredIpIsNullBlockerGuard() throws IOException {
+        MessageType schema = ipSchema(
+            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")
+        );
+        List<String> rawIps = List.of("10.0.0.1", "AWS Internal");
+        byte[] parquetBytes = writeIpParquet(schema, rawIps.size(), (i, g) -> g.add("src_ip", rawIps.get(i)));
+        IpDataset dataset = buildIpDatasetFromRows(rawIps, null, parquetBytes);
+
+        assertIpOracleAgreement(dataset, isNull(SRC_IP), IP_ONLY_READ_SCHEMA, ErrorPolicy.PERMISSIVE, "IS_NULL_GUARD", Set.of(1L));
+    }
+
+    /**
+     * <b>Guard test</b> for the physical type matrix of declared {@code ip} columns:
+     * {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, {@code BINARY DECIMAL}, {@code LIST<string>},
+     * and bare {@code repeated BINARY}.
+     *
+     * <p>Scenario: each physical representation is read with declared {@code DataType.IP} under
+     * {@link ErrorPolicy#PERMISSIVE}. Asserts that the pushed path matches the unpushed path and
+     * fixed expected ID sets for {@code ==}, {@code IN}, and {@code IS NULL}. An ungated
+     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} either mis-prunes ASCII-in-FLBA16,
+     * falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/{@code BINARY DECIMAL},
+     * or throws / drops rows on repeated/list columns.
+     */
+    public void testDeclaredIpPhysicalTypeMatrixGuard() throws IOException {
+        List<Expression> uncoercibleFilters = List.of(
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            in(SRC_IP, DataType.IP, "10.0.0.1", "::1"),
+            isNull(SRC_IP)
+        );
+        List<Set<Long>> uncoercibleExpected = List.of(Set.of(), Set.of(), Set.of(0L, 1L));
+        List<Expression> mvFilters = List.of(
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1"),
+            isNull(SRC_IP)
+        );
+        List<Set<Long>> mvExpected = List.of(Set.of(0L), Set.of(0L, 3L), Set.of(2L));
+
+        List<PhysicalIpCase> cases = List.of(
+            new PhysicalIpCase(
+                "FIXED_LEN_BYTE_ARRAY(16)",
+                ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip")),
+                3,
+                (i, g) -> {
+                    String[] vals = { "2001:0db8:0:0::1", "2001:0db8:0:0::2", "not-an-ip-16byte" };
+                    byte[] bytes = vals[i].getBytes(StandardCharsets.US_ASCII);
+                    assertEquals(16, bytes.length);
+                    g.add("src_ip", Binary.fromConstantByteArray(bytes));
+                },
+                List.of(eq(SRC_IP, "2001:db8::1", DataType.IP), in(SRC_IP, DataType.IP, "2001:db8::1", "2001:db8::2"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
+            ),
+            new PhysicalIpCase(
+                "UUID",
+                ipSchema(
+                    Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+                        .length(16)
+                        .as(LogicalTypeAnnotation.uuidType())
+                        .named("src_ip")
+                ),
+                2,
+                (i, g) -> {
+                    byte[] uuidBytes = new byte[16];
+                    uuidBytes[0] = (byte) (i + 1);
+                    uuidBytes[15] = (byte) (0x10 + i);
+                    g.add("src_ip", Binary.fromConstantByteArray(uuidBytes));
+                },
+                uncoercibleFilters,
+                uncoercibleExpected
+            ),
+            new PhysicalIpCase(
+                "BINARY_DECIMAL",
+                ipSchema(
+                    Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.decimalType(2, 5)).named("src_ip")
+                ),
+                2,
+                (i, g) -> g.add("src_ip", Binary.fromConstantByteArray(BigInteger.valueOf(1234L + i).toByteArray())),
+                uncoercibleFilters,
+                uncoercibleExpected
+            ),
+            new PhysicalIpCase(
+                "LIST<string>",
+                ipSchema(
+                    Types.optionalList()
+                        .element(
+                            Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("element")
+                        )
+                        .named("src_ip")
+                ),
+                4,
+                (i, g) -> {
+                    if (i == 0) {
+                        g.addGroup("src_ip").addGroup("list").add("element", Binary.fromString("10.0.0.1"));
+                    } else if (i == 1) {
+                        Group list = g.addGroup("src_ip");
+                        list.addGroup("list").add("element", Binary.fromString("10.0.0.1"));
+                        list.addGroup("list").add("element", Binary.fromString("192.168.1.1"));
+                    } else if (i == 3) {
+                        g.addGroup("src_ip").addGroup("list").add("element", Binary.fromString("2001:db8::1"));
+                    }
+                },
+                mvFilters,
+                mvExpected
+            ),
+            new PhysicalIpCase(
+                "repeated_BINARY",
+                ipSchema(Types.repeated(PrimitiveType.PrimitiveTypeName.BINARY).as(LogicalTypeAnnotation.stringType()).named("src_ip")),
+                4,
+                (i, g) -> {
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromString("10.0.0.1"));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromString("10.0.0.1"));
+                        g.add("src_ip", Binary.fromString("192.168.1.1"));
+                    } else if (i == 3) {
+                        g.add("src_ip", Binary.fromString("2001:db8::1"));
+                    }
+                },
+                mvFilters,
+                mvExpected
+            )
+        );
+
+        for (PhysicalIpCase testCase : cases) {
+            byte[] parquetBytes = writeIpParquet(testCase.schema(), testCase.rowCount(), testCase.populateRow());
+            assertDeclaredIpPushedMatchesUnpushed(
+                parquetBytes,
+                testCase.tag(),
+                ErrorPolicy.PERMISSIVE,
+                testCase.filters(),
+                testCase.expectedIds()
+            );
+        }
+    }
+
+    /**
+     * <b>Guard test</b> for dictionary-encoded PyArrow string IP files with no Parquet
+     * {@code ColumnIndex}.
+     *
+     * <p>Scenario: loads {@code pyarrow_ip_dict.parquet.base64}, verifies from the Parquet footer
+     * that every row group's {@code src_ip} chunk has only dictionary-encoded data pages and no
+     * {@code ColumnIndex}, then checks alias-only equality ({@code 2001:db8::1 -> "2001:DB8::1"}
+     * at id=2, {@code ::1 -> "0:0::1"} at id=7), alias-only {@code IN}, {@code !=}, {@code NOT IN},
+     * {@code IS NULL} / {@code IS NOT NULL}, {@code NOT(AND(ip, LIKE))}, and dirty {@code STRICT}
+     * failure vs keyword-pruned success. Under {@link ErrorPolicy.Mode#SKIP_ROW}, pushdown is
+     * withheld while {@link ParquetFormatReader#dropsRowsUnderPushedFilter()} is {@code false}
+     * (mirroring {@code PushFiltersToSource}).
+     *
+     * <p>Generated with {@code pyarrow 23.0.0}:
+     * <pre>{@code
+     * import base64, io, pyarrow as pa, pyarrow.parquet as pq
+     * table = pa.table({
+     *     "id": pa.array(list(range(12)), type=pa.int64()),
+     *     "src_ip": pa.array([
+     *         "10.0.0.1", "192.168.1.1", "2001:DB8::1", "::ffff:10.0.0.1", "172.16.0.1", None,
+     *         "10.0.0.2", "0:0::1", "10.0.0.2", "::ffff:192.168.1.1", "AWS Internal", None,
+     *     ], type=pa.string()),
+     *     "label": pa.array(["rg0"] * 6 + ["rg1"] * 6, type=pa.string()),
+     * })
+     * buf = io.BytesIO()
+     * pq.write_table(table, buf, row_group_size=6, use_dictionary=True, compression="NONE")
+     * base64.b64encode(buf.getvalue()).decode("ascii")
+     * }</pre>
+     */
+    public void testDeclaredIpPyArrowDictFixtureGuard() throws IOException {
+        byte[] parquetBytes;
+        try (InputStream in = getDataInputStream("pyarrow_ip_dict.parquet.base64")) {
+            parquetBytes = Base64.getDecoder().decode(in.readAllBytes());
+        }
+
+        try (
+            ParquetFileReader pf = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(inMemoryStorageObject(parquetBytes), footerByteCache, blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            List<BlockMetaData> blocks = pf.getFooter().getBlocks();
+            assertEquals("Expected 2 row groups in pyarrow fixture", 2, blocks.size());
+            for (int i = 0; i < blocks.size(); i++) {
+                ColumnChunkMetaData srcIpCol = findColumnChunk(blocks.get(i), "src_ip");
+                assertNotNull("Expected src_ip column chunk in row group " + i, srcIpCol);
+                assertTrue("Expected dictionary page for src_ip in row group " + i, srcIpCol.hasDictionaryPage());
+                assertTrue("Expected dictionary page offset > 0 in row group " + i, srcIpCol.getDictionaryPageOffset() > 0);
+                EncodingStats stats = srcIpCol.getEncodingStats();
+                assertNotNull("Expected EncodingStats for src_ip in row group " + i, stats);
+                assertTrue("Expected dictionary-encoded data pages in row group " + i, stats.hasDictionaryEncodedPages());
+                assertFalse("Expected no non-dictionary data pages in row group " + i, stats.hasNonDictionaryEncodedPages());
+                assertTrue(
+                    "Expected dictionaryFilterReadsDictionary in row group " + i,
+                    ParquetFormatReader.dictionaryFilterReadsDictionary(srcIpCol)
+                );
+                assertNull("Expected no ColumnIndex on pyarrow default fixture in row group " + i, srcIpCol.getColumnIndexReference());
+            }
+        }
+
+        List<String> ipsWithNulls = Arrays.asList(
+            "10.0.0.1",
+            "192.168.1.1",
+            "2001:DB8::1",
+            "::ffff:10.0.0.1",
+            "172.16.0.1",
+            null,
+            "10.0.0.2",
+            "0:0::1",
+            "10.0.0.2",
+            "::ffff:192.168.1.1",
+            "AWS Internal",
+            null
+        );
+        List<String> labels = List.of("rg0", "rg0", "rg0", "rg0", "rg0", "rg0", "rg1", "rg1", "rg1", "rg1", "rg1", "rg1");
+        IpDataset dataset = buildIpDatasetFromRows(ipsWithNulls, labels, parquetBytes);
+
+        // Alias-only equality & IN have no canonical spelling anywhere in the file.
+        List<Expression> filters = List.of(
+            eq(SRC_IP, "2001:db8::1", DataType.IP),
+            eq(SRC_IP, "::1", DataType.IP),
+            in(SRC_IP, DataType.IP, "2001:db8::1", "::1"),
+            neq(SRC_IP, "10.0.0.2", DataType.IP),
+            not(in(SRC_IP, DataType.IP, "10.0.0.1", "::1")),
+            isNull(SRC_IP),
+            isNotNull(SRC_IP),
+            not(and(eq(SRC_IP, "10.0.0.1", DataType.IP), like(IP_LABEL, "rg0*")))
+        );
+        List<Set<Long>> expectedAliasIds = List.of(Set.of(2L), Set.of(7L), Set.of(2L, 7L));
+
+        for (ErrorPolicy policy : List.of(ErrorPolicy.PERMISSIVE, SKIP_ROW_POLICY)) {
+            for (int i = 0; i < filters.size(); i++) {
+                Set<Long> pinned = i < expectedAliasIds.size()
+                    ? expectedAliasIds.get(i)
+                    : (policy == ErrorPolicy.PERMISSIVE && filters.get(i) instanceof IsNull ? Set.of(5L, 10L, 11L) : null);
+                assertIpOracleAgreement(dataset, filters.get(i), IP_READ_SCHEMA, policy, "PYARROW_DICT", pinned);
+            }
+        }
+
+        assertStrictDirtyBehavior(
+            dataset,
+            eq(SRC_IP, "10.0.0.2", DataType.IP),
+            and(eq(SRC_IP, "10.0.0.1", DataType.IP), eq(IP_LABEL, "rg0", DataType.KEYWORD)),
+            Set.of(0L, 3L),
+            "PYARROW_DICT"
+        );
+    }
+
+    private IpDataset buildDeclaredIpDataset(boolean dictionary, boolean cleanOnly) throws IOException {
+        String[] cleanIps = {
+            "10.0.0.1",
+            "192.168.1.1",
+            "2001:db8::1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "0:0::1",
+            "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
+            null };
+        String[] fullIps = {
+            "10.0.0.1",
+            "192.168.1.1",
+            "2001:db8::1",
+            "::1",
+            "::ffff:10.0.0.1",
+            "0:0::1",
+            "2001:DB8::1",
+            "9.255.255.255",
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "0.0.0.0",
+            "255.255.255.255",
+            "010.0.0.1",
+            "",
+            "AWS Internal",
+            "-",
+            null };
+        String[] labels = { "web-alpha", "api-beta", "db-gamma", "cache-delta" };
+
+        int totalRows = 2400;
+        List<String> rawIps = new ArrayList<>(totalRows);
+        List<String> rowLabels = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
+            if (cleanOnly) {
+                rawIps.add(cleanIps[i % cleanIps.length]);
+                rowLabels.add((i % 2 == 0) ? "clean-web-alpha" : "clean-api-beta");
+            } else if (i < 400) {
+                rawIps.add(cleanIps[i % cleanIps.length]);
+                rowLabels.add("clean-web-alpha");
+            } else if (i < 1200) {
+                rawIps.add(cleanIps[i % cleanIps.length]);
+                rowLabels.add("clean-api-beta");
+            } else {
+                rawIps.add(fullIps[i % fullIps.length]);
+                rowLabels.add(labels[i % labels.length]);
+            }
+        }
+
+        byte[] parquetBytes = writeIpParquet(IP_SCHEMA, dictionary, 8 * 1024L, 1024, totalRows, (i, g) -> {
+            if (rawIps.get(i) != null) {
+                g.add("src_ip", rawIps.get(i));
+            }
+            g.add("label", rowLabels.get(i));
+        });
+
+        try (
+            ParquetFileReader pf = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(inMemoryStorageObject(parquetBytes), footerByteCache, blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            List<BlockMetaData> blocks = pf.getFooter().getBlocks();
+            assertTrue("Expected >= 3 row groups for dictionary=" + dictionary + ", got " + blocks.size(), blocks.size() >= 3);
+            boolean anyDict = false;
+            for (BlockMetaData block : blocks) {
+                ColumnChunkMetaData col = findColumnChunk(block, "src_ip");
+                assertNotNull(col);
+                if (col.hasDictionaryPage()) {
+                    anyDict = true;
+                }
+            }
+            assertEquals("Dictionary layout expectation mismatch for dictionary=" + dictionary, dictionary, anyDict);
+        }
+
+        return buildIpDatasetFromRows(rawIps, rowLabels, parquetBytes);
+    }
+
+    private static IpDataset buildIpDatasetFromRows(List<String> rawIps, @Nullable List<String> labels, byte[] parquetBytes) {
+        List<IpRow> rows = new ArrayList<>(rawIps.size());
+        for (int i = 0; i < rawIps.size(); i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", (long) i);
+            String raw = rawIps.get(i);
+            boolean validIp = true;
+            BytesRef parsed = null;
+            if (raw != null) {
+                try {
+                    parsed = StringUtils.parseIP(raw);
+                } catch (IllegalArgumentException e) {
+                    validIp = false;
+                }
+            }
+            row.put("src_ip", parsed);
+            if (labels != null) {
+                row.put("label", labels.get(i));
+            }
+            rows.add(new IpRow(row, validIp));
+        }
+        return new IpDataset(rows, parquetBytes);
+    }
+
+    private void assertIpOracleAgreement(
+        IpDataset dataset,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        String layoutTag
+    ) throws IOException {
+        assertIpOracleAgreement(dataset, filter, readSchema, policy, layoutTag, null);
+    }
+
+    private void assertIpOracleAgreement(
+        IpDataset dataset,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        String layoutTag,
+        @Nullable Set<Long> expectedIds
+    ) throws IOException {
+        List<Long> pushed = readDeclaredIp(dataset.parquetBytes(), filter, readSchema, policy, true);
+        List<Long> unpushed = readDeclaredIp(dataset.parquetBytes(), filter, readSchema, policy, false);
+        List<Long> pureJava = evalIpPureJava(dataset.rows(), filter, policy.mode() == ErrorPolicy.Mode.SKIP_ROW);
+
+        if (expectedIds != null) {
+            List<Long> expected = sortedList(expectedIds);
+            checkIp(layoutTag, policy, filter, "unpushed-vs-expected", unpushed, expected);
+            checkIp(layoutTag, policy, filter, "pushed-vs-expected", pushed, expected);
+        }
+        checkIp(layoutTag, policy, filter, "unpushed-vs-pureJava", unpushed, pureJava);
+        checkIp(layoutTag, policy, filter, "pushed-vs-unpushed", pushed, unpushed);
+        checkIp(layoutTag, policy, filter, "pushed-vs-pureJava", pushed, pureJava);
+    }
+
+    private void assertStrictDirtyBehavior(
+        IpDataset dirty,
+        Expression unprunedFilter,
+        Expression prunedFilter,
+        @Nullable Set<Long> expectedPrunedIds,
+        String layoutTag
+    ) throws IOException {
+        assertThrowsDeclaredIpCoercionFailure(
+            () -> readDeclaredIp(dirty.parquetBytes(), unprunedFilter, IP_READ_SCHEMA, ErrorPolicy.STRICT, false)
+        );
+        assertThrowsDeclaredIpCoercionFailure(
+            () -> readDeclaredIp(dirty.parquetBytes(), unprunedFilter, IP_READ_SCHEMA, ErrorPolicy.STRICT, true)
+        );
+
+        assertThrowsDeclaredIpCoercionFailure(
+            () -> readDeclaredIp(dirty.parquetBytes(), prunedFilter, IP_READ_SCHEMA, ErrorPolicy.STRICT, false)
+        );
+        List<Long> prunedPushed = readDeclaredIp(dirty.parquetBytes(), prunedFilter, IP_READ_SCHEMA, ErrorPolicy.STRICT, true);
+        List<Long> pureJavaValid = evalIpPureJava(dirty.rows(), prunedFilter, true);
+        if (expectedPrunedIds != null) {
+            checkIp(
+                layoutTag + "_STRICT_PRUNED",
+                ErrorPolicy.STRICT,
+                prunedFilter,
+                "pushed-vs-expected",
+                prunedPushed,
+                sortedList(expectedPrunedIds)
+            );
+        }
+        checkIp(layoutTag + "_STRICT_PRUNED", ErrorPolicy.STRICT, prunedFilter, "pushed-vs-pureJavaValid", prunedPushed, pureJavaValid);
+    }
+
+    private static void assertThrowsDeclaredIpCoercionFailure(ThrowingRunnable action) throws IOException {
+        InvalidArgumentException ex = expectThrows(InvalidArgumentException.class, action);
+        String msg = ex.getMessage();
+        assertTrue(
+            "Expected declared IP coercion failure message, got: " + msg,
+            msg != null && msg.contains("column [src_ip]: cannot read [") && msg.contains("as [ip]")
+        );
+    }
+
+    private void assertDeclaredIpPushedMatchesUnpushed(
+        byte[] parquetBytes,
+        String matrixTag,
+        ErrorPolicy policy,
+        List<Expression> filters,
+        List<Set<Long>> expectedIds
+    ) throws IOException {
+        assertEquals(filters.size(), expectedIds.size());
+        for (int i = 0; i < filters.size(); i++) {
+            Expression filter = filters.get(i);
+            List<Long> unpushed = readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, policy, false);
+            List<Long> pushed = readDeclaredIp(parquetBytes, filter, IP_ONLY_READ_SCHEMA, policy, true);
+            checkIp(matrixTag, policy, filter, "unpushed-vs-expected", unpushed, sortedList(expectedIds.get(i)));
+            checkIp(matrixTag, policy, filter, "pushed-vs-unpushed", pushed, unpushed);
+        }
+    }
+
+    private static List<Long> evalIpPureJava(List<IpRow> rows, Expression filter, boolean skipInvalidRows) {
+        List<Long> ids = new ArrayList<>();
+        for (IpRow ipRow : rows) {
+            if (skipInvalidRows && ipRow.validIp() == false) {
+                continue;
+            }
+            if (Boolean.TRUE.equals(evalNode(filter, ipRow.rowMap()))) {
+                ids.add((Long) ipRow.rowMap().get("id"));
+            }
+        }
+        Collections.sort(ids);
+        return ids;
+    }
+
+    private static List<Long> sortedList(Set<Long> ids) {
+        List<Long> list = new ArrayList<>(ids);
+        Collections.sort(list);
+        return list;
+    }
+
+    private List<Long> readDeclaredIp(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        boolean pushdown
+    ) throws IOException {
+        return readDeclaredIp(parquetBytes, filter, readSchema, policy, pushdown, true);
+    }
+
+    private List<Long> readDeclaredIp(
+        byte[] parquetBytes,
+        Expression filter,
+        List<Attribute> readSchema,
+        ErrorPolicy policy,
+        boolean pushdown,
+        boolean applyRemainder
+    ) throws IOException {
+        ParquetFormatReader reader = (ParquetFormatReader) new ParquetFormatReader(blockFactory, true).withDeclaredTypeColumns(
+            Set.of("src_ip")
+        );
+        List<Expression> remainder = splitTopLevelAnd(filter);
+        // Mirror PushFiltersToSource.java:296: withhold filter pushdown when the read uses
+        // SKIP_ROW on declared columns and the reader does not drop rows under a pushed filter.
+        if (pushdown && (reader.dropsRowsUnderPushedFilter() || policy.mode() != ErrorPolicy.Mode.SKIP_ROW)) {
+            FilterPushdownSupport.PushdownResult result = new ParquetFilterPushdownSupport().pushFilters(remainder);
+            if (result.hasPushedFilter()) {
+                reader = reader.withPushedFilter(result.pushedFilter());
+            }
+            remainder = result.remainder();
+        }
+        if (applyRemainder == false) {
+            remainder = List.of();
+        }
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
+            .errorPolicy(policy)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        return collectIds(reader, parquetBytes, ctx, remainder, (page, rowIndex) -> ipPageRowToMap(page, readSchema, rowIndex));
+    }
+
+    private static Map<String, Object> ipPageRowToMap(Page page, List<Attribute> readSchema, int rowIndex) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        BytesRef scratch = new BytesRef();
+        for (int colIdx = 0; colIdx < readSchema.size(); colIdx++) {
+            Attribute attr = readSchema.get(colIdx);
+            Block block = page.getBlock(colIdx);
+            if (block.isNull(rowIndex)) {
+                row.put(attr.name(), null);
+            } else if (attr.dataType() == DataType.LONG) {
+                row.put(attr.name(), ((LongBlock) block).getLong(block.getFirstValueIndex(rowIndex)));
+            } else if (attr.dataType() == DataType.KEYWORD) {
+                row.put(attr.name(), ((BytesRefBlock) block).getBytesRef(block.getFirstValueIndex(rowIndex), scratch).utf8ToString());
+            } else if (attr.dataType() == DataType.IP) {
+                if (block.getValueCount(rowIndex) > 1) {
+                    row.put(attr.name(), MULTIVALUE_CELL);
+                } else {
+                    BytesRef br = ((BytesRefBlock) block).getBytesRef(block.getFirstValueIndex(rowIndex), scratch);
+                    row.put(attr.name(), BytesRef.deepCopyOf(br));
+                }
+            } else {
+                throw new AssertionError("Unsupported attribute type in ipPageRowToMap: " + attr.dataType());
+            }
+        }
+        return row;
+    }
+
+    private static void checkIp(
+        String layoutTag,
+        ErrorPolicy policy,
+        Expression filter,
+        String pair,
+        Collection<Long> a,
+        Collection<Long> b
+    ) {
+        check(null, layoutTag + "/" + policy.modeName(), filter, pair, a, b);
+    }
+
+    @Nullable
+    private static ColumnChunkMetaData findColumnChunk(BlockMetaData block, String columnName) {
+        for (ColumnChunkMetaData col : block.getColumns()) {
+            if (col.getPath().toDotString().equals(columnName)) {
+                return col;
+            }
+        }
+        return null;
+    }
+
+    private static MessageType ipSchema(Type srcIpField) {
+        return new MessageType("declared_ip_schema", Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id"), srcIpField);
+    }
+
+    private static byte[] writeIpParquet(MessageType schema, int rowCount, BiConsumer<Integer, Group> populateRow) throws IOException {
+        return writeIpParquet(schema, true, 64 * 1024L, 1024, rowCount, populateRow);
+    }
+
+    private static byte[] writeIpParquet(
+        MessageType schema,
+        boolean dictionary,
+        long rowGroupSize,
+        int pageSize,
+        int rowCount,
+        BiConsumer<Integer, Group> populateRow
+    ) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupSize(rowGroupSize)
+                .withPageSize(pageSize)
+                .withDictionaryEncoding(dictionary)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                populateRow.accept(i, g);
+                writer.write(g);
+            }
+        }
+        return out.toByteArray();
+    }
+
+    /**
+     * Custom-schema differential test for the numeric vector fast paths: one constant-run column
+     * (length >= {@link #READ_BATCH_SIZE} to trigger {@code Constant*Vector} batches) and one
+     * nullable column per numeric type ({@code int}, {@code long}, {@code double} including
+     * {@code -0.0}/{@code 0.0}/{@code NaN}), across all 6 operators and {@code NOT}.
+     */
+    public void testNumericConstantRunAndNullableDifferential() throws IOException {
+        MessageType numericSchema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .required(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("c_int")
+            .optional(PrimitiveType.PrimitiveTypeName.INT32)
+            .named("n_int")
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("c_long")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("n_long")
+            .required(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .named("c_double")
+            .optional(PrimitiveType.PrimitiveTypeName.DOUBLE)
+            .named("n_double")
+            .named("numeric_vector_differential_schema");
+
+        ReferenceAttribute cIntAttr = attr("c_int", DataType.INTEGER);
+        ReferenceAttribute nIntAttr = attr("n_int", DataType.INTEGER);
+        ReferenceAttribute cLongAttr = attr("c_long", DataType.LONG);
+        ReferenceAttribute nLongAttr = attr("n_long", DataType.LONG);
+        ReferenceAttribute cDoubleAttr = attr("c_double", DataType.DOUBLE);
+        ReferenceAttribute nDoubleAttr = attr("n_double", DataType.DOUBLE);
+        List<Attribute> readSchema = List.of(attr("id", DataType.LONG), cIntAttr, nIntAttr, cLongAttr, nLongAttr, cDoubleAttr, nDoubleAttr);
+
+        int constantRun = READ_BATCH_SIZE + 128;
+        int totalRows = constantRun + 256;
+        int[] intMixed = { Integer.MIN_VALUE, -1, 0, 42, Integer.MAX_VALUE };
+        long[] longMixed = { Long.MIN_VALUE, -1L, 0L, 1_000_000_000_000L, Long.MAX_VALUE };
+        double[] doubleMixed = { -0.0, 0.0, -1.0, 1.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY };
+
+        List<Map<String, Object>> rows = new ArrayList<>(totalRows);
+        for (int i = 0; i < totalRows; i++) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("id", (long) i);
+            row.put("c_int", i < constantRun ? 42 : intMixed[(i - constantRun) % intMixed.length]);
+            row.put("n_int", i % 5 == 0 ? null : intMixed[i % intMixed.length]);
+            row.put("c_long", i < constantRun ? 1_000_000_000_000L : longMixed[(i - constantRun) % longMixed.length]);
+            row.put("n_long", i % 5 == 1 ? null : longMixed[i % longMixed.length]);
+            row.put("c_double", i < constantRun ? -0.0 : doubleMixed[(i - constantRun) % doubleMixed.length]);
+            row.put("n_double", i % 5 == 2 ? null : doubleMixed[i % doubleMixed.length]);
+            rows.add(row);
+        }
+
+        boolean dictionary = randomBoolean();
+        byte[] parquetBytes = writeIpParquet(numericSchema, dictionary, 32 * 1024L, 1024, totalRows, (i, g) -> {
+            Map<String, Object> r = rows.get(i);
+            g.add("c_int", (Integer) r.get("c_int"));
+            if (r.get("n_int") != null) {
+                g.add("n_int", (Integer) r.get("n_int"));
+            }
+            g.add("c_long", (Long) r.get("c_long"));
+            if (r.get("n_long") != null) {
+                g.add("n_long", (Long) r.get("n_long"));
+            }
+            g.add("c_double", (Double) r.get("c_double"));
+            if (r.get("n_double") != null) {
+                g.add("n_double", (Double) r.get("n_double"));
+            }
+        });
+
+        List<Expression> baseComparisons = new ArrayList<>();
+        for (Attribute col : List.of(cIntAttr, nIntAttr)) {
+            Literal lit = new Literal(Source.EMPTY, 42, DataType.INTEGER);
+            addAllSixComparisons(baseComparisons, col, lit);
+        }
+        for (Attribute col : List.of(cLongAttr, nLongAttr)) {
+            Literal lit = new Literal(Source.EMPTY, 1_000_000_000_000L, DataType.LONG);
+            addAllSixComparisons(baseComparisons, col, lit);
+        }
+        for (Attribute col : List.of(cDoubleAttr, nDoubleAttr)) {
+            for (double bound : new double[] { 0.0, Double.NaN }) {
+                Literal lit = new Literal(Source.EMPTY, bound, DataType.DOUBLE);
+                addAllSixComparisons(baseComparisons, col, lit);
+            }
+        }
+
+        ParquetFilterPushdownSupport pushdownSupport = new ParquetFilterPushdownSupport();
+        boolean checkedDeclinedDoublePreRecheck = false;
+        for (Expression cmp : baseComparisons) {
+            for (Expression filter : List.of(cmp, new Not(Source.EMPTY, cmp))) {
+                Set<Long> pureJava = new TreeSet<>();
+                for (Map<String, Object> r : rows) {
+                    if (Boolean.TRUE.equals(evalExactNumeric(filter, r))) {
+                        pureJava.add((Long) r.get("id"));
+                    }
+                }
+
+                Set<Long> unpushed = readNumericIds(parquetBytes, readSchema, filter, false, true, pushdownSupport);
+                Set<Long> pushed = readNumericIds(parquetBytes, readSchema, filter, true, true, pushdownSupport);
+                assertEquals("unpushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, unpushed);
+                assertEquals("pushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, pushed);
+
+                if (new ParquetPushedExpressions(List.of(filter)).toTranslatedFilter(numericSchema, Map.of(), Set.of())
+                    .predicate() == null) {
+                    Set<Long> preRecheck = readNumericIds(parquetBytes, readSchema, filter, true, false, pushdownSupport);
+                    assertEquals("pre-recheck pushed vs pureJava for " + filter + " (dict=" + dictionary + ")", pureJava, preRecheck);
+                    if (filter instanceof NotEquals ne
+                        && ne.left().equals(cDoubleAttr)
+                        && ne.right() instanceof Literal lit
+                        && Double.valueOf(0.0).equals(lit.value())) {
+                        checkedDeclinedDoublePreRecheck = true;
+                    }
+                }
+            }
+        }
+        assertTrue("expected c_double != 0.0 footer translation to be declined and checked pre-recheck", checkedDeclinedDoublePreRecheck);
+    }
+
+    private static void addAllSixComparisons(List<Expression> out, Attribute col, Literal lit) {
+        out.add(new Equals(Source.EMPTY, col, lit, null));
+        out.add(new NotEquals(Source.EMPTY, col, lit, null));
+        out.add(new LessThan(Source.EMPTY, col, lit, null));
+        out.add(new LessThanOrEqual(Source.EMPTY, col, lit, null));
+        out.add(new GreaterThan(Source.EMPTY, col, lit, null));
+        out.add(new GreaterThanOrEqual(Source.EMPTY, col, lit, null));
+    }
+
+    private Set<Long> readNumericIds(
+        byte[] parquetBytes,
+        List<Attribute> readSchema,
+        Expression filter,
+        boolean pushdown,
+        boolean applyRemainder,
+        ParquetFilterPushdownSupport pushdownSupport
+    ) throws IOException {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true);
+        boolean checkRemainder = applyRemainder;
+        if (pushdown) {
+            reader = reader.withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+            if (applyRemainder) {
+                checkRemainder = pushdownSupport.canPush(filter) != FilterPushdownSupport.Pushability.YES;
+            }
+        }
+        FormatReadContext ctx = FormatReadContext.builder()
+            .readSchema(ExternalSchema.fieldsOf(readSchema))
+            .errorPolicy(ErrorPolicy.STRICT)
+            .informationalWarningSink(w -> {})
+            .batchSize(READ_BATCH_SIZE)
+            .build();
+        Set<Long> ids = new TreeSet<>();
+        try (CloseableIterator<Page> iter = reader.read(inMemoryStorageObject(parquetBytes), ctx)) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                try {
+                    for (int i = 0; i < page.getPositionCount(); i++) {
+                        Map<String, Object> row = numericPageRowToMap(page, readSchema, i);
+                        if (checkRemainder == false || Boolean.TRUE.equals(evalExactNumeric(filter, row))) {
+                            ids.add((Long) row.get("id"));
+                        }
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return ids;
+    }
+
+    private static Map<String, Object> numericPageRowToMap(Page page, List<Attribute> readSchema, int rowIndex) {
+        Map<String, Object> row = new LinkedHashMap<>();
+        for (int colIdx = 0; colIdx < readSchema.size(); colIdx++) {
+            Attribute attr = readSchema.get(colIdx);
+            Block block = page.getBlock(colIdx);
+            if (block.isNull(rowIndex)) {
+                row.put(attr.name(), null);
+            } else if (attr.dataType() == DataType.INTEGER) {
+                row.put(attr.name(), ((IntBlock) block).getInt(rowIndex));
+            } else if (attr.dataType() == DataType.LONG) {
+                row.put(attr.name(), ((LongBlock) block).getLong(rowIndex));
+            } else if (attr.dataType() == DataType.DOUBLE) {
+                row.put(attr.name(), ((DoubleBlock) block).getDouble(rowIndex));
+            } else {
+                throw new AssertionError("Unsupported attribute type: " + attr.dataType());
+            }
+        }
+        return row;
+    }
+
+    @Nullable
+    private static Boolean evalExactNumeric(Expression expr, Map<String, Object> row) {
+        if (expr instanceof Not not) {
+            Boolean inner = evalExactNumeric(not.field(), row);
+            return inner == null ? null : (inner ? Boolean.FALSE : Boolean.TRUE);
+        }
+        if (expr instanceof EsqlBinaryComparison bc) {
+            String name = ((ReferenceAttribute) bc.left()).name();
+            Object v = row.get(name);
+            if (v == null) {
+                return null;
+            }
+            Object litVal = ((Literal) bc.right()).value();
+            if (v instanceof Integer iv && litVal instanceof Integer lv) {
+                return evalPrimitiveComparison(iv.intValue(), lv.intValue(), bc);
+            }
+            if (v instanceof Long lv && litVal instanceof Long llv) {
+                return evalPrimitiveComparison(lv.longValue(), llv.longValue(), bc);
+            }
+            if (v instanceof Double dv && litVal instanceof Double dlv) {
+                return evalIeeeComparison(dv.doubleValue(), dlv.doubleValue(), bc);
+            }
+            throw new AssertionError("Unexpected value/literal types: " + v.getClass() + " vs " + litVal.getClass());
+        }
+        throw new AssertionError("Unexpected expression: " + expr);
+    }
+
+    private static boolean evalPrimitiveComparison(int v, int lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
+
+    private static boolean evalPrimitiveComparison(long v, long lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
+
+    private static boolean evalIeeeComparison(double v, double lit, EsqlBinaryComparison bc) {
+        if (bc instanceof Equals) return v == lit;
+        if (bc instanceof NotEquals) return v != lit;
+        if (bc instanceof LessThan) return v < lit;
+        if (bc instanceof LessThanOrEqual) return v <= lit;
+        if (bc instanceof GreaterThan) return v > lit;
+        if (bc instanceof GreaterThanOrEqual) return v >= lit;
+        throw new AssertionError("Unexpected comparison: " + bc);
+    }
 }

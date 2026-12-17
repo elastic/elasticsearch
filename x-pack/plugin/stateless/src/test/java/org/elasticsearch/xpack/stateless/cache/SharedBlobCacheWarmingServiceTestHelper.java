@@ -17,7 +17,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 
@@ -54,15 +54,16 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
                 threadPool,
                 clusterSettings,
                 onlyRole(DiscoveryNodeRole.SEARCH_ROLE),
-                ByteSizeValue.ZERO
+                ByteSizeValue.ZERO,
+                TelemetryProvider.NOOP
             )
         ) {
             @Override
             protected void scheduleWarmingTask(AbstractWarmingTask task) {
                 if (task instanceof AbstractWarmer.WarmBlobByteRangeTask warmTask) {
                     warmTasksForBCCs.put(
-                        warmTask.blobFile.blobName(),
-                        new WarmTaskInfo(warmTask.blobFile.blobName(), warmTask.byteRangeToWarm)
+                        warmTask.bccBlob.blobName(),
+                        new WarmTaskInfo(warmTask.bccBlob.blobName(), warmTask.byteRangeToWarm)
                     );
                 }
                 super.scheduleWarmingTask(task);
@@ -71,19 +72,17 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
     }
 
     /**
-     * Calls the protected {@link SharedBlobCacheWarmingService#warmCache} with a listener.
+     * Calls the protected {@link SharedBlobCacheWarmingService#warmSearchCacheOffline} with a listener.
      */
-    public static void warmCache(
+    public static void warmSearchCacheOffline(
         SharedBlobCacheWarmingService warmingService,
-        WarmingRatioProvider warmingRatioProvider,
-        SharedBlobCacheWarmingService.Type type,
         IndexShard indexShard,
         StatelessCompoundCommit commit,
         BlobStoreCacheDirectory directory,
-        @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
-        boolean preWarmForIdLookup,
+        WarmingRatioProvider warmingRatioProvider,
+        @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         ActionListener<Void> listener
     ) {
-        warmingService.warmCache(type, indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, preWarmForIdLookup, listener);
+        warmingService.warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, listener);
     }
 }

@@ -494,6 +494,59 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
         }
     }
 
+    /**
+     * The driver closes the consumer with batches still in flight when a downstream {@code LIMIT} finishes.
+     */
+    public void testAbandonedBatchesDoNotWarnOnClose() throws Exception {
+        assertIncompleteBatchesWarnOnClose(true);
+    }
+
+    public void testUnaccountedBatchesWarnOnClose() throws Exception {
+        assertIncompleteBatchesWarnOnClose(false);
+    }
+
+    private void assertIncompleteBatchesWarnOnClose(boolean abandonRemainingBatches) throws Exception {
+        ThreadPool threadPool = threadPool();
+        BlockFactory blockFactory = blockFactory();
+        TestInfrastructure infra = setupTestInfrastructure(threadPool, blockFactory);
+        PlainActionFuture<Void> batchExchangeStatusFuture = new PlainActionFuture<>();
+        String sessionId = "test-session-abandon-" + UUID.randomUUID().toString().substring(0, 8);
+        BidirectionalBatchExchangeClient client = setupClient(infra, threadPool, batchExchangeStatusFuture, sessionId, new ArrayList<>());
+        try {
+            // Few enough single-page batches that all results fit in the client's exchange buffer unconsumed.
+            int numBatches = between(1, 3);
+            int numCompleted = between(0, numBatches - 1);
+            AtomicInteger batchesSent = new AtomicInteger();
+            for (int batchId = 0; batchId < numBatches; batchId++) {
+                sendBatchFromPages(client, generateBatchPages(blockFactory, batchId, 1, 1, 1, 3), batchId, batchesSent);
+            }
+            client.finish();
+            batchExchangeStatusFuture.actionGet(TEST_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            for (int batchId = 0; batchId < numCompleted; batchId++) {
+                client.markBatchCompleted(batchId);
+            }
+            if (abandonRemainingBatches) {
+                for (int batchId = numCompleted; batchId < numBatches; batchId++) {
+                    client.markBatchAbandoned(batchId);
+                }
+            }
+
+            String loggerName = BidirectionalBatchExchangeClient.class.getCanonicalName();
+            MockLog.LoggingExpectation expectation = abandonRemainingBatches
+                ? new MockLog.UnseenEventExpectation("no WARN for abandoned batches", loggerName, Level.WARN, "*incomplete batches*")
+                : new MockLog.SeenEventExpectation(
+                    "WARN for unaccounted batches",
+                    loggerName,
+                    Level.WARN,
+                    "Closing with incomplete batches: started=" + numBatches + ", completed=" + numCompleted + ", abandoned=0"
+                );
+            MockLog.assertThatLogger(client::close, BidirectionalBatchExchangeClient.class, expectation);
+        } finally {
+            client.close();
+            cleanupServices(infra, threadPool);
+        }
+    }
+
     public void testServerResponseWaitReusesListener() throws Exception {
         ThreadPool threadPool = threadPool();
         BlockFactory blockFactory = blockFactory();

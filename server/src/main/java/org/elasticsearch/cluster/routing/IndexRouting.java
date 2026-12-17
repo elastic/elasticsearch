@@ -18,7 +18,6 @@ import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingState;
-import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.regex.Regex;
@@ -288,8 +287,7 @@ public abstract sealed class IndexRouting {
 
         IdAndRoutingOnly(IndexMetadata metadata, RoutingFunction routingFunction, IndexReshardingMetadata reshardingMetadata) {
             super(metadata, routingFunction, reshardingMetadata);
-            MappingMetadata mapping = metadata.mapping();
-            this.routingRequired = mapping == null ? false : mapping.routingRequired();
+            this.routingRequired = metadata.isRoutingRequired();
             this.indexMode = metadata.getIndexMode();
             this.sliceEnabled = IndexSettings.SLICE_ENABLED.get(metadata.getSettings());
             this.requiredRoutingParameterName = sliceEnabled ? SliceIndexing.FIELD_NAME : "routing";

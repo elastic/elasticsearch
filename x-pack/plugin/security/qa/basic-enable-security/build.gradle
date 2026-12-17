@@ -7,6 +7,9 @@
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
 
+// Tests must be re-run entirely because they are order dependent
+smartRetry.pruneIndividualTests = false
+
 dependencies {
   javaRestTestImplementation(testArtifact(project(xpackModule('security'))))
   javaRestTestImplementation(testArtifact(project(xpackModule('core'))))

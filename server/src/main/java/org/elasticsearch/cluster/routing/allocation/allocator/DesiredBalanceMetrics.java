@@ -16,8 +16,10 @@ import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.telemetry.metric.DoubleAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.LongAsyncMeasurement;
 import org.elasticsearch.telemetry.metric.LongGauge;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.ToLongFunction;
@@ -112,6 +114,63 @@ public class DesiredBalanceMetrics {
     public static final String COMPUTATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.computations.time";
     public static final String RECONCILIATIONS_TIME_METRIC_NAME = "es.allocator.desired_balance.reconciliations.time";
 
+    // Per-computation histograms, each recorded with an "es_computation_reason" attribute (see DesiredBalance.ComputationFinishReason).
+    public static final String COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME = "es.allocator.desired_balance.computation.duration.histogram";
+    public static final String COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME =
+        "es.allocator.desired_balance.computation.iterations.histogram";
+    public static final String COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME =
+        "es.allocator.desired_balance.computation.shard_moves.histogram";
+    public static final String COMPUTATION_REASON_ATTRIBUTE = "es_computation_reason";
+    /**
+     * Explicit shard move buckets so that computations that made no moves (0) are distinguishable from those that made one. Computations
+     * are not expected to exceed 50,000 moves.
+     */
+    static final List<Long> COMPUTATION_SHARD_MOVES_BUCKETS = List.of(
+        0L,
+        1L,
+        2L,
+        5L,
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_500L,
+        5_000L,
+        10_000L,
+        25_000L,
+        50_000L
+    );
+    /**
+     * Explicit duration buckets because the default ladder tops out at about 131 seconds
+     * Upper bounds in ms: 10ms to 6h, denser below 60s where most computations finish.
+     */
+    static final List<Long> COMPUTATION_DURATION_BUCKETS_MILLIS = List.of(
+        10L,
+        25L,
+        50L,
+        100L,
+        250L,
+        500L,
+        1_000L,
+        2_000L,
+        5_000L,
+        10_000L,
+        20_000L,
+        30_000L,
+        45_000L,
+        60_000L,
+        120_000L,
+        300_000L,
+        600_000L,
+        1_800_000L,
+        3_600_000L,
+        10_800_000L,
+        21_600_000L
+    );
+
     // Desired balance node metrics.
     public static final String DESIRED_BALANCE_NODE_WEIGHT_METRIC_NAME = "es.allocator.desired_balance.allocations.node_weight.current";
     public static final String DESIRED_BALANCE_NODE_SHARD_COUNT_METRIC_NAME =
@@ -150,6 +209,9 @@ public class DesiredBalanceMetrics {
         Map.of()
     );
     private final LongGauge writeLoadDeciderMaxQueueLatencyGauge;
+    private final LongHistogram computationDurationHistogram;
+    private final LongHistogram computationIterationsHistogram;
+    private final LongHistogram computationShardMovesHistogram;
 
     private volatile DesiredBalanceStats desiredBalanceStats = DesiredBalanceStats.ZERO;
 
@@ -175,6 +237,24 @@ public class DesiredBalanceMetrics {
             WRITE_LOAD_DECIDER_MAX_LATENCY_VALUE,
             "max latency for write load decider",
             "ms"
+        );
+        this.computationDurationHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            "Wall-clock time of a desired balance computation, by the reason it finished",
+            "ms",
+            COMPUTATION_DURATION_BUCKETS_MILLIS
+        );
+        this.computationIterationsHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            "Number of iterations of a desired balance computation, by the reason it finished",
+            "unit"
+        );
+        this.computationShardMovesHistogram = meterRegistry.registerLongHistogram(
+            COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            "Number of shard moves a desired balance computation made relative to the previous desired balance, "
+                + "by the reason it finished",
+            "unit",
+            COMPUTATION_SHARD_MOVES_BUCKETS
         );
         meterRegistry.registerLongAsyncGauge(
             UNASSIGNED_SHARDS_METRIC_NAME,
@@ -299,6 +379,17 @@ public class DesiredBalanceMetrics {
             "unit",
             this::recordCurrentNodeUndesiredShardCountMetrics
         );
+    }
+
+    /**
+     * Records the outcome of one desired balance computation, attributed with the reason it finished so that the distributions can be
+     * broken down by it.
+     */
+    void recordComputation(DesiredBalance.ComputationFinishReason reason, long durationMillis, long iterations, long shardMoves) {
+        final var attributes = Map.<String, Object>of(COMPUTATION_REASON_ATTRIBUTE, reason.name());
+        computationDurationHistogram.record(durationMillis, attributes);
+        computationIterationsHistogram.record(iterations, attributes);
+        computationShardMovesHistogram.record(shardMoves, attributes);
     }
 
     public LongGauge getWriteLoadDeciderMaxQueueLatencyGauge() {

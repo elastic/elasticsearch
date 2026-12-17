@@ -16,14 +16,8 @@ record ChunkedDataExtractorContext(
     TimeValue chunkSpan,
     TimeAligner timeAligner,
     boolean hasAggregations,
-    Long histogramInterval,
-    boolean hasEsqlQuery,
-    boolean injectsEsqlRowLimit
+    Long histogramInterval
 ) {
-    ChunkedDataExtractorContext {
-        assert injectsEsqlRowLimit == false || hasEsqlQuery;
-    }
-
     interface TimeAligner {
         long alignToFloor(long value);
 

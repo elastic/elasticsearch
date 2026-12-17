@@ -12,6 +12,7 @@ package org.elasticsearch.action.bulk;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -24,6 +25,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -56,11 +58,23 @@ public final class EscfBulkWriter implements Releasable {
      * @param maxBulksInFlight how many bulks may wait for an acknowledgement; with {@code 1} and one producer, rows are indexed
      *                         in order
      * @param targetBulkBytes  the size at which a batch takes no more rows, at most {@link #MAX_TARGET_BULK_BYTES}
+     * @param maxNodeBytes     the node's indexing pressure usage from which the writer takes no rows while one of its bulks is in
+     *                         flight, so that it leaves the rest of the node's budget to other bulks
      */
-    public record Policy(int maxBulksInFlight, long targetBulkBytes) {
+    public record Policy(int maxBulksInFlight, long targetBulkBytes, long maxNodeBytes) {
         public static final long MAX_TARGET_BULK_BYTES = ByteSizeValue.ofMb(64).getBytes();
+        /** Caps the bulks in flight of a {@link #fromIndexingPressure default} writer until rejected bulks are retried. */
+        public static final int MAX_DEFAULT_BULKS_IN_FLIGHT = 8;
+
+        /** A policy that does not look at the node's indexing pressure usage. */
+        public Policy(int maxBulksInFlight, long targetBulkBytes) {
+            this(maxBulksInFlight, targetBulkBytes, Long.MAX_VALUE);
+        }
 
         public Policy {
+            if (maxNodeBytes < 1) {
+                throw new IllegalArgumentException("maxNodeBytes must be at least 1 but was [" + maxNodeBytes + "]");
+            }
             if (maxBulksInFlight < 1) {
                 throw new IllegalArgumentException("maxBulksInFlight must be at least 1 but was [" + maxBulksInFlight + "]");
             }
@@ -69,6 +83,22 @@ public final class EscfBulkWriter implements Releasable {
                     "targetBulkBytes must be between 1 and [" + MAX_TARGET_BULK_BYTES + "] but was [" + targetBulkBytes + "]"
                 );
             }
+        }
+
+        /**
+         * A policy for writers that do not need their rows in order. A writer slows down to one bulk once the node's usage reaches
+         * the low watermark, or half the coordinating limit if lower, so that other bulks keep the rest. Batches take the size of a
+         * streaming bulk chunk above the low watermark, or of that budget if smaller.
+         */
+        public static Policy fromIndexingPressure(IndexingPressure indexingPressure) {
+            long maxNodeBytes = Math.max(1, Math.min(indexingPressure.splitBulkLowWatermark(), indexingPressure.coordinatingLimit() / 2));
+            long targetBulkBytes = Math.clamp(
+                Math.min(indexingPressure.splitBulkLowWatermarkSize(), maxNodeBytes),
+                1,
+                MAX_TARGET_BULK_BYTES
+            );
+            int maxBulksInFlight = Math.clamp(maxNodeBytes / targetBulkBytes, 1, MAX_DEFAULT_BULKS_IN_FLIGHT);
+            return new Policy(maxBulksInFlight, targetBulkBytes, maxNodeBytes);
         }
     }
 
@@ -79,14 +109,86 @@ public final class EscfBulkWriter implements Releasable {
         int count();
 
         /**
-         * Appends the rows to partition {@code 0} of {@code batch}.
+         * Appends the rows to {@code batch}.
          */
-        void append(EscfBatchBuilder batch) throws IOException;
+        void append(Batch batch) throws IOException;
 
         /**
          * The request that indexes row {@code row}. The writer sets its source.
          */
         IndexRequest request(int row);
+
+        /**
+         * Whether the bulk that carries these rows refreshes the index when it is acknowledged. Rows added to the same batch
+         * share that bulk, so they are refreshed with them. The bulk is sent when it normally would be.
+         */
+        default boolean refresh() {
+            return false;
+        }
+    }
+
+    /**
+     * The batch of one bulk. Its rows are written either row by row, to partition {@code 0} of {@link #byRow()}, or column by
+     * column, to {@link #byColumn()}, but not both.
+     */
+    public static final class Batch implements Releasable {
+        private final Recycler<BytesRef> recycler;
+        @Nullable
+        private EscfBatchBuilder byRow;
+        @Nullable
+        private EscfColumnBatchBuilder byColumn;
+
+        Batch(Recycler<BytesRef> recycler) {
+            this.recycler = recycler;
+        }
+
+        /**
+         * The builder for rows that are written one at a time, which keeps the shape of their {@code _source}.
+         */
+        public EscfBatchBuilder byRow() {
+            if (byColumn != null) {
+                throw new IllegalStateException("rows written by row to a batch written by column");
+            }
+            if (byRow == null) {
+                byRow = new EscfBatchBuilder(recycler);
+            }
+            return byRow;
+        }
+
+        /**
+         * The builder for rows that are held by column, which only keeps their values, see {@link EscfColumnBatchBuilder}.
+         */
+        public EscfColumnBatchBuilder byColumn() {
+            if (byRow != null) {
+                throw new IllegalStateException("rows written by column to a batch written by row");
+            }
+            if (byColumn == null) {
+                byColumn = new EscfColumnBatchBuilder(recycler);
+            }
+            return byColumn;
+        }
+
+        long ramBytesUsed() {
+            if (byRow != null) {
+                return byRow.ramBytesUsed();
+            }
+            return byColumn == null ? 0 : byColumn.ramBytesUsed();
+        }
+
+        EscfBatch build() {
+            if (byRow != null) {
+                return byRow.buildPartition(0);
+            }
+            if (byColumn != null) {
+                return byColumn.build();
+            }
+            throw new IllegalStateException("no rows written");
+        }
+
+        @Override
+        public void close() {
+            Releasables.close(byRow, byColumn);
+        }
     }
 
     /**
@@ -113,7 +215,7 @@ public final class EscfBulkWriter implements Releasable {
      * The rows of one bulk and the memory charged for them.
      */
     private final class Chunk implements Releasable {
-        private final EscfBatchBuilder builder = new EscfBatchBuilder(recycler);
+        private final Batch builder = new Batch(recycler);
         private final List<IndexRequest> requests = new ArrayList<>();
         private final IndexingPressure.Coordinating pressure = service.indexingPressure().createCoordinatingOperation(false);
         // the rows counted after indexing pressure rejected them
@@ -125,6 +227,7 @@ public final class EscfBulkWriter implements Releasable {
         private boolean contextCounted;
         // its rows tripped the breaker or indexing pressure
         private boolean tripped;
+        private boolean refresh;
 
         long bytes() {
             return builderBytes + requestBytes;
@@ -176,6 +279,9 @@ public final class EscfBulkWriter implements Releasable {
             }
             if (tripped) {
                 takeBack();
+            } else if (nodeBelowLimit() == false) {
+                // the others give theirs on their next rows, or when the writer is idle
+                giveBack();
             } else {
                 giveBackIfIdle();
             }
@@ -224,6 +330,7 @@ public final class EscfBulkWriter implements Releasable {
             chunk.requests.addAll(requests);
             chunk.requestBytes += requestBytes;
             chunk.tripped |= tripped;
+            chunk.refresh |= rows.refresh();
             if (chunk.tripped || chunk.bytes() >= policy.targetBulkBytes()) {
                 giveBack();
             }
@@ -232,7 +339,8 @@ public final class EscfBulkWriter implements Releasable {
 
         /**
          * Whether this producer may add rows. If not, {@code onCapacity} is called when that may have changed. It may not while
-         * a full batch waits for a free slot, or while rows that tripped the breaker or indexing pressure are not acknowledged.
+         * a full batch waits for a free slot, while rows that tripped the breaker or indexing pressure are not acknowledged, or
+         * while a bulk is in flight and the node's usage is at the policy's {@link Policy#maxNodeBytes()}.
          * Once the writer failed it always may, since the rows are dropped. It only takes short locks.
          */
         public boolean hasCapacity() {
@@ -369,12 +477,15 @@ public final class EscfBulkWriter implements Releasable {
             return true;
         }
         // otherwise a bulk of this writer settles first
-        return tripped == 0 && (chunks.isEmpty() || bulksInFlight < policy.maxBulksInFlight());
+        return tripped == 0 && (chunks.isEmpty() || bulksInFlight < policy.maxBulksInFlight()) && (bulksInFlight == 0 || nodeBelowLimit());
     }
 
-    // visible for testing
+    private boolean nodeBelowLimit() {
+        return service.indexingPressure().currentUsageInBytes() < policy.maxNodeBytes();
+    }
+
     @Nullable
-    Exception failure() {
+    public Exception failure() {
         return failure;
     }
 
@@ -487,7 +598,8 @@ public final class EscfBulkWriter implements Releasable {
         while (true) {
             Chunk chunk;
             synchronized (this) {
-                if (chunks.isEmpty() || failure != null || bulksInFlight >= policy.maxBulksInFlight()) {
+                int slots = nodeBelowLimit() ? policy.maxBulksInFlight() : 1;
+                if (chunks.isEmpty() || failure != null || bulksInFlight >= slots) {
                     return;
                 }
                 chunk = chunks.poll();
@@ -513,10 +625,13 @@ public final class EscfBulkWriter implements Releasable {
             }
         });
         BulkRequest bulk = new BulkRequest();
+        if (chunk.refresh) {
+            bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        }
         // the rows are counted in indexing pressure already
         bulk.incrementalState(new BulkRequest.IncrementalState(Map.of(), true));
         try (chunk) {
-            EscfBatch batch = chunk.builder.buildPartition(0);
+            EscfBatch batch = chunk.builder.build();
             // the bulk owns the batch from here on
             bulk.setPreBuiltBatches(Map.of(index, batch));
             for (int i = 0; i < chunk.requests.size(); i++) {

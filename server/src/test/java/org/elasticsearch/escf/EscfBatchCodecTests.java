@@ -158,6 +158,28 @@ public class EscfBatchCodecTests extends ESTestCase {
         assertEquals(new BytesArray(childBytes), decoded.data());
     }
 
+    public void testEncodeDecodeFloatArrayChild() {
+        byte[] childBytes = new byte[3 * Float.BYTES];
+        ByteUtils.writeIntLE(Float.floatToRawIntBits(0.1f), childBytes, 0);
+        ByteUtils.writeIntLE(Float.floatToRawIntBits(-0f), childBytes, 4);
+        ByteUtils.writeIntLE(Float.floatToRawIntBits(Float.MAX_VALUE), childBytes, 8);
+        EscfColumnData child = EscfColumnData.ofFloat(3, null, new BytesArray(childBytes));
+
+        BytesReference encoded = EscfBatchCodec.encodeArrayChild(child);
+        assertEquals(1 + 3 * Float.BYTES, encoded.length());
+        EscfColumnData decoded = EscfBatchCodec.decodeArrayChild(encoded, 0, encoded.length(), 3);
+
+        assertEquals(EscfColumnKind.FLOAT, decoded.kind());
+        assertNull(decoded.offsets());
+        assertEquals(new BytesArray(childBytes), decoded.data());
+    }
+
+    public void testDecodeRejectsUnknownArrayChildKind() {
+        BytesReference encoded = new BytesArray(new byte[] { 0x7F, 0, 0, 0, 0 });
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> EscfBatchCodec.decodeArrayChild(encoded, 0, 5, 1));
+        assertEquals("Unknown ESCF array child kind: UNKNOWN(0x7f)", e.getMessage());
+    }
+
     public void testParseOfInMemoryBatchBytes() throws IOException {
         String[] docs = {
             "{\"i\":1,\"s\":\"alice\",\"arr\":[1,2,3]}",

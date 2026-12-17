@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
@@ -30,20 +31,29 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.PruningConditionsTests;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
+import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.IntoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -64,6 +74,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
 
 public class DataNodeRequestSerializationTests extends AbstractWireSerializingTestCase<DataNodeRequest> {
@@ -261,7 +272,9 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         ).v2();
         UnmappedFieldsAttribute before = unmappedFieldsAttribute(dataNodePlan);
         assertTrue(before.pattern().matches("first_name_suffix"));
-        assertFalse(before.pattern().matches("first_name"));
+        // A mapped field is not excluded from the pattern: only KEEP and DROP restrict it, and a shard skips the fields it maps.
+        assertTrue(before.pattern().matches("first_name"));
+        assertFalse(before.pattern().matches("last_name"));
 
         DataNodeRequest request = new DataNodeRequest(
             "load-all-session",
@@ -283,17 +296,63 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
         assertThat(after, equalTo(before));
     }
 
-    public void testValidIntoQueryProducesNoDataNodePlanEvenAtOldestVersion() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+    public void testIntoDataNodePlanRoundTripsAndPlansLocally() throws IOException {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+
+        String query = "FROM test | KEEP emp_no | INTO dst";
+        Configuration configuration = randomConfiguration(query, randomTables());
+        Versioned<LogicalPlan> logicalPlan = parse(query);
+        var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, logicalPlan.minimumVersion()));
+        PhysicalPlan physicalPlan = physicalPlanOptimizer.optimize(new Mapper().map(logicalPlan));
+        PhysicalPlan dataNodePlan = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(
+            EstimatesRowSize.estimateRowSize(0, physicalPlan),
+            configuration
+        ).v2();
+        DataNodeRequest request = new DataNodeRequest(
+            "into-session",
+            new TaskId(randomAlphaOfLength(10), randomNonNegativeLong()),
+            configuration,
+            "",
+            List.of(new DataNodeRequest.Shard(new ShardId("test", "n/a", 0), SplitShardCountSummary.fromInt(0))),
+            Map.of(),
+            dataNodePlan,
+            new String[] { "test" },
+            IndicesOptions.STRICT_EXPAND_OPEN,
+            true, // runNodeLevelReduction
+            true, // reductionLateMaterialization
+            false // singleNodeOptimizations
+        );
+        DataNodeRequest received = copyInstance(request, TransportVersion.current());
+
+        ReductionPlan reductionPlan = ComputeService.reductionPlan(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            received.configuration(),
+            received.configuration().newFoldContext(),
+            (ExchangeSinkExec) received.plan(),
+            received.runNodeLevelReduction(),
+            received.reductionLateMaterialization(),
+            new PlanTimeProfile()
+        );
+        PhysicalPlan localPlan = PlannerUtils.localPlan(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            received.configuration(),
+            received.configuration().newFoldContext(),
+            reductionPlan.dataNodePlan(),
+            EsqlTestUtils.TEST_SEARCH_STATS,
+            new PlanTimeProfile()
+        );
+        List<IntoExec> intoExecs = localPlan.collect(IntoExec.class);
+        assertThat(intoExecs, hasSize(1));
+        assertThat(intoExecs.getFirst().mode(), equalTo(IntoExec.Mode.WRITE));
+    }
+
+    public void testRowIntoProducesNoDataNodePlanEvenAtOldestVersion() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
 
         TransportVersion oldest = TransportVersion.minimumCompatible();
-        var oldAnalyzer = analyzer().addIndex("test", "mapping-basic.json").minimumTransportVersion(oldest).buildAnalyzer();
-        VerificationException rejected = expectThrows(
-            VerificationException.class,
-            () -> oldAnalyzer.analyze(TEST_PARSER.parseQuery("FROM test | INTO dst"))
-        );
-        assertThat(rejected.getMessage(), containsString("INTO currently only supports ROW as a source, without FORK"));
-
+        var oldAnalyzer = analyzer().minimumTransportVersion(oldest).buildAnalyzer();
         String query = "ROW a = 1 | INTO dst";
         Configuration configuration = randomConfiguration(query, randomTables());
         LogicalPlan analyzed = oldAnalyzer.analyze(TEST_PARSER.parseQuery(query));
@@ -307,6 +366,47 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             configuration
         ).v2();
         assertThat(dataNodePlan, nullValue());
+    }
+
+    public void testSourcePruningConditionsRoundTripAndDropInDataNodeRequest() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(PrunableSource.ESQL_SOURCE_PRUNING_CONDITIONS);
+        FieldAttribute attr = PruningConditionsTests.attr("k");
+        List<Expression> conds = List.of(PruningConditionsTests.eqCond(attr, "v1"));
+        EsRelation esRel = PruningConditionsTests.esRel(List.of(attr)).withPruningConditions(conds);
+        ExternalRelation externalRel = PruningConditionsTests.extRel(List.of(attr)).withPruningConditions(conds);
+
+        DataNodeRequest template = createTestInstance();
+        for (PhysicalPlan plan : List.of(
+            new FragmentExec(esRel),
+            new FragmentExec(externalRel),
+            new EsSourceExec(esRel),
+            externalRel.toPhysicalExec()
+        )) {
+            DataNodeRequest request = new DataNodeRequest(
+                template.sessionId(),
+                template.queryId(),
+                template.configuration(),
+                template.clusterAlias(),
+                template.shards(),
+                template.aliasFilters(),
+                plan,
+                template.indices(),
+                template.indicesOptions(),
+                template.runNodeLevelReduction(),
+                template.reductionLateMaterialization(),
+                template.singleNodeOptimizations(),
+                List.of(),
+                template.requiredClusterStateVersion(),
+                template.readerContextKeepAlive()
+            );
+            assertThat(extractPruning(copyInstance(request, TransportVersion.current())), equalTo(PruningConditions.of(conds)));
+            assertThat(extractPruning(copyInstance(request, before)), equalTo(PruningConditions.EMPTY));
+        }
+    }
+
+    private static PruningConditions extractPruning(DataNodeRequest request) {
+        return (request.plan() instanceof FragmentExec frag ? (PrunableSource) frag.fragment() : (PrunableSource) request.plan())
+            .pruningConditionsHolder();
     }
 
     private static UnmappedFieldsAttribute unmappedFieldsAttribute(PhysicalPlan plan) {

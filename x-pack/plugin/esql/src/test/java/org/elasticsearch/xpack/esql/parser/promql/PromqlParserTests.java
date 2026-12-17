@@ -615,6 +615,22 @@ public class PromqlParserTests extends ESTestCase {
         assertWarnings("Line 1:31: duration [0.0009] is shorter than 1ms, using 1ms instead");
     }
 
+    /** A zero offset is no offset, as in Prometheus; a range or a subquery resolution must still be longer than zero. */
+    public void testZeroOffset() {
+        for (String offset : List.of("0s", "0m", "0h", "-0s", "0", "(5m - 5m)")) {
+            String query = "PROMQL index=test step=5m foo offset " + offset;
+            assertThat(query, as(parse(query).promqlPlan(), InstantSelector.class).evaluation().offset().value(), equalTo(Duration.ZERO));
+        }
+        assertThat(
+            as(parse("PROMQL index=test step=5m foo[5m] offset 0h").promqlPlan(), RangeSelector.class).evaluation().offset().value(),
+            equalTo(Duration.ZERO)
+        );
+        for (String query : List.of("foo[0s]", "foo[0m] offset 1m", "foo[5m:0s]", "rate(foo[0h])")) {
+            ParsingException e = expectThrows(ParsingException.class, () -> new PromqlParser().createStatement(query));
+            assertThat(query, e.getMessage(), containsString("zero value specified"));
+        }
+    }
+
     public void testCaseInsensitivityKeywords() {
         var promql = parse("PROMQL index=test step=5m avg(foo) BY (pod)");
         assertThat(as(promql.promqlPlan(), UnresolvedPromqlFunction.class).grouping(), equalTo(AcrossSeriesAggregate.Grouping.BY));
@@ -1063,10 +1079,51 @@ public class PromqlParserTests extends ESTestCase {
         PromqlParser parser = new PromqlParser();
         for (String grouping : List.of("group_left", "group_right")) {
             for (String matching : List.of("on(instance)", "on(instance,job)")) {
-                for (String operands : List.of("foo + %s bar")) {
+                for (String operands : List.of("foo + %s bar", "1 + %s 2", "(1 + 2) == bool %s 3")) {
                     String query = String.format(Locale.ROOT, operands, matching + " " + grouping + "(instance)");
                     ParsingException e = expectThrows(ParsingException.class, () -> parser.createStatement(query));
                     assertThat(e.getErrorMessage(), containsString("must not occur in ON and GROUP clause at once"));
+                }
+            }
+        }
+    }
+
+    /** Named matching labels require two instant vectors, including scalars returned by unresolved function calls. */
+    public void testNonEmptyMatchingLabelsRejectScalarOperands() {
+        PromqlParser parser = new PromqlParser();
+        for (String matching : List.of("on(instance)", "ignoring(instance)")) {
+            for (String grouping : List.of("", " group_left(extra)", " group_right(extra)")) {
+                for (String operands : List.of(
+                    "1 + %s 2",
+                    "foo + %s 2",
+                    "1 + %s foo",
+                    "scalar(foo) + %s bar",
+                    "foo + %s scalar(bar)",
+                    "(scalar(foo) + scalar(bar)) + %s baz",
+                    "1 == bool %s 2"
+                )) {
+                    String query = String.format(Locale.ROOT, operands, matching + grouping);
+                    ParsingException e = expectThrows(ParsingException.class, () -> parser.createStatement(query));
+                    assertThat(e.getErrorMessage(), containsString("Vector matching only allowed between instant vectors"));
+                }
+            }
+        }
+    }
+
+    /** Prometheus discards matching with no matching labels for scalars, even when group labels are present. */
+    public void testEmptyMatchingLabelsPreserveScalarFolding() {
+        PromqlParser parser = new PromqlParser();
+        for (String matching : List.of("on()", "ignoring()")) {
+            for (String grouping : List.of("", " group_left()", " group_right()", " group_left(extra)", " group_right(extra)")) {
+                String modifier = matching + grouping;
+                LiteralSelector arithmetic = as(parser.createStatement("1 + " + modifier + " 2"), LiteralSelector.class);
+                assertThat(arithmetic.literal().value(), equalTo(3.0));
+                LiteralSelector comparison = as(parser.createStatement("1 < bool " + modifier + " 2"), LiteralSelector.class);
+                assertThat(comparison.literal().value(), equalTo(1));
+                for (String operands : List.of("foo + %s 2", "1 + %s foo", "scalar(foo) + %s bar")) {
+                    String query = String.format(Locale.ROOT, operands, modifier);
+                    VectorBinaryArithmetic binary = as(parser.createStatement(query), VectorBinaryArithmetic.class);
+                    assertSame(VectorMatch.NONE, binary.match());
                 }
             }
         }

@@ -63,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
@@ -303,6 +304,40 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(Collections.nCopies(4, ""), read(reader, storage(file), count));
         FormatReadContext other = contextBuilder(List.of("items.s"), 5).errorPolicy(ErrorPolicy.STRICT).build();
         assertEquals(List.of("a", "b", "c", "d"), read(reader, storage(file), other));
+    }
+
+    /**
+     * A child is converted as a top-level column of its types is: timestamps described as dates read as the same values in
+     * both, in milliseconds as they are, and in microseconds as whatever a column that the file stores so reads as.
+     */
+    public void testChildConvertsAsATopLevelColumnOfTheSameTypes() throws IOException {
+        long[] stored = { 0L, 1_700_000_000_123L, -1_234L, 999L, 4_102_444_800_000L };
+        for (String unit : new String[] { "MILLIS", "MICROS" }) {
+            String time = "(TIMESTAMP(" + unit + ",true))";
+            String schema = "message m { optional int64 ts "
+                + time
+                + "; optional group items (LIST) { repeated group list {"
+                + " optional group element { optional int64 t "
+                + time
+                + "; } } } }";
+            byte[] file = writeSchema(schema, stored.length, 100, (g, i) -> {
+                g.add("ts", stored[i]);
+                g.addGroup("items").addGroup("list").addGroup("element").add("t", stored[i]);
+            });
+            DatasetField date = DatasetField.value("ts", DataType.DATETIME, true);
+            ParquetFormatReader reader = reader(DatasetField.value("t", DataType.DATETIME, true));
+            List<String> columns = List.of("ts", "items.t");
+            RangeReadContext ctx = new RangeReadContext(columns, 3, 0, file.length, List.of(date), ErrorPolicy.STRICT, warnings::add);
+            List<String> rows = drain(reader.readRange(storage(file), ctx));
+            assertEquals(stored.length, rows.size());
+            for (int i = 0; i < stored.length; i++) {
+                String[] values = rows.get(i).split(",");
+                assertEquals(unit + " row " + i, values[0], values[1]);
+                if (unit.equals("MILLIS")) {
+                    assertEquals(Long.toString(stored[i]), values[1]);
+                }
+            }
+        }
     }
 
     /** A value that cannot be converted, in a row that the filter drops, is not converted and gives no warning. */
@@ -1144,6 +1179,21 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> expected = expected(rows, List.of("id", "items.x", "items.s"), i -> i == 3);
         assertEquals(expected.stream().map(r -> r + "," + "x".repeat(256) + 3).toList(), drain(it));
         assertEquals(0L, ((OptimizedParquetColumnIterator) it).twoPhaseRowGroupsAllFiltered());
+    }
+
+    /** A list of values is refused when the expansion is asked for, by the request's own exception. */
+    public void testListOfValuesIsRefusedAsTheRequestRefusesIt() {
+        DatasetField list = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));
+        IllegalArgumentException own = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(list));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new ParquetFormatReader(blockFactory).withExpansion(List.of(list))
+        );
+        assertEquals("cannot expand [items]: only a list of structs can be expanded", e.getMessage());
+        assertEquals(own.getMessage(), e.getMessage());
+        assertEquals(IllegalArgumentException.class, e.getClass());
+        assertNull(e.getCause());
+        assertEquals(ExpansionRequest.class.getName(), e.getStackTrace()[0].getClassName());
     }
 
     public void testRefusals() throws IOException {

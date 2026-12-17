@@ -30,6 +30,7 @@ import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.injection.guice.Inject;
@@ -51,7 +52,9 @@ import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequest;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
+import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
+import org.elasticsearch.xpack.esql.action.StreamHeader;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -102,13 +105,14 @@ import static org.elasticsearch.xpack.esql.plugin.TransportEsqlQueryAction.getOr
 
 /**
  * Transport action for streaming ES|QL execution on {@code POST /_query/stream}.
- * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and publisher out-of-band
- * (via {@link EsqlStreamQueryRequest#resultStreamListener()}) before compute finishes, so the
- * transport task stays registered for the full duration of the query. With {@code store: none} the REST layer runs it
- * through {@link org.elasticsearch.rest.action.RestCancellableNodeClient}: the task remains in its close set until
- * compute is done, so a client disconnect issues a cancellation and {@code ((CancellableTask) task)::isCancelled}
- * flips as expected. With the other modes a disconnect cancels the query only when the client cannot resume the
- * stream, see {@link org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction}.
+ * Mirrors {@link TransportEsqlQueryAction} but delivers the schema and pages out-of-band
+ * (via {@link EsqlStreamQueryRequest#streamSubscriber()}) before compute finishes, so the
+ * transport task stays registered until the stream ends, which is after the consumer gets the footer, cancels or fails the stream,
+ * or after the query fails. With {@code store: none} the REST layer runs it through
+ * {@link org.elasticsearch.rest.action.RestCancellableNodeClient}: the task remains in its close set until the stream ends, so a
+ * client disconnect issues a cancellation and {@code ((CancellableTask) task)::isCancelled} flips as expected. With the other modes
+ * a disconnect cancels the query only when the client cannot resume the stream, see
+ * {@link org.elasticsearch.xpack.esql.action.RestEsqlStreamQueryAction}.
  */
 public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQueryRequest, ActionResponse.Empty> {
 
@@ -232,7 +236,10 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         );
         // The task keeps them too, for the delete or cancel of a stream: it will check its caller against them while nothing is stored yet.
         streamTask(task).setOriginHeaders(originHeaders);
-        requestExecutor.execute(ActionRunnable.wrap(listener, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
+        ActionListener<ActionResponse.Empty> failingStream = listener.delegateResponse(
+            (l, e) -> request.streamSubscriber().failBeforeStart(null, e, l)
+        );
+        requestExecutor.execute(ActionRunnable.wrap(failingStream, l -> prepareAndExecuteWithLogging(task, request, originHeaders, l)));
     }
 
     private void prepareAndExecuteWithLogging(
@@ -509,12 +516,13 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                             result.completionInfo().planProfiles(),
                             versionedResult.minimumVersion()
                         ),
-                        executionInfo
+                        executionInfo,
+                        QueryCost.ifExternalSource(executionInfo, result.completionInfo())
                     )
                     : null;
                 computeDone.set(true);
                 publisher.completeWithFooter(
-                    new PageStreamPublisher.StreamFooter(
+                    new StreamFooter(
                         200,
                         tookMillis,
                         executionInfo.isPartial(),
@@ -522,7 +530,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                         result.completionInfo(),
                         footerClusters(executionInfo),
                         null,
-                        profile
+                        profile,
+                        true,
+                        0L
                     )
                 );
                 planExecutor.metrics().recordTook(tookMillis);
@@ -532,7 +542,16 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     result.completionInfo(),
                     QueryMetricsListener.Outcome.SUCCESS
                 );
-                listener.onResponse(ActionResponse.Empty.INSTANCE);
+                publisher.addCloseListener(ActionListener.running(() -> {
+                    Exception consumerFailure = publisher.failure();
+                    if (consumerFailure != null) {
+                        listener.onFailure(consumerFailure);
+                    } else {
+                        listener.onResponse(ActionResponse.Empty.INSTANCE);
+                    }
+                }));
+                CancellableTask cancellableTask = (CancellableTask) task;
+                cancellableTask.addListener(() -> publisher.failStream(new TaskCancelledException(cancellableTask.getReasonCancelled())));
             }, failure -> {
                 computeDone.set(true);
                 // A query that was cut by the cap on its CPU time is reported with the failure that names the cap
@@ -544,7 +563,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     coordination
                 );
                 transportEsqlQueryAction.collectMetricsOnce(metricsCollected, executionInfo, workDone, PlanExecutor.outcomeOf(ex));
-                PageStreamPublisher.StreamFooter footer = failureFooter(
+                StreamFooter footer = failureFooter(
                     ex,
                     executionInfo,
                     completedWork.finish(),
@@ -552,14 +571,24 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
                     threadPool.getThreadContext()
                 );
                 executionInfo.addFailedWork(DriverCompletionInfo.EMPTY.withPeakMemory(footer.failedPeakMemoryBytes()));
+                Exception actionFailure = withConsumerFailure(publisher, ex);
                 if (streamStarted.get()) {
                     publisher.failStream(ex, footer);
+                    listener.onFailure(actionFailure);
                 } else {
-                    request.preHeaderFailureFooterConsumer().accept(footer);
+                    request.streamSubscriber().failBeforeStart(footer, actionFailure, listener);
                 }
-                listener.onFailure(ex);
             })
         );
+    }
+
+    private static Exception withConsumerFailure(PageStreamPublisher publisher, Exception computeFailure) {
+        Exception consumerFailure = publisher.failure();
+        if (consumerFailure == null || consumerFailure == computeFailure) {
+            return computeFailure;
+        }
+        consumerFailure.addSuppressed(computeFailure);
+        return consumerFailure;
     }
 
     /**
@@ -610,19 +639,8 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         Supplier<Set<String>> completedWarnings,
         Map<String, String> originHeaders
     ) {
-        request.resultStreamListener()
-            .onResponse(
-                new EsqlStreamQueryAction.ResultStream(
-                    columns,
-                    publisher,
-                    nullColumns,
-                    zoneId,
-                    streamId,
-                    isPartial,
-                    completedWarnings,
-                    originHeaders
-                )
-            );
+        request.streamSubscriber()
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, null, isPartial, completedWarnings, originHeaders), publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -963,14 +981,14 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
      * The footer of a failed query. It reports no stats, but the peak memory, the highest of {@code peakMemoryBytes} and the peak of
      * {@code completedWork}, since it tells how close the query came to the memory limits.
      */
-    static PageStreamPublisher.StreamFooter failureFooter(
+    static StreamFooter failureFooter(
         Exception ex,
         EsqlExecutionInfo executionInfo,
         DriverCompletionInfo completedWork,
         long peakMemoryBytes,
         ThreadContext threadContext
     ) {
-        return new PageStreamPublisher.StreamFooter(
+        return new StreamFooter(
             ExceptionsHelper.status(ex).getStatus(),
             tookMillis(executionInfo),
             executionInfo.isPartial() || completedWork.partial(),
@@ -979,6 +997,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             null,
             ex,
             null,
+            false,
             Math.max(peakMemoryBytes, completedWork.peakMemoryBytes())
         );
     }

@@ -425,13 +425,13 @@ final class PreloadedRowGroupMetadata implements Releasable {
      * A {@code false} bit in {@code dictUseful} / {@code bloomUseful} skips dictionary / bloom
      * ranges for that group. A {@code false} bit in {@code rowGroupSurvives} skips every range for
      * that group, ColumnIndex and OffsetIndex included: the group was already dropped by
-     * STATISTICS, so nothing reads its page indexes.
+     * STATISTICS or footer pruning, so nothing reads its page indexes.
      *
      * @param dictUseful  per-row-group dictionary pre-warm, or {@code null} for every group
      * @param bloomUseful per-row-group bloom pre-warm, or {@code null} for every group
      * @param dictionaryColumns per-row-group columns whose dictionary pages are fetched, or
      *                          {@code null} for every predicate column. An empty set fetches none.
-     * @param rowGroupSurvives per-row-group STATISTICS survivors, or {@code null} for every group
+     * @param rowGroupSurvives per-row-group survivor mask (STATISTICS / footer pruning), or {@code null} for every group
      */
     static PreloadedRowGroupMetadata preload(
         ParquetFileReader reader,
@@ -752,6 +752,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
                     predicateColumnPaths,
                     dictUseful,
                     dictionaryColumns,
+                    rowGroupSurvives,
                     offsetIndexes,
                     preWarmedChunks,
                     storageObject,
@@ -870,9 +871,29 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Map<String, OffsetIndex> offsetIndexes,
         Set<Long> alreadyCoveredOffsets
     ) {
+        return omittedDictionaryRanges(
+            rowGroups,
+            predicateColumnPaths,
+            dictUseful,
+            dictionaryColumns,
+            null,
+            offsetIndexes,
+            alreadyCoveredOffsets
+        );
+    }
+
+    static List<CoalescedRangeReader.ByteRange> omittedDictionaryRanges(
+        List<BlockMetaData> rowGroups,
+        Set<String> predicateColumnPaths,
+        @Nullable boolean[] dictUseful,
+        @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
+        Map<String, OffsetIndex> offsetIndexes,
+        Set<Long> alreadyCoveredOffsets
+    ) {
         List<CoalescedRangeReader.ByteRange> ranges = new ArrayList<>();
         for (int rgIdx = 0; rgIdx < rowGroups.size(); rgIdx++) {
-            if (maskAllows(dictUseful, rgIdx) == false) {
+            if (maskAllows(rowGroupMask, rgIdx) == false || maskAllows(dictUseful, rgIdx) == false) {
                 continue;
             }
             for (ColumnChunkMetaData col : rowGroups.get(rgIdx).getColumns()) {
@@ -907,6 +928,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         Set<String> predicateColumnPaths,
         @Nullable boolean[] dictUseful,
         @Nullable List<Set<String>> dictionaryColumns,
+        @Nullable boolean[] rowGroupMask,
         Map<String, OffsetIndex> offsetIndexes,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         StorageObject storageObject,
@@ -920,6 +942,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
             predicateColumnPaths,
             dictUseful,
             dictionaryColumns,
+            rowGroupMask,
             offsetIndexes,
             preWarmedChunks.keySet()
         );

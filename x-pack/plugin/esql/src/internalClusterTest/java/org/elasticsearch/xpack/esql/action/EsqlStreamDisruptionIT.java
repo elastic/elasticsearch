@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionFuture;
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
@@ -815,7 +814,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
                 List<Object> stored = getStoredStream(streamId, "offset", Integer.toString(received.size()));
                 Map<?, ?> footer = (Map<?, ?>) stored.getLast();
                 assertThat(footer.get("complete"), equalTo(true));
-                assertThat(footer.get("next_offset"), equalTo(resultSize));
+                assertThat(footer, not(hasKey("next_offset")));
                 assertThat(footer.get("is_partial"), equalTo(false));
                 assertThat(footer, not(hasKey("error")));
                 List<Object> rows = new ArrayList<>(received);
@@ -1163,18 +1162,14 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
     }
 
     private boolean[] streamDropNullColumns(String query) throws Exception {
-        AtomicReference<boolean[]> nullColumnsRef = new AtomicReference<>();
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
         EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest(query);
         ActionFuture<ActionResponse.Empty> future = client(coordinatingNode).execute(
             EsqlStreamQueryAction.INSTANCE,
-            new EsqlStreamQueryRequest(source, ActionListener.wrap(resultStream -> {
-                nullColumnsRef.set(resultStream.nullColumns());
-                resultStream.publisher().subscribe(subscriber);
-            }, subscriber.failure::set), true)
+            new EsqlStreamQueryRequest(source, subscriber, true)
         );
         future.actionGet(TimeValue.timeValueSeconds(60));
         subscriber.rethrowIfFailed();
-        return nullColumnsRef.get();
+        return subscriber.header.nullColumns();
     }
 }

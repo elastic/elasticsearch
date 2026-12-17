@@ -52,7 +52,7 @@ $$$slm-retention-schedule$$$
 `slm.retention_schedule`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting), [cron scheduler value](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron)) Controls when the [retention task](docs-content://deploy-manage/tools/snapshot-and-restore/create-snapshots.md#slm-retention-task) runs. Can be a periodic or absolute time schedule. Supports all values supported by the [cron scheduler](docs-content://explore-analyze/alerts-cases/watcher/schedule-types.md#schedule-cron). Defaults to daily at 1:30am UTC: `0 30 1 * * ?`.
 
-    {applies_to}`stack: ga 9.7+` The value can also be a [time value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units), such as `1h` or `30m`, like the `schedule` of an {{slm-init}} policy. An interval is measured from the time the elected master schedules the job, which is when it's elected or when you update the setting. It isn't aligned to a wall-clock time.
+    {applies_to}`stack: ga 9.7+` The value can also be a [time value](/reference/elasticsearch/rest-apis/api-conventions.md#time-units), such as `1h` or `30m`, like the `schedule` of an {{slm-init}} policy. The runs of an interval are spaced evenly, starting from a point in time that is derived from the cluster's UUID, so the schedule doesn't restart when the elected master changes. Different clusters therefore run at different times.
 
 $$$slm-retention-duration$$$
 

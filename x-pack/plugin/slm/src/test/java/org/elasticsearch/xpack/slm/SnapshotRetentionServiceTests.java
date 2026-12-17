@@ -8,11 +8,14 @@
 package org.elasticsearch.xpack.slm;
 
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.scheduler.SchedulerEngine;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -32,6 +35,9 @@ import java.util.function.Consumer;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 
 public class SnapshotRetentionServiceTests extends ESTestCase {
@@ -95,6 +101,70 @@ public class SnapshotRetentionServiceTests extends ESTestCase {
             threadPool.shutdownNow();
             threadPool.awaitTermination(10, TimeUnit.SECONDS);
         }
+    }
+
+    public void testIntervalScheduleIsScheduledWithKnownClusterUuid() throws InterruptedException {
+        ClockMock clock = new ClockMock();
+
+        ThreadPool threadPool = new TestThreadPool("test");
+        try (
+            ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool, clusterSettings);
+            SnapshotRetentionService service = new SnapshotRetentionService(Settings.EMPTY, FakeRetentionTask::new, clock)
+        ) {
+            ClusterServiceUtils.setState(
+                clusterService,
+                ClusterState.builder(clusterService.state())
+                    .metadata(Metadata.builder(clusterService.state().metadata()).clusterUUID(randomUUID()).clusterUUIDCommitted(true))
+            );
+            service.init(clusterService);
+            service.onMaster();
+            service.setUpdateSchedule("30m");
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+
+            // a change of master does not stop the job from being scheduled again
+            service.offMaster();
+            assertThat(service.getScheduler().jobCount(), equalTo(0));
+            service.onMaster();
+            assertThat(service.getScheduler().scheduledJobIds(), containsInAnyOrder(SnapshotRetentionService.SLM_RETENTION_JOB_ID));
+        } finally {
+            threadPool.shutdownNow();
+            threadPool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * The grid of run times must depend only on the cluster UUID and the interval, so that every master of a cluster agrees on it
+     * whenever it was elected.
+     */
+    public void testAlignedStartTimeDoesNotDependOnWhenTheMasterWasElected() {
+        final long interval = randomLongBetween(1, TimeValue.timeValueDays(7).millis());
+        final String clusterUuid = randomUUID();
+        final long now = randomLongBetween(1_000_000_000_000L, 2_000_000_000_000L);
+
+        final long start = SnapshotRetentionService.alignedStartTime(clusterUuid, interval, now);
+        // the first run is at most one interval away and is never overdue
+        assertThat(start, lessThanOrEqualTo(now));
+        assertThat(now - start, lessThan(interval));
+
+        // a master elected at any other moment lands on the same grid of run times
+        final long laterNow = now + randomLongBetween(0, 10 * interval);
+        final long laterStart = SnapshotRetentionService.alignedStartTime(clusterUuid, interval, laterNow);
+        assertThat(laterStart, lessThanOrEqualTo(laterNow));
+        assertThat(laterNow - laterStart, lessThan(interval));
+        assertThat((laterStart - start) % interval, equalTo(0L));
+    }
+
+    public void testAlignedStartTimeDiffersBetweenClusters() {
+        final long interval = TimeValue.timeValueHours(1).millis();
+        final long now = randomLongBetween(1_000_000_000_000L, 2_000_000_000_000L);
+        final Set<Long> offsets = new HashSet<>();
+        final int clusters = 1000;
+        for (int i = 0; i < clusters; i++) {
+            offsets.add(Math.floorMod(SnapshotRetentionService.alignedStartTime(randomUUID(), interval, now), interval));
+        }
+        // Not all clusters may run at the same time. With 1000 random offsets in an hour, a collision rate anywhere near this is
+        // a sign that the offsets are not spread out.
+        assertThat(offsets.size(), greaterThan(clusters * 9 / 10));
     }
 
     public void testRetentionScheduleSettingValidation() {

@@ -96,8 +96,9 @@ public class LifecycleSettings {
     );
     /**
      * Setting for when the SLM retention task runs. Like the {@code schedule} of an SLM policy, the value is either a cron expression
-     * or an interval (e.g. {@code 1h}). An interval is measured from the moment the job is scheduled on the elected master, which
-     * spreads the runs of different clusters rather than aligning them on a wall-clock time.
+     * or an interval (e.g. {@code 1h}). An interval runs on a fixed grid of times whose offset is derived from the cluster UUID. The
+     * schedule therefore does not restart when the master changes, and different clusters run at different times rather than all at the
+     * same wall-clock time.
      */
     public static final Setting<String> SLM_RETENTION_SCHEDULE_SETTING = Setting.simpleString(
         SLM_RETENTION_SCHEDULE,

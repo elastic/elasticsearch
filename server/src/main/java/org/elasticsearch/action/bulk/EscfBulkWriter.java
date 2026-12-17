@@ -133,13 +133,19 @@ public final class EscfBulkWriter implements Releasable {
      */
     public static final class Batch implements Releasable {
         private final Recycler<BytesRef> recycler;
+        private final boolean booleanArrayColumns;
         @Nullable
         private EscfBatchBuilder byRow;
         @Nullable
         private EscfColumnBatchBuilder byColumn;
 
         Batch(Recycler<BytesRef> recycler) {
+            this(recycler, false);
+        }
+
+        Batch(Recycler<BytesRef> recycler, boolean booleanArrayColumns) {
             this.recycler = recycler;
+            this.booleanArrayColumns = booleanArrayColumns;
         }
 
         /**
@@ -150,7 +156,7 @@ public final class EscfBulkWriter implements Releasable {
                 throw new IllegalStateException("rows written by row to a batch written by column");
             }
             if (byRow == null) {
-                byRow = new EscfBatchBuilder(recycler);
+                byRow = new EscfBatchBuilder(recycler, booleanArrayColumns);
             }
             return byRow;
         }
@@ -163,7 +169,7 @@ public final class EscfBulkWriter implements Releasable {
                 throw new IllegalStateException("rows written by column to a batch written by row");
             }
             if (byColumn == null) {
-                byColumn = new EscfColumnBatchBuilder(recycler);
+                byColumn = new EscfColumnBatchBuilder(recycler, booleanArrayColumns);
             }
             return byColumn;
         }
@@ -215,7 +221,7 @@ public final class EscfBulkWriter implements Releasable {
      * The rows of one bulk and the memory charged for them.
      */
     private final class Chunk implements Releasable {
-        private final Batch builder = new Batch(recycler);
+        private final Batch builder = new Batch(recycler, service.supportsBooleanArrayColumns());
         private final List<IndexRequest> requests = new ArrayList<>();
         private final IndexingPressure.Coordinating pressure = service.indexingPressure().createCoordinatingOperation(false);
         // the rows counted after indexing pressure rejected them

@@ -399,8 +399,11 @@ final class EscfBatchCodec {
         if (child.kind() == EscfColumnKind.STRING) {
             return CompositeBytesReference.of(kindByte, intArrayToRef(child.offsets()), child.data());
         }
-        // BINARY as an array child is var-width but decodeArrayChild treats every non-STRING child as
-        // fixed-width; a round-trip would corrupt the column. Fail loudly until the codec gap is closed.
+        if (child.kind() == EscfColumnKind.BOOL) {
+            return CompositeBytesReference.of(kindByte, bitsetToRef(child.values(), child.docCount()));
+        }
+        // BINARY as an array child is var-width but decodeArrayChild would treat it as fixed-width.
+        // A round-trip would corrupt the column. Fail loudly until the codec gap is closed.
         assert child.kind() != EscfColumnKind.BINARY : "BINARY array child does not round-trip through the codec; see decodeArrayChild";
         return CompositeBytesReference.of(kindByte, child.data());
     }
@@ -436,6 +439,12 @@ final class EscfBatchCodec {
     static EscfColumnData decodeArrayChild(BytesReference data, int pos, int dataLen, int totalElems) {
         byte childKind = data.get(pos);
         int childBase = pos + 1;
+        if (childKind == EscfColumnKind.BOOL) {
+            if (dataLen - 1 != bitsetBytes(totalElems)) {
+                throw new IllegalStateException("Unexpected ESCF boolean array bitset length [" + (dataLen - 1) + "]");
+            }
+            return EscfColumnData.ofBool(totalElems, null, bytesToFixedBitSet(data, childBase, totalElems));
+        }
         if (childKind == EscfColumnKind.STRING) {
             int[] childOffsets = bytesToOffsets(data, childBase, totalElems);
             int childDataBase = childBase + (totalElems + 1) * 4;

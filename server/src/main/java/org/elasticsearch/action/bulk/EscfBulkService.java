@@ -10,13 +10,16 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.index.IndexingPressure;
 
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 /**
  * Creates the {@link EscfBulkWriter}s of a node. The writers count the rows they hold in the node's coordinating
@@ -28,11 +31,23 @@ public final class EscfBulkService {
     private final Executor executor;
     private final Recycler<BytesRef> recycler;
     private final EscfBulkWriter.Policy defaultPolicy;
+    private final Supplier<TransportVersion> minTransportVersion;
 
     /**
      * @param executor settles the bulks and calls the writers back, off the threads that complete the bulks
      */
     public EscfBulkService(IndexingPressure indexingPressure, Executor executor, Recycler<BytesRef> recycler) {
+        this(indexingPressure, executor, recycler, () -> BulkShardRequest.BULK_SHARD_ESCF_BATCH);
+    }
+
+    /** Capture the set of supported array children when each batch starts, including after a rolling upgrade. */
+    public EscfBulkService(
+        IndexingPressure indexingPressure,
+        Executor executor,
+        Recycler<BytesRef> recycler,
+        Supplier<TransportVersion> minTransportVersion
+    ) {
+        this.minTransportVersion = minTransportVersion;
         this.indexingPressure = indexingPressure;
         this.executor = executor;
         this.recycler = recycler;
@@ -62,6 +77,10 @@ public final class EscfBulkService {
         Runnable onCapacity
     ) {
         return new EscfBulkWriter(this, client, breaker, recycler, index, policy, onResponse, onCapacity);
+    }
+
+    boolean supportsBooleanArrayColumns() {
+        return EscfArrayColumns.supportedBy(minTransportVersion.get()).booleans();
     }
 
     IndexingPressure indexingPressure() {

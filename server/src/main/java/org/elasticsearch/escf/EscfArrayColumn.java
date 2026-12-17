@@ -157,6 +157,7 @@ final class EscfArrayColumn extends EscfColumn {
                 }
                 yield size;
             }
+            case EscfColumnKind.BOOL -> (elemTo - elemFrom) * model.booleanBytes();
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * model.numberBytes();
             // Any other kind is promoted to a union
             default -> throw new IllegalStateException("unexpected array child kind [" + EscfColumnKind.name(childKind) + "]");
@@ -165,8 +166,8 @@ final class EscfArrayColumn extends EscfColumn {
 
     /**
      * The size of the child elements in {@code [elemFrom, elemTo)}: a string element counts its UTF-8
-     * bytes and any other element {@link SourceValueType#elemDataSize} of its type (floored at 0, so a
-     * binary element counts 0 bytes, as it is not a fixed-width element type). The child is a dense
+     * bytes, a boolean counts its former inline tag and other elements count {@link SourceValueType#elemDataSize}
+     * of their type (floored at 0, so a binary element counts 0 bytes). The child is a dense
      * column of one kind, so {@code childKind} settles the per-element size for the whole range: a string
      * child is sized from its cumulative offsets and a fixed-64 child from the element count, without a
      * per-element type lookup. Other child kinds, which the encoder does not produce, fall back to
@@ -178,6 +179,8 @@ final class EscfArrayColumn extends EscfColumn {
             // A FLOAT child counts 8 bytes per element as well, as these elements did when they were stored as DOUBLEs, so
             // that the size does not depend on how the batch stores them.
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.FLOAT -> (elemTo - elemFrom) * Long.BYTES;
+            // Inline boolean arrays stored a TRUE or FALSE tag per element. Keep the row size stable across upgrades.
+            case EscfColumnKind.BOOL -> elemTo - elemFrom;
             case EscfColumnKind.BINARY -> 0;
             default -> {
                 int size = 0;

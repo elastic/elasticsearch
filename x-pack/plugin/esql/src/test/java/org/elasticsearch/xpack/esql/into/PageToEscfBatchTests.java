@@ -134,9 +134,13 @@ public class PageToEscfBatchTests extends ComputeTestCase {
         }
     }
 
-    /** Booleans have no array column, so a boolean column with a multi-value in a later page is still a union. */
-    public void testBooleanMultiValueInALaterPageMakesAUnion() throws IOException {
-        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler())) {
+    public void testBooleanMultiValueInALaterPage() throws IOException {
+        checkBooleanMultiValue(false);
+        checkBooleanMultiValue(true);
+    }
+
+    private void checkBooleanMultiValue(boolean booleanArrayColumns) throws IOException {
+        try (EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(bigArrays.bytesRefRecycler(), booleanArrayColumns)) {
             try (BooleanBlock.Builder b = blockFactory().newBooleanBlockBuilder(2)) {
                 b.appendBoolean(true);
                 b.appendNull();
@@ -148,11 +152,22 @@ public class PageToEscfBatchTests extends ComputeTestCase {
                 appendPage(builder, List.of(DataType.BOOLEAN), b.build());
             }
             try (EscfBatch batch = builder.build()) {
-                assertThat(EscfColumnKind.name(batch.column(0).kind()), equalTo(EscfColumnKind.name(EscfColumnKind.UNION)));
-                assertThat(
-                    toMaps(batch),
-                    equalTo(List.of(Map.of("c0", true), Map.of(), Map.of("c0", List.of(true, false)), Map.of("c0", false)))
-                );
+                if (booleanArrayColumns) {
+                    assertThat(batch.column(0).kind(), equalTo(EscfColumnKind.ARRAY));
+                    assertThat(batch.column(0).leafValueKind(), equalTo(EscfColumnKind.BOOL));
+                    assertThat(
+                        toMaps(batch),
+                        equalTo(
+                            List.of(Map.of("c0", List.of(true)), Map.of(), Map.of("c0", List.of(true, false)), Map.of("c0", List.of(false)))
+                        )
+                    );
+                } else {
+                    assertThat(batch.column(0).kind(), equalTo(EscfColumnKind.UNION));
+                    assertThat(
+                        toMaps(batch),
+                        equalTo(List.of(Map.of("c0", true), Map.of(), Map.of("c0", List.of(true, false)), Map.of("c0", false)))
+                    );
+                }
             }
         }
     }

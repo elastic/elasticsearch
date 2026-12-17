@@ -19,6 +19,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
@@ -99,27 +100,22 @@ final class BatchRouterSet implements Releasable {
      */
     @Nullable
     static BatchRouterSet create(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
-        return create(bulkRequest, batchIndexingSupported, false, recycler);
+        return create(bulkRequest, batchIndexingSupported, EscfArrayColumns.LEGACY, recycler);
     }
 
     /**
-     * As {@link #create(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} says whether the encoders of x-content
-     * items may keep float vector elements in 4-byte children (see {@link BulkBatchEncoders#ESCF_FLOAT_ARRAY_COLUMN}).
+     * As {@link #create(BulkRequest, boolean, Recycler)}, where {@code arrayColumns} says whether the encoders of x-content
+     * items may use FLOAT and BOOL array children.
      */
     @Nullable
     static BatchRouterSet create(
         BulkRequest bulkRequest,
         boolean batchIndexingSupported,
-        boolean floatArrayColumns,
+        EscfArrayColumns arrayColumns,
         Recycler<BytesRef> recycler
     ) {
         if (bulkRequest.hasPreBuiltBatches() == false) {
-            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(
-                bulkRequest,
-                batchIndexingSupported,
-                floatArrayColumns,
-                recycler
-            );
+            BatchModeRouter xContentRouter = BatchModeRouter.createForXContent(bulkRequest, batchIndexingSupported, arrayColumns, recycler);
             return xContentRouter == null ? null : new BatchRouterSet(xContentRouter, true, null);
         }
         if (batchIndexingSupported == false) {

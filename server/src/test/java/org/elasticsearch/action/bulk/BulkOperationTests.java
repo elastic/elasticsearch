@@ -62,6 +62,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfEncoder;
@@ -482,12 +483,8 @@ public class BulkOperationTests extends ESTestCase {
         assertExpectedBatchItems(scenario, result.response());
     }
 
-    /**
-     * The coordinating node keeps the elements of a mapped float vector in 4-byte FLOAT children only once every node reads them:
-     * while a node of an older transport version that does support batch indexing is in the cluster, the shard batch keeps them in
-     * 8-byte DOUBLE children.
-     */
-    public void testFloatVectorElementsNeedEveryNode() {
+    /** Coordinate the same bulk before and after each array child kind is understood by all nodes. */
+    public void testArrayChildrenNeedEveryNode() {
         assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
         IndexMetadata vectorIndex = IndexMetadata.builder("vector_index")
             .settings(
@@ -502,10 +499,11 @@ public class BulkOperationTests extends ESTestCase {
         BatchIndexingEnabled batchEnabled = new BatchIndexingEnabled(
             ClusterSettings.createBuiltInClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true).build())
         );
-        for (boolean everyNodeReadsFloats : new boolean[] { true, false }) {
-            TransportVersion otherNode = everyNodeReadsFloats
-                ? TransportVersion.current()
-                : TransportVersionUtils.getPreviousVersion(BulkBatchEncoders.ESCF_FLOAT_ARRAY_COLUMN);
+        for (TransportVersion otherNode : List.of(
+            TransportVersionUtils.getPreviousVersion(EscfArrayColumns.ESCF_FLOAT_ARRAY_COLUMN),
+            TransportVersionUtils.getPreviousVersion(EscfArrayColumns.ESCF_BOOLEAN_ARRAY_COLUMN),
+            TransportVersion.current()
+        )) {
             assertTrue(otherNode.supports(BulkShardRequest.BULK_SHARD_ESCF_BATCH));
             ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
                 .putCompatibilityVersions("node", TransportVersion.current(), Map.of())
@@ -513,15 +511,15 @@ public class BulkOperationTests extends ESTestCase {
                 .putProjectMetadata(ProjectMetadata.builder(projectId).put(vectorIndex, false).build())
                 .build();
             BulkRequest bulkRequest = new BulkRequest();
-            bulkRequest.add(new IndexRequest("vector_index").id("1").source("{\"vec\":[0.1,0.2,0.3]}", XContentType.JSON));
-            List<Byte> elementKinds = Collections.synchronizedList(new ArrayList<>());
+            bulkRequest.add(
+                new IndexRequest("vector_index").id("1").source("{\"vec\":[0.1,0.2,0.3],\"flags\":[true,false]}", XContentType.JSON)
+            );
+            Map<String, Byte> elementKinds = Collections.synchronizedMap(new HashMap<>());
             NodeClient client = getNodeClient((request, listener) -> {
                 assertNotNull("the bulk is batch-indexed", request.getBulkShardBatch());
                 EscfBatch batch = (EscfBatch) request.getBulkShardBatch().getBatch();
                 for (int c = 0; c < batch.schema().leafCount(); c++) {
-                    if (batch.schema().getFullPath(c).equals("vec")) {
-                        elementKinds.add(batch.column(c).leafValueKind());
-                    }
+                    elementKinds.put(batch.schema().getFullPath(c), batch.column(c).leafValueKind());
                 }
                 acceptAllShardWrites().accept(request, listener);
             });
@@ -540,8 +538,9 @@ public class BulkOperationTests extends ESTestCase {
                 ).run()
             );
             assertFalse(response.hasFailures());
-            byte expected = everyNodeReadsFloats ? EscfColumnKind.FLOAT : EscfColumnKind.DOUBLE;
-            assertEquals("every node reads floats: " + everyNodeReadsFloats, List.of(expected), elementKinds);
+            byte vectors = otherNode.supports(EscfArrayColumns.ESCF_FLOAT_ARRAY_COLUMN) ? EscfColumnKind.FLOAT : EscfColumnKind.DOUBLE;
+            byte flags = otherNode.supports(EscfArrayColumns.ESCF_BOOLEAN_ARRAY_COLUMN) ? EscfColumnKind.BOOL : EscfColumnKind.UNION;
+            assertEquals("other node: " + otherNode, Map.of("vec", vectors, "flags", flags), elementKinds);
         }
     }
 

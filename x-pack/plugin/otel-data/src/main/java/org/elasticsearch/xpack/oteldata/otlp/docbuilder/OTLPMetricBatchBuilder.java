@@ -19,6 +19,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.escf.EscfFillingBatchBuilder;
@@ -96,7 +97,11 @@ public final class OTLPMetricBatchBuilder implements Releasable {
 
     /** Creates a builder using {@code recycler} to back column byte buffers for high-throughput paths. */
     public OTLPMetricBatchBuilder(Recycler<BytesRef> recycler, MappingHints defaultMappingHints) {
-        this.builder = new EscfFillingBatchBuilder(recycler);
+        this(recycler, defaultMappingHints, EscfArrayColumns.LEGACY);
+    }
+
+    OTLPMetricBatchBuilder(Recycler<BytesRef> recycler, MappingHints defaultMappingHints, EscfArrayColumns arrayColumns) {
+        this.builder = new EscfFillingBatchBuilder(recycler, arrayColumns);
         this.defaultMappingHints = defaultMappingHints;
 
         resourceParentCol = builder.objectField("resource", ROOT);

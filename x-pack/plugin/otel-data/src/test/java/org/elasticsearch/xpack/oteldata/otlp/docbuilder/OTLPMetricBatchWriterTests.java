@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.oteldata.otlp.docbuilder;
 
 import io.opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest;
+import io.opentelemetry.proto.common.v1.AnyValue;
 import io.opentelemetry.proto.common.v1.InstrumentationScope;
 import io.opentelemetry.proto.common.v1.KeyValue;
 import io.opentelemetry.proto.metrics.v1.NumberDataPoint;
@@ -19,6 +20,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
@@ -91,10 +93,15 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
 
     /** Writes every resource group of {@code context}, asserting each is eligible, and returns the batch of their sole target index. */
     private static EscfBatch buildSingleBatch(DataPointGroupingContext context) {
+        return buildSingleBatch(context, EscfArrayColumns.LEGACY);
+    }
+
+    private static EscfBatch buildSingleBatch(DataPointGroupingContext context, EscfArrayColumns arrayColumns) {
         try (
             OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(
                 BytesRefRecycler.NON_RECYCLING_INSTANCE,
-                MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
+                MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM,
+                arrayColumns
             )
         ) {
             for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
@@ -334,6 +341,37 @@ public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
         assertEquals(1, batch.docCount());
         // The dotted metric name "gauge.0" must produce a column at path "metrics.gauge.0".
         assertFalse("metrics.gauge.0 column must be present", readLongColumn(batch, "metrics.gauge.0").isEmpty());
+    }
+
+    public void testBooleanArrayResourceAttributeRepeatedForEveryPoint() throws Exception {
+        KeyValue flags = keyValueArray(
+            "flags",
+            AnyValue.newBuilder().setBoolValue(true).build(),
+            AnyValue.newBuilder().setBoolValue(false).build()
+        );
+        ScopeMetrics scope = scopeMetrics(
+            "s",
+            List.of(),
+            createDoubleDataPoint(nowNanos, 0, List.of(keyValue("core", "0"))),
+            createDoubleDataPoint(nowNanos, 0, List.of(keyValue("core", "1")))
+        );
+        for (boolean enabled : new boolean[] { false, true }) {
+            DataPointGroupingContext context = groupDataPoints(List.of(flags), List.of(scope));
+            try (EscfBatch batch = buildSingleBatch(context, new EscfArrayColumns(false, enabled))) {
+                assertEquals(2, batch.docCount());
+                boolean found = false;
+                for (int i = 0; i < batch.schema().leafCount(); i++) {
+                    if ("resource.attributes.flags".equals(batch.schema().getFullPath(i))) {
+                        assertEquals(enabled ? EscfColumnKind.BOOL : EscfColumnKind.UNION, batch.column(i).leafValueKind());
+                        found = true;
+                    }
+                }
+                assertTrue(found);
+                for (ObjectPath doc : readRows(batch)) {
+                    assertEquals(List.of(true, false), doc.evaluate("resource.attributes.flags"));
+                }
+            }
+        }
     }
 
     /** An ARRAY attribute becomes an array column, keeping element order. */

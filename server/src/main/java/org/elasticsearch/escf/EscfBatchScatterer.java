@@ -245,6 +245,19 @@ public final class EscfBatchScatterer implements Releasable {
                     destRow[p]++;
                 }
             }
+            case EscfColumnKind.BOOL -> {
+                for (int row = 0; row < docCount; row++) {
+                    int p = partitionIds[row];
+                    if (col.isPresent(row)) {
+                        builders[p].beginArray(destRow[p]);
+                        for (int e = offs[base + row]; e < offs[base + row + 1]; e++) {
+                            builders[p].appendBoolean(child.getBooleanValue(e));
+                        }
+                        builders[p].endArray();
+                    }
+                    destRow[p]++;
+                }
+            }
             case EscfColumnKind.FLOAT -> {
                 // Raw 32-bit float bits via appendFloatBits, so the partitions keep the 4-byte child.
                 EscfFloatColumn floats = (EscfFloatColumn) child;
@@ -291,7 +304,7 @@ public final class EscfBatchScatterer implements Releasable {
             default -> throw new UnsupportedOperationException(
                 "EscfBatchScatterer: ARRAY scatter not supported for child kind "
                     + EscfColumnKind.name(childKind)
-                    + " (BOOL/ARRAY/UNION are not valid array children)"
+                    + " (ARRAY/UNION are not valid array children)"
             );
         }
     }

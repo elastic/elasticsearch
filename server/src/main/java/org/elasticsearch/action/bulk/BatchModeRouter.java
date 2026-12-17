@@ -24,6 +24,7 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchScatterer;
 import org.elasticsearch.escf.EscfColumn;
@@ -128,18 +129,18 @@ final class BatchModeRouter implements Releasable {
      */
     @Nullable
     static BatchModeRouter createForXContent(BulkRequest bulkRequest, boolean batchIndexingSupported, Recycler<BytesRef> recycler) {
-        return createForXContent(bulkRequest, batchIndexingSupported, false, recycler);
+        return createForXContent(bulkRequest, batchIndexingSupported, EscfArrayColumns.LEGACY, recycler);
     }
 
     /**
-     * As {@link #createForXContent(BulkRequest, boolean, Recycler)}, where {@code floatArrayColumns} is passed to the
+     * As {@link #createForXContent(BulkRequest, boolean, Recycler)}, where {@code arrayColumns} is passed to the
      * {@link BulkBatchEncoders}.
      */
     @Nullable
     static BatchModeRouter createForXContent(
         BulkRequest bulkRequest,
         boolean batchIndexingSupported,
-        boolean floatArrayColumns,
+        EscfArrayColumns arrayColumns,
         Recycler<BytesRef> recycler
     ) {
         if (batchIndexingSupported == false || bulkRequest.isSimulated() || bulkRequest.requests().isEmpty()) {
@@ -150,7 +151,7 @@ final class BatchModeRouter implements Releasable {
                 return null;
             }
         }
-        return new BatchModeRouter(new BulkBatchEncoders(recycler, floatArrayColumns), recycler);
+        return new BatchModeRouter(new BulkBatchEncoders(recycler, arrayColumns), recycler);
     }
 
     /** The batch this router routes the rows of; {@code null} in x-content mode. */

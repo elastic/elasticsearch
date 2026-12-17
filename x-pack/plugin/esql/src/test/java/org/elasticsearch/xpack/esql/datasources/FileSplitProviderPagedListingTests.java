@@ -73,10 +73,12 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Wild
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -5275,5 +5277,331 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
     private static FileSplitProvider cachedProvider(StorageProviderRegistry reg, ExternalSourceCacheService cache) {
         return cachedProvider(reg, new DatasetListingService(Settings.EMPTY, cache, null, null, null));
+    }
+
+    public void testSinglePrefixRewrittenKeyedGlobPagesAndPromotesEof() throws Exception {
+        String pattern = "s3://bucket/logs/region=*/*.csv";
+        List<StorageEntry> files = List.of(
+            entry("s3://bucket/logs/region=eu-west/part-0.csv"),
+            entry("s3://bucket/logs/region=eu-west/part-1.csv"),
+            entry("s3://bucket/logs/region=eu-west/part-2.csv"),
+            entry("s3://bucket/logs/region=eu-west/part-3.csv"),
+            entry("s3://bucket/logs/region=us-east/part-0.csv"),
+            entry("s3://bucket/logs/region=us-east/part-1.csv"),
+            entry("s3://bucket/logs/region=us-east/part-2.csv"),
+            entry("s3://bucket/logs/region=us-east/part-3.csv")
+        );
+        PartitionMetadata schema = new PartitionMetadata(Map.of("region", DataType.KEYWORD), Map.of());
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(files.get(0)), pattern, schema);
+        Expression regionEq = new Equals(
+            Source.EMPTY,
+            new FieldAttribute(
+                Source.EMPTY,
+                "region",
+                new EsField("region", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            ),
+            new Literal(Source.EMPTY, new BytesRef("us-east"), DataType.KEYWORD)
+        );
+        ListingWalkHarness harness = new ListingWalkHarness(files, 2);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try (
+            ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+            StorageProviderRegistry registry = registry(harness)
+        ) {
+            FileSplitProvider provider = cachedProvider(registry, cache);
+            SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionEq)).withPagedListing(true);
+
+            assertTrue("single-prefix rewritten keyed glob must allow paging", provider.listingShapeAllowsPaging(ctx));
+
+            SplitDiscoveryResult page1 = provider.discoverSplits(ctx);
+            assertNotNull("page 1 must carry continuation", page1.resume());
+            assertEquals(1, harness.listObjectPages());
+            assertEquals(0, harness.listChildrenRequests());
+            assertEquals(
+                List.of("s3://bucket/logs/region=us-east/part-0.csv", "s3://bucket/logs/region=us-east/part-1.csv"),
+                drainAll(page1)
+            );
+
+            SplitDiscoveryResult page2 = provider.discoverSplits(ctx.withResume(page1.resume()));
+            assertNull("page 2 must reach EOF and promote", page2.resume());
+            assertEquals(2, harness.listObjectPages());
+            assertEquals(0, harness.listChildrenRequests());
+            assertEquals(
+                List.of("s3://bucket/logs/region=us-east/part-2.csv", "s3://bucket/logs/region=us-east/part-3.csv"),
+                drainAll(page2)
+            );
+
+            // Both warm paged and warm eager repeats hit the promoted EOF cache with 0 LISTs.
+            int pagesBeforeWarm = harness.listObjectPages();
+            int objectsBeforeWarm = harness.listObjectsRequests();
+            FileSplitProvider warmProvider = cachedProvider(registry, cache);
+            SplitDiscoveryResult warmPaged = warmProvider.discoverSplits(ctx);
+            assertEquals(pagesBeforeWarm, harness.listObjectPages());
+            assertEquals(objectsBeforeWarm, harness.listObjectsRequests());
+            List<String> warmPagedPaths = new ArrayList<>(drainAll(warmPaged));
+            while (warmPaged.resume() != null) {
+                warmPaged = warmProvider.discoverSplits(ctx.withResume(warmPaged.resume()));
+                warmPagedPaths.addAll(drainAll(warmPaged));
+            }
+            assertEquals(4, warmPagedPaths.size());
+
+            SplitDiscoveryResult warmEager = warmProvider.discoverSplits(ctx.withPagedListing(false));
+            assertEquals(pagesBeforeWarm, harness.listObjectPages());
+            assertEquals(objectsBeforeWarm, harness.listObjectsRequests());
+            assertEquals(warmPagedPaths, drainAll(warmEager));
+
+            // Unfiltered query must not reuse the narrowed cache entry.
+            SplitDiscoveryContext unfiltered = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of()).withPagedListing(false);
+            assertEquals(8, drainAll(warmProvider.discoverSplits(unfiltered)).size());
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testRewrittenGlobEmptyRewriteFallbackAndExclusions() throws Exception {
+        String pattern = "s3://bucket/logs/region=*/*.csv";
+        List<StorageEntry> encodedFiles = List.of(
+            entry("s3://bucket/logs/region=eu-west/b.csv"),
+            entry("s3://bucket/logs/region=us%2Deast/a.csv")
+        );
+        PartitionMetadata schema = new PartitionMetadata(Map.of("region", DataType.KEYWORD), Map.of());
+        FileList sample = GlobExpander.truncatedFileListOf(List.of(encodedFiles.get(0)), pattern, schema);
+        Expression regionEq = new Equals(
+            Source.EMPTY,
+            new FieldAttribute(
+                Source.EMPTY,
+                "region",
+                new EsField("region", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            ),
+            new Literal(Source.EMPTY, new BytesRef("us-east"), DataType.KEYWORD)
+        );
+        SourceMetadata meta = new SimpleSourceMetadata(List.of(), "csv", pattern);
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            // 1a. Empty S3-style Page 1 on rewritten prefix falls back cleanly to eager and finds percent-encoded folder.
+            ListingWalkHarness emptyHarness = new ListingWalkHarness(encodedFiles, 2);
+            try (StorageProviderRegistry reg = registry(emptyHarness)) {
+                FileSplitProvider fsp = provider(reg);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionEq)).withPagedListing(true);
+                assertTrue(fsp.listingShapeAllowsPaging(ctx));
+                SplitDiscoveryResult res = fsp.discoverSplits(ctx);
+                assertNull(res.resume());
+                assertEquals(List.of("s3://bucket/logs/region=us%2Deast/a.csv"), drainAll(res));
+                assertEquals(3, emptyHarness.listObjectPages());
+                assertTrue(emptyHarness.listedPrefixes().stream().anyMatch(p -> p.contains("region=us-east")));
+                assertTrue("eager fallback must walk original glob", emptyHarness.listChildrenRequests() > 0);
+            }
+
+            // 1b. Local-FS-style NoSuchFileException on Page 1 of missing Hive rewrite prefix falls back to eager.
+            ListingWalkHarness baseHarness = new ListingWalkHarness(encodedFiles, 2);
+            StorageProvider missingPrefixHarness = new DelegatingStorageProvider() {
+                @Override
+                protected StorageProvider delegate() {
+                    return baseHarness;
+                }
+
+                @Override
+                public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token)
+                    throws IOException {
+                    if (dir.toString().contains("region=us-east")) {
+                        throw new NoSuchFileException(dir.toString());
+                    }
+                    return baseHarness.listObjectsPage(dir, namePrefix, recursive, token);
+                }
+
+                @Override
+                public void close() throws IOException {
+                    baseHarness.close();
+                }
+            };
+            try (StorageProviderRegistry reg = registry(missingPrefixHarness)) {
+                FileSplitProvider fsp = provider(reg);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionEq)).withPagedListing(true);
+                SplitDiscoveryResult async = discoverAsync(fsp, ctx, io);
+                assertNull(async.resume());
+                assertEquals(List.of("s3://bucket/logs/region=us%2Deast/a.csv"), drainAll(async));
+            }
+
+            // 1c. Multi-page empty rewrite (2 sidecars under region=us-east/, pageSize=1) falls back before continuation.
+            List<StorageEntry> multiEmptyFiles = List.of(
+                entry("s3://bucket/logs/region=eu-west/b.csv"),
+                entry("s3://bucket/logs/region=us-east/_SUCCESS"),
+                entry("s3://bucket/logs/region=us-east/part-0.crc"),
+                entry("s3://bucket/logs/region=us%2Deast/a.csv")
+            );
+            ListingWalkHarness multiEmptyHarness = new ListingWalkHarness(multiEmptyFiles, 1);
+            try (StorageProviderRegistry reg = registry(multiEmptyHarness)) {
+                FileSplitProvider fsp = provider(reg);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionEq)).withPagedListing(true);
+                SplitDiscoveryResult res = fsp.discoverSplits(ctx);
+                assertNull("empty rewritten Page 1 must fall back to eager without publishing continuation", res.resume());
+                assertEquals(List.of("s3://bucket/logs/region=us%2Deast/a.csv"), drainAll(res));
+            }
+
+            // 1d. Rewritten folder with sidecar on Page 1 and matching CSV on Page 2 falls back cleanly without losing rows.
+            List<StorageEntry> laterMatchFiles = List.of(
+                entry("s3://bucket/logs/region=eu-west/b.csv"),
+                entry("s3://bucket/logs/region=us-east/_SUCCESS"),
+                entry("s3://bucket/logs/region=us-east/a.csv")
+            );
+            ListingWalkHarness laterMatchHarness = new ListingWalkHarness(laterMatchFiles, 1);
+            try (StorageProviderRegistry reg = registry(laterMatchHarness)) {
+                FileSplitProvider fsp = provider(reg);
+                SplitDiscoveryContext ctx = new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionEq)).withPagedListing(true);
+                SplitDiscoveryResult res = discoverAsync(fsp, ctx, io);
+                assertNull(res.resume());
+                assertEquals(List.of("s3://bucket/logs/region=us-east/a.csv"), drainAll(res));
+            }
+        } finally {
+            terminate(io);
+        }
+
+        // 2. Exclusion guards stay eager (all use truncated samples so complete-listing never masks the guard).
+        FileSplitProvider fsp = new FileSplitProvider();
+        FieldAttribute regionField = (FieldAttribute) ((Equals) regionEq).left();
+        String multiAxis = "s3://bucket/logs/region=*/month=*/*.csv";
+        PartitionMetadata multiSchema = new PartitionMetadata(Map.of("region", DataType.KEYWORD, "month", DataType.INTEGER), Map.of());
+        FileList multiSample = GlobExpander.truncatedFileListOf(
+            List.of(entry("s3://bucket/logs/region=eu-west/month=1/a.csv")),
+            multiAxis,
+            multiSchema
+        );
+        Expression monthGte = new GreaterThanOrEqual(
+            Source.EMPTY,
+            new FieldAttribute(
+                Source.EMPTY,
+                "month",
+                new EsField("month", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            ),
+            new Literal(Source.EMPTY, 6, DataType.INTEGER)
+        );
+        assertFalse(
+            "partial multi-axis rewrite with remaining range pruning hint must stay eager",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", multiAxis),
+                    multiSample,
+                    FFW,
+                    multiSchema,
+                    List.of(regionEq, monthGte)
+                ).withPagedListing(true)
+            )
+        );
+
+        Expression regionIn = new In(
+            Source.EMPTY,
+            regionField,
+            List.of(
+                new Literal(Source.EMPTY, new BytesRef("us-east"), DataType.KEYWORD),
+                new Literal(Source.EMPTY, new BytesRef("eu-west"), DataType.KEYWORD)
+            )
+        );
+        assertFalse(
+            "multi-value IN pruning hint must stay eager",
+            fsp.listingShapeAllowsPaging(new SplitDiscoveryContext(meta, sample, FFW, schema, List.of(regionIn)).withPagedListing(true))
+        );
+
+        // Two-key positive control vs non-recursive pattern with an unspliced equality hint.
+        String twoKey = "s3://bucket/logs/team=*/region=*/*.csv";
+        String partialKeyed = "s3://bucket/logs/team=alpha-core/region=*/*.csv";
+        PartitionMetadata teamSchema = new PartitionMetadata(Map.of("team", DataType.KEYWORD, "region", DataType.KEYWORD), Map.of());
+        Expression teamEq = new Equals(
+            Source.EMPTY,
+            new FieldAttribute(
+                Source.EMPTY,
+                "team",
+                new EsField("team", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+            ),
+            new Literal(Source.EMPTY, new BytesRef("alpha-core"), DataType.KEYWORD)
+        );
+        FileList twoKeySample = GlobExpander.truncatedFileListOf(
+            List.of(entry("s3://bucket/logs/team=alpha-core/region=eu-west/a.csv")),
+            twoKey,
+            teamSchema
+        );
+        assertTrue(
+            "two-key glob with both hints rewritten to single non-recursive prefix must page",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", twoKey),
+                    twoKeySample,
+                    FFW,
+                    teamSchema,
+                    List.of(teamEq, regionEq)
+                ).withPagedListing(true)
+            )
+        );
+        FileList partialSample = GlobExpander.truncatedFileListOf(
+            List.of(entry("s3://bucket/logs/team=alpha-core/region=eu-west/a.csv")),
+            partialKeyed,
+            teamSchema
+        );
+        assertFalse(
+            "non-recursive rewrite leaving an active hint unspliced must stay eager",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", partialKeyed),
+                    partialSample,
+                    FFW,
+                    teamSchema,
+                    List.of(teamEq, regionEq)
+                ).withPagedListing(true)
+            )
+        );
+
+        assertFalse(
+            "partition_types: { region: keyword } stays on walk (no rewrite)",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    meta,
+                    sample,
+                    Map.of("schema_resolution", "first_file_wins", "partition_types", "region:keyword"),
+                    schema,
+                    List.of(regionEq)
+                ).withPagedListing(true)
+            )
+        );
+
+        assertFalse(
+            "file_order: desc must stay eager",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    meta,
+                    sample,
+                    Map.of("schema_resolution", "first_file_wins", "file_order", "desc"),
+                    schema,
+                    List.of(regionEq)
+                ).withPagedListing(true)
+            )
+        );
+
+        String recursivePattern = "s3://bucket/logs/region=*/" + "**/*.csv";
+        assertFalse(
+            "recursive rewritten glob must stay eager",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "csv", recursivePattern),
+                    GlobExpander.truncatedFileListOf(List.of(encodedFiles.get(0)), recursivePattern, schema),
+                    FFW,
+                    schema,
+                    List.of(regionEq)
+                ).withPagedListing(true)
+            )
+        );
+
+        String pqPattern = "s3://bucket/logs/region=*/*.parquet";
+        assertFalse(
+            "range-aware parquet with rewrite hints stays eager",
+            fsp.listingShapeAllowsPaging(
+                new SplitDiscoveryContext(
+                    new SimpleSourceMetadata(List.of(), "parquet", pqPattern),
+                    GlobExpander.truncatedFileListOf(List.of(entry("s3://bucket/logs/region=us-east/a.parquet")), pqPattern, schema),
+                    FFW,
+                    schema,
+                    List.of(regionEq)
+                ).withPagedListing(true)
+            )
+        );
     }
 }

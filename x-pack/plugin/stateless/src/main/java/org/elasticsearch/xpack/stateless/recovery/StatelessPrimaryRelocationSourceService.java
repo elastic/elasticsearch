@@ -506,9 +506,10 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final long beforeFinalFlush = threadPool.relativeTimeInMillis();
 
         final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
-        // The flush itself, apart from the upload wait that follows: measured on the raw clock (the cached one ticks every 200ms),
-        // with the local-file closes it does, and covered by its own thread dumps since the "flush and acquire permits" ones stop here.
-        final long beforeFinalFlushNanos = threadPool.relativeTimeInNanos();
+        // The flush itself, apart from the upload wait that follows: measured on the raw clock (the thread pool's relative clocks,
+        // nanos included, are cached and tick every 200ms), with the local-file closes it does, and covered by its own thread dumps
+        // since the "flush and acquire permits" ones stop here.
+        final long beforeFinalFlushNanos = System.nanoTime();
         diagnostics.startFinalFlushWindow(indexShard.getIndexBufferRAMBytesUsed());
         final var finalFlushDumpListener = SlowRelocationLogger.slowShardOperationListener(
             indexShard,
@@ -525,12 +526,14 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             throw e;
         }
         finalFlushDumpListener.onResponse(null);
-        diagnostics.endFinalFlushWindow(TimeValue.timeValueNanos(threadPool.relativeTimeInNanos() - beforeFinalFlushNanos));
+        final long afterFinalFlushNanos = System.nanoTime();
+        diagnostics.endFinalFlushWindow(TimeValue.timeValueNanos(afterFinalFlushNanos - beforeFinalFlushNanos));
         relocationMetricsCollectorProvider.get()
             .recordRelocationSourceFinalFlush(
                 diagnostics.finalFlushOnlyDuration().millis(),
-                diagnostics.finalFlushCloses().count(),
-                diagnostics.finalFlushCloses().totalNanos()
+                diagnostics.indexBufferBytesAtPermits(),
+                diagnostics.finalFlushCloses().onThreadCount(),
+                diagnostics.finalFlushCloses().onThreadNanos()
             );
         logger.debug("[{}] {}", request.shardId(), diagnostics);
 
@@ -615,6 +618,10 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         markedShardAsRelocating.addListener(compoundHandoffListener.delegateFailureAndWrap((finalHandoffListener, v) -> {
             logger.debug("[{}] flush complete, handing off primary context", request.shardId());
             beforeSendingContext.set(threadPool.relativeTimeInMillis());
+            diagnostics.endUploadWaitWindow(TimeValue.timeValueNanos(System.nanoTime() - afterFinalFlushNanos));
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourceUploadWait(diagnostics.uploadWaitDuration().millis(), diagnostics.uploadWaitCloses().totalNanos());
+            logger.debug("[{}] {}", request.shardId(), diagnostics);
 
             assert assertLastCommitSequenceNumberConsistency(indexShard, sourceCheckpoints, false);
 

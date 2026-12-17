@@ -32,7 +32,7 @@ import static org.mockito.Mockito.when;
 
 public class LocalFileCloseTrackerTests extends ESTestCase {
 
-    public void testSnapshotsAndWindows() {
+    public void testSnapshotsAndWindows() throws InterruptedException {
         final var meterRegistry = new RecordingMeterRegistry();
         final var stats = new LocalFileCloseTracker(meterRegistry).newShardStats();
 
@@ -40,23 +40,36 @@ public class LocalFileCloseTrackerTests extends ESTestCase {
 
         stats.record(5_000_000L);
         stats.record(20_000_000L);
-        final var start = stats.snapshotAndResetMax();
-        assertThat(start, equalTo(new LocalFileCloseTracker.Snapshot(2L, 25_000_000L, 20_000_000L)));
+        final var start = stats.startWindow(Thread.currentThread());
+        assertThat(start, equalTo(new LocalFileCloseTracker.Snapshot(2L, 25_000_000L, 20_000_000L, 0L, 0L)));
 
-        // the window only sees what is recorded after the start snapshot, and its max is reset at the start
+        // the window only sees what is recorded after the start snapshot, its max is reset at the start, and only the window
+        // thread's closes count as on-thread
         stats.record(7_000_000L);
-        stats.record(3_000_000L);
+        final var otherThread = new Thread(() -> stats.record(3_000_000L));
+        otherThread.start();
+        otherThread.join();
         final var window = stats.snapshot().since(start);
-        assertThat(window, equalTo(new LocalFileCloseTracker.Snapshot(2L, 10_000_000L, 7_000_000L)));
+        assertThat(window, equalTo(new LocalFileCloseTracker.Snapshot(2L, 10_000_000L, 7_000_000L, 1L, 7_000_000L)));
         assertThat(window.totalMillis(), equalTo(10L));
         assertThat(window.maxMillis(), equalTo(7L));
+        assertThat(window.onThreadMillis(), equalTo(7L));
+
+        // after the window nothing is on-thread any more, and a window without a thread counts nothing as on-thread
+        stats.endWindow();
+        stats.record(1_000_000L);
+        final var noThread = stats.startWindow(null);
+        stats.record(2_000_000L);
+        final var noThreadWindow = stats.snapshot().since(noThread);
+        assertThat(noThreadWindow, equalTo(new LocalFileCloseTracker.Snapshot(1L, 2_000_000L, 2_000_000L, 0L, 0L)));
+        assertThat(stats.snapshot().onThreadCount(), equalTo(1L));
 
         // node-wide instruments see every close
         final var histogram = meterRegistry.getRecorder()
             .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, LocalFileCloseTracker.CLOSE_TIME_METRIC_IN_SECONDS);
-        assertThat(histogram.stream().map(m -> m.getDouble()).toList(), equalTo(List.of(0.005, 0.02, 0.007, 0.003)));
+        assertThat(histogram.stream().map(m -> m.getDouble()).toList(), equalTo(List.of(0.005, 0.02, 0.007, 0.003, 0.001, 0.002)));
         final var counter = meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_COUNTER, LocalFileCloseTracker.CLOSE_TOTAL_METRIC);
-        assertThat(counter.stream().mapToLong(m -> m.getLong()).sum(), equalTo(4L));
+        assertThat(counter.stream().mapToLong(m -> m.getLong()).sum(), equalTo(6L));
     }
 
     /// Every local input opened through [IndexDirectory] is counted exactly once, when the delegate input is really closed: not on

@@ -35,6 +35,11 @@ public class StatelessPrimaryRelocationMetricsCollector {
         "es.recovery.shard.primary.relocation.final_flush.local_file_close.time";
     public static final String RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC =
         "es.recovery.shard.primary.relocation.final_flush.local_file_close.count";
+    public static final String RELOCATION_FINAL_FLUSH_INDEX_BUFFER_SIZE_METRIC_IN_BYTES =
+        "es.recovery.shard.primary.relocation.final_flush.index_buffer.size";
+    public static final String RELOCATION_UPLOAD_WAIT_TIME_METRIC_IN_SECONDS = "es.recovery.shard.primary.relocation.upload_wait.time";
+    public static final String RELOCATION_UPLOAD_WAIT_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS =
+        "es.recovery.shard.primary.relocation.upload_wait.local_file_close.time";
     public static final String RELOCATION_HANDOFF_TIME_METRIC_IN_SECONDS = "es.recovery.shard.primary.relocation.handoff.time";
     public static final String RELOCATION_INDEXING_BLOCKED_TIME_METRIC_IN_SECONDS =
         "es.recovery.shard.primary.relocation.indexing_blocked.time";
@@ -86,6 +91,9 @@ public class StatelessPrimaryRelocationMetricsCollector {
     private final DoubleHistogram relocationFinalFlushOnlyDurationMetric;
     private final DoubleHistogram relocationFinalFlushLocalFileCloseDurationMetric;
     private final LongHistogram relocationFinalFlushLocalFileCloseCountMetric;
+    private final LongHistogram relocationFinalFlushIndexBufferSizeMetric;
+    private final DoubleHistogram relocationUploadWaitDurationMetric;
+    private final DoubleHistogram relocationUploadWaitLocalFileCloseDurationMetric;
 
     public StatelessPrimaryRelocationMetricsCollector(MeterRegistry meterRegistry) {
         relocationFinalFlushOnlyDurationMetric = meterRegistry.registerDoubleHistogram(
@@ -95,13 +103,28 @@ public class StatelessPrimaryRelocationMetricsCollector {
         );
         relocationFinalFlushLocalFileCloseDurationMetric = meterRegistry.registerDoubleHistogram(
             RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS,
-            "Time the shard spent closing local index inputs (shared-arena close handshakes) during the flush after acquiring permits",
+            "Time the flushing thread spent closing local index inputs (shared-arena close handshakes) in the flush after acquiring permits",
             "seconds"
         );
         relocationFinalFlushLocalFileCloseCountMetric = meterRegistry.registerLongHistogram(
             RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC,
-            "Number of local index inputs the shard closed during the flush after acquiring permits",
+            "Number of local index inputs the flushing thread closed in the flush after acquiring permits",
             "count"
+        );
+        relocationFinalFlushIndexBufferSizeMetric = meterRegistry.registerLongHistogram(
+            RELOCATION_FINAL_FLUSH_INDEX_BUFFER_SIZE_METRIC_IN_BYTES,
+            "IndexWriter buffer size when the permits were acquired, i.e. what the flush after acquiring permits had to write",
+            "bytes"
+        );
+        relocationUploadWaitDurationMetric = meterRegistry.registerDoubleHistogram(
+            RELOCATION_UPLOAD_WAIT_TIME_METRIC_IN_SECONDS,
+            "Time between the end of the flush after acquiring permits and its commit being uploaded, measured on the source",
+            "seconds"
+        );
+        relocationUploadWaitLocalFileCloseDurationMetric = meterRegistry.registerDoubleHistogram(
+            RELOCATION_UPLOAD_WAIT_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS,
+            "Time spent closing local index inputs of the shard (by the upload thread, mostly) while waiting for the final commit upload",
+            "seconds"
         );
         relocationInitialFlushDurationMetric = meterRegistry.registerDoubleHistogram(
             RELOCATION_INITIAL_FLUSH_TIME_METRIC_IN_SECONDS,
@@ -159,11 +182,24 @@ public class StatelessPrimaryRelocationMetricsCollector {
         relocationIndexingBlockedDurationMetric.record(metrics.indexingBlockedDurationInMillis() / 1000.0);
     }
 
-    /// Records the flush after acquiring permits on its own: its duration and the local-file closes it did.
-    public void recordRelocationSourceFinalFlush(long durationInMillis, long localFileCloseCount, long localFileCloseNanos) {
+    /// Records the flush after acquiring permits on its own: its duration, what it had to write, and the local-file closes its
+    /// thread did.
+    public void recordRelocationSourceFinalFlush(
+        long durationInMillis,
+        long indexBufferBytes,
+        long localFileCloseCount,
+        long localFileCloseNanos
+    ) {
         relocationFinalFlushOnlyDurationMetric.record(durationInMillis / 1000.0);
+        relocationFinalFlushIndexBufferSizeMetric.record(indexBufferBytes);
         relocationFinalFlushLocalFileCloseDurationMetric.record(localFileCloseNanos / 1_000_000_000.0);
         relocationFinalFlushLocalFileCloseCountMetric.record(localFileCloseCount);
+    }
+
+    /// Records the wait for the final commit's upload and the local-file closes the shard saw meanwhile.
+    public void recordRelocationSourceUploadWait(long durationInMillis, long localFileCloseNanos) {
+        relocationUploadWaitDurationMetric.record(durationInMillis / 1000.0);
+        relocationUploadWaitLocalFileCloseDurationMetric.record(localFileCloseNanos / 1_000_000_000.0);
     }
 
     public void recordRelocationTargetPreRecoveryDuration(long durationInMillis) {

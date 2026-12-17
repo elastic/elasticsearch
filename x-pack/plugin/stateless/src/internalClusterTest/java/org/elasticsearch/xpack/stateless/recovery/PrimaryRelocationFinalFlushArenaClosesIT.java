@@ -349,9 +349,24 @@ public class PrimaryRelocationFinalFlushArenaClosesIT extends AbstractStatelessP
         final List<Measurement> closeCount = sourceTelemetry.getLongHistogramMeasurement(
             StatelessPrimaryRelocationMetricsCollector.RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC
         );
+        final List<Measurement> bufferSize = sourceTelemetry.getLongHistogramMeasurement(
+            StatelessPrimaryRelocationMetricsCollector.RELOCATION_FINAL_FLUSH_INDEX_BUFFER_SIZE_METRIC_IN_BYTES
+        );
+        final List<Measurement> uploadWait = sourceTelemetry.getDoubleHistogramMeasurement(
+            StatelessPrimaryRelocationMetricsCollector.RELOCATION_UPLOAD_WAIT_TIME_METRIC_IN_SECONDS
+        );
+        final List<Measurement> uploadWaitCloseTime = sourceTelemetry.getDoubleHistogramMeasurement(
+            StatelessPrimaryRelocationMetricsCollector.RELOCATION_UPLOAD_WAIT_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS
+        );
         assertThat(flushOnly, hasSize(1));
         assertThat(closeTime, hasSize(1));
         assertThat(closeCount, hasSize(1));
+        assertThat(bufferSize, hasSize(1));
+        assertThat(uploadWait, hasSize(1));
+        assertThat(uploadWaitCloseTime, hasSize(1));
+        // the upload runs on several threads, so its close time is a sum across threads and may exceed the wall-clock wait
+        assertThat(uploadWait.getFirst().getDouble(), greaterThan(0.0));
+        assertThat("the upload closed local files", uploadWaitCloseTime.getFirst().getDouble(), greaterThan(0.0));
         final double flushOnlySeconds = flushOnly.getFirst().getDouble();
         final double closeSeconds = closeTime.getFirst().getDouble();
         final long closes = closeCount.getFirst().getLong();
@@ -360,14 +375,20 @@ public class PrimaryRelocationFinalFlushArenaClosesIT extends AbstractStatelessP
             .mapToLong(Measurement::getLong)
             .sum();
         logger.info(
-            "--> source metrics: final flush only [{}]s, [{}] local file closes taking [{}]s, [{}] closes node-wide since the fill",
+            "--> source metrics: final flush only [{}]s for [{}] buffered bytes, [{}] local file closes on the flushing thread "
+                + "taking [{}]s, then upload wait [{}]s with closes taking [{}]s summed over the upload threads, "
+                + "[{}] closes node-wide since the fill",
             flushOnlySeconds,
+            bufferSize.getFirst().getLong(),
             closes,
             closeSeconds,
+            uploadWait.getFirst().getDouble(),
+            uploadWaitCloseTime.getFirst().getDouble(),
             nodeWideCloses
         );
         // the flush-only time is measured on the raw clock and the sampler saw the flush run for over 20ms
         assertThat(flushOnlySeconds, greaterThan(0.0));
+        assertThat(bufferSize.getFirst().getLong(), equalTo(bufferedBytes));
         assertThat("the final flush closed local files", closes, greaterThan(0L));
         assertThat("close time is part of the flush time", closeSeconds, lessThanOrEqualTo(flushOnlySeconds));
         assertThat("the shard's closes are a subset of the node's", nodeWideCloses, greaterThanOrEqualTo(closes));

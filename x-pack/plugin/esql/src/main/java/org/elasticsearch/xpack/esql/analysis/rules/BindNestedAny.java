@@ -271,7 +271,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 if (scope.conflict() != null) {
                     throw error(nested, "NESTED_ANY cannot read [" + publicName(read) + "]: " + scope.conflict());
                 }
-                path.read(scope.path());
+                path.read(scope.path(), publicName(read));
                 children.put(attribute.id(), attribute);
             } else {
                 throw outsideScope(nested, attribute);
@@ -530,7 +530,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (list == null) {
                 throw outsideScope(nested, attribute);
             }
-            path.read(list.name());
+            path.read(list.name(), attribute.name());
             column = list;
             String relative = attribute.name().substring(list.name().length() + 1);
             DatasetField read = datasetField(list, relative, nested);
@@ -543,7 +543,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             relativePaths.add(relative);
         }
         path.require();
-        checkSearchesChildren(nested, body);
+        body.forEachDown(FullTextFunction.class, function -> {
+            throw error(
+                nested,
+                "NESTED_ANY cannot use [" + function.functionName() + "] over a dataset list: full-text search is not supported there"
+            );
+        });
         Expression bound = body.transformUp(Attribute.class, attribute -> channelsByName.getOrDefault(attribute.name(), attribute));
         return new NestedPredicate(nested.source(), column.field().name(), bound, channels, relativePaths, null, configuration);
     }
@@ -577,14 +582,19 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static final class PredicatePath {
         private final NestedAny nested;
+        private final String named;
         private String path;
 
         PredicatePath(NestedAny nested, String named) {
             this.nested = nested;
+            this.named = named;
             this.path = named;
         }
 
-        void read(String fieldPath) {
+        void read(String fieldPath, String field) {
+            if (named != null && named.equals(fieldPath) == false) {
+                throw error(nested, "NESTED_ANY cannot read [" + field + "]: it is a field of [" + fieldPath + "], not of [" + named + "]");
+            }
             if (path != null && path.equals(fieldPath) == false) {
                 throw error(nested, "NESTED_ANY requires one nested path");
             }

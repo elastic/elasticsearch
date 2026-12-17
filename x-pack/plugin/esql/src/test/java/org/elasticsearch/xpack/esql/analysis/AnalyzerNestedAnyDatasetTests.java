@@ -221,7 +221,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
             error(
                 datasetAnalyzer(columns),
                 "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)",
-                containsString("NESTED_ANY requires one nested path")
+                containsString("NESTED_ANY cannot read [a.b.ttl]: it is a field of [a.b], not of [a]")
             );
         }
     }
@@ -296,7 +296,11 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         );
         TestAnalyzer analyzer = analyzer().externalSourceUnresolvedFields(project(), S3_PATH, List.of(a, ab))
             .minimumTransportVersion(NestedPredicate.VERSION);
-        error(analyzer, "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)", containsString("NESTED_ANY requires one nested path"));
+        error(
+            analyzer,
+            "FROM dns | WHERE NESTED_ANY(a, a.b.ttl < 60)",
+            containsString("NESTED_ANY cannot read [a.b.ttl]: it is a field of [a.b], not of [a]")
+        );
     }
 
     public void testTwoPredicatesOverDifferentListsBindSeparately() {
@@ -629,7 +633,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         error(
             datasetAnalyzer().minimumTransportVersion(NestedPredicate.FULL_TEXT),
             "FROM dns | WHERE NESTED_ANY(answers, MATCH(answers.name, \"a\"))",
-            containsString("NESTED_ANY can only search a field")
+            containsString("NESTED_ANY cannot use [MATCH] over a dataset list: full-text search is not supported there")
         );
     }
 

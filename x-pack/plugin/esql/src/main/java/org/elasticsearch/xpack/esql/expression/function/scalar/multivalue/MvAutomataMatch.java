@@ -11,9 +11,6 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
-import org.apache.lucene.util.automaton.Operations;
-import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
-import org.apache.lucene.util.automaton.UTF32ToUTF8;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BooleanVector;
@@ -22,7 +19,10 @@ import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.AbstractStringPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.AutomataMatch;
 
@@ -47,37 +47,28 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.AutomataMa
 public class MvAutomataMatch {
     /**
      * Build an {@link ExpressionEvaluator.Factory} that matches any value of a position against
-     * {@code utf32Automaton}.
+     * {@code pattern}, compiled and accounted as {@link AutomataMatch.Compiled} describes.
      */
-    public static ExpressionEvaluator.Factory toEvaluator(Source source, ExpressionEvaluator.Factory field, Automaton utf32Automaton) {
-        /*
-         * Convert to UTF-8 ourselves rather than letting ByteRunAutomaton do it, so the automaton we
-         * hand to toDot is the one actually being run — same reasoning as AutomataMatch.
-         */
-        Automaton automaton;
-        try {
-            automaton = Operations.determinize(new UTF32ToUTF8().convert(utf32Automaton), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
-        } catch (TooComplexToDeterminizeException e) {
-            throw new IllegalArgumentException("Pattern was too complex to determinize", e);
-        }
-
-        ByteRunAutomaton run = new ByteRunAutomaton(automaton, true);
+    public static ExpressionEvaluator.Factory toEvaluator(
+        Source source,
+        FoldContext foldCtx,
+        ExpressionEvaluator.Factory field,
+        AbstractStringPattern pattern
+    ) {
         // source is accepted for call-site symmetry with MvLikeAffixMatch and the generated evaluators, but these
-        // two-valued functions never emit a warning, so nothing downstream needs it.
-        return new Factory(field, run, AutomataMatch.toDot(automaton));
+        // two-valued functions never emit a warning, so nothing downstream needs it beyond naming the pattern in an error.
+        return new Factory(field, AutomataMatch.Compiled.build(source, foldCtx, pattern, false));
     }
 
-    private record Factory(ExpressionEvaluator.Factory field, ByteRunAutomaton automaton, String pattern)
-        implements
-            ExpressionEvaluator.Factory {
+    private record Factory(ExpressionEvaluator.Factory field, AutomataMatch.Compiled compiled) implements ExpressionEvaluator.Factory {
         @Override
         public ExpressionEvaluator get(DriverContext context) {
-            return new Evaluator(field.get(context), automaton, pattern, context);
+            return new Evaluator(field.get(context), compiled, context);
         }
 
         @Override
         public String toString() {
-            return "MvAutomataMatchEvaluator[field=" + field + ", pattern=" + pattern + "]";
+            return "MvAutomataMatchEvaluator[field=" + field + ", pattern=" + compiled.dot() + "]";
         }
     }
 
@@ -85,19 +76,24 @@ public class MvAutomataMatch {
         private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(Evaluator.class);
 
         private final ExpressionEvaluator field;
+        private final AutomataMatch.Compiled compiled;
         private final ByteRunAutomaton automaton;
-        private final String pattern;
         private final DriverContext driverContext;
+        private Releasable charge;
 
-        Evaluator(ExpressionEvaluator field, ByteRunAutomaton automaton, String pattern, DriverContext driverContext) {
+        Evaluator(ExpressionEvaluator field, AutomataMatch.Compiled compiled, DriverContext driverContext) {
             this.field = field;
-            this.automaton = automaton;
-            this.pattern = pattern;
+            this.compiled = compiled;
+            this.automaton = compiled.automaton();
             this.driverContext = driverContext;
         }
 
         @Override
         public Block eval(Page page) {
+            if (charge == null) {
+                // not when it is built: an evaluator dropped while its expression is still being built is never closed
+                charge = compiled.charge(driverContext);
+            }
             try (BytesRefBlock fieldBlock = (BytesRefBlock) field.eval(page)) {
                 int positionCount = page.getPositionCount();
                 BytesRefVector fieldVector = fieldBlock.asVector();
@@ -145,12 +141,12 @@ public class MvAutomataMatch {
 
         @Override
         public String toString() {
-            return "MvAutomataMatchEvaluator[field=" + field + ", pattern=" + pattern + "]";
+            return "MvAutomataMatchEvaluator[field=" + field + ", pattern=" + compiled.dot() + "]";
         }
 
         @Override
         public void close() {
-            Releasables.closeExpectNoException(field);
+            Releasables.closeExpectNoException(field, charge);
         }
     }
 }

@@ -66,6 +66,9 @@ class TSDBSyntheticIdDocValuesHolder {
     private int tsIdIntervalOrd = -1;
     private int tsIdIntervalStart;
     private int tsIdIntervalEnd;
+    private int prevTsIdIntervalOrd = -1;
+    private int prevTsIdIntervalStart;
+    private int prevTsIdIntervalEnd;
     // tsids in the same segment have the same length
     private int tsidFixedLength = -1;
     // Keep around the latest tsId ordinal and value
@@ -228,9 +231,21 @@ class TSDBSyntheticIdDocValuesHolder {
     /**
      * Sets {@code tsIdIntervalStart} and {@code tsIdIntervalEnd} to the first skipper interval that holds a _tsid ordinal of at least
      * {@code tsIdOrd}, both {@link DocIdSetIterator#NO_MORE_DOCS} if the ordinal is outside the segment range. The first document with
-     * such an ordinal lies in that interval. The latest ordinal is cached, as lookups ask for it more than once.
+     * such an ordinal lies in that interval. The two latest ordinals are cached, as a seek asks for {@code ord} and {@code ord + 1}.
      */
     private void seekTsIdInterval(int tsIdOrd) throws IOException {
+        if (tsIdIntervalOrd == tsIdOrd) {
+            return;
+        }
+        final int ord = tsIdIntervalOrd;
+        final int start = tsIdIntervalStart;
+        final int end = tsIdIntervalEnd;
+        tsIdIntervalOrd = prevTsIdIntervalOrd;
+        tsIdIntervalStart = prevTsIdIntervalStart;
+        tsIdIntervalEnd = prevTsIdIntervalEnd;
+        prevTsIdIntervalOrd = ord;
+        prevTsIdIntervalStart = start;
+        prevTsIdIntervalEnd = end;
         if (tsIdIntervalOrd == tsIdOrd) {
             return;
         }

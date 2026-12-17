@@ -710,19 +710,28 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
             writer.getConfig().setRAMBufferSizeMB(64);
             final int routing = randomNonNegativeInt();
             final long baseTimestamp = Instant.now().toEpochMilli();
-            final var probes = new ArrayList<BytesRef>();
+            // Order the hosts by their _tsid, since that is the order their series take in the segment
+            final var hostsByTsId = new TreeMap<BytesRef, String>();
             for (int series = 0; series < docsPerSeries.length; series++) {
                 final var host = String.format(Locale.ROOT, "vm-gap-%04d", series);
+                hostsByTsId.put(buildTsId(new Doc(0L, host, "cpu-load", 0, 1, routing)), host);
+            }
+            final var hosts = List.copyOf(hostsByTsId.values());
+            final var probes = new ArrayList<BytesRef>();
+            for (int series = 0; series < docsPerSeries.length; series++) {
+                final var host = hosts.get(series);
+                // Staggered starts: a probe below the start of a series is not below the segment minimum, so it is bisected
+                final long startTimestamp = baseTimestamp + randomIntBetween(0, 1_000);
                 // Every other timestamp is missing, so seeking the one in between has to land on the next document.
                 for (int i = 0; i < docsPerSeries[series]; i++) {
-                    var doc = new Doc(baseTimestamp + 2L * i, host, "cpu-load", randomInt(), 1, routing);
+                    var doc = new Doc(startTimestamp + 2L * i, host, "cpu-load", randomInt(), 1, routing);
                     writer.addDocument(parser.parse(doc));
                     if (series < 2 || rarely()) {
                         probes.add(uidEncodedSyntheticId(new Doc(doc.timestamp() + 1, host, "cpu-load", randomInt(), 1, routing)));
                         probes.add(uidEncodedSyntheticId(doc));
                     }
                 }
-                probes.add(uidEncodedSyntheticId(new Doc(baseTimestamp - 1, host, "cpu-load", randomInt(), 1, routing)));
+                probes.add(uidEncodedSyntheticId(new Doc(startTimestamp - 1, host, "cpu-load", randomInt(), 1, routing)));
             }
             writer.flush();
             try (var reader = DirectoryReader.open(writer)) {
@@ -733,6 +742,19 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                 final var randomAccess = ((RandomAccessNumericValues.Provider) ordinals).tryRandomAccess();
                 assertThat(randomAccess, notNullValue());
                 assertThat(randomAccess instanceof AbstractTSDBDocValuesProducer.RangeEncodedRandomAccess, equalTo(rangeEncoded));
+
+                final var iterated = leaf.getSortedDocValues(TSDBSyntheticIdPostingsFormat.TS_ID);
+                final int maxDoc = leaf.maxDoc();
+                int previousOrd = -1;
+                for (int doc = 0; doc < maxDoc; doc++) {
+                    assertThat(iterated.nextDoc(), equalTo(doc));
+                    final int ord = iterated.ordValue();
+                    assertThat("ordinal of doc " + doc, randomAccess.valueAt(doc), equalTo((long) ord));
+                    if (ord != previousOrd) {
+                        assertThat("first doc of ordinal " + ord, randomAccess.firstDocWithValueAtLeast(ord, 0, maxDoc), equalTo(doc));
+                        previousOrd = ord;
+                    }
+                }
 
                 final var terms = new ArrayList<BytesRef>();
                 final var allTerms = leaf.terms(IdFieldMapper.NAME).iterator();

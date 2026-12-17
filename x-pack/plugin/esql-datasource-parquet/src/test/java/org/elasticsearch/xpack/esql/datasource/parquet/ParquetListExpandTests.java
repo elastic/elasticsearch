@@ -1165,7 +1165,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 page.releaseBlocks();
             }
         }
-        assertEquals(expected(rows, columns).size(), sizes.stream().mapToInt(Integer::intValue).sum());
+        assertEquals(expected(rows, columns, i -> true).size(), sizes.stream().mapToInt(Integer::intValue).sum());
         for (int size : sizes.subList(0, sizes.size() - 1)) {
             // A row has five elements at most, so a row starts that close to the end of a full page.
             assertThat(size, greaterThan(batchSize - 5));

@@ -780,10 +780,10 @@ public class ListExpanderTests extends ListReadTestCase {
         int maxEntries = between(40, 100);
         Map<String, PageReader> pages = Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, defs));
         Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
-        try (ListExpander expander = expander(plan(), byName, rows, 0, blockFactory)) {
+        try (ListExpander expander = expander(plan(), byName, true, rows, 0, blockFactory)) {
             int read = 0;
             while (expander.nextBatch(maxEntries)) {
-                try (Expanded expanded = expander.read(blockFactory)) {
+                try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
                     read += expanded.rows().length;
                     if (read < reps.size()) {
                         // A row has 8 entries at most, so a row starts that close to the end of a full batch.

@@ -23,6 +23,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -30,6 +31,8 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportRequest;
+import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
@@ -541,8 +544,13 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         CountingStorageProvider.listPageSize(PAGE_SIZE);
 
         PullGate gate = gateVictimPullAndWatchOtherHops(coordinator, victim, null);
+        List<Runnable> deferredVictimExchanges = new ArrayList<>();
         MockTransportService victimTransport = MockTransportService.getInstance(victim);
-        victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {});
+        victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            synchronized (deferredVictimExchanges) {
+                deferredVictimExchanges.add(() -> dispatchSafely(handler, request, channel, task));
+            }
+        });
 
         EsqlQueryRequest request = syncEsqlQueryRequest(q);
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
@@ -556,10 +564,26 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
             });
             assertFalse("expected immediate worker failure, got timeout: " + failure, failure instanceof ElasticsearchTimeoutException);
-            awaitRequestBreakerZero(coordinator);
+            for (String node : internalCluster().getNodeNames()) {
+                awaitRequestBreakerZero(node);
+            }
+            ensureExchangesAreReleased();
         } catch (Throwable t) {
+            victimTransport.clearAllRules();
+            List<Runnable> toDrain;
+            synchronized (deferredVictimExchanges) {
+                toDrain = new ArrayList<>(deferredVictimExchanges);
+                deferredVictimExchanges.clear();
+            }
+            for (Runnable r : toDrain) {
+                r.run();
+            }
+            gate.releaseDeferred().run();
             settleCancelled(future, gate.victimPullSeen());
             throw t;
+        } finally {
+            gate.victimPullSeen().countDown();
+            gate.releaseDeferred().run();
         }
     }
 
@@ -578,7 +602,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         AtomicInteger victimPagesRequested = new AtomicInteger();
         AtomicBoolean victimDisconnected = new AtomicBoolean();
         CountDownLatch secondPageRequested = new CountDownLatch(1);
-        CountDownLatch releaseSecondPage = new CountDownLatch(1);
+        AtomicReference<Runnable> deferredSecondPage = new AtomicReference<>();
         MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
         MockTransportService victimTransport = MockTransportService.getInstance(victim);
 
@@ -592,12 +616,9 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         // With exchange_concurrent_clients=1, the 2nd exchange fetch arrives only after page 1 was processed (pagesFetched >= 1).
         victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
             if (victimPagesRequested.incrementAndGet() == 2) {
+                deferredSecondPage.set(() -> dispatchSafely(handler, request, channel, task));
                 secondPageRequested.countDown();
-                try {
-                    releaseSecondPage.await(30, TimeUnit.SECONDS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
+                return;
             }
             handler.messageReceived(request, channel, task);
         });
@@ -625,24 +646,55 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
             });
             assertFalse("expected immediate disconnect failure, got timeout: " + failure, failure instanceof ElasticsearchTimeoutException);
-            awaitRequestBreakerZero(coordinator);
+            for (String node : internalCluster().getNodeNames()) {
+                awaitRequestBreakerZero(node);
+            }
+            ensureExchangesAreReleased();
         } catch (Throwable t) {
-            settleCancelled(future, gate.victimPullSeen(), secondPageRequested, releaseSecondPage);
+            Runnable secondPage = deferredSecondPage.getAndSet(null);
+            if (secondPage != null) {
+                secondPage.run();
+            }
+            gate.releaseDeferred().run();
+            settleCancelled(future, gate.victimPullSeen(), secondPageRequested);
             throw t;
         } finally {
             gate.victimPullSeen().countDown();
-            releaseSecondPage.countDown();
+            gate.releaseDeferred().run();
+            Runnable secondPage = deferredSecondPage.getAndSet(null);
+            if (secondPage != null) {
+                victimTransport.getThreadPool().executor(ThreadPool.Names.SEARCH).execute(secondPage);
+            }
         }
     }
 
-    private record PullGate(AtomicBoolean victimPulled, CountDownLatch victimPullSeen) {}
+    private record PullGate(AtomicBoolean victimPulled, CountDownLatch victimPullSeen, Runnable releaseDeferred) {}
 
     private PullGate gateVictimPullAndWatchOtherHops(String coordinator, String victim, CountDownLatch eofLatch) {
+        Object gateLock = new Object();
+        List<Runnable> deferredOtherPulls = new ArrayList<>();
+        AtomicBoolean released = new AtomicBoolean();
         AtomicBoolean victimPulled = new AtomicBoolean();
         AtomicReference<String> victimHopSessionId = new AtomicReference<>();
         CountDownLatch victimPullSeen = new CountDownLatch(1);
         MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
         MockTransportService victimTransport = MockTransportService.getInstance(victim);
+
+        Runnable releaseDeferred = () -> {
+            List<Runnable> toDrain;
+            synchronized (gateLock) {
+                released.set(true);
+                if (deferredOtherPulls.isEmpty()) {
+                    return;
+                }
+                toDrain = new ArrayList<>(deferredOtherPulls);
+                deferredOtherPulls.clear();
+            }
+            var executor = coordinatorTransport.getThreadPool().executor(ThreadPool.Names.SEARCH);
+            for (Runnable r : toDrain) {
+                executor.execute(r);
+            }
+        };
 
         victimTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
             if (request instanceof NextExternalSplitsRequest pull) {
@@ -660,26 +712,43 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                         if (resp.splits().isEmpty() == false) {
                             victimPulled.set(true);
                             victimPullSeen.countDown();
+                            releaseDeferred.run();
                         }
                     }), task);
                     return;
-                }
-                if (victimPulled.get() == false) {
-                    try {
-                        victimPullSeen.await(30, TimeUnit.SECONDS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
                 }
                 TransportChannel delegate = eofLatch == null ? channel : notifyChannel(channel, resp -> {
                     if (resp.eof()) {
                         eofLatch.countDown();
                     }
                 });
-                handler.messageReceived(request, delegate, task);
+                Runnable dispatch = () -> dispatchSafely(handler, request, delegate, task);
+                boolean defer;
+                synchronized (gateLock) {
+                    defer = victimPulled.get() == false && released.get() == false;
+                    if (defer) {
+                        deferredOtherPulls.add(dispatch);
+                    }
+                }
+                if (defer == false) {
+                    dispatch.run();
+                }
             }
         );
-        return new PullGate(victimPulled, victimPullSeen);
+        return new PullGate(victimPulled, victimPullSeen, releaseDeferred);
+    }
+
+    private static <T extends TransportRequest> void dispatchSafely(
+        TransportRequestHandler<T> handler,
+        T request,
+        TransportChannel channel,
+        Task task
+    ) {
+        try {
+            handler.messageReceived(request, channel, task);
+        } catch (Exception e) {
+            channel.sendResponse(e);
+        }
     }
 
     private static TransportChannel trackingChannel(TransportChannel channel, AtomicBoolean responded) {

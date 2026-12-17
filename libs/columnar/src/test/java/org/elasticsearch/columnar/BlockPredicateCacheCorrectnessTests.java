@@ -31,6 +31,8 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -275,6 +277,10 @@ public class BlockPredicateCacheCorrectnessTests extends BlockPredicateCacheTest
                 }
             }
             assertEquals("one entry for each distinct query", cases.size(), cache.size());
+            // A run through a searcher reads the whole segment, so it decides every block, whatever path its bulk scorer takes.
+            for (Case c : cases) {
+                assertEquals(c.name() + " left blocks undecided", 0, cache.states(c.query().get()).histogram()[BlockStates.UNKNOWN]);
+            }
             // Built again, so equal but not the same object: they must find the entries already there.
             for (Case c : cases) {
                 assertDocs(c.name() + " rebuilt", expected(docs, c.slot()), found(searcher, c.query().get()));
@@ -328,14 +334,32 @@ public class BlockPredicateCacheCorrectnessTests extends BlockPredicateCacheTest
                         if (random.nextBoolean()) {
                             assertDocs(cases.get(one).name(), expected.get(one), found(searcher, cases.get(one).query().get()));
                         } else {
-                            // Led by another query, so this one is advanced over blocks it never reads.
+                            // Combined with another query, which drives this one by advance: led by it, excluding it, or
+                            // either of the two.
                             final int other = random.nextInt(cases.size());
-                            final Query both = new BooleanQuery.Builder().add(cases.get(one).query().get(), BooleanClause.Occur.MUST)
-                                .add(cases.get(other).query().get(), BooleanClause.Occur.FILTER)
-                                .build();
-                            final List<Integer> want = new ArrayList<>(expected.get(one));
-                            want.retainAll(expected.get(other));
-                            assertDocs(cases.get(one).name() + " and " + cases.get(other).name(), want, found(searcher, both));
+                            final Query first = cases.get(one).query().get();
+                            final Query second = cases.get(other).query().get();
+                            final BooleanQuery.Builder combined = new BooleanQuery.Builder();
+                            final Set<Integer> want = new TreeSet<>(expected.get(one));
+                            switch (random.nextInt(3)) {
+                                case 0 -> {
+                                    combined.add(first, BooleanClause.Occur.MUST).add(second, BooleanClause.Occur.FILTER);
+                                    want.retainAll(expected.get(other));
+                                }
+                                case 1 -> {
+                                    combined.add(first, BooleanClause.Occur.MUST).add(second, BooleanClause.Occur.MUST_NOT);
+                                    want.removeAll(expected.get(other));
+                                }
+                                case 2 -> {
+                                    combined.add(first, BooleanClause.Occur.SHOULD)
+                                        .add(second, BooleanClause.Occur.SHOULD)
+                                        .setMinimumNumberShouldMatch(1);
+                                    want.addAll(expected.get(other));
+                                }
+                                default -> throw new AssertionError();
+                            }
+                            final Query query = combined.build();
+                            assertDocs(query.toString(), new ArrayList<>(want), found(searcher, query));
                         }
                     }
                 } catch (IOException e) {

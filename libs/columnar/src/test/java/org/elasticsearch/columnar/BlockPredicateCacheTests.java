@@ -11,12 +11,8 @@ package org.elasticsearch.columnar;
 
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.LeafReader;
-import org.apache.lucene.search.BooleanClause;
-import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.ConjunctionUtils;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.search.IndexSearcher;
-import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
@@ -84,39 +80,6 @@ public class BlockPredicateCacheTests extends BlockPredicateCacheTestCase {
         return matches;
     }
 
-    /** A repeated query returns what the first run did, and the first run fills the whole entry. */
-    public void testRepeatedQueryThroughSearcher() throws IOException {
-        // Hot over [5000, 14000), so there are none blocks before and after it, all blocks inside, and mixed at both edges.
-        final int maxDoc = 20000;
-        final List<String> values = new ArrayList<>();
-        for (int d = 0; d < maxDoc; d++) {
-            values.add(d >= 5000 && d < 14000 ? HOT : "cold-" + d);
-        }
-        try (Directory dir = newDirectory()) {
-            indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, oneSlotEach(values));
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                final IndexSearcher searcher = new IndexSearcher(reader);
-                final Query query = ColumnarStringTermQuery.term(FIELD, new BytesRef(HOT), false, ScanBudget.UNLIMITED);
-                final List<Integer> expected = new ArrayList<>();
-                for (int d = 5000; d < 14000; d++) {
-                    expected.add(d);
-                }
-                assertEquals("first run", expected, found(searcher, query));
-
-                final BlockStates states = states(reader, query);
-                final int[] histogram = states.histogram();
-                assertEquals("a full scan decides every block: " + java.util.Arrays.toString(histogram), 0, histogram[BlockStates.UNKNOWN]);
-                assertTrue("blocks before and after the run match nothing", histogram[BlockStates.NONE] >= 2);
-                assertTrue("blocks inside the run match everything", histogram[BlockStates.ALL] >= 1);
-                assertTrue("the edges of the run are mixed", histogram[BlockStates.MIXED] >= 1);
-
-                for (int run = 0; run < 3; run++) {
-                    assertEquals("run " + run, expected, found(searcher, query));
-                }
-            }
-        }
-    }
-
     /**
      * A query that stops early decides only the blocks it reached, and a later one fills in the rest. The wrapper is driven
      * directly, since a searcher may collect a cheap two-phase iterator into a bit set whole, and then nothing stops early.
@@ -157,39 +120,6 @@ public class BlockPredicateCacheTests extends BlockPredicateCacheTestCase {
                 );
                 driveNextDoc(BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT))), expected(values, HOT));
                 assertEquals(0, cache.states(HOT).histogram()[BlockStates.UNKNOWN]);
-            }
-        }
-    }
-
-    /** Two cached queries led by one another: leapfrogging advances every iterator over blocks the others skip. */
-    public void testConjunctionOfCachedQueries() throws IOException {
-        final int maxDoc = between(5000, 30000);
-        final List<String> values = runs(maxDoc);
-        try (Directory dir = newDirectory()) {
-            indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, oneSlotEach(values));
-            try (DirectoryReader reader = DirectoryReader.open(dir)) {
-                final IndexSearcher searcher = new IndexSearcher(reader);
-                final Query hot = ColumnarStringTermQuery.term(FIELD, new BytesRef(HOT), false, ScanBudget.UNLIMITED);
-                final Query notWarm = ColumnarStringTermQuery.prefix(FIELD, new BytesRef("co"), false, ScanBudget.UNLIMITED);
-                final Query warm = ColumnarStringTermQuery.term(FIELD, new BytesRef(WARM), false, ScanBudget.UNLIMITED);
-                final List<Integer> hotDocs = docs(values, HOT);
-                final List<Integer> warmDocs = docs(values, WARM);
-                for (int run = 0; run < 4; run++) {
-                    assertEquals(hotDocs, found(searcher, hot));
-                    assertEquals(warmDocs, found(searcher, warm));
-                    final BooleanQuery both = new BooleanQuery.Builder().add(hot, BooleanClause.Occur.MUST)
-                        .add(notWarm, BooleanClause.Occur.MUST_NOT)
-                        .build();
-                    assertEquals(hotDocs, found(searcher, both));
-                    final BooleanQuery either = new BooleanQuery.Builder().add(hot, BooleanClause.Occur.SHOULD)
-                        .add(warm, BooleanClause.Occur.SHOULD)
-                        .setMinimumNumberShouldMatch(1)
-                        .build();
-                    final List<Integer> union = new ArrayList<>(hotDocs);
-                    union.addAll(warmDocs);
-                    union.sort(Integer::compareTo);
-                    assertEquals(union, found(searcher, either));
-                }
             }
         }
     }
@@ -408,21 +338,5 @@ public class BlockPredicateCacheTests extends BlockPredicateCacheTestCase {
             d++;
         }
         return d;
-    }
-
-    private static List<Integer> docs(List<String> values, String term) {
-        final List<Integer> docs = new ArrayList<>();
-        for (int d = 0; d < values.size(); d++) {
-            if (term.equals(values.get(d))) {
-                docs.add(d);
-            }
-        }
-        return docs;
-    }
-
-    private static BlockStates states(DirectoryReader reader, Query query) throws IOException {
-        final LeafReader leaf = reader.leaves().get(0).reader();
-        final ColumnarStringBinaryDocValues values = (ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD);
-        return values.predicateCache().states(query);
     }
 }

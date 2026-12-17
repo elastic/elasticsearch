@@ -2348,52 +2348,6 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
-    private static FormatReadContext stagedContext(
-        List<Attribute> schema,
-        int batchSize,
-        @Nullable ErrorPolicy policy,
-        @Nullable Consumer<String> warningSink
-    ) {
-        FormatReadContext.Builder b = FormatReadContext.builder()
-            .projectedColumns(schema.stream().map(Attribute::name).toList())
-            .readSchema(schema)
-            .batchSize(batchSize);
-        if (policy != null) {
-            b.errorPolicy(policy);
-        }
-        if (warningSink != null) {
-            b.informationalWarningSink(warningSink);
-        }
-        return b.build();
-    }
-
-    private List<Page> readAllPagesWithContext(
-        ParquetFormatReader reader,
-        StorageObject obj,
-        FormatReadContext context,
-        @Nullable Consumer<CloseableIterator<Page>> beforeIterate
-    ) throws IOException {
-        List<Page> pages = new ArrayList<>();
-        try (CloseableIterator<Page> it = reader.read(obj, context)) {
-            if (beforeIterate != null) {
-                beforeIterate.accept(it);
-            }
-            while (it.hasNext()) {
-                pages.add(it.next());
-            }
-            return pages;
-        } catch (Throwable t) {
-            for (Page p : pages) {
-                try {
-                    p.releaseBlocks();
-                } catch (Throwable releaseEx) {
-                    t.addSuppressed(releaseEx);
-                }
-            }
-            throw t;
-        }
-    }
-
     public void testResidualOrPruningBoundConjunctDeclinesAllMatch() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT32)

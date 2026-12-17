@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.LeafExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -47,10 +46,9 @@ public class InsertFieldExtraction extends PhysicalOptimizerRules.ParameterizedO
     }
 
     static PhysicalPlan rule(PhysicalPlan plan, MappedFieldType.FieldExtractPreference fieldExtractPreference) {
-        final PhysicalPlan root = plan;
         // apply the plan locally, adding a field extractor right before data is loaded
         // by going bottom-up
-        return plan.transformUp(p -> {
+        plan = plan.transformUp(p -> {
             // skip source nodes
             if (p instanceof LeafExec) {
                 return p;
@@ -73,28 +71,6 @@ public class InsertFieldExtraction extends PhysicalOptimizerRules.ParameterizedO
                     }
                     newChildren.add(child);
                 }
-                if (found == false) {
-                    // A child may have dropped _doc or shadowed it with a query column named _doc; carry _doc up to it.
-                    String carriedDocName = LoadNestedFromIndex.carriedDocName(root);
-                    newChildren.clear();
-                    for (PhysicalPlan child : p.children()) {
-                        if (found == false) {
-                            PhysicalPlan withDoc = LoadNestedFromIndex.keepDoc(child, carriedDocName);
-                            if (withDoc.outputSet().stream().anyMatch(EsQueryExec::isDocAttribute)) {
-                                found = true;
-                                PhysicalPlan extracted = new FieldExtractExec(
-                                    p.source(),
-                                    withDoc,
-                                    List.copyOf(missing),
-                                    fieldExtractPreference
-                                );
-                                // Do not let the carried _doc leak above p (for instance into ExchangeSinkExec).
-                                child = p instanceof ProjectExec ? extracted : LoadNestedFromIndex.dropDoc(extracted);
-                            }
-                        }
-                        newChildren.add(child);
-                    }
-                }
                 // somehow no doc id
                 if (found == false) {
                     throw new IllegalArgumentException("No child with doc id found");
@@ -104,6 +80,8 @@ public class InsertFieldExtraction extends PhysicalOptimizerRules.ParameterizedO
 
             return p;
         });
+
+        return plan;
     }
 
     private static Set<Attribute> missingAttributes(PhysicalPlan p) {

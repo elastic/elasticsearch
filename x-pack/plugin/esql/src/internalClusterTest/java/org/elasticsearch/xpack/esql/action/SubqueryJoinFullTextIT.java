@@ -122,26 +122,6 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, List.of(List.of("uk", false), List.of("us", true)));
     }
 
-    public void testSearchOnLeftFieldWhenSubqueryOutputsDocColumn() {
-        assertRowsForEachJoin("""
-            FROM data
-            | %s JOIN (FROM lookup | EVAL _doc = info) ON key
-            | WHERE MATCH(country, "States") OR _doc == "Britain"
-            | KEEP key, country, _doc
-            | SORT key
-            """, List.of(List.of("uk", "United Kingdom", "Britain"), List.of("us", "United States", "America")));
-    }
-
-    public void testFieldExtractionWhenSubqueryOutputsDocColumn() {
-        createDataWithExtra();
-        assertRowsForEachJoin("""
-            FROM data_with_extra
-            | %s JOIN (FROM lookup | EVAL _doc = info) ON key
-            | KEEP key, extra, _doc
-            | SORT key
-            """, List.of(List.of("uk", "b", "Britain"), List.of("us", "a", "America")));
-    }
-
     private void createDataWithExtra() {
         assertAcked(
             client().admin()

@@ -118,11 +118,29 @@ public class NestedAnyFoldTests extends ComputeTestCase {
         BlockFactory blockFactory = blockFactory();
         try (BooleanBlock results = results(blockFactory, List.of(TRUE, TRUE)); ExpressionEvaluator body = new HandBack()) {
             Page elements = new Page(results);
-            IllegalArgumentException e = expectThrows(
+            IllegalArgumentException tooFew = expectThrows(
                 IllegalArgumentException.class,
                 () -> NestedAnyFold.fold(blockFactory, body, elements, new int[] { 1 })
             );
-            assertThat(e.getMessage(), equalTo("NESTED_ANY got [2] elements for rows holding [1]"));
+            assertThat(tooFew.getMessage(), equalTo("NESTED_ANY got [2] elements for rows holding [1]"));
+
+            IllegalArgumentException tooMany = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedAnyFold.fold(blockFactory, body, elements, new int[] { 2, 1 })
+            );
+            assertThat(tooMany.getMessage(), equalTo("NESTED_ANY got [2] elements for rows holding [3]"));
+        }
+    }
+
+    public void testARowOfFewerThanNoElementsIsRefused() {
+        BlockFactory blockFactory = blockFactory();
+        try (BooleanBlock results = results(blockFactory, List.of(TRUE)); ExpressionEvaluator body = new HandBack()) {
+            Page elements = new Page(results);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedAnyFold.fold(blockFactory, body, elements, new int[] { 2, -1 })
+            );
+            assertThat(e.getMessage(), equalTo("NESTED_ANY got [-1] elements for row [1]"));
         }
     }
 
@@ -160,6 +178,20 @@ public class NestedAnyFoldTests extends ComputeTestCase {
             try (BooleanBlock results = results(blockFactory, elements); ExpressionEvaluator body = new HandBack()) {
                 try (BooleanBlock folded = NestedAnyFold.fold(blockFactory, body, new Page(results), new int[] { 2, 1, 1 })) {
                     assertThat(booleans(folded), equalTo(Arrays.asList(true, false, null)));
+                }
+            }
+        });
+    }
+
+    /** As {@link #testNothingIsHeldWhenTheBreakerTrips}, with a body whose own block the fold has to release. */
+    public void testNothingIsHeldWhenTheBreakerTripsOnABodyThatAllocates() {
+        testWithCrankyBlockFactory(blockFactory -> {
+            try (
+                LongBlock prices = prices(blockFactory, Arrays.asList(1L, null, 7L));
+                ExpressionEvaluator body = new PriceAbove(blockFactory, 5L)
+            ) {
+                try (BooleanBlock folded = NestedAnyFold.fold(blockFactory, body, new Page(prices), new int[] { 2, 1 })) {
+                    assertThat(booleans(folded), equalTo(Arrays.asList(null, true)));
                 }
             }
         });

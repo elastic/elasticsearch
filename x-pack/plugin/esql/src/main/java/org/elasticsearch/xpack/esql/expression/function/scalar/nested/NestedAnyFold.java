@@ -20,6 +20,9 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
  * element whose result is {@code null} or multivalued is unknown, so a row is {@code true} when an element is, else {@code null}
  * when one is unknown, else {@code false}, which a row without elements is too. It holds the definition of those semantics for
  * both the index path, which reads the elements as child documents, and the dataset readers, which decode them per batch.
+ * <p>
+ * One instance reduces one batch and is not thread safe, as the evaluators it runs are not. It keeps two {@code boolean[]} of
+ * the batch's row count, which are not accounted on the breaker, so a caller that picks the batch size picks that cost too.
  */
 public final class NestedAnyFold {
     private final BlockFactory blockFactory;
@@ -29,8 +32,10 @@ public final class NestedAnyFold {
     /**
      * Reduces one batch of rows whose elements are decoded together and laid out in row order, as a dataset reader gives them.
      * Counts rather than offsets, because a reader counts the elements of a row as it decodes them. A row with no elements, which
-     * a null list is, takes a count of {@code 0}. The caller keeps {@code elements} and releases it.
+     * a null list is, takes a count of {@code 0}. The caller keeps {@code elements} and releases it, and releases the block this
+     * gives back.
      *
+     * @param blockFactory the factory of the driver the batch is reduced on
      * @param body the predicate over one element, reading {@code elements} by channel
      * @param elements one block per element field, with one position per element of the batch, or no block for a body that reads
      *                 no field, in which case the body is evaluated once
@@ -53,8 +58,13 @@ public final class NestedAnyFold {
         return matched[row] == false;
     }
 
-    /** Reduces the elements of {@code elements} onto the rows {@code rows} gives one position of per element. */
+    /**
+     * Reduces the elements of {@code elements} onto the rows {@code rows} gives one position of per element. A body that reads
+     * no field takes a page of no block, whose positions are not read.
+     */
     void add(ExpressionEvaluator body, Page elements, IntVector rows) {
+        assert elements.getBlockCount() == 0 || elements.getPositionCount() == rows.getPositionCount()
+            : "NESTED_ANY got [" + elements.getPositionCount() + "] elements for [" + rows.getPositionCount() + "] rows";
         if (elements.getBlockCount() == 0) {
             try (Block constant = body.eval(new Page(1))) {
                 for (int element = 0; element < rows.getPositionCount(); element++) {
@@ -117,9 +127,7 @@ public final class NestedAnyFold {
 
     /** One position per row, {@code null} where the row is unknown. */
     BooleanBlock build() {
-        BooleanBlock.Builder builder = blockFactory.newBooleanBlockBuilder(matched.length);
-        BooleanBlock result = null;
-        try {
+        try (BooleanBlock.Builder builder = blockFactory.newBooleanBlockBuilder(matched.length)) {
             for (int row = 0; row < matched.length; row++) {
                 if (matched[row]) {
                     builder.appendBoolean(true);
@@ -129,12 +137,7 @@ public final class NestedAnyFold {
                     builder.appendBoolean(false);
                 }
             }
-            result = builder.build();
-            return result;
-        } finally {
-            if (result == null) {
-                builder.close();
-            }
+            return builder.build();
         }
     }
 }

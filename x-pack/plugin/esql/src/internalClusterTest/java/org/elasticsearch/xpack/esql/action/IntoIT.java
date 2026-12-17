@@ -61,6 +61,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -367,6 +368,97 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             assertThat(e.getMessage(), containsString("ingest pipelines"));
         });
         assertThat(dataNodeRequests, equalTo(0));
+    }
+
+    /**
+     * Approximation runs a query on a sample of its rows and returns estimates. A query with INTO is not approximated, like any
+     * query with a command that approximation does not support: it runs on every row with a warning, and what it writes is exact.
+     * That holds whether the query asks for approximation or the cluster does by default.
+     */
+    public void testApproximationDoesNotApplyToInto() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        // 200,000 rows of 1 in four groups, of which approximation reads 10,000: a group's sum is 50,000, and its estimate differs
+        String source = "src-into-large";
+        int groups = 4;
+        long rowsPerGroup = 50_000;
+        assertAcked(indicesAdmin().prepareCreate(source).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
+        for (int batch = 0; batch < 10; batch++) {
+            var bulk = client().prepareBulk();
+            for (int i = 0; i < groups * rowsPerGroup / 10; i++) {
+                bulk.add(client().prepareIndex(source).setSource("k", "g" + i % groups, "l", 1));
+            }
+            assertFalse(bulk.get().hasFailures());
+        }
+        refresh(source);
+        String approximation = "{\"rows\": 10000}";
+        String query = "FROM " + source + " | STATS l = SUM(l) BY k";
+        List<List<Object>> exact = List.of(
+            List.of("g0", rowsPerGroup),
+            List.of("g1", rowsPerGroup),
+            List.of("g2", rowsPerGroup),
+            List.of("g3", rowsPerGroup)
+        );
+
+        // Without INTO the query is approximated, and returns estimates with their confidence intervals
+        try (EsqlQueryResponse estimates = run("SET approximation=" + approximation + "; " + query + " | SORT k")) {
+            assertThat(estimates.approximationApplied(), equalTo(true));
+            assertThat(estimates.columns().stream().map(ColumnInfoImpl::name).toList(), hasItem("_approximation_confidence_interval(l)"));
+            assertThat(getValuesList(estimates).stream().map(row -> List.of(row.get(1), row.get(0))).toList(), not(equalTo(exact)));
+        }
+
+        // The destination is strict, so it also shows that no confidence interval is written
+        String notApproximated = "approximation not supported: query with [INTO " + DESTINATION + "] cannot be approximated";
+        Written written = write("SET approximation=" + approximation + "; " + query + " | INTO " + DESTINATION);
+        assertThat(written.approximationApplied, equalTo(false));
+        assertThat(written.warnings, hasItem(endsWith(notApproximated)));
+        assertThat(written.stats, equalTo(List.of((long) groups, (long) groups, 0L, 0L, 0L)));
+        assertReadBack("KEEP k, l | SORT k", exact);
+
+        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()).setMapping(MAPPING));
+        updateClusterSettings(Settings.builder().put("esql.query.settings.approximation", approximation));
+        try {
+            written = write(query + " | INTO " + DESTINATION);
+            assertThat(written.approximationApplied, equalTo(false));
+            assertThat(written.warnings, hasItem(endsWith(notApproximated)));
+            assertThat(written.stats, equalTo(List.of((long) groups, (long) groups, 0L, 0L, 0L)));
+            assertReadBack("KEEP k, l | SORT k", exact);
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.query.settings.approximation"));
+        }
+    }
+
+    /** A query that approximation does not support for another reason than its INTO says that reason, and is written as well. */
+    public void testQueryThatCannotBeApproximatedIsWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createSource();
+        Written written = write("SET approximation=true; FROM " + SOURCE + " | KEEP k, l | INTO " + DESTINATION);
+        assertThat(written.approximationApplied, equalTo(false));
+        assertThat(written.warnings, hasItem(containsString("approximation not supported: query must have [STATS]")));
+        assertThat(written.stats, equalTo(List.of(3L, 3L, 0L, 0L, 0L)));
+        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("b", 2L), List.of("c", 3L)));
+    }
+
+    /** A query that does not ask for approximation says nothing about it. */
+    public void testIntoWithoutApproximationSaysNothingAboutIt() {
+        createSource();
+        Written written = write("FROM " + SOURCE + " | KEEP k, l | INTO " + DESTINATION);
+        assertNull(written.approximationApplied);
+        assertThat(written.warnings, not(hasItem(containsString("approximation"))));
+    }
+
+    /** What a query with INTO answered: its warnings, whether it was approximated, and the counts of its statistics row. */
+    private record Written(List<String> warnings, Boolean approximationApplied, List<Object> stats) {}
+
+    private Written write(String query) {
+        AtomicReference<Boolean> approximationApplied = new AtomicReference<>();
+        AtomicReference<List<Object>> stats = new AtomicReference<>();
+        // The response is read on the thread that answers, so nothing is asserted there
+        List<String> warnings = warningsOf(syncEsqlQueryRequest(query), response -> {
+            approximationApplied.set(response.approximationApplied());
+            stats.set(List.copyOf(getValuesList(response).getFirst().subList(0, 5)));
+        });
+        return new Written(warnings, approximationApplied.get(), stats.get());
     }
 
     public void testAllowPartialResultsRequestedForIntoIsIgnoredWithAWarning() {
@@ -1260,11 +1352,17 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private List<String> warningsOf(EsqlQueryRequest request) {
+        return warningsOf(request, response -> {});
+    }
+
+    /** Runs the request and returns the warnings it responded with, after {@code onResponse} has looked at the response. */
+    private List<String> warningsOf(EsqlQueryRequest request, Consumer<EsqlQueryResponse> onResponse) {
         // One client: each call to client() picks a random node, and the warnings are in the thread context of the node that ran it
         Client client = client();
         PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
         // The framework releases the response after the listener returns, so it is not closed here
         client.execute(EsqlQueryAction.INSTANCE, request, ActionListener.wrap(response -> {
+            onResponse.accept(response);
             warnings.onResponse(
                 client.threadPool()
                     .getThreadContext()

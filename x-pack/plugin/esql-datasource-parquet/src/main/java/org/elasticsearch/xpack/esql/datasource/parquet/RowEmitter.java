@@ -74,10 +74,10 @@ interface RowEmitter {
      * @param read             how many rows were read
      * @param kept             positions of the kept rows among those, ascending; may be {@code null} when all or none were kept,
      *                         or when the emitter does not need them
-     * @param droppedForErrors whether the rows that were not kept held a value that could not be converted. Otherwise a filter
-     *                         rejected them, which is no error.
+     * @param failed           how many of the rows that were not kept held a value that could not be converted. A filter
+     *                         rejected the others, which is no error.
      */
-    record ReadRows(int read, @Nullable int[] kept, int keptCount, boolean droppedForErrors) {}
+    record ReadRows(int read, @Nullable int[] kept, int keptCount, int failed) {}
 
     /**
      * A batch as it is emitted.
@@ -117,11 +117,7 @@ interface RowEmitter {
 
             @Override
             public Emitted emit(Block[] blocks, ReadRows rows) {
-                return new Emitted(
-                    new Page(rows.keptCount(), blocks),
-                    rows.read(),
-                    rows.droppedForErrors() ? rows.read() - rows.keptCount() : 0
-                );
+                return new Emitted(new Page(rows.keptCount(), blocks), rows.read(), rows.failed());
             }
 
             @Override

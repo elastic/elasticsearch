@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.logging.DeprecationCategory;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
+import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
@@ -631,17 +633,32 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StorageProvider storage;
             Closeable onClose = null;
             boolean transferred = false;
+            // The storage identity the resolver folded into this source's cache records: set when the lease is
+            // borrowed, which precedes any read and so any statistics contribution.
+            SetOnce<String> storageIdentity = new SetOnce<>();
             try {
                 if (config != null && config.isEmpty() == false) {
                     // Borrow on first storage use (operator get()), not at factory build, so a
                     // planned-but-never-started driver does not pin an SDK client forever.
-                    storage = new DeferredPoolLease(
-                        () -> storageRegistry.createProvider(path.scheme(), settings, ExternalSourceResolver.storageConfig(config))
-                    );
+                    storage = new DeferredPoolLease(() -> {
+                        Configured<StorageProvider> configured = storageRegistry.createProviderTrackingConsumedKeys(
+                            path.scheme(),
+                            settings,
+                            ExternalSourceResolver.storageConfig(config)
+                        );
+                        storageIdentity.trySet(configured.identity());
+                        return configured.value();
+                    });
                     onClose = storage;
                 } else {
                     storage = storageRegistry.provider(path);
+                    storageIdentity.set("");
                 }
+                // Same inputs, same derivation as ExternalSourceResolver#datasetIdentity, so the coordinator can match it.
+                String coordinatorIdentity = coordinatorIdentity(ExternalSourceResolver.storageConfig(config));
+                Supplier<String> statsProducer = () -> storageIdentity.get() == null
+                    ? null
+                    : DatasetIdentity.producerOf(storageIdentity.get(), coordinatorIdentity);
 
                 FormatReader prototype = formatRegistry.byName(
                     FormatNameResolver.datasetFormat(config, datasetResource(context), formatRegistry)
@@ -780,6 +797,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .readConfigFingerprinter(schema -> ReadConfigFingerprint.of(schema, context.declaredReadSpec()))
                     // For the split-less rails, which read one whole file and so have no per-split schema.
                     .unifiedReadSchema(context.unifiedSchema() == null ? null : context.unifiedSchema().attributes())
+                    .statsProducer(statsProducer)
                     .build();
                 transferred = true;
                 return built;
@@ -866,7 +884,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                             claimLease -> {
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
                                 claimLease.run();
-                                wrapped.onResponse(files.planListedPage(ctx, listed));
+                                files.planListedPageAsync(ctx, listed, io, wrapped);
                             }
                         );
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
@@ -877,7 +895,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
                     FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
-                    coalescingRefillListener(cont, queue, listener).onResponse(files.planListedPage(ctx, listed));
+                    files.planListedPageAsync(ctx, listed, io, coalescingRefillListener(cont, queue, listener));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
                 }
@@ -939,7 +957,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                         files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
                         SplitDiscoveryContext refillCtx = cont.refillContext(cancelled, cont.seed().listingMemory());
                         claimLease.run();
-                        wrapped.onResponse(files.planListedPage(refillCtx, page));
+                        files.planListedPageAsync(refillCtx, page, io, wrapped);
                     }
                 );
             });

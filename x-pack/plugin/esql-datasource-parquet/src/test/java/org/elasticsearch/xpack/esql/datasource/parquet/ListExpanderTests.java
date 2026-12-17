@@ -872,6 +872,25 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** The first pages were fetched for a number of rows. When they hold fewer, the read fails; it does not repeat a batch. */
+    public void testFirstPagesWithFewerRowsThanAreReadFail() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0), defs(VALUE, VALUE), 1)),
+            "y",
+            pages(page(reps(0, 0), defs(VALUE, VALUE), 1))
+        );
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[3]), false, 10, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(3));
+            expander.read(null, 2, blockFactory).close();
+            assertFalse(expander.nextBatch(3));
+            assertThat(
+                expander.endsBefore(1).getMessage(),
+                containsString("[items.x] has no entries left after row [2] of the row group, where [1] more rows are read")
+            );
+        }
+    }
+
     public void testValuesThatCannotBeConverted() throws IOException {
         File file = file(
             "optional int64 qty; optional int64 ts (TIMESTAMP(MICROS,true));",

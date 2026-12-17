@@ -53,9 +53,10 @@ import java.util.Arrays;
  * All positions passed to {@link #markFailed} must be in the same coordinate space as the blocks
  * passed to {@link #filterBlocks} — the batch-level page coordinates where position 0 is the first row
  * in the current batch, and where the batch is exactly as wide as {@link #beginBatch} was told. A caller
- * on a path that pre-filters rows (late materialization, two-phase predicate evaluation) would have to
- * transform its post-predicate positions back into batch coordinates first; none does today, which is
- * why {@code FormatReader#dropsRowsUnderPushedFilter} declines the pushdown by default rather than let a
+ * on a path that pre-filters rows (late materialization, two-phase predicate evaluation) must keep every
+ * column that can report a failure on the pre-filter side, where the batch is still whole, and consult
+ * {@link #isFailed} there; positions reported after compaction would be in a different space.
+ * {@code FormatReader#dropsRowsUnderPushedFilter} declines the pushdown by default rather than let a
  * reader silently mix the two spaces — a reader claims the pushdown only by overriding it. Both ends are
  * checked: {@link #markFailed} rejects an out-of-range position and {@link #filterBlocks} asserts each
  * block's width.
@@ -204,6 +205,15 @@ public final class ColumnarRowDropHelper {
     /** Number of distinct positions marked failed in the current batch. */
     public int failedCount() {
         return failedCount;
+    }
+
+    /**
+     * Whether {@code position} was marked failed in the current batch. Lets a reader that pre-filters rows (late
+     * materialization) remove failed rows from its survivor mask before it compacts, rather than via
+     * {@link #filterBlocks}.
+     */
+    public boolean isFailed(int position) {
+        return position >= 0 && position < batchSize && failed[position];
     }
 
     /**

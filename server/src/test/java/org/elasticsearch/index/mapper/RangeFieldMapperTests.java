@@ -21,9 +21,11 @@ import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceProvider;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentString;
 import org.junit.AssumptionViolatedException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -261,6 +263,27 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
             assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.upperField(include), bounds.v2()).endObject(), true, false);
             assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.lowerField(include), bounds.v1()).endObject(), false, true);
         }
+    }
+
+    /** The bounds written to the fields of {@link RangeEscfSchema} are a range for this mapper, wherever they were written to. */
+    public final void testParseWhatIsWrittenToTheEscfSchemaFields() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // Both bounds are included, as the random bounds may be equal, which an excluded bound would make an empty range
+        Tuple<Object, Object> bounds = randomInclusiveBounds();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> {
+            sink.stringField(RangeEscfSchema.lower(true), utf8(bounds.v1()));
+            sink.stringField(RangeEscfSchema.upper(true), utf8(bounds.v2()));
+        })) {
+            assertNotNull(mapper.parse(source).rootDoc().getField("field"));
+        }
+        for (boolean include : new boolean[] { true, false }) {
+            assertThat(RangeEscfSchema.lower(include).name(), equalTo(RangeEscfSchema.lowerField(include)));
+            assertThat(RangeEscfSchema.upper(include).name(), equalTo(RangeEscfSchema.upperField(include)));
+        }
+    }
+
+    private static XContentString.UTF8Bytes utf8(Object value) {
+        return new XContentString.UTF8Bytes(value.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     public final void testNullField() throws IOException {

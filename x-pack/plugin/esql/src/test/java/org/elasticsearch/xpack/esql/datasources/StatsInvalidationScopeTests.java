@@ -62,7 +62,10 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         ExternalStats.MTIME_MILLIS_KEY,
         ExternalStats.CONFIG_FINGERPRINT_KEY,
         // Which read produced the entry, not a measurement over its rows — so a row drop does not invalidate it.
-        ExternalStats.READ_CONFIG_FINGERPRINT_KEY
+        ExternalStats.READ_CONFIG_FINGERPRINT_KEY,
+        // Which source and object version a contribution came from; only routed on, never stored.
+        ExternalStats.SOURCE_IDENTITY_KEY,
+        ExternalStats.OBJECT_VERSION_KEY
     );
 
     /**
@@ -85,6 +88,7 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         ExternalStats.STRIPE_ENTRY_PREFIX,
         ExternalStats.STRIPE_LAST_INDEX_KEY,
         ExternalStats.STRIPE_GRID_KEY,
+        ExternalStats.STRIPE_VERSION_KEY,
         // A licence attached to the row count, not a measurement of its own: it records that the producing policy
         // makes the count read-config-independent. Invalidated with the entry that carries it.
         ExternalStats.ROW_COUNT_READ_CONFIG_INDEPENDENT_KEY
@@ -171,6 +175,9 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         // fold depends on who is calling. mergeStripesAndRekey re-attaches them from the entry it is committing to.
         Map.entry(ExternalStats.MTIME_MILLIS_KEY, FoldBehaviour.CALLER_REATTACHED),
         Map.entry(ExternalStats.CONFIG_FINGERPRINT_KEY, FoldBehaviour.CALLER_REATTACHED),
+        // Contributions are grouped by these before any merge, and the merge input never carries them.
+        Map.entry(ExternalStats.SOURCE_IDENTITY_KEY, FoldBehaviour.MODEL_INTERNAL),
+        Map.entry(ExternalStats.OBJECT_VERSION_KEY, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(SourceStatisticsSerializer.STATS_KEY_PREFIX, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(SourceStatisticsSerializer.STATS_COL_PREFIX, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(SourceStatisticsSerializer.STATS_PARTIAL, FoldBehaviour.MODEL_INTERNAL),
@@ -185,7 +192,8 @@ public class StatsInvalidationScopeTests extends ESTestCase {
         Map.entry(ExternalStats.STRIPE_AT_END_KEY, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(ExternalStats.STRIPE_ENTRY_PREFIX, FoldBehaviour.MODEL_INTERNAL),
         Map.entry(ExternalStats.STRIPE_LAST_INDEX_KEY, FoldBehaviour.MODEL_INTERNAL),
-        Map.entry(ExternalStats.STRIPE_GRID_KEY, FoldBehaviour.MODEL_INTERNAL)
+        Map.entry(ExternalStats.STRIPE_GRID_KEY, FoldBehaviour.MODEL_INTERNAL),
+        Map.entry(ExternalStats.STRIPE_VERSION_KEY, FoldBehaviour.MODEL_INTERNAL)
     );
 
     /** Every classified key must also declare what the multi-file merge does to it. */

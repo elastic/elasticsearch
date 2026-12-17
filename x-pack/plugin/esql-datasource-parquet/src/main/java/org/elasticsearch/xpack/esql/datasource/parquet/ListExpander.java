@@ -651,6 +651,19 @@ final class ListExpander implements Releasable {
         return malformed("[%s] starts the row group after row [%d] inside a row", name, rowsBeforeGroup);
     }
 
+    /**
+     * The failure of a read that still has {@code rows} rows of the row group to read when the entries have run out, which
+     * also happens with only the first pages: those were fetched for that many rows.
+     */
+    IllegalArgumentException endsBefore(long rows) {
+        return malformed(
+            "[%s] has no entries left after row [%d] of the row group, where [%d] more rows are read",
+            reference.name,
+            rowsRead,
+            rows
+        );
+    }
+
     private IllegalArgumentException malformed(String what, Object... args) {
         return new IllegalArgumentException(
             Strings.format("Malformed Parquet LIST column [%s] in file [%s] row group [%d]: ", plan.column(), fileLocation, rowGroup + 1)

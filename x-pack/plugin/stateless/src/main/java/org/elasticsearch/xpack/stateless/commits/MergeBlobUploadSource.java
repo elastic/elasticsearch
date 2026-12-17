@@ -97,13 +97,13 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
             }
         };
         final var slices = new BlobSlices();
-        slices.append(new GuardedSliceReader(new HeaderBytesReader(headerBytes), abortCheck));
+        slices.append(new AbortableSliceReader(new HeaderBytesReader(headerBytes), abortCheck));
         for (var replicatedRangeReader : replicatedContent.readers()) {
-            slices.append(new GuardedSliceReader(replicatedRangeReader, abortCheck));
+            slices.append(new AbortableSliceReader(replicatedRangeReader, abortCheck));
         }
         assert slices.length() == header.contentOffset() : slices.length() + " != " + header.contentOffset();
         for (var file : files) {
-            slices.append(new GuardedSliceReader(new FileSliceReader(file.name(), directory, file.length()), abortCheck));
+            slices.append(new AbortableSliceReader(new FileSliceReader(file.name(), directory, file.length()), abortCheck));
         }
         assert slices.length() == header.blobLength() : slices.length() + " != " + header.blobLength();
         slices.freeze();
@@ -177,7 +177,9 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
     }
 
     /// A reader of a slice whose streams fail once the merge is aborted: when they are opened and when they are read.
-    private record GuardedSliceReader(BlobSliceInputStreamProvider reader, IORunnable abortCheck) implements BlobSliceInputStreamProvider {
+    private record AbortableSliceReader(BlobSliceInputStreamProvider reader, IORunnable abortCheck)
+        implements
+            BlobSliceInputStreamProvider {
 
         @Override
         public long length() {

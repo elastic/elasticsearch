@@ -341,7 +341,8 @@ public class NestedAttributeTests extends ESTestCase {
         InvalidMappedField conflict = new InvalidMappedField("v", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
         InvalidMappedField below = new InvalidMappedField("w", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
         EsField dims = new EsField("dims", DataType.OBJECT, Map.of("w", below), false, EsField.TimeSeriesFieldType.NONE);
-        NestedEsField field = nested(Map.of("v", conflict, "dims", dims));
+        InvalidMappedField dotted = new InvalidMappedField("a.b", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
+        NestedEsField field = nested(Map.of("v", conflict, "dims", dims, "a.b", dotted));
         IndexNestedAttribute items = new IndexNestedAttribute(
             Source.EMPTY,
             null,
@@ -364,6 +365,11 @@ public class NestedAttributeTests extends ESTestCase {
         // field of the index. The planning of the read has to take the field from the column's field path and the child's
         assertThat(child.fieldName().string(), equalTo("i.v"));
         assertThat(((FieldAttribute) items.children(Source.EMPTY).get("dims.w")).parentName(), equalTo("orders.items.dims"));
+        // A field of the nested object itself whose name holds a dot: the nested object holds it, and no "orders.items.a" does,
+        // which is what cutting its path at the last dot would name.
+        FieldAttribute dottedChild = (FieldAttribute) items.children(Source.EMPTY).get("a.b");
+        assertSame(dotted, dottedChild.field());
+        assertThat(dottedChild.parentName(), equalTo("orders.items"));
         // the same child of the column under its own name in the index
         IndexNestedAttribute unrenamed = new IndexNestedAttribute(
             Source.EMPTY,

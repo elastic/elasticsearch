@@ -21,7 +21,9 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
+import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceToParse;
+import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceProvider;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -29,6 +31,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -46,18 +49,27 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
     private static final String VECTOR = "{\"type\":\"dense_vector\",\"element_type\":\"float\",\"dims\":3,\"index\":true,"
         + "\"similarity\":\"l2_norm\"}";
 
-    private static final String MAPPING = Strings.format("""
-        {
-          "_doc": {
-            "properties": {
-              "vector7": %s,
-              "obj": { "properties": { "vector7": %s } },
-              "nst": { "type": "nested", "properties": { "name": { "type": "keyword" }, "vector7": %s, "vector8": %s } },
-              "flat": { "subobjects": false, "properties": { "v": { "type": "keyword" }, "v.vector7": %s } }
+    private static final String MAPPING = Strings.format(
+        """
+            {
+              "_doc": {
+                "properties": {
+                  "vector7": %s,
+                  "obj": { "properties": { "vector7": %s, "nst": { "type": "nested", "properties": { "name": { "type": "keyword" }, "vector7": %s } } } },
+                  "nst": { "type": "nested", "properties": { "name": { "type": "keyword" }, "vector7": %s, "vector8": %s, "obj": { "properties": { "label": { "type": "keyword" }, "vector7": %s } } } },
+                  "flat": { "subobjects": false, "properties": { "v": { "type": "keyword" }, "v.vector7": %s } }
+                }
+              }
             }
-          }
-        }
-        """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
+            """,
+        VECTOR,
+        VECTOR,
+        VECTOR,
+        VECTOR,
+        VECTOR,
+        VECTOR,
+        VECTOR
+    );
 
     /** {@link #MAPPING} where the {@code _source} leaves out {@code nst.secret}. */
     private static final String MAPPING_WITH_EXCLUDES = MAPPING.replace(
@@ -149,6 +161,51 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored(MAPPING_WITH_EXCLUDES, """
             {"nst.secret":"x","nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]}""", "{}", 2));
         assertTrue(e.getMessage(), e.getMessage().contains("not possible to tell which objects are missing"));
+    }
+
+    /**
+     * The same nested field reached by a dotted key and through an object. The nested documents are made in the order of the keys, and
+     * the lookup under the key of the field finds the ones of the shorter key first, which is not that order.
+     */
+    public void testNestedFieldReachedByDottedKeyAndByObject() throws IOException {
+        String source = """
+            {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b"}]}}""";
+        assertVectorsRestored(source, source, 2);
+    }
+
+    /** The object of a dotted key that is left in {@code _source} is where the vector goes: there is one nested document and no gap. */
+    public void testVectorInObjectOfDottedKey() throws IOException {
+        String source = """
+            {"nst.obj":{"label":"a","vector7":[1.5,2.5,3.5]}}""";
+        assertVectorsRestored(source, source, 1);
+    }
+
+    /** ... also when the object of the dotted key comes before the objects under the key of the nested field. */
+    public void testVectorInObjectOfDottedKeyNextToOtherObjects() throws IOException {
+        String source = """
+            {"nst.obj":{"label":"a","vector7":[1.5,2.5,3.5]},"nst":[{"name":"b","vector7":[4.5,5.5,6.5]}]}""";
+        assertVectorsRestored(source, source, 2);
+    }
+
+    /**
+     * A vector that does not go through the object of a dotted key would be put in a map that is not part of {@code _source}. A real
+     * document cannot do that, as nothing but that object is in the nested document, but a lost vector must not go unnoticed.
+     */
+    public void testVectorBesideTheObjectOfADottedKeyFails() {
+        Source source = Source.fromMap(new LinkedHashMap<>(Map.of("nst.name", "x")), XContentType.JSON);
+        List<SourceLoader.SyntheticVectorPatch> patches = List.of(
+            new SourceLoader.NestedSyntheticVectorPath(
+                "nst",
+                List.of(
+                    new SourceLoader.NestedOffsetSyntheticVectorPath(
+                        0,
+                        List.of(new SourceLoader.LeafSyntheticVectorPath("nst.vector7", 1.5))
+                    )
+                )
+            )
+        );
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> SourceLoader.applySyntheticVectors(source, patches));
+        assertTrue(e.getMessage(), e.getMessage().contains("not in the object of its dotted key"));
     }
 
     public void testRegularShapesAreUnchanged() throws IOException {

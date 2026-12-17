@@ -9,31 +9,23 @@
 
 package org.elasticsearch.inference.configuration;
 
+import java.util.Locale;
+
 /**
  * The authentication method a configuration field belongs to. Clients such as Kibana use it to only show the fields relevant to the
  * authentication method a user picked. Fields that are not tied to a specific method (e.g. model id) have no authentication method.
  */
 public enum AuthenticationMethod {
-    API_KEY("api_key"),
-    OAUTH2("oauth2");
-
-    private final String value;
-
-    AuthenticationMethod(String value) {
-        this.value = value;
-    }
+    API_KEY,
+    OAUTH2,
+    ENTRA_ID;
 
     @Override
     public String toString() {
-        return this.value;
+        return name().toLowerCase(Locale.ROOT);
     }
 
     public static AuthenticationMethod fromString(String method) {
-        for (AuthenticationMethod authenticationMethod : AuthenticationMethod.values()) {
-            if (authenticationMethod.value.equals(method)) {
-                return authenticationMethod;
-            }
-        }
-        throw new IllegalArgumentException("Unknown " + AuthenticationMethod.class.getSimpleName() + " [" + method + "].");
+        return valueOf(method.toUpperCase(Locale.ROOT));
     }
 }

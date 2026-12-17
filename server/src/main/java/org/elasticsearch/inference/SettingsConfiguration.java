@@ -175,12 +175,7 @@ public class SettingsConfiguration implements Writeable, ToXContentObject {
             TYPE_FIELD,
             ObjectParser.ValueType.STRING_OR_NULL
         );
-        PARSER.declareField(
-            optionalConstructorArg(),
-            (p, c) -> p.currentToken() == XContentParser.Token.VALUE_NULL ? null : AuthenticationMethod.fromString(p.text()),
-            AUTHENTICATION_METHOD_FIELD,
-            ObjectParser.ValueType.STRING_OR_NULL
-        );
+        PARSER.declareString(optionalConstructorArg(), AuthenticationMethod::fromString, AUTHENTICATION_METHOD_FIELD);
     }
 
     public Object getDefaultValue() {

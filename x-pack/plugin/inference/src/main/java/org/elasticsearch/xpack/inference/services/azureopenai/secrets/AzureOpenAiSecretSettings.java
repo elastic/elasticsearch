@@ -87,6 +87,7 @@ public abstract class AzureOpenAiSecretSettings implements SecretSettings {
                 .setSensitive(true)
                 .setUpdatable(true)
                 .setType(SettingsConfigurationFieldType.STRING)
+                .setAuthenticationMethod(AuthenticationMethod.ENTRA_ID)
                 .build()
         );
         configurationMap.putAll(AzureOpenAiOAuth2Secrets.getClientSecretConfiguration(supportedTaskTypes));

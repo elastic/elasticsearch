@@ -1743,6 +1743,7 @@ final class PartitionPruningWalk {
         private final List<PartitionFilterHint> hints;
         private final Map<String, DataType> declaredTypes;
         private final Set<String> keyedGlobKeys;
+        private final String[] pinnedGlobLevelKeys;
         private final FolderRangePredicate folderRange;
         private final int maxDirectoryListings;
         private final BooleanSupplier cancelled;
@@ -1841,6 +1842,7 @@ final class PartitionPruningWalk {
             this.declineWalk = pathTemplate != null && layout == null;
             this.templateLayout = layout;
             this.keyedGlobKeys = layout != null ? layout.placeholderKeys() : keyedGlobKeys(glob);
+            this.pinnedGlobLevelKeys = layout != null ? new String[0] : pinnedGlobLevelKeys(glob);
             for (PartitionFilterHint hint : hints) {
                 pending.add(hint.columnName());
             }
@@ -2086,6 +2088,10 @@ final class PartitionPruningWalk {
         @Nullable
         private WalkDiagnostics.StopReason applyPeeksIfNeeded(ClassifiedLevel level) throws IOException {
             if (level.newKeyLevel && pendingPeeks.isEmpty() == false) {
+                if (canSkipDeclaredPeeks(level)) {
+                    pendingPeeks = List.of();
+                    return null;
+                }
                 List<StoragePath> toPeek = peeksToIssue(pendingPeeks, listings.get(), maxDirectoryListings);
                 boolean truncated = toPeek == null || toPeek.size() < pendingPeeks.size();
                 if (truncated && peekKeysTyped(level)) {
@@ -2129,6 +2135,77 @@ final class PartitionPruningWalk {
         }
 
         /**
+         * Whether the current new-key level's partition keys are statically proven by the glob or template
+         * and every key observed at this level is declared in {@code declaredTypes}. In Hive mode, the
+         * entire glob must be free of {@code **}, {@code {}}, and {@code &#125;}, every directory segment
+         * must pin a key (no unpinned wildcard directory segments), and every directory segment from
+         * {@code walkLevel} through the final directory segment must be present in {@code declaredTypes}
+         * so neither earlier unpinned segments nor deeper subtrees can hide undeclared keys or
+         * type-widening spellings.
+         */
+        private boolean canSkipDeclaredPeeks(ClassifiedLevel level) {
+            if (declaredTypes.isEmpty()) {
+                return false;
+            }
+            if (templateLayout != null) {
+                if (walkLevel >= templateLayout.depth()) {
+                    return false;
+                }
+                WalkLayout.Level role = templateLayout.level(walkLevel);
+                return role.isPlaceholder() && declaredTypes.containsKey(role.name());
+            }
+            if (walkLevel >= pinnedGlobLevelKeys.length || level.levelKeys.isEmpty()) {
+                return false;
+            }
+            for (int d = walkLevel; d < pinnedGlobLevelKeys.length; d++) {
+                if (declaredTypes.containsKey(pinnedGlobLevelKeys[d]) == false) {
+                    return false;
+                }
+            }
+            for (String key : level.levelKeys) {
+                if (declaredTypes.containsKey(key) == false) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static String[] pinnedGlobLevelKeys(String glob) {
+            if (glob == null || glob.isEmpty() || glob.contains("**") || glob.indexOf('{') >= 0 || glob.indexOf('}') >= 0) {
+                return new String[0];
+            }
+            String[] segments = glob.split("/", -1);
+            int dirSegmentCount = segments.length - 1;
+            if (dirSegmentCount <= 0) {
+                return new String[0];
+            }
+            String[] keys = new String[dirSegmentCount];
+            for (int i = 0; i < dirSegmentCount; i++) {
+                String seg = segments[i];
+                int eq = seg.indexOf('=');
+                if (eq <= 0 || hasNoGlobMetaBefore(seg, eq) == false) {
+                    return new String[0];
+                }
+                String key = PartitionValueMatcher.folderKey(seg);
+                if (key == null) {
+                    return new String[0];
+                }
+                keys[i] = key;
+            }
+            return keys;
+        }
+
+        private static boolean hasNoGlobMetaBefore(String segment, int end) {
+            for (int i = 0; i < end; i++) {
+                char c = segment.charAt(i);
+                if (c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
          * Async counterpart of {@link #applyPeeksIfNeeded}. Completes {@code listener} on every path:
          * {@code null} when peeks finished or were not needed, otherwise the stop reason to fail closed.
          * Does not block; peek LIST calls go through {@link #listChildrenParallel}.
@@ -2140,6 +2217,11 @@ final class PartitionPruningWalk {
             ActionListener<WalkDiagnostics.StopReason> listener
         ) {
             if (level.newKeyLevel == false || pendingPeeks.isEmpty()) {
+                listener.onResponse(null);
+                return;
+            }
+            if (canSkipDeclaredPeeks(level)) {
+                pendingPeeks = List.of();
                 listener.onResponse(null);
                 return;
             }

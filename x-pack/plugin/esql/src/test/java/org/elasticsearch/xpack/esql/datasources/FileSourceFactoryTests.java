@@ -8,8 +8,12 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -66,8 +70,10 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 
@@ -654,6 +660,55 @@ public class FileSourceFactoryTests extends ESTestCase {
 
         @Override
         public void close() {}
+    }
+
+    public void testCoalescingFailureRefundsPageReservationAndFailsListener() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/logs/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 1, 1));
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), cont, 2, 2);
+        List<ExternalSplit> splits = new ArrayList<>();
+        for (int i = 0; i <= SplitCoalescer.COALESCING_THRESHOLD; i++) {
+            final boolean shouldThrow = i == SplitCoalescer.COALESCING_THRESHOLD;
+            splits.add(new ExternalSplit() {
+                @Override
+                public String sourceType() {
+                    return "file";
+                }
+
+                @Override
+                public long estimatedSizeInBytes() {
+                    if (shouldThrow) {
+                        throw new IllegalStateException("coalesce boom");
+                    }
+                    return 1024L;
+                }
+
+                @Override
+                public void writeTo(StreamOutput out) {}
+
+                @Override
+                public String getWriteableName() {
+                    return "test";
+                }
+            });
+        }
+        AtomicInteger closeCount = new AtomicInteger();
+        SplitDiscoveryResult result = new SplitDiscoveryResult(splits, splits.size(), false, 0L, null, null, List.of())
+            .withPlanningReservation(closeCount::incrementAndGet);
+
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        ActionListener<SplitDiscoveryResult> adapter = FileSourceFactory.coalescingRefillListener(cont, queue, future);
+        adapter.onResponse(result);
+
+        ElasticsearchException err = expectThrows(ElasticsearchException.class, () -> future.actionGet(5, TimeUnit.SECONDS));
+        assertThat(err.getMessage(), containsString("coalesce boom"));
+        assertEquals("page reservation must be closed once when coalescing fails", 1, closeCount.get());
     }
 
     private static final class StubStorageObject extends AbstractTestStorageObject {

@@ -156,7 +156,8 @@
                     },
                     "view_settings": {
                       "type": "flattened",
-                      "ignore_above": 256
+                      "ignore_above": 256,
+                      "index": false
                     },
                     "time_range_filter": {
                       "properties": {

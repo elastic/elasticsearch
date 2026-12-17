@@ -3457,14 +3457,13 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
 
     /** A filtered dictionary column and a repeated one keep or copy a dictionary by one count, here at its threshold. */
     public void testFilterAndRepeatAgreeOnDensity() {
-        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
         int[] nineValues = IntStream.range(0, 10).toArray();
         int[] tenValues = IntStream.range(1, 11).toArray();
         for (int[] positions : List.of(nineValues, tenValues)) {
             boolean dense = positions == tenValues;
             try (
-                BytesRefVector.Builder strings = factory.newBytesRefVectorBuilder(5);
-                IntBlock.Builder ordinals = factory.newIntBlockBuilder(12)
+                BytesRefVector.Builder strings = blockFactory.newBytesRefVectorBuilder(5);
+                IntBlock.Builder ordinals = blockFactory.newIntBlockBuilder(12)
             ) {
                 for (String string : List.of("a", "b", "c", "d", "e")) {
                     strings.appendBytesRef(new BytesRef(string));
@@ -3475,8 +3474,8 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
                 }
                 try (
                     Block source = new OrdinalBytesRefBlock(ordinals.build(), strings.build());
-                    Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, positions.length, factory);
-                    RowRepeater repeater = new RowRepeater(factory, positions, 12);
+                    Block filtered = PageColumnReader.filterBlockKeepSource(source, positions, positions.length, blockFactory);
+                    RowRepeater repeater = new RowRepeater(blockFactory, positions, 12);
                     Block repeated = repeater.repeat(source)
                 ) {
                     assertEquals(dense, filtered instanceof OrdinalBytesRefBlock);

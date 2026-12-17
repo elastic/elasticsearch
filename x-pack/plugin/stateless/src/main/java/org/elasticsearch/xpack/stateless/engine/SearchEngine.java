@@ -56,6 +56,7 @@ import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.index.translog.TranslogStats;
 import org.elasticsearch.search.suggest.completion.CompletionStats;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.cache.MergeBlobRegionPrefetchRunner;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.PrefetchResult;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
@@ -187,7 +188,7 @@ public class SearchEngine extends Engine {
         StatelessSharedBlobCacheService statelessSharedBlobCacheService,
         ClusterSettings clusterSettings,
         Executor prefetchExecutor,
-        StatelessSharedBlobCacheService.RegionFetchScheduler mergeBlobRegionScheduler,
+        MergeBlobRegionPrefetchRunner mergeBlobRegionPrefetchRunner,
         SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings,
         CircuitBreaker readerHeapBreaker,
         StatelessReaderHeapMetrics readerHeapMetrics,
@@ -387,7 +388,7 @@ public class SearchEngine extends Engine {
                 searchDirectory::resolveRegionTimestampMillis,
                 config.getThreadPool(),
                 prefetchExecutor,
-                mergeBlobRegionScheduler,
+                mergeBlobRegionPrefetchRunner,
                 clusterSettings,
                 prefetcherDynamicSettings,
                 prefetcherMetrics

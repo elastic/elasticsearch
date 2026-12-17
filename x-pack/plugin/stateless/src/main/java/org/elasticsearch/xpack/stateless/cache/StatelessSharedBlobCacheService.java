@@ -297,7 +297,7 @@ public class StatelessSharedBlobCacheService extends SharedBlobCacheService<File
     /// longer be evicted until the region is fetched, and then fetches it. So the caller can order the regions, for example by their offset
     /// in their blob, and bound how many of them are in flight, before any of them is allocated.
     @FunctionalInterface
-    public interface RegionFetchScheduler {
+    interface RegionFetchScheduler {
         /// Starts the fetch of the region right away.
         RegionFetchScheduler IMMEDIATE = (regionBlobOffset, regionFetch, listener) -> regionFetch.accept(listener);
 

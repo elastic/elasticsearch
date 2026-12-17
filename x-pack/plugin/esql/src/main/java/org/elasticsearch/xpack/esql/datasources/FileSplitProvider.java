@@ -2189,18 +2189,29 @@ public class FileSplitProvider implements SplitProvider {
                 listener.onFailure(failImmediate);
                 return;
             }
-            submitDispatches(dispatches);
-            if (fileEnd >= 0) {
-                try {
-                    immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
-                } catch (Exception e) {
-                    recordFatalFailure(e);
-                    listener.onFailure(e);
-                    return;
+            boolean submitLookAhead = false;
+            try {
+                if (fileEnd >= 0) {
+                    try {
+                        immediate = buildFileSlotBatch(fileBatchEntries, fileEnd, memory, cancelled);
+                    } catch (Exception e) {
+                        recordFatalFailure(e);
+                        unreserveDispatches(dispatches);
+                        dispatches = List.of();
+                        listener.onFailure(e);
+                        return;
+                    }
                 }
-            }
-            if (immediate != null) {
-                listener.onResponse(immediate);
+                if (immediate != null) {
+                    listener.onResponse(immediate);
+                }
+                submitLookAhead = true;
+            } finally {
+                if (submitLookAhead) {
+                    submitDispatches(dispatches);
+                } else {
+                    unreserveDispatches(dispatches);
+                }
             }
         }
 
@@ -2285,6 +2296,46 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
+        private void unreserveDispatchesLocked(List<DispatchTask> dispatches) {
+            for (DispatchTask task : dispatches) {
+                inFlightCount--;
+                slotStates[task.slotIndex()].inFlight = false;
+            }
+        }
+
+        private void unreserveDispatches(List<DispatchTask> dispatches) {
+            if (dispatches.isEmpty()) {
+                return;
+            }
+            synchronized (lock) {
+                unreserveDispatchesLocked(dispatches);
+            }
+        }
+
+        boolean shedBufferedSpeculativePages() {
+            List<Releasable> toClose = new ArrayList<>();
+            synchronized (lock) {
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    SlotState s = slotStates[i];
+                    if (s.readyPage != null) {
+                        Releasable reservation = s.readyPage.listingReservation();
+                        if (reservation != null) {
+                            toClose.add(reservation);
+                        }
+                        s.readyPage.releaseFiles();
+                        s.readyPage = null;
+                        s.readyToken = null;
+                        s.breakerPaused = true;
+                    }
+                }
+            }
+            if (toClose.isEmpty()) {
+                return false;
+            }
+            Releasables.close(toClose);
+            return true;
+        }
+
         private void submitDispatches(List<DispatchTask> dispatches) {
             if (dispatches.isEmpty()) {
                 return;
@@ -2296,10 +2347,7 @@ public class FileSplitProvider implements SplitProvider {
             final ExternalPlanningIo planningIo;
             synchronized (lock) {
                 if (closed || fatalFailure != null) {
-                    for (DispatchTask task : dispatches) {
-                        inFlightCount--;
-                        slotStates[task.slotIndex()].inFlight = false;
-                    }
+                    unreserveDispatchesLocked(dispatches);
                     return;
                 }
                 executor = liveExecutor;
@@ -2475,25 +2523,36 @@ public class FileSplitProvider implements SplitProvider {
                 waiterToFail.listener().onFailure(tokenMismatch);
                 return;
             }
-            submitDispatches(dispatches);
-            if (waiterToComplete != null) {
-                if (waiterToComplete.fileBatchEnd() >= 0) {
-                    ListedPage fileBatch;
-                    try {
-                        fileBatch = buildFileSlotBatch(
-                            fileBatchEntries,
-                            waiterToComplete.fileBatchEnd(),
-                            waiterToComplete.fileBatchMemory(),
-                            waiterToComplete.fileBatchCancelled()
-                        );
-                    } catch (Exception e) {
-                        recordFatalFailure(e);
-                        waiterToComplete.listener().onFailure(e);
-                        return;
+            boolean submitLookAhead = false;
+            try {
+                if (waiterToComplete != null) {
+                    if (waiterToComplete.fileBatchEnd() >= 0) {
+                        ListedPage fileBatch;
+                        try {
+                            fileBatch = buildFileSlotBatch(
+                                fileBatchEntries,
+                                waiterToComplete.fileBatchEnd(),
+                                waiterToComplete.fileBatchMemory(),
+                                waiterToComplete.fileBatchCancelled()
+                            );
+                        } catch (Exception e) {
+                            recordFatalFailure(e);
+                            unreserveDispatches(dispatches);
+                            dispatches = List.of();
+                            waiterToComplete.listener().onFailure(e);
+                            return;
+                        }
+                        waiterToComplete.listener().onResponse(fileBatch);
+                    } else {
+                        waiterToComplete.listener().onResponse(page);
                     }
-                    waiterToComplete.listener().onResponse(fileBatch);
+                }
+                submitLookAhead = true;
+            } finally {
+                if (submitLookAhead) {
+                    submitDispatches(dispatches);
                 } else {
-                    waiterToComplete.listener().onResponse(page);
+                    unreserveDispatches(dispatches);
                 }
             }
         }
@@ -2833,6 +2892,17 @@ public class FileSplitProvider implements SplitProvider {
                             continue;
                         } catch (CircuitBreakingException reSlice) {
                             e = reSlice;
+                        }
+                    }
+                    if (listed != null
+                        && listed.nextResume() != null
+                        && listed.nextResume().fanOut() instanceof SlotListingCoordinator coord
+                        && coord.shedBufferedSpeculativePages()) {
+                        try {
+                            pageReservation = scanMemory(ctx).reservePage(bytes);
+                            break;
+                        } catch (CircuitBreakingException retryErr) {
+                            e = retryErr;
                         }
                     }
                     if (warmPager != null && ctx.resume() == null) {
@@ -3408,8 +3478,29 @@ public class FileSplitProvider implements SplitProvider {
             }
 
             private void onFailureCleanup(Throwable t) {
-                closeSuppressing(t, coordinator);
+                Error fatalClose = null;
+                try {
+                    Releasables.close(coordinator);
+                } catch (Error closeErr) {
+                    fatalClose = closeErr;
+                } catch (Throwable closeErr) {
+                    if (t != closeErr) {
+                        t.addSuppressed(closeErr);
+                    }
+                }
                 Exception err = t instanceof Exception e ? e : new RuntimeException(t);
+                if (fatalClose != null) {
+                    try {
+                        listener.onFailure(err);
+                    } catch (Throwable listenerErr) {
+                        fatalClose.addSuppressed(listenerErr);
+                    }
+                    if (t instanceof Error primaryErr && primaryErr != fatalClose) {
+                        primaryErr.addSuppressed(fatalClose);
+                        throw primaryErr;
+                    }
+                    throw fatalClose;
+                }
                 handlePagedFailureAsync(handedContext, requestedExecutor, err, listener);
                 if (t instanceof Error e) {
                     throw e;

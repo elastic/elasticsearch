@@ -78,6 +78,7 @@ public class ExpansionRequestTests extends ESTestCase {
         assertEquals(inner.children(), inner.allChildren());
         for (String name : List.of("orders.items", "orders.items.qty", "orders.items.detail.parts", "orders.items.detail.parts.amount")) {
             assertTrue(name, request.produces(name));
+            assertTrue(name, request.covers(name));
         }
         assertFalse(request.produces("orders.items.detail"));
         assertFalse(inner.produces("orders.items.qty"));

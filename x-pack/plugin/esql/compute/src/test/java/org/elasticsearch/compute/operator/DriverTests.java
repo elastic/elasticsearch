@@ -629,13 +629,25 @@ public class DriverTests extends ESTestCase {
      * from how often the clocks were read would still match if the {@code ASYNC} update skipped the CPU clock.
      */
     public void testCpuNanosWhenSourceBlocks() {
+        assertCpuNanosWhenSourceBlocks(randomLong());
+    }
+
+    /**
+     * {@link #testCpuNanosWhenSourceBlocks} with a start time so close to {@link Long#MAX_VALUE} that the time of the
+     * next periodic status update wraps around. The driver must not take the wrapped time as already passed and publish
+     * an extra status update.
+     */
+    public void testCpuNanosWhenSourceBlocksAndNextStatusWraps() {
+        assertCpuNanosWhenSourceBlocks(Long.MAX_VALUE - randomLongBetween(0, TimeValue.timeValueDays(10).nanos()));
+    }
+
+    private void assertCpuNanosWhenSourceBlocks(long startNanos) {
         long cpuTickTime = randomLongBetween(1, 10000);
         NowSupplier cpuSupplier = new NowSupplier(randomLongBetween(0, 1_000_000), 0, cpuTickTime);
         DriverContext driverContext = driverContext(new CpuTracker(cpuSupplier));
         List<Page> inPages = randomList(2, 100, DriverTests::randomPage);
         List<Page> outPages = new ArrayList<>();
 
-        long startNanos = randomLong();
         long tickTime = randomLongBetween(1, 10000);
 
         BlockAfterEachPageSourceOperator source = new BlockAfterEachPageSourceOperator(inPages.iterator());
@@ -1987,7 +1999,7 @@ public class DriverTests extends ESTestCase {
             Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), healthy, between(1, 1000), healthyFuture);
             expectThrows(IllegalStateException.class, () -> failingFuture.actionGet(30, TimeUnit.SECONDS));
             healthyFuture.actionGet(30, TimeUnit.SECONDS);
-            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(failing, healthy), 0, new QueryLoad(), false);
+            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(failing, healthy), 0, new QueryLoad(), 0L, false);
             assertThat(info.bytesRead(), equalTo(1_100L));
             assertThat(info.readNanos(), equalTo(30L));
             assertThat(info.readCpuNanos(), equalTo(12L));
@@ -2021,7 +2033,7 @@ public class DriverTests extends ESTestCase {
             expectThrows(IllegalStateException.class, () -> future.actionGet(30, TimeUnit.SECONDS));
             QueryLoad load = new QueryLoad();
             for (DriverCompletionInfo info : List.of(
-                DriverCompletionInfo.excludingProfiles(List.of(driver), 0, load, false),
+                DriverCompletionInfo.excludingProfiles(List.of(driver), 0, load, 0L, false),
                 DriverCompletionInfo.includingProfiles(
                     List.of(driver),
                     "",
@@ -2032,6 +2044,7 @@ public class DriverTests extends ESTestCase {
                     new PlanTimeProfile(),
                     0,
                     load,
+                    0L,
                     false,
                     null,
                     null
@@ -2049,7 +2062,7 @@ public class DriverTests extends ESTestCase {
     private static void assertFinishedWithUsage(Driver driver, long bytesRead, long readNanos, long readCpuNanos) {
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
         long planningBytesRead = between(0, 100);
-        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), planningBytesRead, new QueryLoad(), false);
+        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), planningBytesRead, new QueryLoad(), 0L, false);
         assertThat(info.bytesRead(), equalTo(bytesRead + planningBytesRead));
         // Only what the external source read: the planner's reads are not part of it.
         assertThat(info.externalBytesRead(), equalTo(bytesRead));

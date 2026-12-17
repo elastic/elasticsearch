@@ -56,6 +56,12 @@ public abstract class PositionToXContent {
     }
 
     public XContentBuilder positionToXContent(XContentBuilder builder, ToXContent.Params params, int position) throws IOException {
+        if (builder.isFilteredOut()) {
+            // A response filtered with filter_path drops this value. Do not render it: for a _source or _unmapped_fields value that would
+            // be
+            // parsing it token by token on the network thread only to drop it.
+            return builder;
+        }
         if (block.isNull(position)) {
             return builder.nullValue();
         }

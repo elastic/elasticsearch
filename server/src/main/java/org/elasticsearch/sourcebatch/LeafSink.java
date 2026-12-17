@@ -9,6 +9,8 @@
 
 package org.elasticsearch.sourcebatch;
 
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.xcontent.XContentString;
 
 /**
@@ -36,9 +38,18 @@ public interface LeafSink {
      * @param columnIndex schema leaf index (stable across documents in this encoder)
      * @param dottedPath cached dotted path for the column
      * @param type the type byte assigned to the value
-     * @param textBytes UTF-8 byte slice of the parser token's textual form
+     * @param textBytes UTF-8 byte slice of the parser token's textual form, valid only during the call
      */
     default void onTextPrimitive(int columnIndex, String dottedPath, byte type, XContentString.UTF8Bytes textBytes) {}
+
+    /**
+     * As {@link #onTextPrimitive(int, String, byte, XContentString.UTF8Bytes)}, for a value the encoder has not read yet, so
+     * that a sink that ignores the leaf does not pay for reading it. The value is valid only during the call.
+     */
+    default void onTextPrimitive(int columnIndex, String dottedPath, byte type, Utf8Value value) {
+        byte[] bytes = new byte[value.maxLength() + SimdJsonSupport.DESTINATION_PADDING];
+        onTextPrimitive(columnIndex, dottedPath, type, new XContentString.UTF8Bytes(bytes, 0, value.copyTo(bytes, 0)));
+    }
 
     /**
      * Called in typed mode ({@link #passRawText()} = {@code false}) for {@code INT} and {@code LONG}

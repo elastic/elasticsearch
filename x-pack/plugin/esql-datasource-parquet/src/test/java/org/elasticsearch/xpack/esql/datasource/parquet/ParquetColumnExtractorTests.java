@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
@@ -17,6 +18,7 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.PositionOutputStream;
@@ -33,7 +35,9 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.breaker.TrackingCircuitBreaker;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -186,6 +190,99 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(classified));
             assertThat(classified.getMessage(), allOf(containsString("test.parquet"), containsString("SNAPPY")));
         }
+    }
+
+    public void testExtractFlatCompressedMultiPageSparseWithNull() throws IOException {
+        MessageType schema = Types.buildMessage().optional(PrimitiveType.PrimitiveTypeName.INT32).named("v").named("ints");
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        int rows = 4000;
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(inMemoryOutputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.SNAPPY)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64 * 1024 * 1024L)
+                .withPageRowCountLimit(1000)
+                .build()
+        ) {
+            for (int i = 0; i < rows; i++) {
+                Group g = factory.newGroup();
+                if (i != 2005) {
+                    g.append("v", i * 10);
+                }
+                writer.write(g);
+            }
+        }
+        byte[] data = out.toByteArray();
+        StoragePath path = StoragePath.of("memory://bucket/multi-page.parquet");
+        StorageObject so = createStorageObject(data, path);
+        long[] sparsePositions = { 2001, 2005, 2010 };
+        long[] allPositions = new long[rows];
+        for (int i = 0; i < rows; i++) {
+            allPositions[i] = i;
+        }
+        try (
+            ColumnExtractor extractor = newFullFileExtractor(so);
+            IntBlock dense = (IntBlock) extractor.extract("v", allPositions, blockFactory);
+            IntBlock sparse = (IntBlock) extractor.extract("v", sparsePositions, blockFactory)
+        ) {
+            assertEquals(3, sparse.getPositionCount());
+            for (int i = 0; i < sparsePositions.length; i++) {
+                int pos = (int) sparsePositions[i];
+                assertEquals(dense.isNull(pos), sparse.isNull(i));
+                if (dense.isNull(pos) == false) {
+                    assertEquals(dense.getInt(pos), sparse.getInt(i));
+                }
+            }
+        }
+        OffsetIndex oi;
+        try (
+            ParquetFileReader fr = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(so, footerByteCache, blockFactory.breaker()),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            oi = fr.readOffsetIndex(fr.getFooter().getBlocks().getFirst().getColumns().getFirst());
+        }
+        assertTrue("expected >= 4 pages", oi.getPageCount() >= 4);
+        StorageObject skippedBadSo = createStorageObject(corruptPagePayload(data, oi, 0), path);
+        try (
+            ParquetColumnExtractor extractor = newStrictExtractor(skippedBadSo);
+            IntBlock sparse = (IntBlock) extractor.extract("v", sparsePositions, blockFactory)
+        ) {
+            assertEquals(3, sparse.getPositionCount());
+            assertEquals(2001 * 10, sparse.getInt(0));
+            assertTrue(sparse.isNull(1));
+            assertEquals(2010 * 10, sparse.getInt(2));
+        }
+        StorageObject badSo = createStorageObject(corruptPagePayload(data, oi, 2), path);
+        try (ParquetColumnExtractor extractor = newStrictExtractor(badSo)) {
+            ParquetDecodingException thrown = expectThrows(
+                ParquetDecodingException.class,
+                () -> extractor.extract("v", sparsePositions, blockFactory)
+            );
+            assertThat(thrown.getMessage(), allOf(containsString("multi-page.parquet"), containsString("SNAPPY")));
+        }
+    }
+
+    private ParquetColumnExtractor newStrictExtractor(StorageObject so) throws IOException {
+        return new ParquetColumnExtractor(so, new ParquetFormatReader(blockFactory), loadFooter(so), ErrorPolicy.STRICT);
+    }
+
+    private static byte[] corruptPagePayload(byte[] data, OffsetIndex oi, int pageIndex) throws IOException {
+        byte[] damaged = data.clone();
+        int pageOffset = Math.toIntExact(oi.getOffset(pageIndex));
+        int pageLen = oi.getCompressedPageSize(pageIndex);
+        var in = new ByteArrayInputStream(damaged, pageOffset, pageLen);
+        int before = in.available();
+        Util.readPageHeader(in);
+        for (int i = pageOffset + (before - in.available()); i < pageOffset + pageLen; i++) {
+            damaged[i] ^= 0x5A;
+        }
+        return damaged;
     }
 
     public void testExtractInOrder() throws IOException {
@@ -366,9 +463,9 @@ public class ParquetColumnExtractorTests extends ESTestCase {
     }
 
     /**
-     * A DECLARED column whose file type cannot be read as declared (int64 for a declared ip) follows the policy on the
-     * deferred path as on the eager one: {@code fail_fast} fails, a lenient policy null-fills with one detail however
-     * many batches are extracted.
+     * A DECLARED column whose file type cannot be read as declared (int64 for a declared boolean) follows the policy on
+     * the deferred path as on the eager one: {@code fail_fast} fails, a lenient policy null-fills with one detail
+     * however many batches are extracted.
      */
     public void testDeferredDeclaredUncoercibleColumnFollowsErrorMode() throws IOException {
         byte[] data = writeSingleInt64File(new long[] { 5L, 7L, 9L });
@@ -378,13 +475,13 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, loadFooter(so), ErrorPolicy.STRICT)) {
             Exception e = expectThrows(
                 Exception.class,
-                () -> extractor.extract(new String[] { "v" }, new DataType[] { DataType.IP }, positions, blockFactory)
+                () -> extractor.extract(new String[] { "v" }, new DataType[] { DataType.BOOLEAN }, positions, blockFactory)
             );
-            assertThat(e.getMessage(), containsString("cannot be read as its declared type [ip]"));
+            assertThat(e.getMessage(), containsString("cannot be read as its declared type [boolean]"));
         }
         try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, loadFooter(so), ErrorPolicy.PERMISSIVE)) {
             for (int batch = 0; batch < 2; batch++) {
-                Block[] blocks = extractor.extract(new String[] { "v" }, new DataType[] { DataType.IP }, positions, blockFactory);
+                Block[] blocks = extractor.extract(new String[] { "v" }, new DataType[] { DataType.BOOLEAN }, positions, blockFactory);
                 try (Block block = blocks[0]) {
                     assertTrue(block.areAllValuesNull());
                 }
@@ -394,7 +491,7 @@ public class ParquetColumnExtractorTests extends ESTestCase {
         assertEquals(
             "one detail across batches, got: " + warnings,
             1,
-            warnings.stream().filter(w -> w.equals("column [v]: [long] in the file, [ip] in the query")).count()
+            warnings.stream().filter(w -> w.equals("column [v]: [long] in the file, [boolean] in the query")).count()
         );
         assertTrue(
             "the eager scan's summary, got: " + warnings,
@@ -752,6 +849,146 @@ public class ParquetColumnExtractorTests extends ESTestCase {
             for (int i = 0; i < positions.length; i++) {
                 assertIntListRow(ints, i, (int) positions[i]);
             }
+        }
+    }
+
+    private static LimitedBreaker closeFaultBreaker(
+        AtomicInteger closeReleases,
+        int throwAtRelease,
+        AtomicBoolean threw,
+        @org.elasticsearch.core.Nullable String extraFrameSuffix,
+        String message
+    ) {
+        return new LimitedBreaker("close-fault", ByteSizeValue.ofMb(64)) {
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                super.addWithoutBreaking(bytes);
+                if (bytes < 0) {
+                    boolean match = StackWalker.getInstance().walk(frames -> {
+                        boolean[] flags = new boolean[2];
+                        flags[1] = extraFrameSuffix == null;
+                        frames.forEach(f -> {
+                            if (f.getClassName().endsWith("ParquetReadFailures")
+                                && f.getMethodName().equals("closeConsumedOrReleaseReplacement")) {
+                                flags[0] = true;
+                            }
+                            if (extraFrameSuffix != null
+                                && f.getClassName().endsWith(extraFrameSuffix)
+                                && f.getMethodName().equals("closeInternal")) {
+                                flags[1] = true;
+                            }
+                        });
+                        return flags[0] && flags[1];
+                    });
+                    if (match && closeReleases.incrementAndGet() == throwAtRelease && threw.compareAndSet(false, true)) {
+                        throw new AssertionError(message);
+                    }
+                }
+            }
+        };
+    }
+
+    public void testStitchAndGatherCloseErrorReleasesOnceWithoutDoubleClose() throws IOException {
+        byte[] data = writeMultiRowGroupFile(2000);
+        StorageObject so = createStorageObject(data);
+        ParquetMetadata fullFooter = loadFooter(so);
+        assertTrue("expected at least 3 row groups, got " + fullFooter.getBlocks().size(), fullFooter.getBlocks().size() >= 3);
+
+        long pos0 = 1L;
+        long pos1 = fullFooter.getBlocks().get(0).getRowCount() + 1L;
+        long pos2 = fullFooter.getBlocks().get(0).getRowCount() + fullFooter.getBlocks().get(1).getRowCount() + 1L;
+
+        AtomicInteger closeReleases = new AtomicInteger();
+        AtomicBoolean threwOnMiddleChunk = new AtomicBoolean();
+        LimitedBreaker breaker = closeFaultBreaker(closeReleases, 2, threwOnMiddleChunk, null, "middle chunk close boom");
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {
+            AssertionError err = expectThrows(
+                AssertionError.class,
+                () -> extractor.extract("v", new long[] { pos0, pos1, pos2 }, trackingFactory)
+            );
+            assertEquals("middle chunk close boom", err.getMessage());
+            assertTrue("expected middle chunk close failure to trigger", threwOnMiddleChunk.get());
+            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+            assertEquals("all bucket blocks and replacement must be released", 0L, breaker.getUsed());
+        }
+
+        // Verify stitchAndGather's single-source closeConsumedOrReleaseReplacement(filtered, toClose)
+        // uses fixed-arity close without allocating a Releasable[] varargs array.
+        AtomicBoolean checkedToClose = new AtomicBoolean();
+        AtomicBoolean toCloseNoVarargs = new AtomicBoolean();
+        LimitedBreaker singleCloseCheckBreaker = new LimitedBreaker("single-close-check", ByteSizeValue.ofMb(64)) {
+            final AtomicInteger closes = new AtomicInteger();
+
+            @Override
+            public void addWithoutBreaking(long bytes) {
+                super.addWithoutBreaking(bytes);
+                if (bytes < 0
+                    && StackWalker.getInstance()
+                        .walk(
+                            frames -> frames.anyMatch(
+                                f -> f.getClassName().endsWith("ParquetReadFailures")
+                                    && f.getMethodName().equals("closeConsumedOrReleaseReplacement")
+                            )
+                        )
+                    && closes.incrementAndGet() == 4) {
+                    checkedToClose.set(true);
+                    toCloseNoVarargs.set(PageColumnReaderCorrectnessTests.hasNoParquetReadFailuresVarargsOnStack());
+                }
+            }
+        };
+        BlockFactory checkFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(singleCloseCheckBreaker).build();
+        ParquetFormatReader checkReader = new ParquetFormatReader(checkFactory);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, checkReader, fullFooter, ErrorPolicy.PERMISSIVE)) {
+            try (Block result = extractor.extract("v", new long[] { pos0, pos1, pos2 }, checkFactory)) {
+                assertEquals(3, result.getPositionCount());
+            }
+            assertTrue("expected closeConsumedOrReleaseReplacement(filtered, toClose) to run", checkedToClose.get());
+            assertTrue("stitchAndGather single-source close must not allocate varargs array", toCloseNoVarargs.get());
+            assertEquals(0L, singleCloseCheckBreaker.getUsed());
+        }
+    }
+
+    public void testDecodeListCloseErrorReleasesOnceWithoutDoubleClose() throws IOException {
+        byte[] data = writeIntListFile(20);
+        StorageObject so = createStorageObject(data);
+        ParquetMetadata fullFooter = loadFooter(so);
+
+        AtomicInteger closeReleases = new AtomicInteger();
+        AtomicBoolean threwOnMiddleChunk = new AtomicBoolean();
+        LimitedBreaker breaker = closeFaultBreaker(closeReleases, 2, threwOnMiddleChunk, "Vector", "middle list chunk close boom");
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {
+            AssertionError err = expectThrows(
+                AssertionError.class,
+                () -> extractor.extract("vals", new long[] { 1L, 3L, 5L }, trackingFactory)
+            );
+            assertEquals("middle list chunk close boom", err.getMessage());
+            assertTrue("expected middle list chunk close failure to trigger", threwOnMiddleChunk.get());
+            assertEquals("no double-release failure may be suppressed", 0, err.getSuppressed().length);
+            assertEquals("all list chunks and replacement must be released", 0L, breaker.getUsed());
+        }
+    }
+
+    public void testDecodeListConcatErrorReleasesChunks() throws IOException {
+        byte[] data = writeIntListFile(20);
+        StorageObject so = createStorageObject(data);
+        ParquetMetadata fullFooter = loadFooter(so);
+
+        AtomicBoolean threwOnConcat = new AtomicBoolean();
+        LimitedBreaker concatErrorBreaker = PageColumnReaderCorrectnessTests.concatErrorBreaker(threwOnConcat, "list concat OOM");
+        BlockFactory trackingFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(concatErrorBreaker).build();
+        ParquetFormatReader reader = new ParquetFormatReader(trackingFactory);
+        try (ColumnExtractor extractor = new ParquetColumnExtractor(so, reader, fullFooter, ErrorPolicy.PERMISSIVE)) {
+            OutOfMemoryError err = expectThrows(
+                OutOfMemoryError.class,
+                () -> extractor.extract("vals", new long[] { 1L, 3L, 5L }, trackingFactory)
+            );
+            assertEquals("list concat OOM", err.getMessage());
+            assertTrue("expected list concat Error to trigger", threwOnConcat.get());
+            assertEquals("all list chunks must be released on Error", 0L, concatErrorBreaker.getUsed());
         }
     }
 

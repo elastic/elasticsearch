@@ -1337,7 +1337,6 @@ id_left:integer | name_left:keyword | extra1:keyword | other1:keyword | other2:i
 // The renamed unmapped field is not a key: it is the RENAME before the join that matters. language_code is unmapped on the left, where it
 // holds 1, 2 and 3, and the lookup has it, so the condition binds it to the lookup and every row gets 3.
 lookupJoinExpressionAfterRenameOfUnmappedFieldWithKeyOfTheLookup
-skip_columnar: dynamic:false unmapped fields are dropped at ingest in columnar mode (no _ignored_source), so unmapped_fields=load has nothing to read - lossy by design
 required_capability: join_lookup_v12
 required_capability: lookup_join_on_boolean_expression
 required_capability: optional_fields_v5
@@ -1363,7 +1362,6 @@ FROM partial_mapping_sample_data
 // three rows by timestamp, and language_code is the 4 of the lookup, for the row of lname == language_name. The key lname is not unmapped
 // either.
 lookupJoinExpressionAfterRenameOfUnmappedFieldWithFieldUsedBeforeTheJoin
-skip_columnar: dynamic:false unmapped fields are dropped at ingest in columnar mode (no _ignored_source), so unmapped_fields=load has nothing to read - lossy by design
 required_capability: join_lookup_v12
 required_capability: lookup_join_on_boolean_expression
 required_capability: optional_fields_v5

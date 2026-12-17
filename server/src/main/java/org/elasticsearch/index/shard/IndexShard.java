@@ -200,6 +200,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.Lock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -2140,6 +2141,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     ///
     /// Note that `RESHARD_SPLIT` recoveries are currently not supported (support will be added via elasticsearch-team#2801).
     ///
+    /// Every accepted request also notifies [IndexEventListener#onRecoveryCancellationRequested].
+    ///
     /// @throws IndexShardNotRecoveringException if the shard is not in `CREATED` or `RECOVERING` state
     /// @throws IllegalStateException if the ongoing recovery is not of a supported type
     public void requestRecoveryCancellation() {
@@ -2155,6 +2158,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 );
             }
         }
+        indexEventListener.onRecoveryCancellationRequested(this);
     }
 
     /// Returns whether a cancellation has been requested via [#requestRecoveryCancellation].
@@ -2186,18 +2190,22 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         final ActionListener<Void> finalListener = ActionListener.runBefore(listener, () -> subscribableListener.onResponse(null));
 
         try {
-            // Some engine implementations try to acquire the engine reset write lock during refresh: in case something else is holding the
-            // engine read lock at the same time then the refresh is a no-op for those engines. Here we acquire the engine reset write lock
-            // upfront to guarantee that the next refresh will be executed because some logic (like ShardFieldStats and
-            // RefreshShardFieldStatsListener) depend on the success of this "post_recovery" refresh.
-            engineResetLock.writeLock().lock();
+            // Some engine implementations require holding a lock upfront (e.g., the engine reset write lock) to guarantee that the
+            // "post_recovery" refresh executes its refresh listeners. We need this because downstream logic (like ShardFieldStats and
+            // RefreshShardFieldStatsListener) depends on the success of this "post_recovery" refresh.
+            final Lock postRecoveryRefreshLock = withEngine(Engine::postRecoveryRefreshLock);
+            if (postRecoveryRefreshLock != null) {
+                postRecoveryRefreshLock.lock();
+            }
             try {
-                // we need to refresh again to expose all operations that were index until now. Otherwise
+                // we need to refresh again to expose all operations that were indexed until now. Otherwise,
                 // we may not expose operations that were indexed with a refresh listener that was immediately
                 // responded to in addRefreshListener.
                 withEngine(engine -> engine.refresh("post_recovery"));
             } finally {
-                engineResetLock.writeLock().unlock();
+                if (postRecoveryRefreshLock != null) {
+                    postRecoveryRefreshLock.unlock();
+                }
             }
             checkAndCallWaitForEngineOrClosedShardListeners();
 
@@ -5306,6 +5314,15 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     @Deprecated
     public void waitForSegmentGeneration(long segmentGeneration, ActionListener<Long> listener) {
         waitForPrimaryTermAndGeneration(getOperationPrimaryTerm(), segmentGeneration, listener);
+    }
+
+    /// Notifies listeners waiting on [#waitForEngineOrClosedShard(ActionListener)] once an unpromotable shard's engine
+    /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
+    public void notifyEngineOpenedForUnpromotableRecovery() {
+        assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
+        assert withEngineOrNull(Objects::nonNull) || state == IndexShardState.CLOSED
+            : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
+        checkAndCallWaitForEngineOrClosedShardListeners();
     }
 
     private void checkAndCallWaitForEngineOrClosedShardListeners() {

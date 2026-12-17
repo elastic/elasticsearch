@@ -1,0 +1,5 @@
+pr: 164880
+summary: Stop deprecation indexing from hanging node close
+area: Infra/Logging
+type: bug
+issues: []

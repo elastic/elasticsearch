@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.core.ilm;
 
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.downsample.DownsampleAction;
 import org.elasticsearch.action.downsample.DownsampleConfig;
@@ -32,6 +33,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.action.downsample.DownsampleConfig.generateDownsampleIndexName;
 import static org.elasticsearch.cluster.metadata.DataStreamTestHelper.newInstance;
+import static org.elasticsearch.cluster.metadata.IndexMetadata.DownsampleTaskStatus.STARTED;
 import static org.elasticsearch.cluster.metadata.LifecycleExecutionState.ILM_CUSTOM_METADATA_KEY;
 import static org.elasticsearch.common.IndexNameGenerator.generateValidIndexName;
 import static org.elasticsearch.xpack.core.ilm.DownsampleAction.DOWNSAMPLED_INDEX_PREFIX;
@@ -239,6 +241,53 @@ public class DownsampleStepTests extends AbstractStepTestCase<DownsampleStep> {
         assertThat(listenerIsCalled.get(), is(true));
     }
 
+    public void testPerformActionResumesWithTheSamplingMethodOfTheTarget() {
+        DownsampleConfig.SamplingMethod targetMethod = randomFrom(DownsampleConfig.SamplingMethod.values());
+        DownsampleConfig.SamplingMethod configuredMethod = targetMethod == DownsampleConfig.SamplingMethod.AGGREGATE
+            ? DownsampleConfig.SamplingMethod.LAST_VALUE
+            : randomFrom(DownsampleConfig.SamplingMethod.AGGREGATE, null);
+        DownsampleStep step = new DownsampleStep(
+            randomStepKey(),
+            randomStepKey(),
+            ConfigTestHelpers.randomInterval(),
+            DownsampleAction.DEFAULT_WAIT_TIMEOUT,
+            configuredMethod,
+            client
+        );
+        String sourceIndexName = randomAlphaOfLength(10);
+        IndexMetadata sourceIndexMetadata = getIndexMetadata(sourceIndexName, randomAlphaOfLength(5), step);
+        String downsampleIndex = sourceIndexMetadata.getLifecycleExecutionState().downsampleIndexName();
+
+        IndexMetadata downsampleIndexMetadata = IndexMetadata.builder(downsampleIndex)
+            .settings(
+                settings(IndexVersion.current()).put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey(), STARTED)
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, sourceIndexName)
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY, sourceIndexMetadata.getIndexUUID())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY, step.getFixedInterval().toString())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_METHOD_KEY, targetMethod.toString())
+            )
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        ProjectState state = projectStateFromProject(
+            ProjectMetadata.builder(randomProjectIdOrDefault()).put(sourceIndexMetadata, true).put(downsampleIndexMetadata, true)
+        );
+
+        SetOnce<DownsampleAction.Request> seenRequest = new SetOnce<>();
+        Mockito.doAnswer(invocation -> {
+            seenRequest.set((DownsampleAction.Request) invocation.getArguments()[1]);
+            @SuppressWarnings("unchecked")
+            ActionListener<AcknowledgedResponse> listener = (ActionListener<AcknowledgedResponse>) invocation.getArguments()[2];
+            listener.onResponse(AcknowledgedResponse.of(true));
+            return null;
+        }).when(projectClient).execute(Mockito.any(), Mockito.any(), Mockito.any());
+
+        step.performAction(sourceIndexMetadata, state, null, ActionListener.noop());
+
+        assertDownsampleActionRequest(seenRequest.get(), sourceIndexName);
+        assertThat(seenRequest.get().getDownsampleConfig().getSamplingMethodOrDefault(), is(targetMethod));
+    }
+
     public void testNextStepKey() {
         String sourceIndexName = randomAlphaOfLength(10);
         String lifecycleName = randomAlphaOfLength(5);
@@ -276,6 +325,7 @@ public class DownsampleStepTests extends AbstractStepTestCase<DownsampleStep> {
                         ProjectId projectId,
                         String indexName,
                         String downsampleIndexName,
+                        DownsampleConfig.SamplingMethod samplingMethod,
                         ActionListener<Void> listener
                     ) {
                         listener.onResponse(null);
@@ -304,6 +354,7 @@ public class DownsampleStepTests extends AbstractStepTestCase<DownsampleStep> {
                         ProjectId projectId,
                         String indexName,
                         String downsampleIndexName,
+                        DownsampleConfig.SamplingMethod samplingMethod,
                         ActionListener<Void> listener
                     ) {
                         listener.onFailure(

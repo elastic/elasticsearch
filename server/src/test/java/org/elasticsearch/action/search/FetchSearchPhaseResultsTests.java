@@ -11,11 +11,15 @@ package org.elasticsearch.action.search;
 import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.breaker.PeakRecordingCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.SearchHitRamUsageEstimator;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.fetch.FetchSearchResult;
+import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
@@ -175,6 +179,101 @@ public class FetchSearchPhaseResultsTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
+    public void testChargeOfALocalShardIsTakenOverNotChargedAgain() {
+        CircuitBreaker breaker = requestBreaker("1gb");
+        FetchSearchResult result = fetchResult(0, randomIntBetween(1, 4));
+        try (FetchSearchPhaseResults results = new FetchSearchPhaseResults(1, breaker)) {
+            chargeLikeALocalShard(result, breaker);
+
+            results.reserve(result);
+            // The shard's charge plus the rest of the hits, which comes to what estimating them would charge.
+            assertThat("reserve must not charge these hits a second time", breaker.getUsed(), equalTo(hitBytes(result)));
+
+            // The shard releases once the response is handled, which must leave the charge to the coordinator.
+            result.releaseCircuitBreakerBytes();
+            assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
+
+            results.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        } finally {
+            result.decRef();
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    public void testChargeOfAShardOnItsQueryBreakerMovesToTheCoordinatorsBreaker() {
+        PeakRecordingCircuitBreaker breaker = new PeakRecordingCircuitBreaker(requestBreaker("1gb"));
+        // The shard's fetch charges the breaker of its query, which counts every byte on the node's request breaker too.
+        QueryScheduler scheduler = new QueryScheduler(System::nanoTime, breaker);
+        TaskId queryId = new TaskId("node", 1);
+        FetchSearchResult result = fetchResult(0, randomIntBetween(1, 4));
+        try (
+            QueryScheduler.QueryPart part = scheduler.part(queryId, 1);
+            FetchSearchPhaseResults results = new FetchSearchPhaseResults(1, breaker)
+        ) {
+            chargeLikeALocalShard(result, part.breaker());
+
+            results.reserve(result);
+            assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
+            assertThat("moving the charge must never count it twice", breaker.peak(), equalTo(hitBytes(result)));
+            // Another request could charge bytes released on the way before they are added back.
+            assertThat("moving the charge must never release it on the way", breaker.released(), equalTo(0L));
+            assertThat("the query no longer holds the hits", scheduler.memoryBytes(queryId), equalTo(0L));
+
+            // The query breaker asserts that the query never releases more than it charged.
+            result.releaseCircuitBreakerBytes();
+            assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
+            results.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        } finally {
+            result.decRef();
+        }
+    }
+
+    public void testLocalShardKeepsItsChargeWhenTheRestOfTheHitsTrips() {
+        CircuitBreaker breaker = requestBreaker("1mb");
+        FetchSearchResult result = fetchResult(0, 1);
+        try (FetchSearchPhaseResults results = new FetchSearchPhaseResults(1, breaker)) {
+            long shardCharge = chargeLikeALocalShard(result, breaker);
+            // Leaves less room than the rest of one hit takes.
+            long filler = breaker.getLimit() - breaker.getUsed() - SearchHitRamUsageEstimator.BASE_BYTES + 1;
+            breaker.addWithoutBreaking(filler);
+
+            expectThrows(CircuitBreakingException.class, () -> results.reserve(result));
+            assertFalse(result.isChargedOnCoordinator());
+            assertThat(breaker.getUsed(), equalTo(shardCharge + filler));
+
+            result.releaseCircuitBreakerBytes();
+            assertThat(breaker.getUsed(), equalTo(filler));
+            results.close();
+            assertThat(breaker.getUsed(), equalTo(filler));
+        } finally {
+            result.decRef();
+        }
+    }
+
+    public void testChargeTakenOverBeforeTheShardReleasesIsReservedLater() {
+        // A single shard's hits wait for the fetch phase to be reserved, and the shard releases its charge before then.
+        CircuitBreaker breaker = requestBreaker("1gb");
+        FetchSearchResult result = fetchResult(0, randomIntBetween(1, 4));
+        try (FetchSearchPhaseResults results = new FetchSearchPhaseResults(1, breaker)) {
+            chargeLikeALocalShard(result, breaker);
+            FetchSearchPhaseResults.takeOverLocalShardCharge(result, breaker);
+            assertTrue(result.isChargedOnCoordinator());
+            result.releaseCircuitBreakerBytes();
+            assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
+
+            results.reserve(result);
+            assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
+            assertFalse("the collection owns the charge now", result.isChargedOnCoordinator());
+
+            results.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        } finally {
+            result.decRef();
+        }
+    }
+
     public void testShardArrivingAfterReleaseGivesItsChargeStraightBack() {
         CircuitBreaker breaker = requestBreaker("1gb");
         FetchSearchResult early = fetchResult(0, 2);
@@ -275,6 +374,22 @@ public class FetchSearchPhaseResultsTests extends ESTestCase {
         for (SearchHit hit : result.hits().getHits()) {
             bytes += hit.ramBytesUsed();
         }
+        return bytes;
+    }
+
+    /**
+     * Charges the hits of {@code result} the way the fetch of a shard on this node does, leaving the charge on the result for the
+     * shard to release once the response is handled.
+     *
+     * @return the bytes charged
+     */
+    static long chargeLikeALocalShard(FetchSearchResult result, CircuitBreaker breaker) {
+        long bytes = 0L;
+        for (SearchHit hit : result.hits().getHits()) {
+            bytes += hit.rawSourceLength() + SearchHitRamUsageEstimator.estimateSubPhaseOutput(hit);
+        }
+        breaker.addEstimateBytesAndMaybeBreak(bytes, "fetch");
+        result.setSearchHitsSizeBytes(bytes, breaker);
         return bytes;
     }
 

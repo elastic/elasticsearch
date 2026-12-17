@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170398
+summary: Merge what lists, maps and structs hold across a dataset's files
+type: enhancement

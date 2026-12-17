@@ -42,6 +42,7 @@ import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.ToXContent;
@@ -90,7 +91,6 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
@@ -1369,16 +1369,67 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
         value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
     )
     public void testCannotJoinClusterWithDifferentUUID() {
+        checkJoiningClusterWithDifferentUUIDAfterRestart(Set.of(DiscoveryNodeRole.MASTER_ROLE));
+    }
+
+    @TestLogging(
+        reason = "test includes assertions about JoinHelper logging",
+        value = "org.elasticsearch.cluster.coordination.JoinHelper:INFO"
+    )
+    public void testDataOnlyNodeCannotJoinClusterWithDifferentUUIDAfterRestart() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        checkJoiningClusterWithDifferentUUIDAfterRestart(Set.of(DiscoveryNodeRole.DATA_ROLE));
+    }
+
+    public void testCoordinatingOnlyNodeCanJoinClusterWithDifferentUUIDAfterRestart() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        checkJoiningClusterWithDifferentUUIDAfterRestart(Set.of());
+    }
+
+    private void checkJoiningClusterWithDifferentUUIDAfterRestart(Set<DiscoveryNodeRole> joiningNodeRoles) {
         try (Cluster cluster1 = new Cluster(randomIntBetween(1, 3))) {
             cluster1.runRandomly();
             cluster1.stabilise();
 
             final ClusterNode nodeInOtherCluster;
+            final String originalClusterUuid;
             try (Cluster cluster2 = new Cluster(3)) {
                 cluster2.runRandomly();
                 cluster2.stabilise();
 
-                nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                if (joiningNodeRoles.contains(DiscoveryNodeRole.DATA_ROLE)) {
+                    nodeInOtherCluster = cluster2.addMasterIneligibleDataNode();
+                } else if (joiningNodeRoles.isEmpty()) {
+                    final int nodeIndex = nextNodeIndex.getAndIncrement();
+                    nodeInOtherCluster = cluster2.new ClusterNode(
+                        nodeIndex, createDiscoveryNode(nodeIndex, Set.of()), cluster2::createFreshPersistedState, NodeRoles.noRoles(),
+                        () -> new StatusInfo(StatusInfo.Status.HEALTHY, "healthy-info")
+                    );
+                    cluster2.clusterNodes.add(nodeInOtherCluster);
+                } else {
+                    nodeInOtherCluster = randomFrom(cluster2.clusterNodes);
+                }
+
+                if (nodeInOtherCluster.getLocalNode().isMasterNode()) {
+                    originalClusterUuid = nodeInOtherCluster.getLastAppliedClusterState().metadata().clusterUUID();
+                } else {
+                    // Stop immediately after the first commit handler, before any queued metadata write can run.
+                    final var taskQueue = cluster2.deterministicTaskQueue;
+                    final long joinDeadline = taskQueue.getCurrentTimeMillis() + DEFAULT_STABILISATION_TIME;
+                    while (nodeInOtherCluster.coordinator.getApplierState().metadata().clusterUUIDCommitted() == false) {
+                        if (taskQueue.hasRunnableTasks()) {
+                            taskQueue.runRandomTask();
+                        } else {
+                            taskQueue.advanceTime();
+                            assertThat("node did not receive a commit", taskQueue.getCurrentTimeMillis(), lessThanOrEqualTo(joinDeadline));
+                        }
+                    }
+                    final ClusterState joinedState = nodeInOtherCluster.coordinator.getApplierState();
+                    assertTrue(joinedState.nodes().nodeExists(nodeInOtherCluster.getLocalNode()));
+                    originalClusterUuid = joinedState.metadata().clusterUUID();
+                    cluster2.removeNode(nodeInOtherCluster);
+                    cluster2.runFor(DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "draining requests to the stopped node");
+                }
             }
 
             final ClusterNode newNode = cluster1.new ClusterNode(
@@ -1393,6 +1444,14 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             );
 
             cluster1.clusterNodes.add(newNode);
+
+            if (joiningNodeRoles.isEmpty()) {
+                cluster1.stabilise();
+                final String joinedClusterUuid = newNode.getLastAppliedClusterState().metadata().clusterUUID();
+                assertNotEquals(originalClusterUuid, joinedClusterUuid);
+                assertEquals(cluster1.getAnyLeader().getLastAppliedClusterState().metadata().clusterUUID(), joinedClusterUuid);
+                return;
+            }
 
             try (var mockLog = MockLog.capture(JoinHelper.class)) {
                 mockLog.addExpectation(
@@ -2171,39 +2230,39 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             final var dataNodeId = cluster.addMasterIneligibleDataNode().getId();
             cluster.runRandomly();
             cluster.stabilise();
-            final ClusterNode dataNode = cluster.getNodeById(dataNodeId); // random reboots may have replaced it
+            final ClusterNode dataNode = cluster.getNodeById(dataNodeId);
+            final ClusterState previousCommit = dataNode.getLastAppliedClusterState();
+            assertTrue(previousCommit.metadata().clusterUUIDCommitted());
 
-            final ClusterNode leader = cluster.getAnyLeader();
-            final long finalValue = randomLong();
-            leader.submitValue(finalValue);
+            final long newValue = randomValueOtherThan(value(previousCommit), CoordinatorTests::randomLong);
+            cluster.getAnyLeader().submitValue(newValue);
             cluster.stabilise(DEFAULT_CLUSTER_STATE_UPDATE_DELAY);
 
-            assertThat(
-                "data node is not in the voting configuration",
-                leader.getLastAppliedClusterState().getLastCommittedConfiguration().getNodeIds(),
-                not(hasItem(dataNode.getId()))
-            );
+            final ClusterState committedState = dataNode.getLastAppliedClusterState();
+            assertThat(value(committedState), is(newValue));
+            assertThat(committedState.version(), greaterThan(previousCommit.version()));
+            assertThat(committedState.getLastCommittedConfiguration().getNodeIds(), not(hasItem(dataNode.getId())));
 
-            final long currentTerm = dataNode.persistedState.getCurrentTerm();
-            final long lastAcceptedVersion = dataNode.persistedState.getLastAcceptedState().version();
-            assertThat(value(dataNode.persistedState.getLastAcceptedState()), is(finalValue));
-
+            final var staleConfiguration = new VotingConfiguration(Set.of(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID));
             dataNode.close();
-            final ClusterNode restartedNode = dataNode.restartedNode();
+            final ClusterNode restartedNode = dataNode.restartedNode(metadata -> {
+                // Inspect the saved metadata before data-only startup reduces it to the fields needed for coordination.
+                assertEquals(committedState.metadata().persistentSettings(), metadata.persistentSettings());
+                assertEquals(committedState.metadata().clusterUUID(), metadata.clusterUUID());
+                assertTrue(metadata.clusterUUIDCommitted());
+                assertEquals(staleConfiguration, metadata.coordinationMetadata().getLastAcceptedConfiguration());
+                assertEquals(staleConfiguration, metadata.coordinationMetadata().getLastCommittedConfiguration());
+                return metadata;
+            }, Function.identity(), dataNode.nodeSettings);
             cluster.clusterNodes.replaceAll(cn -> cn == dataNode ? restartedNode : cn);
 
-            // the restarted node has loaded everything that the original node accepted
             final ClusterState loadedState = restartedNode.persistedState.getLastAcceptedState();
-            assertThat(restartedNode.persistedState.getCurrentTerm(), equalTo(currentTerm));
-            assertThat(loadedState.version(), equalTo(lastAcceptedVersion));
-            assertThat(value(loadedState), is(finalValue));
-
-            // the voting configuration is not persisted, since this node's state may not be up to date and it must not win an election
-            final var staleConfiguration = new VotingConfiguration(Set.of(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID));
-            assertThat(loadedState.getLastAcceptedConfiguration(), equalTo(staleConfiguration));
-            assertThat(loadedState.getLastCommittedConfiguration(), equalTo(staleConfiguration));
+            assertEquals(committedState.term(), restartedNode.persistedState.getCurrentTerm());
+            assertEquals(committedState.term(), loadedState.term());
+            assertEquals(committedState.version(), loadedState.version());
 
             cluster.stabilise();
+            assertThat(value(restartedNode.getLastAppliedClusterState()), is(newValue));
         }
     }
 
@@ -2214,12 +2273,13 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
             cluster.stabilise();
             final ClusterNode dataNode = cluster.getNodeById(dataNodeId); // random reboots may have replaced it
 
-            final long versionBefore = dataNode.persistedState.getLastAcceptedState().version();
-            cluster.getAnyLeader().submitValue(randomLong());
+            final ClusterState previousCommit = dataNode.getLastAppliedClusterState();
+            final long newValue = randomValueOtherThan(value(previousCommit), CoordinatorTests::randomLong);
+            cluster.getAnyLeader().submitValue(newValue);
 
-            // Run tasks one at a time until the data node accepts the new state, which is before the asynchronous write of it can run.
+            // Run until the commit handler queues the write, then stop before the asynchronous write can run.
             final var submitValueTimeMillis = cluster.deterministicTaskQueue.getCurrentTimeMillis();
-            while (dataNode.persistedState.getLastAcceptedState().version() == versionBefore) {
+            while (value(dataNode.coordinator.getApplierState()) != newValue) {
                 if (cluster.deterministicTaskQueue.hasRunnableTasks()) {
                     cluster.deterministicTaskQueue.runRandomTask();
                 } else {
@@ -2230,22 +2290,15 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                     );
                 }
             }
-            final long acceptedVersion = dataNode.persistedState.getLastAcceptedState().version();
-
-            // closing the node discards the pending write; we don't care here whether it sent the PublishResponse without waiting for this
+            // Closing the node discards its pending write.
             dataNode.close();
-            final ClusterNode restartedNode = dataNode.restartedNode(
-                // sometimes modify the metadata to trigger a rewrite on startup, ensuring that we don't write the published state
-                md -> randomBoolean() ? md : Metadata.builder(md).build(),
-                Function.identity(),
-                dataNode.nodeSettings
-            );
+            final ClusterNode restartedNode = dataNode.restartedNode();
             cluster.clusterNodes.replaceAll(cn -> cn == dataNode ? restartedNode : cn);
 
             assertThat(
-                "restarted from the older state on disk",
+                "restarted from the previous commit on disk",
                 restartedNode.persistedState.getLastAcceptedState().version(),
-                lessThan(acceptedVersion)
+                equalTo(previousCommit.version())
             );
             assertThat(
                 restartedNode.persistedState.getLastAcceptedState().getLastAcceptedConfiguration(),
@@ -2259,6 +2312,58 @@ public class CoordinatorTests extends AbstractCoordinatorTestCase {
                 is(value(cluster.getAnyLeader().getLastAppliedClusterState()))
             );
         }
+    }
+
+    /**
+     * A master-eligible node can restart without any roles, compact its disk state after observing a fresher commit, and rejoin as
+     * master-eligible while still respecting its past votes.
+     */
+    public void testMasterEligibleNodeRestartedWithoutRolesRetainsVotes() {
+        assumeTrue("requires role-dependent local persisted state", canRestartWithDifferentRoles());
+        try (Cluster cluster = new Cluster(randomIntBetween(3, 5))) {
+            cluster.runRandomly();
+            cluster.stabilise();
+
+            final ClusterNode leader = cluster.getAnyLeader();
+            final ClusterNode node = randomFrom(cluster.getAllNodesExcept(leader));
+            assertTrue(node.getLocalNode().isMasterNode());
+            final long term = node.persistedState.getCurrentTerm();
+            final long lastAcceptedTerm = node.persistedState.getLastAcceptedState().term();
+            final long lastAcceptedVersion = node.persistedState.getLastAcceptedState().version();
+            assertThat(term, greaterThan(0L));
+
+            node.close();
+            final ClusterNode coordinatingOnlyNode = node.restartedNode(Function.identity(), Function.identity(), NodeRoles.noRoles());
+            assertFalse(coordinatingOnlyNode.getLocalNode().isMasterNode());
+            assertFalse(coordinatingOnlyNode.getLocalNode().canContainData());
+            cluster.clusterNodes.replaceAll(cn -> cn == node ? coordinatingOnlyNode : cn);
+            cluster.stabilise();
+
+            coordinatingOnlyNode.close();
+            final ClusterNode promotedNode = coordinatingOnlyNode.restartedNodeWithRoles(ALL_ROLES_EXCEPT_VOTING_ONLY);
+            assertTrue(promotedNode.getLocalNode().isMasterNode());
+            cluster.clusterNodes.replaceAll(cn -> cn == coordinatingOnlyNode ? promotedNode : cn);
+
+            assertThat("term retained", promotedNode.persistedState.getCurrentTerm(), equalTo(term));
+            assertThat("accepted term retained", promotedNode.persistedState.getLastAcceptedState().term(), equalTo(lastAcceptedTerm));
+            assertThat(
+                "accepted version retained",
+                promotedNode.persistedState.getLastAcceptedState().version(),
+                equalTo(lastAcceptedVersion)
+            );
+            assertThat(
+                "cannot lead from the compacted state",
+                promotedNode.persistedState.getLastAcceptedState().getLastAcceptedConfiguration(),
+                equalTo(new VotingConfiguration(Set.of(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)))
+            );
+
+            cluster.stabilise();
+        }
+    }
+
+    @Override
+    protected boolean canRestartWithDifferentRoles() {
+        return true;
     }
 
     private ClusterState buildNewClusterStateWithVotingConfigExclusion(

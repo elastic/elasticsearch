@@ -73,6 +73,15 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
     // fields, numeric fields receiving text input). https://github.com/elastic/elasticsearch/issues/147610
     private static final Pattern FAILED_TO_CREATE_QUERY = Pattern.compile(".*failed to create query.*", Pattern.DOTALL);
 
+    // HIGHLIGHT ON * asks field caps for every field even after a narrowing KEEP. A subfield whose parent is unsupported in another
+    // index then resolves as unsupported instead of text/keyword, which leaves ON * with nothing to highlight.
+    // https://github.com/elastic/elasticsearch/issues/168681
+    private static final Pattern HIGHLIGHT_NO_FIELDS = Pattern.compile(
+        ".*HIGHLIGHT found no text or keyword fields to highlight; add an explicit ON clause.*",
+        Pattern.DOTALL
+    );
+    private static final Pattern HIGHLIGHT_ON_ALL_FIELDS = Pattern.compile("\\|\\s*HIGHLIGHT\\b[^|]*\\bON \\*", Pattern.CASE_INSENSITIVE);
+
     @Before
     public void setupRandomIndices() throws IOException {
         synchronized (GenerativeRandomMappingRestTest.class) {
@@ -228,6 +237,9 @@ public abstract class GenerativeRandomMappingRestTest extends GenerativeRestTest
         // when the target field has an incompatible type or is not indexed in the random mapping.
         // https://github.com/elastic/elasticsearch/issues/147610
         if (query != null && isAllowedError(errorMessage, FAILED_TO_CREATE_QUERY) && queryContainsFullTextFunction(query)) {
+            return true;
+        }
+        if (query != null && isAllowedError(errorMessage, HIGHLIGHT_NO_FIELDS) && HIGHLIGHT_ON_ALL_FIELDS.matcher(query).find()) {
             return true;
         }
         return false;

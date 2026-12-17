@@ -40,6 +40,8 @@ import java.util.Collections;
 import java.util.List;
 
 import static java.util.Collections.emptyList;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -249,12 +251,13 @@ public class CollapseBuilderTests extends AbstractXContentSerializingTestCase<Co
     }
 
     public void testBuildWithNullField() throws IOException {
-        SearchExecutionContext searchExecutionContext = mock(SearchExecutionContext.class);
-        String json = "{}";
-        try (XContentParser parser = createParser(JsonXContent.jsonXContent, json)) {
-            CollapseBuilder builder = CollapseBuilder.fromXContent(parser);
-            IllegalArgumentException exc = expectThrows(IllegalArgumentException.class, () -> builder.build(searchExecutionContext));
-            assertEquals("no collapse field specified", exc.getMessage());
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, "{}")) {
+            var ex = expectThrows(IllegalArgumentException.class, () -> CollapseBuilder.fromXContent(parser));
+            assertThat(ex.getMessage(), equalTo("Required one of fields [field], but none were specified."));
+        }
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, "{\"field\": null}")) {
+            var ex = expectThrows(IllegalArgumentException.class, () -> CollapseBuilder.fromXContent(parser));
+            assertThat(ex.getMessage(), containsString("field doesn't support values of type: VALUE_NULL"));
         }
     }
 

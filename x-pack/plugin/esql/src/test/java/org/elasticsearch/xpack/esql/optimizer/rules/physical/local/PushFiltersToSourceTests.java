@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -193,7 +194,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
                 Map.of(),
                 Map.of(),
                 null,
-                List.of(fieldAttr(c.name(), DataType.LONG), fieldAttr(name.name(), DataType.KEYWORD))
+                List.of(datasetColumn(c.name(), DataType.LONG, true), datasetColumn(name.name(), DataType.KEYWORD, true))
             )
         );
         FilterExec filterExec = new FilterExec(SRC, source, new And(SRC, likeC, likeName));
@@ -216,9 +217,17 @@ public class PushFiltersToSourceTests extends ESTestCase {
         ExternalSourceExec source = parquetSourceWithSplits(List.of(c)).withSchemaMap(
             Map.of(
                 StoragePath.of("file:///data/s.parquet"),
-                new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(fieldAttr(c.name(), DataType.KEYWORD))), null, null),
+                new SchemaReconciliation.FileSchemaInfo(
+                    new ExternalSchema(List.of(datasetColumn(c.name(), DataType.KEYWORD, true))),
+                    null,
+                    null
+                ),
                 StoragePath.of("file:///data/n.parquet"),
-                new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(fieldAttr(c.name(), DataType.LONG))), null, null)
+                new SchemaReconciliation.FileSchemaInfo(
+                    new ExternalSchema(List.of(datasetColumn(c.name(), DataType.LONG, true))),
+                    null,
+                    null
+                )
             )
         );
         FilterExec filterExec = new FilterExec(SRC, source, like);
@@ -335,7 +344,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
             Map.of(),
             Map.of(),
             null,
-            List.of(fieldAttr(column, type))
+            List.of(datasetColumn(column, type, true))
         );
     }
 

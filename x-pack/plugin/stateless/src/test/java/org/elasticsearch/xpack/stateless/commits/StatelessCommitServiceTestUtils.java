@@ -49,7 +49,7 @@ public class StatelessCommitServiceTestUtils {
 
     public static void logBlobReferences(StatelessCommitService statelessCommitService, ShardId shardId, Level logLevel) {
         final var commitState = statelessCommitService.getSafe(shardId);
-        logger.log(logLevel, "blob references of shard [{}]: {}", shardId, commitState.getPrimaryTermAndGenToBlobReferences());
+        logger.log(logLevel, "blob references of shard [{}]: {}", shardId, commitState.getBlobReferenceMap());
     }
 
     /**

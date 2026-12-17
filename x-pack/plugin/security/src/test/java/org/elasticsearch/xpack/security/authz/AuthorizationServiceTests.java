@@ -6,11 +6,13 @@
  */
 package org.elasticsearch.xpack.security.authz;
 
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.CompositeIndicesRequest;
 import org.elasticsearch.action.DocWriteRequest;
+import org.elasticsearch.action.IndicesRequest;
 import org.elasticsearch.action.LatchedActionListener;
 import org.elasticsearch.action.MockIndicesRequest;
 import org.elasticsearch.action.OriginalIndices;
@@ -33,6 +35,8 @@ import org.elasticsearch.action.admin.indices.mapping.put.TransportPutMappingAct
 import org.elasticsearch.action.admin.indices.recovery.RecoveryAction;
 import org.elasticsearch.action.admin.indices.recovery.RecoveryRequest;
 import org.elasticsearch.action.admin.indices.resolve.ResolveIndexAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverAction;
+import org.elasticsearch.action.admin.indices.rollover.RolloverRequest;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentsAction;
 import org.elasticsearch.action.admin.indices.segments.IndicesSegmentsRequest;
 import org.elasticsearch.action.admin.indices.settings.get.GetSettingsAction;
@@ -41,6 +45,9 @@ import org.elasticsearch.action.admin.indices.settings.put.TransportUpdateSettin
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.elasticsearch.action.admin.indices.shards.IndicesShardStoresRequest;
 import org.elasticsearch.action.admin.indices.shards.TransportIndicesShardStoresAction;
+import org.elasticsearch.action.admin.indices.shrink.ResizeRequest;
+import org.elasticsearch.action.admin.indices.shrink.ResizeType;
+import org.elasticsearch.action.admin.indices.shrink.TransportResizeAction;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsAction;
 import org.elasticsearch.action.admin.indices.stats.IndicesStatsRequest;
 import org.elasticsearch.action.admin.indices.template.put.PutIndexTemplateRequest;
@@ -54,6 +61,7 @@ import org.elasticsearch.action.bulk.SimulateBulkAction;
 import org.elasticsearch.action.bulk.SimulateBulkRequest;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.datastreams.ModifyDataStreamsAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
@@ -95,6 +103,7 @@ import org.elasticsearch.action.update.UpdateHelper;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -215,6 +224,7 @@ import org.elasticsearch.xpack.sql.action.SqlQueryAction;
 import org.elasticsearch.xpack.sql.action.SqlQueryRequest;
 import org.junit.Before;
 import org.mockito.ArgumentMatcher;
+import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -1940,6 +1950,881 @@ public class AuthorizationServiceTests extends ESTestCase {
         verifyNoMoreInteractions(auditTrail);
         verify(clusterService).state();
         verify(state, times(1)).metadata();
+    }
+
+    public void testModifyDataStreamsAuthorizesTheDataStreamInASecondPass() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", true, "manage");
+    }
+
+    public void testModifyDataStreamsDeniesWhenOnlyTheBackingIndexIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false);
+    }
+
+    public void testModifyDataStreamsAuthorizesAFailureStoreActionUnderTheFailuresSelector() {
+        assertModifyDataStreamsAuthorization(
+            DataStreamAction.addFailureStoreIndex("ds", "my-index"),
+            "ds::failures",
+            true,
+            "manage_failure_store"
+        );
+    }
+
+    public void testModifyDataStreamsDeniesADataActionWhenOnlyTheFailureStoreIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false, "manage_failure_store");
+    }
+
+    private void assertModifyDataStreamsAuthorization(
+        DataStreamAction action,
+        String expectedDataStreamName,
+        boolean granted,
+        String... dataStreamPrivileges
+    ) {
+        mockMetadataWithIndex("my-index");
+        final List<IndicesPrivileges> privileges = new ArrayList<>();
+        privileges.add(IndicesPrivileges.builder().indices("my-index").privileges("manage").build());
+        if (dataStreamPrivileges.length > 0) {
+            privileges.add(IndicesPrivileges.builder().indices(action.getDataStream()).privileges(dataStreamPrivileges).build());
+        }
+        final RoleDescriptor role = new RoleDescriptor("modify_ds", null, privileges.toArray(IndicesPrivileges[]::new), null);
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("test user", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ModifyDataStreamsAction.Request request = new ModifyDataStreamsAction.Request(
+            TEST_REQUEST_TIMEOUT,
+            TEST_REQUEST_TIMEOUT,
+            List.of(action)
+        );
+
+        if (granted) {
+            authorize(authentication, ModifyDataStreamsAction.NAME, request);
+        } else {
+            final ElasticsearchSecurityException e = expectThrows(
+                ElasticsearchSecurityException.class,
+                () -> authorize(authentication, ModifyDataStreamsAction.NAME, request)
+            );
+            assertThat(e, throwableWithMessage(containsString("on indices [" + expectedDataStreamName + "]")));
+        }
+
+        final String[] roles = { role.getName() };
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(ModifyDataStreamsAction.NAME),
+            eq(request),
+            authzInfoRoles(roles)
+        );
+        if (granted) {
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        } else {
+            verify(auditTrail).accessDenied(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        }
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithAliasWithoutPermissions() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // The user has manage (which grants rollover) on "a" but no privileges on the "a2" alias, so injecting it
+        // via the rollover request body must be denied by the second indices:admin/aliases authorization pass.
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, RolloverAction.NAME, request),
+            TransportIndicesAliasesAction.NAME,
+            "test user"
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "a", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithAlias() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "a2").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq("indices:admin/aliases"),
+            requestWithIndices("a", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithSelectorOnTheTargetAuthorizesTheAliasesPassWithoutTheSelector() {
+        RolloverRequest request = new RolloverRequest("a::data", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "a2").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        // the selector is stripped from the target, as the request interceptor does, so a role that grants "a" is enough
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "a", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithManageFollowIndexOnlyWithoutBodyAliasesOrNewIndexName() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "follow_only",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("manage_follow_index").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "follow_only"));
+        roleMap.put("follow_only", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // manage_follow_index grants rollover, but neither create index nor alias management
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithNewIndexNameWithoutPermissions() {
+        RolloverRequest request = new RolloverRequest("a", "b");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // Naming an explicit new index outside the caller's namespace must be denied, even with no body aliases.
+        // The new index is being created, so the denial comes from the create pass, not the aliases pass.
+        ElasticsearchSecurityException securityException = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, RolloverAction.NAME, request)
+        );
+        assertThat(
+            securityException,
+            throwableWithMessage(containsString("[" + TransportCreateIndexAction.TYPE.name() + "] is unauthorized for user [test user]"))
+        );
+        // the denial message names the offending new index, not the rollover target
+        assertThat(securityException, throwableWithMessage(containsString("on indices [b]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithNewIndexNameAndNoBodyAliasesDoesNotRequireAliasPrivileges() {
+        RolloverRequest request = new RolloverRequest("a", "b");
+        mockMetadataWithIndex("a");
+        // rollover is granted on the target and create index on the new index, but alias management on neither
+        RoleDescriptor role = new RoleDescriptor(
+            "split",
+            null,
+            new IndicesPrivileges[] {
+                IndicesPrivileges.builder().indices("a").privileges("manage_follow_index").build(),
+                IndicesPrivileges.builder().indices("b").privileges("create_index").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "split"));
+        roleMap.put("split", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithNewIndexNameRequiresCreatePrivilege() {
+        RolloverRequest request = new RolloverRequest("a", "b");
+        mockMetadataWithIndex("a");
+        // aliases management on "b" alone must not allow creating "b": the create pass must deny before the
+        // aliases pass runs
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all_b_aliases",
+            null,
+            new IndicesPrivileges[] {
+                IndicesPrivileges.builder().indices("a").privileges("all").build(),
+                IndicesPrivileges.builder().indices("b").privileges(TransportIndicesAliasesAction.NAME).build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all_b_aliases"));
+        roleMap.put("a_all_b_aliases", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        ElasticsearchSecurityException securityException = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, RolloverAction.NAME, request)
+        );
+        assertThat(
+            securityException,
+            throwableWithMessage(containsString("[" + TransportCreateIndexAction.TYPE.name() + "] is unauthorized for user [test user]"))
+        );
+        assertThat(securityException, throwableWithMessage(containsString("on indices [b]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithNewIndexNameDeniedForManageFollowIndexOnly() {
+        RolloverRequest request = new RolloverRequest("a", "b");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "follow_only",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b").privileges("manage_follow_index").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "follow_only"));
+        roleMap.put("follow_only", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // manage_follow_index grants rollover on the target, but not creating the explicitly named new index
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, RolloverAction.NAME, request),
+            TransportCreateIndexAction.TYPE.name(),
+            "test user"
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            requestWithIndices("b"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverDenialNamesTheTargetWhenOnlyTheTargetLacksAliasPrivileges() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        // rollover is granted on the target, but alias management is granted only on the body alias
+        RoleDescriptor role = new RoleDescriptor(
+            "split",
+            null,
+            new IndicesPrivileges[] {
+                IndicesPrivileges.builder().indices("a").privileges("manage_follow_index").build(),
+                IndicesPrivileges.builder().indices("a2").privileges("manage").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "split"));
+        roleMap.put("split", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, RolloverAction.NAME, request)
+        );
+        assertThat(e, throwableWithMessage(containsString("[indices:admin/aliases] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on indices [a]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestWithIndices("a", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithDateMathNewIndexName() {
+        RolloverRequest request = new RolloverRequest("a", "<b-{now/d}>");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b-*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        // the create pass authorizes and audits the resolved concrete index name, i.e. the same
+        // name MetadataRolloverService will create, not the raw date math expression
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            argThat(
+                (TransportRequest r) -> r instanceof IndicesRequest indicesRequest
+                    && indicesRequest.indices().length == 1
+                    && indicesRequest.indices()[0].startsWith("b-")
+            ),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithDateMathBodyAliasIsAuthorizedAgainstResolvedName() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("<a2-{now/d}>"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_a2_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "a2-*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_a2_all"));
+        roleMap.put("a_a2_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        // the aliases pass authorizes and audits the resolved alias name, which is the one attached to the index
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq("indices:admin/aliases"),
+            argThat(
+                (TransportRequest r) -> r instanceof IndicesRequest indicesRequest
+                    && indicesRequest.indices().length == 2
+                    && indicesRequest.indices()[0].equals("a")
+                    && indicesRequest.indices()[1].startsWith("a2-")
+            ),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithDateMathBodyAliasDeniedOutsideTheRole() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("<a2-{now/d}>"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, RolloverAction.NAME, request)
+        );
+        // the denial names the resolved alias, not the raw date math expression
+        assertThat(e, throwableWithMessage(containsString("[indices:admin/aliases] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on indices [a2-")));
+    }
+
+    public void testRolloverWithDateMathNewIndexNameIsAuthorizedAgainstResolvedName() {
+        RolloverRequest request = new RolloverRequest("a", "<other-{now/d}>");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_b_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b-*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_b_all"));
+        roleMap.put("a_b_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // the resolved name other-<date> is outside the role's b-* pattern, so the unresolved expression must not decide
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, RolloverAction.NAME, request),
+            TransportCreateIndexAction.TYPE.name(),
+            "test user"
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            argThat(
+                (TransportRequest r) -> r instanceof IndicesRequest indicesRequest
+                    && indicesRequest.indices().length == 1
+                    && indicesRequest.indices()[0].startsWith("other-")
+            ),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithMalformedDateMathNewIndexName() {
+        RolloverRequest request = new RolloverRequest("a", "<b-{now/x}>");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // Malformed date math is a client error, not an authorization denial: the raw parse exception surfaces
+        // (matching an unsecured cluster, where the same expression fails in TransportRolloverAction) after the
+        // rollover grant on the target has been audited, and no access_denied event follows.
+        expectThrows(ElasticsearchParseException.class, () -> authorize(authentication, RolloverAction.NAME, request));
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithNewIndexNameAndBodyAliasesRunsEveryPassInOrder() {
+        RolloverRequest request = new RolloverRequest("a", "b");
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_b_a2_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b", "a2").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_b_a2_all"));
+        roleMap.put("a_b_a2_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        // the rollover itself, then the create pass for the explicit index, then the aliases pass over the rollover target, the new
+        // index and the body aliases. The permissions check of the body aliases does not audit a grant.
+        final InOrder inOrder = Mockito.inOrder(auditTrail);
+        inOrder.verify(auditTrail)
+            .accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(RolloverAction.NAME),
+                eq(request),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        inOrder.verify(auditTrail)
+            .accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(TransportCreateIndexAction.TYPE.name()),
+                requestWithIndices("b"),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        inOrder.verify(auditTrail)
+            .accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq("indices:admin/aliases"),
+                requestWithIndices("a", "b", "a2"),
+                authzInfoRoles(new String[] { role.getName() })
+            );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithInvalidDateMathBodyAliasName() {
+        RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("<a2-{now/x}>"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_a2_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "a2-*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_a2_all"));
+        roleMap.put("a_a2_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // Malformed date math is a client error, not an authorization denial: the raw parse exception surfaces after the rollover
+        // grant on the target has been audited, and neither the aliases pass nor an access_denied event follows.
+        expectThrows(ElasticsearchParseException.class, () -> authorize(authentication, RolloverAction.NAME, request));
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithAliasWithoutPermissions() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        request.getTargetIndexRequest().alias(new Alias("other-alias"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "ab_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "ab_all"));
+        roleMap.put("ab_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // The user may resize a into b, but has no privileges on the alias in the request body, so attaching it must be
+        // denied by the second indices:admin/aliases authorization pass.
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request),
+            TransportIndicesAliasesAction.NAME,
+            "test user"
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestNamedWithIndices("ResizeAuthorizationRequest", "b", "other-alias"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithAlias() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        request.getTargetIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "ab_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b", "a2").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "ab_all"));
+        roleMap.put("ab_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq("indices:admin/aliases"),
+            requestWithIndices("b", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithDateMathAliasIsAuthorizedAgainstResolvedName() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        request.getTargetIndexRequest().alias(new Alias("<a2-{now/d}>"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "ab_a2_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b", "a2-*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "ab_a2_all"));
+        roleMap.put("ab_a2_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq("indices:admin/aliases"),
+            argThat(
+                (TransportRequest r) -> r instanceof IndicesRequest indicesRequest
+                    && indicesRequest.indices().length == 2
+                    && indicesRequest.indices()[0].equals("b")
+                    && indicesRequest.indices()[1].startsWith("a2-")
+            ),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeWithWildcardInBodyAliasNameIsAuthorizedAsALiteralName() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        request.getTargetIndexRequest().alias(new Alias("a2*"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "ab_a2_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b", "a2*").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "ab_a2_all"));
+        roleMap.put("ab_a2_all", role);
+        AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // A wildcard is not valid in an alias name, which is reported when the index is created. Authorization must treat the
+        // already resolved name as a literal one, and not trip the assertion that a request which expands wildcards has none left.
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
+    }
+
+    public void testResizeWithoutAliasSkipsAliasAuthorization() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "ab_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "b").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "ab_all"));
+        roleMap.put("ab_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        // A resize with no body aliases (including ILM driven shrinks) must not trigger the second authorization pass.
+        authorize(authentication, TransportResizeAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testResizeDenialNamesTheTargetIndexWhenOnlyTheTargetLacksAliasPrivileges() {
+        ResizeRequest request = newResizeRequest("a", "b");
+        request.getTargetIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        // alias management is granted on the body alias but not on the index the alias is attached to
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all_a2_manage",
+            null,
+            new IndicesPrivileges[] {
+                IndicesPrivileges.builder().indices("a").privileges("all").build(),
+                IndicesPrivileges.builder().indices("a2").privileges("manage").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all_a2_manage"));
+        roleMap.put("a_all_a2_manage", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        final ElasticsearchSecurityException e = expectThrows(
+            ElasticsearchSecurityException.class,
+            () -> authorize(authentication, TransportResizeAction.TYPE.name(), request)
+        );
+        assertThat(e, throwableWithMessage(containsString("[indices:admin/aliases] is unauthorized")));
+        assertThat(e, throwableWithMessage(containsString("on indices [b]")));
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportResizeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestWithIndices("b", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverAdditionalPassesGrantedCompletesTheListenerOnce() {
+        final RolloverRequest request = new RolloverRequest("a", "b");
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        final Completions completions = authorizeRolloverCounting("a_b_a2_all", request, "a", "b", "a2");
+        assertEquals(1, completions.responses());
+        assertThat(completions.failures(), empty());
+    }
+
+    public void testRolloverCreatePassDeniedCompletesTheListenerOnce() {
+        final Completions completions = authorizeRolloverCounting("a_all", new RolloverRequest("a", "b"), "a");
+        assertEquals(0, completions.responses());
+        assertThat(completions.failures(), hasSize(1));
+        assertThat(completions.failures().get(0), instanceOf(ElasticsearchSecurityException.class));
+    }
+
+    public void testRolloverAliasesPassDeniedCompletesTheListenerOnce() {
+        final RolloverRequest request = new RolloverRequest("a", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        final Completions completions = authorizeRolloverCounting("a_all", request, "a");
+        assertEquals(0, completions.responses());
+        assertThat(completions.failures(), hasSize(1));
+        assertThat(completions.failures().get(0), instanceOf(ElasticsearchSecurityException.class));
+    }
+
+    public void testRolloverInvalidNewIndexNameCompletesTheListenerOnce() {
+        final Completions completions = authorizeRolloverCounting("a_b_all", new RolloverRequest("a", "<b-{now/x}>"), "a", "b");
+        assertEquals(0, completions.responses());
+        assertThat(completions.failures(), hasSize(1));
+        assertThat(completions.failures().get(0), instanceOf(ElasticsearchParseException.class));
     }
 
     public void testCreateIndexWithAlias() {
@@ -4282,6 +5167,59 @@ public class AuthorizationServiceTests extends ESTestCase {
                     + "this action is granted by the index privileges [read,all]"
             )
         );
+    }
+
+    private record Completions(int responses, List<Exception> failures) {}
+
+    /**
+     * Authorizes a rollover of the alias "a" for a user whose role grants "all" on the given indices, and counts how many times the
+     * listener was completed, which has to be exactly once however the additional authorization passes end.
+     */
+    private Completions authorizeRolloverCounting(String roleName, RolloverRequest request, String... indices) {
+        mockMetadataWithIndex("a");
+        roleMap.put(
+            roleName,
+            new RoleDescriptor(
+                roleName,
+                null,
+                new IndicesPrivileges[] { IndicesPrivileges.builder().indices(indices).privileges("all").build() },
+                null
+            )
+        );
+        AuditUtil.getOrGenerateRequestId(threadContext);
+        final Authentication authentication = createAuthentication(new User("test user", roleName));
+        final AtomicInteger responses = new AtomicInteger();
+        final List<Exception> failures = new ArrayList<>();
+        authorizationService.authorize(
+            authentication,
+            RolloverAction.NAME,
+            request,
+            ActionListener.wrap(r -> responses.incrementAndGet(), failures::add)
+        );
+        return new Completions(responses.get(), failures);
+    }
+
+    private static ResizeRequest newResizeRequest(String sourceIndex, String targetIndex) {
+        return new ResizeRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, ResizeType.CLONE, sourceIndex, targetIndex);
+    }
+
+    /**
+     * Matches a request of the class with the given simple name, which is what the audit trail logs as the request name, whose
+     * {@link IndicesRequest#indices()} are exactly the given names.
+     */
+    static TransportRequest requestNamedWithIndices(String simpleClassName, String... indices) {
+        return argThat(
+            request -> request.getClass().getSimpleName().equals(simpleClassName)
+                && request instanceof IndicesRequest indicesRequest
+                && Arrays.equals(indicesRequest.indices(), indices)
+        );
+    }
+
+    /**
+     * Matches a request whose {@link IndicesRequest#indices()} are exactly the given names.
+     */
+    static TransportRequest requestWithIndices(String... indices) {
+        return argThat(request -> request instanceof IndicesRequest indicesRequest && Arrays.equals(indicesRequest.indices(), indices));
     }
 
     static AuthorizationInfo authzInfoRoles(String[] expectedRoles) {

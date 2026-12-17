@@ -31,6 +31,7 @@ import java.util.Locale;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarBinaryFieldType;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.elasticsearch.columnar.ColumnarTestUtils.formatFor;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
@@ -90,11 +91,13 @@ public class ColumnarNavigationFootprintTests extends ESTestCase {
         }
     }
 
-    /** One long and one to three string slots a document, with nulls, so every navigation table is written. */
+    /** One long and one to three string slots a document, sometimes with nulls, so every navigation table is written. */
     private long write(Directory dir, java.util.function.IntFunction<BytesRef> value) throws IOException {
         final FieldType type = columnarBinaryFieldType();
-        final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
-            field -> field.name.equals("number") ? ColumnarFieldType.LONG : ColumnarFieldType.STRING
+        final boolean nulls = randomBoolean();
+        final ColumNARDocValuesFormat format = formatFor(
+            field -> field.name.equals("number") ? ColumnarFieldType.LONG : ColumnarFieldType.STRING,
+            nulls
         );
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(format)).setUseCompoundFile(false);
         iwc.getMergePolicy().setNoCFSRatio(0.0);
@@ -104,7 +107,7 @@ public class ColumnarNavigationFootprintTests extends ESTestCase {
             for (int d = 0; d < DOCS; d++) {
                 final List<BytesRef> slots = new ArrayList<>();
                 for (int s = between(1, 3); s > 0; s--) {
-                    slots.add(randomInt(19) == 0 ? null : value.apply(d));
+                    slots.add(nulls && randomInt(19) == 0 ? null : value.apply(d));
                 }
                 values += slots.size() + 1;
                 final Document doc = new Document();

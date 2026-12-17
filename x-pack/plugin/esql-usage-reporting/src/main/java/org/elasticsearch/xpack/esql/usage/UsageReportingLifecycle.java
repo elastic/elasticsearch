@@ -28,13 +28,23 @@ final class UsageReportingLifecycle extends AbstractLifecycleComponent {
 
     private final UsageReporter reporter;
     private final UsagePublisher publisher;
+    private final UsageReportingMetrics metrics;
+    private final String deployment;
     private final Runnable onStartFailure;
     private boolean reporterClosed;
     private boolean publisherClosed;
 
-    UsageReportingLifecycle(UsageReporter reporter, UsagePublisher publisher, Runnable onStartFailure) {
+    UsageReportingLifecycle(
+        UsageReporter reporter,
+        UsagePublisher publisher,
+        UsageReportingMetrics metrics,
+        String deployment,
+        Runnable onStartFailure
+    ) {
         this.reporter = reporter;
         this.publisher = publisher;
+        this.metrics = metrics;
+        this.deployment = deployment;
         this.onStartFailure = onStartFailure;
     }
 
@@ -43,7 +53,19 @@ final class UsageReportingLifecycle extends AbstractLifecycleComponent {
         try {
             reporter.start();
         } catch (Exception e) {
-            logger.error("usage reporting failed to start: it stays inactive and nothing is reported", e);
+            logger.error(
+                "{}",
+                UsageReportingLogs.line(
+                    UsageReportingLogs.INACTIVE,
+                    "deployment",
+                    deployment,
+                    "reason",
+                    "startup_failure",
+                    "detail",
+                    "usage reporting failed to start and nothing is reported: " + e
+                ),
+                e
+            );
             releaseAfterFailedStart();
         }
     }
@@ -58,6 +80,7 @@ final class UsageReportingLifecycle extends AbstractLifecycleComponent {
         } finally {
             try {
                 closeLoggingFailure(this::closePublisher, "publisher");
+                closeLoggingFailure(metrics::close, "metrics");
             } finally {
                 onStartFailure.run();
             }
@@ -89,7 +112,11 @@ final class UsageReportingLifecycle extends AbstractLifecycleComponent {
         try {
             closeReporter();
         } finally {
-            closePublisher();
+            try {
+                closePublisher();
+            } finally {
+                metrics.close();
+            }
         }
     }
 

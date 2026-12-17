@@ -134,6 +134,7 @@ final class CredentialGatedLocalStorageProvider implements StorageProvider {
         private final Path file;
         private final Object credentialSeen;
         private final String expectedCredential;
+        private Long cachedLength;
 
         GatedLocalObject(StoragePath path, Object credentialSeen, String expectedCredential) {
             this.path = path;
@@ -168,12 +169,14 @@ final class CredentialGatedLocalStorageProvider implements StorageProvider {
         @Override
         public InputStream newStream() throws IOException {
             requireDecryptedCredential();
+            rememberLength();
             return Files.newInputStream(file);
         }
 
         @Override
         public InputStream newStream(long position, long length) throws IOException {
             requireDecryptedCredential();
+            rememberLength();
             InputStream in = Files.newInputStream(file);
             long skipped = 0;
             while (skipped < position) {
@@ -184,6 +187,17 @@ final class CredentialGatedLocalStorageProvider implements StorageProvider {
                 skipped += n;
             }
             return new BoundedInputStream(in, length);
+        }
+
+        @Override
+        public long knownLength() {
+            return cachedLength != null ? cachedLength : READ_TO_END;
+        }
+
+        private void rememberLength() throws IOException {
+            if (cachedLength == null) {
+                cachedLength = Files.size(file);
+            }
         }
 
         @Override

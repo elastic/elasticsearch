@@ -103,18 +103,22 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
      * @param blobName          the blob name where the batched compound commit is stored
      * @param maxBlobLength     the maximum number of bytes to read for the blob (not expected to be in the middle of a header or internal
      *                          replicated range bytes)
-     * @param blobReader        a blob reader
+     * @param blobRangeProvider        a provider of stream inputs over blob ranges
      * @param exactBlobLength   a flag indicating that the max. blob length is equal to the real blob length in the object store (flag is
      *                          {@code true}) or not (flag is {@code false}) in which case we are OK to not read the blob fully. This flag
      *                          is used in assertions only.
      * @return                  the {@link BatchedCompoundCommit} containing all the commits before {@code maxBlobLength}
      * @throws IOException      if an I/O exception is thrown while reading the blob
      */
-    public static BatchedCompoundCommit readFromStore(String blobName, long maxBlobLength, BlobReader blobReader, boolean exactBlobLength)
-        throws IOException {
+    public static BatchedCompoundCommit readFromStore(
+        String blobName,
+        long maxBlobLength,
+        BlobRangeStreamInputProvider blobRangeProvider,
+        boolean exactBlobLength
+    ) throws IOException {
         PrimaryTermAndGeneration primaryTermAndGeneration = null;
         List<StatelessCompoundCommit> compoundCommits = new ArrayList<>();
-        var bccCommitsIterator = readFromStoreIncrementally(blobName, maxBlobLength, blobReader, exactBlobLength);
+        var bccCommitsIterator = readFromStoreIncrementally(blobName, maxBlobLength, blobRangeProvider, exactBlobLength);
         while (bccCommitsIterator.hasNext()) {
             var compoundCommit = bccCommitsIterator.next();
             // BatchedCompoundCommit uses the first StatelessCompoundCommit primary term and generation
@@ -144,7 +148,7 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
      * @param blobName          the blob name where the batched compound commit is stored
      * @param maxBlobLength     the maximum number of bytes to read for the blob (not expected to be in the middle of a header or internal
      *                          replicated range bytes)
-     * @param blobReader        a blob reader
+     * @param blobRangeProvider        a provider of stream inputs over blob ranges
      * @param exactBlobLength   a flag indicating that the max. blob length is equal to the real blob length in the object store (flag is
      *                          {@code true}) or not (flag is {@code false}) in which case we are OK to not read the blob fully. This flag
      *                          is used in assertions only.
@@ -154,23 +158,28 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
     public static Iterator<StatelessCompoundCommit> readFromStoreIncrementally(
         String blobName,
         long maxBlobLength,
-        BlobReader blobReader,
+        BlobRangeStreamInputProvider blobRangeProvider,
         boolean exactBlobLength
     ) {
-        return new BCCStatelessCompoundCommitsIterator(blobName, maxBlobLength, blobReader, exactBlobLength);
+        return new BCCStatelessCompoundCommitsIterator(blobName, maxBlobLength, blobRangeProvider, exactBlobLength);
     }
 
     static class BCCStatelessCompoundCommitsIterator implements Iterator<StatelessCompoundCommit> {
         private final String blobName;
         private final long maxBlobLength;
-        private final BlobReader blobReader;
+        private final BlobRangeStreamInputProvider blobRangeProvider;
         private final boolean exactBlobLength;
         private long offset;
 
-        BCCStatelessCompoundCommitsIterator(String blobName, long maxBlobLength, BlobReader blobReader, boolean exactBlobLength) {
+        BCCStatelessCompoundCommitsIterator(
+            String blobName,
+            long maxBlobLength,
+            BlobRangeStreamInputProvider blobRangeProvider,
+            boolean exactBlobLength
+        ) {
             this.blobName = blobName;
             this.maxBlobLength = maxBlobLength;
-            this.blobReader = blobReader;
+            this.blobRangeProvider = blobRangeProvider;
             this.exactBlobLength = exactBlobLength;
         }
 
@@ -188,14 +197,14 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
         @Override
         public StatelessCompoundCommit next() {
             assert offset == BlobCacheUtils.toPageAlignedSize(offset) : "should only read page-aligned compound commits but got: " + offset;
-            try (StreamInput streamInput = blobReader.readBlobAtOffset(blobName, offset, maxBlobLength - offset)) {
+            try (StreamInput streamInput = blobRangeProvider.readBlobAtOffset(blobName, offset, maxBlobLength - offset)) {
                 var compoundCommit = StatelessCompoundCommit.readFromStoreAtOffset(
                     streamInput,
                     offset,
                     ignored -> BccBlob.parseGenerationFromBlobName(blobName)
                 );
 
-                assert assertPaddingComposedOfZeros(blobName, maxBlobLength, blobReader, offset, compoundCommit);
+                assert assertPaddingComposedOfZeros(blobName, maxBlobLength, blobRangeProvider, offset, compoundCommit);
                 offset += BlobCacheUtils.toPageAlignedSize(compoundCommit.sizeInBytes());
                 return compoundCommit;
             } catch (IOException e) {
@@ -207,7 +216,7 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
     private static boolean assertPaddingComposedOfZeros(
         String blobName,
         long blobLength,
-        BlobReader blobReader,
+        BlobRangeStreamInputProvider blobRangeProvider,
         long offset,
         StatelessCompoundCommit compoundCommit
     ) throws IOException {
@@ -217,7 +226,7 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
         assert padding >= 0 : "padding " + padding + " is negative";
         long paddingOffset = offset + compoundCommitSize;
         if (padding > 0 && paddingOffset < blobLength) {
-            try (StreamInput paddingStreamInput = blobReader.readBlobAtOffset(blobName, paddingOffset, padding)) {
+            try (StreamInput paddingStreamInput = blobRangeProvider.readBlobAtOffset(blobName, paddingOffset, padding)) {
                 byte[] paddingBytes = paddingStreamInput.readNBytes(padding);
                 byte[] zeroBytes = new byte[padding];
                 Arrays.fill(zeroBytes, (byte) 0);
@@ -225,15 +234,6 @@ public record BatchedCompoundCommit(PrimaryTermAndGeneration primaryTermAndGener
             }
         }
         return true;
-    }
-
-    /**
-     * An object that allows reading a blob at a given offset efficiently
-     * (i.e. issuing a new call to the blob store API instead of reading all the bytes until the requested offset)
-     */
-    @FunctionalInterface
-    public interface BlobReader {
-        StreamInput readBlobAtOffset(String blobName, long offset, long length) throws IOException;
     }
 
     public static Set<PrimaryTermAndGeneration> computeReferencedBCCGenerations(StatelessCompoundCommit commit) {

@@ -77,6 +77,7 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BccUploadMetrics;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobRangeStreamInputProvider;
 import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
@@ -1129,8 +1130,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         long maxBlobLength
     ) throws IOException {
         var blobName = BccBlob.blobNameFromGeneration(blobTermAndGen.generation());
-        var blobReader = getBlobReader(directory, context, blobTermAndGen, maxBlobLength);
-        return BatchedCompoundCommit.readFromStore(blobName, maxBlobLength, blobReader, true);
+        var blobRangeProvider = getBlobRangeStreamInputProvider(directory, context, blobTermAndGen, maxBlobLength);
+        return BatchedCompoundCommit.readFromStore(blobName, maxBlobLength, blobRangeProvider, true);
     }
 
     /**
@@ -1150,11 +1151,11 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         BccBlob bccBlob,
         long maxBlobLength
     ) {
-        var blobReader = getBlobReader(directory, context, bccBlob.termAndGeneration(), maxBlobLength);
-        return BatchedCompoundCommit.readFromStoreIncrementally(bccBlob.blobName(), maxBlobLength, blobReader, false);
+        var blobRangeProvider = getBlobRangeStreamInputProvider(directory, context, bccBlob.termAndGeneration(), maxBlobLength);
+        return BatchedCompoundCommit.readFromStoreIncrementally(bccBlob.blobName(), maxBlobLength, blobRangeProvider, false);
     }
 
-    private static BatchedCompoundCommit.BlobReader getBlobReader(
+    private static BlobRangeStreamInputProvider getBlobRangeStreamInputProvider(
         BlobStoreCacheDirectory directory,
         IOContext context,
         PrimaryTermAndGeneration blobTermAndGen,
@@ -1242,7 +1243,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         return BatchedCompoundCommit.readFromStore(
             blobMetadata.name(),
             blobMetadata.length(),
-            // The following issues a new call to blobstore for each CC as suggested by the BlobReader interface.
+            // The following issues a new call to blobstore for each CC as suggested by the BlobRangeStreamInputProvider interface.
             (name, offset, length) -> new InputStreamStreamInput(blobContainer.readBlob(OperationPurpose.INDICES, name, offset, length)),
             true
         );
@@ -1257,7 +1258,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
         return BatchedCompoundCommit.readFromStoreIncrementally(
             blobMetadata.name(),
             blobMetadata.length(),
-            // The following issues a new call to blobstore for each CC as suggested by the BlobReader interface.
+            // The following issues a new call to blobstore for each CC as suggested by the BlobRangeStreamInputProvider interface.
             (name, offset, length) -> new InputStreamStreamInput(blobContainer.readBlob(OperationPurpose.INDICES, name, offset, length)),
             true
         );

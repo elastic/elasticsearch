@@ -564,7 +564,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         }
     }
 
-    /** Copies bytes the fill pool holds in memory to the cache file, through the fill pool thread's copy buffer. */
+    /**
+     * Copies bytes the fill pool holds in memory to the cache file, through the fill pool thread's copy buffer. Both writers, range
+     * reads and streams, copy here, counted in {@link DatasetByteCache#writesInFlight} for as long as the copy runs, so streams know a
+     * read of the cache file may now queue behind it.
+     */
     private void copyToCache(
         SharedBytes.IO channel,
         byte[] bytes,
@@ -574,16 +578,21 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         int len,
         IntConsumer progress
     ) throws IOException {
-        assert cache.runCacheWriteHook();
-        SharedBytes.copyToCacheFileAligned(
-            channel,
-            new ByteArrayInputStream(bytes, offset, len),
-            channelPos,
-            relativePos,
-            len,
-            progress,
-            DatasetByteCache.copyBuffer()
-        );
+        cache.startWrite();
+        try {
+            assert cache.runCacheWriteHook();
+            SharedBytes.copyToCacheFileAligned(
+                channel,
+                new ByteArrayInputStream(bytes, offset, len),
+                channelPos,
+                relativePos,
+                len,
+                progress,
+                DatasetByteCache.copyBuffer()
+            );
+        } finally {
+            cache.endWrite();
+        }
         cache.counters().fillBytes.add(len);
     }
 
@@ -599,10 +608,11 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
      * span or on a plain close between reads. When caching has stopped for the span that pad is skipped, and the request, widened to
      * the page end, is closed with up to {@code PAGE_SIZE - 1} bytes unread.
      *
-     * <p>The stream starts in cache mode and switches to store mode once, when not even the page holding the next byte is cached, and
-     * never back: after the switch the cache is not consulted again, so an eviction or a failed fill cannot make it open a second
-     * request. The request, its admission wait and its errors therefore come from the first read the cache cannot serve, not from
-     * opening the stream; a stream served from the cache alone makes no request at all. The cache file takes whole pages only, so the
+     * <p>The stream starts in cache mode and switches to store mode once, when not even the page holding the next byte is cached, or
+     * the next chunk is not cached whole while the cache file is being written ({@link #readFromCache}), and never back: after the
+     * switch the cache is not consulted again, so an eviction or a failed fill cannot make it open a second request. The request, its
+     * admission wait and its errors therefore come from the first read the cache cannot serve, not from opening the stream; a stream
+     * served from the cache alone makes no request at all. The cache file takes whole pages only, so the
      * request starts at the page holding the first byte it serves and ends at the page holding the end of the span: the partial page
      * before the reader's first byte is read before it, and the partial page after the last byte the reader takes is read when the
      * reader reaches the end of the span or the stream is closed between reads, on whichever thread, at most
@@ -613,7 +623,8 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
      * <p>A stream caches nothing more of its span after a chunk it knows was dropped, or whose write failed. A hole can still appear:
      * from an eviction (regions are evicted one at a time), from a chunk queued before a failure was seen, or from another reader's
      * fill that failed. A later stream over the span then serves the cached prefix and makes its one request for everything after the
-     * first hole, as a stream never returns to the cache once it has switched to store mode.
+     * first hole, as a stream never returns to the cache once it has switched to store mode; that holds while no cache write is in
+     * flight, and during one it may re-request up to a chunk of that prefix.
      *
      * <p>{@link #chunk} belongs to the thread that reads; a full chunk passes to its write task, which returns it to the pool. The last
      * chunk is written by whichever of the reader and a closing thread finds the other outside a read: {@link #busy} and
@@ -760,7 +771,16 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
          * early last time, say) is served up to where they end. Nothing is claimed, allocated or waited for: bytes that are absent, or
          * that another reader is filling, are a miss.
          *
-         * @return false when not even the page holding {@link #position} is there, and the stream switches to store mode at it
+         * <p>While the fill pool is copying bytes into the cache file ({@link DatasetByteCache#writesInFlight}) only a whole chunk is
+         * read. A read of the cache file can queue behind those writes: on XFS a buffered read and a buffered write of the file both
+         * take its inode lock, and reads were measured waiting there. A whole chunk is worth that wait, as it may save the
+         * stream its request; a shorter run is followed by a gap the stream reads from storage anyway, unless its reader stops inside
+         * the run. A cold split is the common case: its first pages were cached by the probe that found its start moments before, and
+         * serving them made the splits of a cold query wait on the cache's writes. The stream reads those pages in its request instead,
+         * which an uncached stream reads too.
+         *
+         * @return false when not even the page holding {@link #position} is there, or the cache file is being written and the chunk
+         *         is not there whole, and the stream switches to store mode at it
          */
         private boolean readFromCache() {
             long regionEnd = (position / regionSize + 1) * regionSize;
@@ -770,6 +790,7 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             long firstPageEnd = Math.min(pageStart + SharedBytes.PAGE_SIZE, chunkEnd);
             byte[] into = chunk();
             assert cache.streamChunkIsOut(into) : "reading the cache into a chunk returned to the pool";
+            boolean partialReads = cache.writesInFlight() == false;
             for (long readEnd = chunkEnd;;) {
                 int length = Math.toIntExact(readEnd - position);
                 if (readCache(ByteBuffer.wrap(into, 0, length))) {
@@ -779,6 +800,13 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
                     return true;
                 }
                 if (readEnd <= firstPageEnd) {
+                    return false;
+                }
+                if (partialReads == false) {
+                    // Counted only for a chunk that was partly cached, which the tracker tells without reading the file.
+                    if (firstPageCached(firstPageEnd)) {
+                        cache.counters().streamPartialReadsSkipped.increment();
+                    }
                     return false;
                 }
                 long half = BlobCacheUtils.roundDownToAlignedSize(position + (readEnd - position) / 2, SharedBytes.PAGE_SIZE);
@@ -792,6 +820,15 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
          * split before early, say; a read that needed its region present from the region's first byte would miss those bytes although
          * they are cached, and read them from storage on every run.
          */
+        private boolean firstPageCached(long firstPageEnd) {
+            try {
+                return cacheFile.isPresent(position, firstPageEnd - position);
+            } catch (Exception e) {
+                logger.debug(() -> "failed to look up [" + delegate.path() + "] in the cache", e);
+                return false;
+            }
+        }
+
         private boolean readCache(ByteBuffer target) {
             try {
                 return cacheFile.tryReadIfPresent(target, position);
@@ -993,8 +1030,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
 
         /**
          * The outcome of a chunk's write, counted once. What the write did not copy was cached already or being filled by another
-         * reader: a stream that read it from storage although it was cached says how often the cache read missed what was there. A
-         * failed write stops caching for the rest of the span.
+         * reader: a stream that read it from storage although it was cached says how often the cache read missed what was there. It
+         * also counts the cached bytes a stream re-read on purpose while a cache write was in flight ({@link #readFromCache}). A failed
+         * write stops caching for the rest of the span.
          */
         private ActionListener<Integer> chunkWritten(int length, long start, Runnable release) {
             return ActionListener.runAfter(ActionListener.wrap(copied -> cache.counters().teeBytesAlreadyCached.add(length - copied), e -> {

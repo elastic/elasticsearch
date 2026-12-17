@@ -314,25 +314,25 @@ The fix in [#162786](https://github.com/elastic/elasticsearch/pull/162786) enfor
 
 * Clusters that use the `azure` repository type can upload snapshot blobs whose content is corrupt while the blob length stays correct: a 64 KB chunk is written twice and a later chunk is omitted. Length and integrity checks during upload still pass, so [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) can succeed, but the corruption might surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot). Other repository types are not affected.
 
-  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 8.19.27, 9.5.9, or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
 
 ## 9.4.9 [elasticsearch-9.4.9-known-issues]
 
 * Clusters that use the `azure` repository type can upload snapshot blobs whose content is corrupt while the blob length stays correct: a 64 KB chunk is written twice and a later chunk is omitted. Length and integrity checks during upload still pass, so [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) can succeed, but the corruption might surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot). Other repository types are not affected.
 
-  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 8.19.27, 9.5.9, or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
 
 ## 9.4.8 [elasticsearch-9.4.8-known-issues]
 
 * Clusters that use the `azure` repository type can upload snapshot blobs whose content is corrupt while the blob length stays correct: a 64 KB chunk is written twice and a later chunk is omitted. Length and integrity checks during upload still pass, so [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) can succeed, but the corruption might surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot). Other repository types are not affected.
 
-  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 8.19.27, 9.5.9, or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
 
 ## 9.4.7 [elasticsearch-9.4.7-known-issues]
 
 * Clusters that use the `azure` repository type can upload snapshot blobs whose content is corrupt while the blob length stays correct: a 64 KB chunk is written twice and a later chunk is omitted. Length and integrity checks during upload still pass, so [creating a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/create-snapshots#manually-create-snapshot) can succeed, but the corruption might surface when you [restore from a snapshot](https://www.elastic.co/docs/deploy-manage/tools/snapshot-and-restore/restore-snapshot). Other repository types are not affected.
 
-  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 8.19.27, 9.5.9, or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
+  This issue is not fixed in the 9.4 series. Upgrade to {{es}} 9.5.9 or 9.6.0 to stop new corrupt uploads. Upgrading does not repair snapshots that were already written incorrectly.
 
 ## 9.4.0 [elasticsearch-9.4.0-known-issues]
 

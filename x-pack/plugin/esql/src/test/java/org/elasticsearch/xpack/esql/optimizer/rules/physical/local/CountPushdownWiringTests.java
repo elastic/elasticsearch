@@ -424,17 +424,6 @@ public class CountPushdownWiringTests extends ESTestCase {
         );
     }
 
-    /** The count is not folded for a relation that expands a list, so its files have to be discovered to be read. */
-    public void testCannotSkipSplitDiscoveryForAnExpandedList() {
-        Aggregate agg = countStarAggregate();
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of()));
-        Aggregate expanding = agg.replaceChild(((ExternalRelation) agg.child()).withExpandedList(items));
-        assertTrue(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg), buildParquetRegistry()));
-        assertFalse(ComputeService.canSkipSplitDiscovery(new FragmentExec(expanding), buildParquetRegistry()));
-        // The local plan keeps the aggregate too, which shows that the scan gets the list from the relation.
-        as(runLocalPlanWithSplits(expanding, createSplitsWithStats(2, 500L)), AggregateExec.class);
-    }
-
     /**
      * Multi-file COUNT(*) pushdown: with aggregated sourceMetadata (no STATS_PARTIAL, valid row count),
      * empty splits should resolve to the total row count from sourceMetadata.

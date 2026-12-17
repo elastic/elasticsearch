@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -30,8 +31,6 @@ final class RowExpansion implements RowEmitter {
     private final ExpansionPlan plan;
     /** For each column, its position among the fields of the plan, or {@code -1} for a column outside the list. */
     private final int[] childOfColumn;
-    /** Where each row group starts in the file, to name a row in a failure. */
-    private final long[] firstRowOfRowGroup;
     private final String fileLocation;
     private final BlockFactory blockFactory;
     @Nullable
@@ -39,25 +38,15 @@ final class RowExpansion implements RowEmitter {
     @Nullable
     private final Consumer<String> warningSink;
 
-    private int rowGroupOrdinal;
-    /** {@code null} between row groups. */
-    @Nullable
-    private ListExpander expander;
-    /** The last row of the last batch, one position per column, while its list may go on in the next batch. */
-    @Nullable
-    private Block[] heldRow;
-
     RowExpansion(
         ExpansionPlan plan,
         List<DatasetField> columns,
-        long[] firstRowOfRowGroup,
         String fileLocation,
         BlockFactory blockFactory,
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> warningSink
     ) {
         this.plan = plan;
-        this.firstRowOfRowGroup = firstRowOfRowGroup;
         this.fileLocation = fileLocation;
         this.blockFactory = blockFactory;
         this.coercionWarnings = coercionWarnings;
@@ -69,112 +58,138 @@ final class RowExpansion implements RowEmitter {
         this.childOfColumn = columns.stream().mapToInt(column -> children.getOrDefault(column.name(), -1)).toArray();
     }
 
+    /** The first row names a row in a failure. */
     @Override
-    public void startRowGroup(PageReadStore rowGroup, int ordinal) {
-        assert expander == null : "the last row group is still open";
-        rowGroupOrdinal = ordinal;
-        expander = new ListExpander(
-            plan,
-            rowGroup::getPageReader,
-            rowGroup.getRowCount(),
-            firstRowOfRowGroup[ordinal],
+    public boolean namesFileRows() {
+        return true;
+    }
+
+    @Override
+    public Set<String> leafPaths() {
+        return plan.leafPaths();
+    }
+
+    @Override
+    public Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow) {
+        return new ExpandedRows(
             ordinal,
-            fileLocation,
-            blockFactory.breaker(),
-            coercionWarnings,
-            warningSink
+            new ListExpander(
+                plan,
+                rowGroup::getPageReader,
+                rowGroup.getRowCount(),
+                firstRow,
+                ordinal,
+                fileLocation,
+                blockFactory.breaker(),
+                coercionWarnings,
+                warningSink
+            )
         );
     }
 
-    @Override
-    public boolean owesRows() {
-        try {
-            return expander != null && expander.hasMore();
-        } catch (RuntimeException e) {
-            throw failure(e);
-        }
-    }
+    /** The rows of one row group, one per element. */
+    private final class ExpandedRows implements Rows {
+        private final int rowGroupOrdinal;
+        private final ListExpander expander;
+        /** The last row of the last batch, one position per column, while its list may go on in the next batch. */
+        @Nullable
+        private Block[] heldRow;
 
-    @Override
-    public int nextBatch(int maxRows, long rowsLeft) {
-        try {
-            boolean more = expander.nextBatch(maxRows);
-            assert more : "called only while the row group has rows or entries left";
-            return expander.rows();
-        } catch (RuntimeException e) {
-            throw failure(e);
+        ExpandedRows(int rowGroupOrdinal, ListExpander expander) {
+            this.rowGroupOrdinal = rowGroupOrdinal;
+            this.expander = expander;
         }
-    }
 
-    @Override
-    public Page restOfLastRow() {
-        if (expander.continuesRow() == false) {
-            return null;
-        }
-        Block[] blocks = heldRow;
-        heldRow = null;
-        try {
-            return emit(blocks, 1);
-        } catch (RuntimeException | Error e) {
-            ParquetReadFailures.closePreservingCause(e, blocks);
-            throw e;
-        }
-    }
-
-    @Override
-    public Page emit(Block[] blocks, int rows) {
-        try (ListExpander.Expanded expanded = readChildren()) {
-            releaseHeldRow();
-            if (expanded.lastRowGoesOn()) {
-                holdRow(blocks, rows - 1);
+        @Override
+        public boolean owesRows() {
+            try {
+                return expander.hasMore();
+            } catch (RuntimeException e) {
+                throw failure(e);
             }
-            for (int col = 0; col < blocks.length; col++) {
-                Block row = blocks[col];
-                int child = childOfColumn[col];
-                if (child < 0) {
-                    blocks[col] = row.filter(true, expanded.rows());
-                } else {
-                    blocks[col] = expanded.children()[child];
-                    blocks[col].incRef();
+        }
+
+        @Override
+        public int nextBatch(int maxRows, long rowsLeft) {
+            try {
+                boolean more = expander.nextBatch(maxRows);
+                assert more : "called only while the row group has rows or entries left";
+                return expander.rows();
+            } catch (RuntimeException e) {
+                throw failure(e);
+            }
+        }
+
+        @Override
+        public boolean continuesLastRow() {
+            return expander.continuesRow();
+        }
+
+        @Override
+        public Page restOfLastRow() {
+            Block[] blocks = heldRow;
+            heldRow = null;
+            try {
+                return emit(blocks, 1);
+            } catch (RuntimeException | Error e) {
+                ParquetReadFailures.closePreservingCause(e, blocks);
+                throw e;
+            }
+        }
+
+        @Override
+        public Page emit(Block[] blocks, int rows) {
+            try (ListExpander.Expanded expanded = readChildren()) {
+                releaseHeldRow();
+                if (expanded.lastRowGoesOn()) {
+                    holdRow(blocks, rows - 1);
                 }
-                row.close();
+                for (int col = 0; col < blocks.length; col++) {
+                    Block row = blocks[col];
+                    int child = childOfColumn[col];
+                    if (child < 0) {
+                        blocks[col] = row.filter(true, expanded.rows());
+                    } else {
+                        blocks[col] = expanded.children()[child];
+                        blocks[col].incRef();
+                    }
+                    row.close();
+                }
+                return new Page(expanded.rows().length, blocks);
             }
-            return new Page(expanded.rows().length, blocks);
         }
-    }
 
-    private ListExpander.Expanded readChildren() {
-        try {
-            return expander.read(blockFactory);
-        } catch (RuntimeException e) {
-            throw failure(e);
+        private ListExpander.Expanded readChildren() {
+            try {
+                return expander.read(blockFactory);
+            } catch (RuntimeException e) {
+                throw failure(e);
+            }
         }
-    }
 
-    private void holdRow(Block[] blocks, int position) {
-        heldRow = new Block[blocks.length];
-        for (int col = 0; col < blocks.length; col++) {
-            heldRow[col] = blocks[col].filter(false, position);
+        private void holdRow(Block[] blocks, int position) {
+            heldRow = new Block[blocks.length];
+            for (int col = 0; col < blocks.length; col++) {
+                heldRow[col] = blocks[col].filter(false, position);
+            }
         }
-    }
 
-    private void releaseHeldRow() {
-        Block[] held = heldRow;
-        heldRow = null;
-        if (held != null) {
-            Releasables.close(held);
+        private void releaseHeldRow() {
+            Block[] held = heldRow;
+            heldRow = null;
+            if (held != null) {
+                Releasables.close(held);
+            }
         }
-    }
 
-    private RuntimeException failure(Throwable t) {
-        String where = "] at row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]";
-        return ParquetReadFailures.wrap(t, "Failed to expand [" + plan.column() + where);
-    }
+        private RuntimeException failure(Throwable t) {
+            String where = "] at row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]";
+            return ParquetReadFailures.wrap(t, "Failed to expand [" + plan.column() + where);
+        }
 
-    @Override
-    public void close() {
-        ListExpander closing = expander;
-        expander = null;
-        Releasables.close(closing, this::releaseHeldRow);
+        @Override
+        public void close() {
+            Releasables.close(expander, this::releaseHeldRow);
+        }
     }
 }

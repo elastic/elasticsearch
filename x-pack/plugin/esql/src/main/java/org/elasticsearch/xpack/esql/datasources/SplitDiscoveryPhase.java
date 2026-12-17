@@ -973,7 +973,9 @@ public final class SplitDiscoveryPhase {
         ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
 
         // The fields of an expanded list bind no filter: every file would look as if it lacked them, and be skipped.
-        List<Attribute> bindable = exec.output().stream().filter(a -> exec.isBelowExpandedList(a.name()) == false).toList();
+        List<Attribute> bindable = exec.expandedList() == null
+            ? exec.output()
+            : exec.output().stream().filter(a -> exec.isBelowExpandedList(a.name()) == false).toList();
 
         // Bind filter hints to the relation's output by NameId, not by name. A downstream EVAL/DISSECT/GROK/ENRICH can
         // introduce an attribute that SHARES A NAME with a partition column (e.g. `EVAL year = ...`) whose filter

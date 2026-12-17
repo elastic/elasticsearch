@@ -162,7 +162,7 @@ public class ArrowResponseTests extends ESTestCase {
                     assertEquals(mvSchema, Schema.fromJSON(ArrowDocsSupport.schemaJson(mvField)));
                     assertEquals(type.outputType(), mvField.getMetadata().get(BlockArrowFormatter.ESQL_TYPE_METADATA));
                     assertEquals("$data$", mvField.getChildren().get(0).getName());
-                    assertFalse(mvField.getChildren().get(0).isNullable());
+                    assertTrue(mvField.getChildren().get(0).isNullable());
                 } else {
                     assertTrue("Duplicate schema ID for " + type, schemaIds.add(ArrowDocsSupport.schemaId(type, null)));
                 }

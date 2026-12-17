@@ -52,7 +52,7 @@ Each section below shows the Arrow schema for an {{esql}} output type (using `va
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "utf8"
       },
@@ -128,7 +128,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -253,7 +253,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "bool"
       },
@@ -321,7 +321,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -392,7 +392,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -461,7 +461,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "floatingpoint",
         "precision" : "DOUBLE"
@@ -529,7 +529,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 32,
@@ -598,7 +598,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 64,
@@ -667,7 +667,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "timestamp",
         "unit" : "MILLISECOND",
@@ -741,7 +741,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "timestamp",
         "unit" : "NANOSECOND",
@@ -831,7 +831,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "struct"
       },
@@ -954,7 +954,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "floatingpoint",
         "precision" : "DOUBLE"
@@ -1041,7 +1041,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "struct"
       },
@@ -1262,7 +1262,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "struct"
       },
@@ -1473,7 +1473,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "utf8"
       },
@@ -1550,7 +1550,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -1627,7 +1627,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -1705,7 +1705,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 64,
@@ -1779,7 +1779,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 64,
@@ -1878,7 +1878,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "struct"
       },
@@ -2006,7 +2006,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "struct"
       },
@@ -2104,7 +2104,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 32,
@@ -2171,7 +2171,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "binary"
       },
@@ -2236,7 +2236,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "utf8"
       },
@@ -2303,7 +2303,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 64,
@@ -2474,7 +2474,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "utf8"
       },
@@ -2546,7 +2546,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "int",
         "bitWidth" : 64,
@@ -2635,7 +2635,7 @@ serverless: ga
     },
     "children" : [ {
       "name" : "$data$",
-      "nullable" : false,
+      "nullable" : true,
       "type" : {
         "name" : "utf8"
       },

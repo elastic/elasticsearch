@@ -191,7 +191,7 @@ final class NestedBatchShredder {
                 return 0;
             }
             case SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG,
-                SourceValueType.DOUBLE, SourceValueType.STRING, SourceValueType.BINARY -> throw new Fallback(
+                SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT, SourceValueType.STRING, SourceValueType.BINARY -> throw new Fallback(
                     "the value of a nested field is not an object or an array"
                 );
             default -> throw new IllegalStateException("unexpected value type [" + type + "]");
@@ -218,7 +218,7 @@ final class NestedBatchShredder {
                     floatingKeys.add(key);
                     row.doubleField(key, element.floatValue());
                 }
-                case SourceValueType.DOUBLE -> {
+                case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                     floatingKeys.add(key);
                     row.doubleField(key, element.doubleValue());
                 }
@@ -246,7 +246,7 @@ final class NestedBatchShredder {
             final byte type = array.type();
             switch (type) {
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an array of an element of a nested field has an object");
-                case SourceValueType.FLOAT, SourceValueType.DOUBLE -> floatingKeys.add(key);
+                case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> floatingKeys.add(key);
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> checkArray(array.nestedArray(), key, floatingKeys);
                 case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE, SourceValueType.INT, SourceValueType.LONG,
                     SourceValueType.STRING, SourceValueType.BINARY -> {
@@ -280,7 +280,7 @@ final class NestedBatchShredder {
                 case SourceValueType.TRUE -> element.booleanField(key, true);
                 case SourceValueType.FALSE -> element.booleanField(key, false);
                 case SourceValueType.INT, SourceValueType.LONG -> element.longField(key, column.getLongValue(row));
-                case SourceValueType.FLOAT, SourceValueType.DOUBLE -> {
+                case SourceValueType.FLOAT, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
                     if (column.kind() == EscfColumnKind.DOUBLE) {
                         // a column of doubles keeps the spelling of each number, which a keyword field indexes
                         element.doubleField(key, column.getDoubleValue(row), column.getStringValue(row).bytes());
@@ -328,6 +328,11 @@ final class NestedBatchShredder {
                 case SourceValueType.DOUBLE -> {
                     floatingKeys.add(key);
                     numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+                }
+                case SourceValueType.DOUBLE_TEXT -> {
+                    floatingKeys.add(key);
+                    numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+                    vars[count] = array.textValue().bytes();
                 }
                 case SourceValueType.STRING -> vars[count] = array.textValue().bytes();
                 case SourceValueType.NULL, SourceValueType.TRUE, SourceValueType.FALSE -> {

@@ -91,8 +91,13 @@ final class EscfUnionColumn extends EscfColumn {
 
     @Override
     public Text getStringValue(int row) {
-        // A numeric row's payload is the raw value, not text: render it canonically for numerics/
         byte type = byteAt(typeVec, row);
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            // The stored spelling follows the eight bytes of the double.
+            BytesRef ref = value(row);
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset + Long.BYTES, ref.length - Long.BYTES));
+        }
+        // A numeric row's payload is the raw value, not text: render it canonically.
         if (type == SourceValueType.LONG) {
             return new Text(Long.toString(getLongValue(row)));
         }
@@ -216,7 +221,8 @@ final class EscfUnionColumn extends EscfColumn {
         return switch (type) {
             case SourceValueType.STRING -> model.stringBytes(payloadLength(row));
             case SourceValueType.BINARY -> model.binaryBytes(payloadLength(row));
-            case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+            case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT ->
+                model.numberBytes();
             case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
             case SourceValueType.NULL -> 0;
             case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(getArrayValue(row), model);
@@ -237,7 +243,8 @@ final class EscfUnionColumn extends EscfColumn {
             final byte type = array.type();
             size += switch (type) {
                 case SourceValueType.STRING -> model.stringBytes(array.valueLength());
-                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE,
+                    SourceValueType.DOUBLE_TEXT -> model.numberBytes();
                 case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
                 case SourceValueType.NULL -> 0;
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(array.nestedArray(), model);
@@ -255,7 +262,8 @@ final class EscfUnionColumn extends EscfColumn {
             final byte type = keyValues.type();
             size += switch (type) {
                 case SourceValueType.STRING -> model.stringBytes(keyValues.valueLength());
-                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE -> model.numberBytes();
+                case SourceValueType.INT, SourceValueType.FLOAT, SourceValueType.LONG, SourceValueType.DOUBLE,
+                    SourceValueType.DOUBLE_TEXT -> model.numberBytes();
                 case SourceValueType.TRUE, SourceValueType.FALSE -> model.booleanBytes();
                 case SourceValueType.NULL -> 0;
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> meteredSize(keyValues.nestedArray(), model);
@@ -270,10 +278,14 @@ final class EscfUnionColumn extends EscfColumn {
      * Every row of a union carries its own type, so the size is settled per cell: a variable-length
      * value (string, binary, inline array or key-value) is its payload length, read from the offset fence
      * posts, and a fixed-width scalar is {@link SourceValueType#elemDataSize} of its type, floored at 0
-     * for the zero-byte types.
+     * for the zero-byte types. A double stored with its spelling ({@link SourceValueType#DOUBLE_TEXT}) sizes as
+     * the double alone, as it does in a dense DOUBLE column.
      */
     private int sizeOfPresent(int row) {
         byte type = byteAt(typeVec, row);
+        if (type == SourceValueType.DOUBLE_TEXT) {
+            return Long.BYTES;
+        }
         if (SourceValueType.isVariable(type)) {
             int base = offsets.offset + row;
             return offsets.ints[base + 1] - offsets.ints[base];

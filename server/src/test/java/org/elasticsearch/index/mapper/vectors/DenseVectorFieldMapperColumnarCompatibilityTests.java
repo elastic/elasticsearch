@@ -257,7 +257,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
     }
 
     /**
-     * Whole-number elements reach the batch path as longs, and elements mixing whole and fractional numbers as a union, when the
+     * Whole-number elements reach the batch path as longs, elements mixing whole and fractional numbers as a union, and
+     * elements that are not spelled as {@code Double.toString} spells them as doubles stored with their spelling, when the
      * coordinating node does not know the vector; when it does, they reach it as floats.
      */
     public void testIntegerAndMixedElements() throws IOException {
@@ -265,7 +266,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
             vectorMapping("float", "l2_norm"),
             vectordbColumnarSettings(),
             batch("integer elements", 1L, doc("d1", 1L, vectorDoc("[1,2,3,4,5,6,7,8]")), doc("d2", 2L, vectorDoc("[0,0,0,0,0,0,0,1]"))),
-            batch("mixed elements", 1L, doc("d1", 1L, vectorDoc("[1,0.5,3,-0.25,5,6.75,7,8]")))
+            batch("mixed elements", 1L, doc("d1", 1L, vectorDoc("[1,0.5,3,-0.25,5,6.75,7,8]"))),
+            batch("spelled elements", 1L, doc("d1", 1L, vectorDoc("[1.50,0.5,3e0,-0.25,5.0,6.750,7.0,8.0]")))
         );
     }
 

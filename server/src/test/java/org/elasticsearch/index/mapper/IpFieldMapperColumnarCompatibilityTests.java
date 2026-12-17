@@ -736,7 +736,8 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
                 doc("d9", 9L, "{\"f\":[1.5,2.5,\"10.0.0.1\"]}"),
                 doc("d10", 10L, "{\"f\":[\"bad\",true,12345,\"10.0.0.2\"]}"),
                 doc("d11", 11L, "{\"f\":[\"10.0.0.3\",null,5000000000]}"),
-                doc("d12", 12L, "{\"f\":[false,null]}")
+                doc("d12", 12L, "{\"f\":[false,null]}"),
+                doc("d13", 13L, "{\"f\":[1.50,2e3,\"10.0.0.1\"]}")
             )
         );
     }
@@ -820,7 +821,9 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
                 doc("d12", 12L, "{\"f\":-2147483649}"),
                 doc("d13", 13L, "{\"f\":1.0E300}"),
                 doc("d14", 14L, "{\"f\":-4.9E-324}"),
-                doc("d15", 15L, "{\"f\":0.30000000000000004}")
+                doc("d15", 15L, "{\"f\":0.30000000000000004}"),
+                doc("d16", 16L, "{\"f\":1.50}"),
+                doc("d17", 17L, "{\"f\":2e3}")
             )
         );
     }

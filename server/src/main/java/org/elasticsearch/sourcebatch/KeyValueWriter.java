@@ -11,8 +11,10 @@ package org.elasticsearch.sourcebatch;
 
 import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.simdjson.SimdJsonSupport;
 import org.elasticsearch.simdjson.Utf8Value;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -85,6 +87,19 @@ public final class KeyValueWriter {
     public void writeDoubleField(String fieldName, double value) {
         writeKey(fieldName);
         writeDoubleValue(value);
+    }
+
+    /**
+     * Writes a double together with {@code lexicalForm}, the client's spelling when it is not the canonical
+     * {@code Double.toString} rendering of {@code value}; a {@code null} spelling writes a plain double.
+     */
+    public void writeDoubleField(String fieldName, double value, @Nullable XContentString.UTF8Bytes lexicalForm) {
+        writeKey(fieldName);
+        if (lexicalForm == null) {
+            writeDoubleValue(value);
+        } else {
+            writeDoubleTextValue(value, lexicalForm);
+        }
     }
 
     public void writeBooleanField(String fieldName, boolean value) {
@@ -179,6 +194,13 @@ public final class KeyValueWriter {
     void writeDoubleValue(double value) {
         writeByte(SourceValueType.DOUBLE);
         writeLong(Double.doubleToRawLongBits(value));
+    }
+
+    void writeDoubleTextValue(double value, XContentString.UTF8Bytes lexicalForm) {
+        writeByte(SourceValueType.DOUBLE_TEXT);
+        writeInt(Long.BYTES + lexicalForm.length());
+        writeLong(Double.doubleToRawLongBits(value));
+        writeBytes(lexicalForm.bytes(), lexicalForm.offset(), lexicalForm.length());
     }
 
     void writeBooleanValue(boolean value) {

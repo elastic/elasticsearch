@@ -4761,7 +4761,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
      */
     private float vectorElementValue(ArrayReader array) {
         return switch (array.type()) {
-            case SourceValueType.DOUBLE -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> (float) array.doubleValue();
             case SourceValueType.FLOAT -> array.floatValue();
             case SourceValueType.LONG -> (float) array.longValue();
             case SourceValueType.INT -> (float) array.intValue();

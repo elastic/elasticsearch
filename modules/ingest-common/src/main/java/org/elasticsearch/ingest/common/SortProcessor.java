@@ -111,11 +111,30 @@ public final class SortProcessor extends AbstractProcessor {
     }
 
     private static int compareNumbers(Number left, Number right) {
-        // Preserve the ordering of non-finite floating-point values without rounding large integers.
-        if (Double.isFinite(left.doubleValue()) == false || Double.isFinite(right.doubleValue()) == false) {
+        boolean leftNonFinite = isNonFinite(left);
+        boolean rightNonFinite = isNonFinite(right);
+        if (leftNonFinite && rightNonFinite) {
             return Double.compare(left.doubleValue(), right.doubleValue());
         }
-        return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString()));
+        if (leftNonFinite) {
+            return left.doubleValue() == Double.NEGATIVE_INFINITY ? -1 : 1;
+        }
+        if (rightNonFinite) {
+            return right.doubleValue() == Double.NEGATIVE_INFINITY ? 1 : -1;
+        }
+        return exactDecimal(left).compareTo(exactDecimal(right));
+    }
+
+    private static boolean isNonFinite(Number number) {
+        return (number instanceof Double || number instanceof Float) && Double.isFinite(number.doubleValue()) == false;
+    }
+
+    private static BigDecimal exactDecimal(Number number) {
+        // The double constructor retains the exact represented binary floating-point value.
+        if (number instanceof Double || number instanceof Float) {
+            return new BigDecimal(number.doubleValue());
+        }
+        return new BigDecimal(number.toString());
     }
 
     @Override

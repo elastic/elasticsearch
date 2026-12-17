@@ -575,27 +575,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
   issue: https://github.com/elastic/elasticsearch/issues/168351
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testRequestFilterOnDatasetAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170367
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testExternalSourceWireCompatibilityInBothDirections
-  issue: https://github.com/elastic/elasticsearch/issues/170370
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testDatasetSchemaAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170377
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

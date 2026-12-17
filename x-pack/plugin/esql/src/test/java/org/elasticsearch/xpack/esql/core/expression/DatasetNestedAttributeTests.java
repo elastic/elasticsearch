@@ -20,40 +20,40 @@ import java.util.SortedMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 
-public class DatasetNestedReferenceTests extends ESTestCase {
+public class DatasetNestedAttributeTests extends ESTestCase {
     private static final DatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
 
-    private static DatasetNestedReference attribute(DatasetField field) {
-        return new DatasetNestedReference(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
+    private static DatasetNestedAttribute attribute(DatasetField field) {
+        return new DatasetNestedAttribute(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
     }
 
-    private static ReferenceAttribute reference(DatasetNestedReference attr) {
+    private static ReferenceAttribute reference(DatasetNestedAttribute attr) {
         return new ReferenceAttribute(Source.EMPTY, null, attr.name(), attr.dataType(), attr.nullable(), attr.id(), attr.synthetic());
     }
 
     public void testToString() {
-        DatasetNestedReference attr = attribute(ANSWERS);
+        DatasetNestedAttribute attr = attribute(ANSWERS);
         assertThat(attr.toString(), equalTo("answers{r}#" + attr.id()));
         assertThat(attr.toString(), equalTo(reference(attr).toString()));
     }
 
     public void testField() {
-        DatasetNestedReference attr = attribute(ANSWERS);
+        DatasetNestedAttribute attr = attribute(ANSWERS);
         assertSame(ANSWERS, attr.field());
         assertThat(attr.dataType(), equalTo(DataType.UNSUPPORTED));
     }
 
     public void testEqualsSameId() {
-        DatasetNestedReference a = attribute(ANSWERS);
-        DatasetNestedReference b = (DatasetNestedReference) a.withId(a.id());
+        DatasetNestedAttribute a = attribute(ANSWERS);
+        DatasetNestedAttribute b = (DatasetNestedAttribute) a.withId(a.id());
         assertEquals(a, b);
         assertEquals(a.hashCode(), b.hashCode());
     }
 
     public void testNotEqualWithDifferentField() {
-        DatasetNestedReference a = attribute(ANSWERS);
+        DatasetNestedAttribute a = attribute(ANSWERS);
         DatasetField other = DatasetField.list("answers", true, DatasetField.value("e", DataType.LONG, true));
-        DatasetNestedReference b = new DatasetNestedReference(
+        DatasetNestedAttribute b = new DatasetNestedAttribute(
             Source.EMPTY,
             null,
             "answers",
@@ -68,7 +68,7 @@ public class DatasetNestedReferenceTests extends ESTestCase {
     }
 
     public void testNotEqualToReferenceAttribute() {
-        DatasetNestedReference attr = attribute(ANSWERS);
+        DatasetNestedAttribute attr = attribute(ANSWERS);
         assertNotEquals(attr, reference(attr));
         assertNotEquals(reference(attr), attr);
         assertTrue(attr.semanticEquals(reference(attr)));
@@ -79,19 +79,19 @@ public class DatasetNestedReferenceTests extends ESTestCase {
      * field. A renamed attribute's field keeps its own name.
      */
     public void testCloneHelpersKeepField() {
-        DatasetNestedReference attr = attribute(ANSWERS);
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.withName("renamed")).field());
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.withId(new NameId())).field());
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.withQualifier("q")).field());
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.withNullability(Nullability.FALSE)).field());
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.withLocation(new Source(1, 1, "answers"))).field());
-        assertSame(ANSWERS, ((DatasetNestedReference) attr.canonical()).field());
+        DatasetNestedAttribute attr = attribute(ANSWERS);
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.withName("renamed")).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.withId(new NameId())).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.withQualifier("q")).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.withNullability(Nullability.FALSE)).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.withLocation(new Source(1, 1, "answers"))).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) attr.canonical()).field());
     }
 
     public void testWithDataTypeIsRefused() {
-        DatasetNestedReference attr = attribute(ANSWERS);
+        DatasetNestedAttribute attr = attribute(ANSWERS);
         Exception e = expectThrows(UnsupportedOperationException.class, () -> attr.withDataType(DataType.KEYWORD));
-        assertThat(e.getMessage(), equalTo("DatasetNestedReference obtains its type from the contained DatasetField."));
+        assertThat(e.getMessage(), equalTo("DatasetNestedAttribute obtains its type from the contained DatasetField."));
     }
 
     public void testFieldIsAListOrAMap() {
@@ -103,12 +103,12 @@ public class DatasetNestedReferenceTests extends ESTestCase {
     }
 
     public void testAliasKeepsField() {
-        DatasetNestedReference attr = attribute(ANSWERS);
+        DatasetNestedAttribute attr = attribute(ANSWERS);
         Attribute renamed = new Alias(Source.EMPTY, "a", attr).toAttribute();
         assertThat(renamed.name(), equalTo("a"));
         assertThat(renamed.dataType(), equalTo(DataType.UNSUPPORTED));
         assertThat(renamed.nullable(), equalTo(Nullability.TRUE));
-        assertSame(ANSWERS, ((DatasetNestedReference) renamed).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) renamed).field());
     }
 
     /**
@@ -120,7 +120,7 @@ public class DatasetNestedReferenceTests extends ESTestCase {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("e", true, Map.of("pn", pn)));
         DatasetField qty = DatasetField.value("qty", DataType.LONG, false);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("qty", qty, "parts", parts)));
-        DatasetNestedReference renamed = (DatasetNestedReference) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
+        DatasetNestedAttribute renamed = (DatasetNestedAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
         assertThat(renamed.fieldPath(), equalTo("items"));
 
         SortedMap<String, Attribute> children = renamed.children(Source.EMPTY);
@@ -131,15 +131,15 @@ public class DatasetNestedReferenceTests extends ESTestCase {
         assertThat(value.dataType(), equalTo(DataType.LONG));
         assertThat(value.nullable(), equalTo(Nullability.TRUE));
 
-        DatasetNestedReference inner = (DatasetNestedReference) children.get("parts");
+        DatasetNestedAttribute inner = (DatasetNestedAttribute) children.get("parts");
         assertThat(inner.name(), equalTo("i.parts"));
         assertThat(inner.fieldPath(), equalTo("items.parts"));
         // a copy of the list below keeps where it is in the source
-        DatasetNestedReference copy = (DatasetNestedReference) new Alias(Source.EMPTY, "p", inner).toAttribute();
+        DatasetNestedAttribute copy = (DatasetNestedAttribute) new Alias(Source.EMPTY, "p", inner).toAttribute();
         assertThat(copy.fieldPath(), equalTo("items.parts"));
         assertNotEquals(
             inner,
-            new DatasetNestedReference(Source.EMPTY, null, "i.parts", inner.field(), "parts", Nullability.TRUE, inner.id(), false)
+            new DatasetNestedAttribute(Source.EMPTY, null, "i.parts", inner.field(), "parts", Nullability.TRUE, inner.id(), false)
         );
         Attribute below = inner.children(Source.EMPTY).get("pn");
         assertThat(below.name(), equalTo("i.parts.pn"));
@@ -168,7 +168,7 @@ public class DatasetNestedReferenceTests extends ESTestCase {
             true,
             DatasetField.struct("e", true, Map.of("dims", dims, "parts", parts, "a", ab, "a.b", dotted))
         );
-        DatasetNestedReference renamed = (DatasetNestedReference) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
+        DatasetNestedAttribute renamed = (DatasetNestedAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
         ChildTypes schema = MapLike.childTypesOf(renamed);
         assertThat(schema.childType("dims.w"), equalTo(DataType.DOUBLE));
         assertThat(schema.childType("parts"), equalTo(DataType.UNSUPPORTED));

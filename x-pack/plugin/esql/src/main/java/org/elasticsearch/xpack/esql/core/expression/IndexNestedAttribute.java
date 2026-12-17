@@ -32,7 +32,7 @@ import java.util.TreeMap;
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
  * the field.
  */
-public final class IndexNestedReference extends ReferenceAttribute implements NestedAttribute<EsField> {
+public final class IndexNestedAttribute extends ReferenceAttribute implements NestedAttribute<EsField> {
     private final NestedEsField field;
     private final String fieldPath;
     private volatile SortedMap<String, List<EsField>> lazyChildFields;
@@ -41,7 +41,7 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
      * @param fieldPath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
      *                  named by its last part only, so the path is not read from the field
      */
-    public IndexNestedReference(
+    public IndexNestedAttribute(
         Source source,
         @Nullable String qualifier,
         String name,
@@ -76,18 +76,22 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
     /**
      * An attribute with the type the mapping gives the field. A field of a type a query cannot use is the unsupported
      * attribute an index's column of that field is, which says why. A field whose type conflicts across indices stays a
-     * {@link FieldAttribute} that holds the conflicting field, as an index's column of it does: a cast can then resolve it,
-     * and a use without one is reported with the types, see {@link FieldAttribute#flagTypeConflicts}. A nested object below
-     * this one is an {@link IndexNestedReference}.
+     * {@link FieldAttribute} that holds the conflicting field, as an index's column of it does, so that a use without a cast
+     * is reported with the types, see {@link FieldAttribute#flagTypeConflicts}. It is given the name of what holds the
+     * field in the index, which is where the attribute a cast makes of it takes the field to load from, whatever the query
+     * renamed the column to. A nested object below this one is an {@link IndexNestedAttribute}.
      * <p>
-     * What a shard loads for a child is for the planning of the read, from {@link #childField} and {@link #fieldPath}.
+     * What a shard loads for a child, also for one a cast resolved, is for the planning of the read, from
+     * {@link #childField} and {@link #fieldPath}.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, EsField child) {
         if (child instanceof NestedEsField inner) {
-            return new IndexNestedReference(source, null, name, inner, fieldPath + "." + path, Nullability.TRUE, null, false);
+            return new IndexNestedAttribute(source, null, name, inner, fieldPath + "." + path, Nullability.TRUE, null, false);
         }
-        FieldAttribute mapped = FieldAttribute.ofMappedField(source, null, name, child, false);
+        String childPath = fieldPath + "." + path;
+        String parentPath = childPath.substring(0, childPath.lastIndexOf('.'));
+        FieldAttribute mapped = FieldAttribute.ofMappedField(source, parentPath, name, child, false);
         return mapped instanceof UnsupportedAttribute || mapped.hasTypeConflicts()
             ? mapped
             : new ReferenceAttribute(source, null, name, child.getDataType(), Nullability.TRUE, null, false);
@@ -116,7 +120,7 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
 
     @Override
     public Attribute withDataType(DataType type) {
-        throw new UnsupportedOperationException("IndexNestedReference obtains its type from the contained NestedEsField.");
+        throw new UnsupportedOperationException("IndexNestedAttribute obtains its type from the contained NestedEsField.");
     }
 
     @Override
@@ -126,7 +130,7 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
-        var other = (IndexNestedReference) o;
+        var other = (IndexNestedAttribute) o;
         return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(fieldPath, other.fieldPath);
     }
 
@@ -140,11 +144,11 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
         NameId id,
         boolean synthetic
     ) {
-        return new IndexNestedReference(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
+        return new IndexNestedAttribute(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, IndexNestedReference::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, IndexNestedAttribute::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
     }
 }

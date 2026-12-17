@@ -18,7 +18,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -1406,7 +1406,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             DatasetField.value("odd", UNSUPPORTED, true)
         )) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(source, field);
-            Nullability nullability = DatasetNestedReference.nullability(field);
+            Nullability nullability = DatasetNestedAttribute.nullability(field);
             assertThat(
                 attribute,
                 equalTo(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false))
@@ -1421,8 +1421,8 @@ public class AnalyzerExternalTests extends ESTestCase {
         DatasetField required = DatasetField.list("required", false, DatasetField.value("e", LONG, true));
         for (DatasetField field : List.of(ANSWERS, TAGS, required)) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
-            assertThat(attribute, instanceOf(DatasetNestedReference.class));
-            assertSame(field, ((DatasetNestedReference) attribute).field());
+            assertThat(attribute, instanceOf(DatasetNestedAttribute.class));
+            assertSame(field, ((DatasetNestedAttribute) attribute).field());
             ReferenceAttribute asValue = Analyzer.datasetFieldAsAttribute(
                 Source.EMPTY,
                 DatasetField.value(field.name(), UNSUPPORTED, field.nullable())
@@ -1523,8 +1523,8 @@ public class AnalyzerExternalTests extends ESTestCase {
         var leaves = new ArrayList<ExternalRelation>();
         plan.forEachDown(ExternalRelation.class, leaves::add);
         assertThat(leaves, hasSize(2));
-        assertSame(ANSWERS, ((DatasetNestedReference) leaves.get(0).output().get(0)).field());
-        assertSame(otherAnswers, ((DatasetNestedReference) leaves.get(1).output().get(0)).field());
+        assertSame(ANSWERS, ((DatasetNestedAttribute) leaves.get(0).output().get(0)).field());
+        assertSame(otherAnswers, ((DatasetNestedAttribute) leaves.get(1).output().get(0)).field());
 
         Attribute merged = plan.output().get(0);
         assertThat(merged.name(), equalTo("answers"));
@@ -1548,8 +1548,8 @@ public class AnalyzerExternalTests extends ESTestCase {
     private static DatasetField fieldOf(LogicalPlan plan, String name) {
         for (Attribute attribute : plan.output()) {
             if (attribute.name().equals(name)) {
-                assertThat(attribute, instanceOf(DatasetNestedReference.class));
-                return ((DatasetNestedReference) attribute).field();
+                assertThat(attribute, instanceOf(DatasetNestedAttribute.class));
+                return ((DatasetNestedAttribute) attribute).field();
             }
         }
         throw new AssertionError("no column [" + name + "] in " + plan.output());

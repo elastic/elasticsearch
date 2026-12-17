@@ -12,7 +12,7 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -420,7 +420,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * leave the field readable.
      */
     private static Attribute datasetChild(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned) {
-        DatasetNestedReference column = datasetOwner(attribute, output);
+        DatasetNestedAttribute column = datasetOwner(attribute, output);
         return column == null ? null : datasetChild(attribute, column, output, assigned);
     }
 
@@ -428,22 +428,22 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * The list column of {@code output} that holds the field {@code name} reads below its elements: the one with the longest name, as an
      * index's field belongs to its nearest nested ancestor. The choice does not depend on the order of the output.
      */
-    private static DatasetNestedReference datasetOwner(Attribute name, List<Attribute> output) {
-        DatasetNestedReference owner = null;
+    private static DatasetNestedAttribute datasetOwner(Attribute name, List<Attribute> output) {
+        DatasetNestedAttribute owner = null;
         for (Attribute candidate : output) {
-            if (candidate instanceof DatasetNestedReference column && name.name().startsWith(column.name() + ".") && holds(column, name)) {
+            if (candidate instanceof DatasetNestedAttribute column && name.name().startsWith(column.name() + ".") && holds(column, name)) {
                 owner = longer(column, owner);
             }
         }
         return owner;
     }
 
-    private static DatasetNestedReference longer(DatasetNestedReference column, DatasetNestedReference current) {
+    private static DatasetNestedAttribute longer(DatasetNestedAttribute column, DatasetNestedAttribute current) {
         return current == null || column.name().length() > current.name().length() ? column : current;
     }
 
     /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
-    private static boolean holds(DatasetNestedReference column, Attribute name) {
+    private static boolean holds(DatasetNestedAttribute column, Attribute name) {
         String relative = name.name().substring(column.name().length() + 1);
         SortedMap<String, List<DatasetField>> childFields = column.childFields();
         return childFields.containsKey(relative) || childFields.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
@@ -451,7 +451,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     private static Attribute datasetChild(
         UnresolvedAttribute attribute,
-        DatasetNestedReference column,
+        DatasetNestedAttribute column,
         List<Attribute> output,
         Set<String> assigned
     ) {
@@ -479,7 +479,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * The field {@code relative}, a path below an element of {@code column}, names, or {@code null} for an object or an unknown path. A
      * path that two fields share is refused here, so only a query that reads it fails.
      */
-    private static DatasetField datasetField(DatasetNestedReference column, String relative, Expression reader) {
+    private static DatasetField datasetField(DatasetNestedAttribute column, String relative, Expression reader) {
         List<DatasetField> fields = column.childFields().get(relative);
         if (fields == null) {
             return null;
@@ -491,7 +491,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     }
 
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */
-    private static DatasetNestedReference datasetColumn(Attribute attribute, LogicalPlan input) {
+    private static DatasetNestedAttribute datasetColumn(Attribute attribute, LogicalPlan input) {
         if (attribute.getClass() != ReferenceAttribute.class || attribute.synthetic() == false) {
             return null;
         }
@@ -500,7 +500,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
     private static boolean readsDataset(NestedAny nested, LogicalPlan input) {
-        if (nested.collection() instanceof DatasetNestedReference) {
+        if (nested.collection() instanceof DatasetNestedAttribute) {
             return true;
         }
         boolean[] reads = { false };
@@ -521,7 +521,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
-        DatasetNestedReference named = nested.collection() instanceof DatasetNestedReference column && column.isExpandable()
+        DatasetNestedAttribute named = nested.collection() instanceof DatasetNestedAttribute column && column.isExpandable()
             ? column
             : null;
         if (nested.collection() != null && named == null) {
@@ -530,12 +530,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, Attribute> attributes = new LinkedHashMap<>();
         body.forEachDown(Attribute.class, attribute -> attributes.putIfAbsent(attribute.name(), attribute));
         PredicatePath path = new PredicatePath(nested, named == null ? null : named.name());
-        DatasetNestedReference column = named;
+        DatasetNestedAttribute column = named;
         List<Attribute> channels = new ArrayList<>();
         Map<String, Attribute> channelsByName = new HashMap<>();
         List<String> relativePaths = new ArrayList<>();
         for (Attribute attribute : attributes.values()) {
-            DatasetNestedReference list = datasetColumn(attribute, input);
+            DatasetNestedAttribute list = datasetColumn(attribute, input);
             if (list == null) {
                 throw outsideScope(nested, attribute);
             }

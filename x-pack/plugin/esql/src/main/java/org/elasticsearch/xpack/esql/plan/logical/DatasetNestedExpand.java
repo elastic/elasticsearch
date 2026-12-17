@@ -12,7 +12,7 @@ import org.elasticsearch.xpack.esql.capabilities.PostOptimizationVerificationAwa
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedReference;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 
@@ -26,12 +26,12 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * that list's column and replaces it.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand implements PostOptimizationVerificationAware {
-    private final DatasetNestedReference column;
+    private final DatasetNestedAttribute column;
 
     public DatasetNestedExpand(
         Source source,
         LogicalPlan child,
-        DatasetNestedReference column,
+        DatasetNestedAttribute column,
         List<Attribute> expanded,
         List<String> paths
     ) {
@@ -40,7 +40,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
     }
 
     /** The list whose elements become the rows. */
-    public DatasetNestedReference column() {
+    public DatasetNestedAttribute column() {
         return column;
     }
 

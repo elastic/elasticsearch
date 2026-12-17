@@ -394,7 +394,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 items.addGroup("list").addGroup("element").add("x", i * 10L + e);
             }
         });
-        FormatReader reader = new ParquetFormatReader(blockFactory).withExpansion(elements("outer.items", List.of(X)));
+        FormatReader reader = new ParquetFormatReader(blockFactory).withExpansion(List.of(elements("outer.items", List.of(X))));
         List<String> expected = new ArrayList<>();
         for (int i = 0; i < 90; i++) {
             for (int e = 0; e < Math.max(1, i % 4); e++) {
@@ -1040,7 +1040,7 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     private ParquetFormatReader reader(DatasetField... children) {
-        return new ParquetFormatReader(blockFactory).withExpansion(elements("items", List.of(children)));
+        return new ParquetFormatReader(blockFactory).withExpansion(List.of(elements("items", List.of(children))));
     }
 
     private FormatReadContext context(List<String> columns, int batchSize) {

@@ -706,7 +706,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true)))
         );
 
-        FormatReader configured = delegating.withExpansion(items);
+        FormatReader configured = delegating.withExpansion(List.of(items));
 
         assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
         FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
@@ -717,7 +717,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
         FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
-        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(items));
+        UnsupportedOperationException e = expectThrows(UnsupportedOperationException.class, () -> gz.withExpansion(List.of(items)));
         assertThat(e.getMessage(), Matchers.containsString("[items]"));
     }
 
@@ -845,9 +845,9 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withExpansion(DatasetField column) {
+        public FormatReader withExpansion(List<DatasetField> columns) {
             ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
-            configured.expansion = column;
+            configured.expansion = columns.getFirst();
             return configured;
         }
 

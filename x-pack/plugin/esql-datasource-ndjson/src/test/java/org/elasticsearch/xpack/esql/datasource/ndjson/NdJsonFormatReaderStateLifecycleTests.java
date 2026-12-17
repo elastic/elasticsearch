@@ -14,11 +14,9 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.List;
@@ -27,8 +25,6 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
-import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * The lifecycle gate over {@link NdJsonFormatReader}'s mutable state. Counters are now passed via
@@ -80,9 +76,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -96,10 +90,10 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.SHARES_COUNTERS),
-        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     /** Every declared instance field must be classified: immutable/config, or shared-mutable. */
@@ -157,7 +151,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
             "wither(s) "
                 + undeclared
                 + " with no declared lifecycle: decide how it treats state — SHARES_COUNTERS (all ordinary withers)"
-                + " or IDENTITY_NO_COPY (returns this) or REFUSES (throws) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
+                + " or IDENTITY_NO_COPY (returns this) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
                 + " add a pin to the status-snapshot suite",
             undeclared.isEmpty()
         );
@@ -177,13 +171,6 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                Object[] args = sampleArgsFor(m.getName());
-                Throwable refusal = expectThrows(InvocationTargetException.class, () -> m.invoke(receiver, args)).getCause();
-                assertThat(refusal, instanceOf(UnsupportedOperationException.class));
-                assertThat(refusal.getMessage(), containsString("[items]"));
-                continue;
-            }
             Object product = unwrap(m.invoke(receiver, sampleArgsFor(m.getName())));
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -269,11 +256,11 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleShare" -> new Object[] { 8 };
             case "withSchemaSampleBytes" -> new Object[] { 4096L };
             case "withPushedFilter" -> new Object[] { new Object() };
+            case "withExpansion" -> new Object[] { List.of() };
             case "withPruningConditions" -> new Object[] { List.of() };
             case "withDeclaredTypeColumns" -> new Object[] { Set.of("a") };
             case "withDeclaredProvenanceBinding" -> new Object[] { true };
             case "withHeaderBindingByProvenance" -> new Object[] { true };
-            case "withExpansion" -> new Object[] { DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

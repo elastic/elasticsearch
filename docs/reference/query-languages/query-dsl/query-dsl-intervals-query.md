@@ -270,7 +270,7 @@ stack: ga 9.7+
 serverless: ga
 ```
 
-The `between` rule returns intervals from a sub-rule that start at or after `start_position` and end before `end_position`. Use it to find terms or phrases at a given place in a field, such as the first words of a title. See [Between example](#interval-between-rule-ex).
+The `between` rule returns intervals from a sub-rule that start at or after `start_position` and end before `end_position`. Use it to find terms or phrases in a specific part of a field, such as the first words of a title. See [Between example](#interval-between-rule-ex).
 
 `start_position`
 :   (Optional, integer) Position at or after which a match must start. Term positions are zero-based (the first term is at position `0`), so the match's first term must be at a position greater than or equal to `start_position`. Defaults to `0`. Must be `0` or greater.

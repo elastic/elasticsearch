@@ -79,7 +79,10 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     public static IncludeExclude parseInclude(XContentParser parser) throws IOException {
         XContentParser.Token token = parser.currentToken();
         if (token == XContentParser.Token.VALUE_STRING) {
-            return new IncludeExclude(parser.text(), null, null, null);
+            String regex = parser.text();
+            // Some requests are stored without running, such as a datafeed's, so reject a bad pattern here as well.
+            parse(regex, INCLUDE_FIELD);
+            return new IncludeExclude(regex, null, null, null);
         } else if (token == XContentParser.Token.START_ARRAY) {
             return new IncludeExclude(null, null, new TreeSet<>(parseArrayToSet(parser)), null);
         } else if (token == XContentParser.Token.START_OBJECT) {
@@ -115,7 +118,9 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     public static IncludeExclude parseExclude(XContentParser parser) throws IOException {
         XContentParser.Token token = parser.currentToken();
         if (token == XContentParser.Token.VALUE_STRING) {
-            return new IncludeExclude(null, parser.text(), null, null);
+            String regex = parser.text();
+            parse(regex, EXCLUDE_FIELD);
+            return new IncludeExclude(null, regex, null, null);
         } else if (token == XContentParser.Token.START_ARRAY) {
             return new IncludeExclude(null, null, null, new TreeSet<>(parseArrayToSet(parser)));
         } else {
@@ -337,8 +342,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
         }
     }
 
-    // Kept as text and parsed when the aggregator is built: Lucene's parser recurses on nested groups, and the overflow
-    // is fatal on the threads that parse the request or read it from the wire.
+    // Kept as text: Lucene's parser recurses on nested groups, so it only runs inside parse(), which turns the overflow
+    // into a client error, and reading the request from the wire does not parse it.
     private final String include, exclude;
     private final SortedSet<BytesRef> includeValues, excludeValues;
     private final int incZeroBasedPartition;
@@ -520,9 +525,9 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     }
 
     /**
-     * Rejects a pattern that cannot be parsed, before the aggregator is built. An unmapped field builds no filter, so
-     * without this a malformed pattern on one would be accepted silently instead of failing as it did when the request
-     * was parsed.
+     * Rejects a pattern that cannot be parsed, before the aggregator is built. A request built in Java reaches the shard
+     * unparsed, and an unmapped field builds no filter, so without this a malformed pattern on one would be accepted
+     * silently.
      */
     public void validateRegex() {
         parse(include, INCLUDE_FIELD);

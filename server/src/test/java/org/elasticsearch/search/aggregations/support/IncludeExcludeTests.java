@@ -396,8 +396,8 @@ public class IncludeExcludeTests extends ESTestCase {
 
     /**
      * Lucene parses nested groups recursively, so a deep pattern overflows the stack while parsing. The pattern must
-     * not be parsed when the {@link IncludeExclude} is built, parsed from the request or read from the wire (those run
-     * on HTTP and transport threads, where the Error is fatal), and the overflow must surface as a client error.
+     * not be parsed when the {@link IncludeExclude} is built or read from the wire (on a transport thread, where the
+     * Error is fatal), and wherever it is parsed the overflow must surface as a client error.
      */
     public void testDeeplyNestedRegexIsAClientError() throws IOException {
         String regex = "(".repeat(20_000) + "a" + ")".repeat(20_000);
@@ -415,18 +415,8 @@ public class IncludeExcludeTests extends ESTestCase {
             }
         }));
 
-        XContentBuilder json = XContentFactory.jsonBuilder().startObject().field("include", regex).endObject();
-        assertNull(onSmallStack(() -> {
-            try (XContentParser parser = createParser(json)) {
-                assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
-                assertEquals(XContentParser.Token.FIELD_NAME, parser.nextToken());
-                assertEquals(XContentParser.Token.VALUE_STRING, parser.nextToken());
-                assertEquals(inexcl, IncludeExclude.parseInclude(parser));
-            } catch (IOException e) {
-                throw new AssertionError(e);
-            }
-        }));
-
+        assertDeepNestingRejected(() -> parseFromJson("include", regex), "[include]");
+        assertDeepNestingRejected(() -> parseFromJson("exclude", regex), "[exclude]");
         assertDeepNestingRejected(inexcl::validateRegex, "[include]");
         assertDeepNestingRejected(() -> inexcl.convertToStringFilter(DocValueFormat.RAW), "[include]");
         assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW), "[include]");
@@ -461,6 +451,27 @@ public class IncludeExcludeTests extends ESTestCase {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, malformed::validateRegex);
             assertThat(e.getMessage(), containsString("unexpected end-of-string"));
             expectThrows(IllegalArgumentException.class, () -> malformed.convertToStringFilter(DocValueFormat.RAW));
+        }
+    }
+
+    /** Requests such as a datafeed's are parsed and stored without running, so parsing must reject the pattern. */
+    public void testParseRejectsMalformedPatterns() {
+        assertEquals(new IncludeExclude("a.*", null, null, null), parseFromJson("include", "a.*"));
+        assertEquals(new IncludeExclude(null, "a.*", null, null), parseFromJson("exclude", "a.*"));
+        for (String clause : new String[] { "include", "exclude" }) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> parseFromJson(clause, "["));
+            assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+        }
+    }
+
+    private IncludeExclude parseFromJson(String clause, String regex) {
+        try (XContentParser parser = createParser(XContentFactory.jsonBuilder().startObject().field(clause, regex).endObject())) {
+            assertEquals(XContentParser.Token.START_OBJECT, parser.nextToken());
+            assertEquals(XContentParser.Token.FIELD_NAME, parser.nextToken());
+            assertEquals(XContentParser.Token.VALUE_STRING, parser.nextToken());
+            return clause.equals("include") ? IncludeExclude.parseInclude(parser) : IncludeExclude.parseExclude(parser);
+        } catch (IOException e) {
+            throw new AssertionError(e);
         }
     }
 

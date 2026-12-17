@@ -9,8 +9,11 @@
 
 package org.elasticsearch.search.aggregations.bucket.terms;
 
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESIntegTestCase;
 
 import java.util.List;
@@ -27,8 +30,9 @@ public class IncludeExcludeRegexIT extends ESIntegTestCase {
     }
 
     /**
-     * Lucene parses nested groups recursively, so a deep pattern overflows the stack. The pattern arrives on an HTTP
-     * thread and reaches a shard on another node on a transport thread, and an overflow on either is fatal to the node.
+     * Lucene parses nested groups recursively, so a deep pattern overflows the stack. Over HTTP the pattern is parsed on
+     * the HTTP thread; built in Java, it reaches a shard on another node on a transport thread. An uncaught overflow on
+     * either is fatal to the node.
      */
     public void testDeeplyNestedRegexIsAClientError() throws Exception {
         internalCluster().ensureAtLeastNumDataNodes(2);
@@ -45,6 +49,20 @@ public class IncludeExcludeRegexIT extends ESIntegTestCase {
             ResponseException e = expectThrows(ResponseException.class, () -> getRestClient().performRequest(request));
             assertEquals(400, e.getResponse().getStatusLine().getStatusCode());
             assertThat(e.getMessage(), containsString("The regex used in the [" + clause + "] of an aggregation is too deeply nested"));
+        }
+        for (IncludeExclude includeExclude : List.of(
+            new IncludeExclude(regex, null, null, null),
+            new IncludeExclude(null, regex, null, null)
+        )) {
+            SearchPhaseExecutionException e = expectThrows(
+                SearchPhaseExecutionException.class,
+                prepareSearch("test").setSize(0).addAggregation(new TermsAggregationBuilder("t").field("k").includeExclude(includeExclude))
+            );
+            assertEquals(RestStatus.BAD_REQUEST, e.status());
+            assertEquals(2, e.shardFailures().length);
+            for (ShardSearchFailure failure : e.shardFailures()) {
+                assertThat(failure.reason(), containsString("of an aggregation is too deeply nested"));
+            }
         }
         assertHitCount(prepareSearch("test"), 10);
     }

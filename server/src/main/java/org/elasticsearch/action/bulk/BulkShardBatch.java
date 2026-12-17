@@ -38,9 +38,21 @@ public class BulkShardBatch implements Writeable {
         this.batch = EscfBatch.parse(in.readBytesReference(), () -> {});
     }
 
+    /**
+     * Writes the batch while holding a reference to it, since its owner can release it while a send is still running.
+     *
+     * @throws IllegalStateException if every reference to the batch is already released
+     */
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        out.writeBytesReference(batch.data());
+        if (batch.tryIncRef() == false) {
+            throw new IllegalStateException("shard batch already released");
+        }
+        try {
+            out.writeBytesReference(batch.data());
+        } finally {
+            batch.decRef();
+        }
     }
 
     public SourceBatch getBatch() {

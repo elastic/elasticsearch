@@ -11,17 +11,18 @@ package org.elasticsearch.sourcebatch;
 
 import org.apache.lucene.util.Accountable;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 
 /**
  * An immutable, format-agnostic batch of source documents carrying a shared {@link SourceSchema}.
  *
- * <p>Batches are {@link Releasable}; callers that own the batch must close it exactly once when done.
- * Slices produced by {@link #slice(int, int)} do not own the underlying buffers and their
- * {@link #close()} is a no-op.
+ * <p>The owner of a batch must close it exactly once. Closing releases the owner's reference: the memory stays readable until
+ * every reference taken with {@link #tryIncRef()} is released too. Slices produced by {@link #slice(int, int)} count references on
+ * the batch they slice, and their {@link #close()} releases nothing.
  */
-public interface SourceBatch extends Releasable, Accountable {
+public interface SourceBatch extends Releasable, Accountable, RefCounted {
 
     /** The number of documents in this batch. */
     int docCount();
@@ -71,7 +72,7 @@ public interface SourceBatch extends Releasable, Accountable {
     /**
      * Returns a view of this batch covering rows {@code [from, to)}.
      *
-     * <p>The returned batch does not own the underlying buffers; closing it is a no-op.
+     * <p>The returned batch does not own the underlying buffers; closing it releases nothing.
      *
      * @throws IndexOutOfBoundsException if the range is invalid.
      */

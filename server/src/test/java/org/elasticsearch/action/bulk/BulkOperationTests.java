@@ -77,6 +77,7 @@ import org.elasticsearch.index.stats.IndexingPressureStats;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.telemetry.InstrumentType;
@@ -114,6 +115,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -588,6 +590,41 @@ public class BulkOperationTests extends ESTestCase {
         BatchResult result = runBatchBulk(scenario, clusterState);
         assertThat(scenario.toString(), result.batchShards(), empty());
         assertExpectedBatchItems(scenario, result.response());
+    }
+
+    /**
+     * A primary on the coordinating node reads the batch of the coordinator's own shard request. On node stop the transport fails the
+     * coordinator's shard listener while that primary still runs or waits on the write pool. The bulk completes and stops counting
+     * the batch as coordinating bytes, but the batch stays until the primary has released it too.
+     */
+    public void testBatchHeldByLocalPrimaryAfterShardListenerFails() throws IOException {
+        assumeTrue("batch indexing requires the batch_indexing feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+        boolean providedBatch = randomBoolean();
+        String target = providedBatch ? indexName : randomFrom(indexName, fsDataStreamName);
+        BatchScenario scenario = batchScenario(providedBatch, target, ShardOutcome.FAIL, ShardOutcome.ACCEPT);
+        AtomicReference<SourceBatch> runningPrimaryBatch = new AtomicReference<>();
+        BatchResult result = runBatchBulk(scenario, clusterState, request -> {
+            if (scenario.outcomes().get(request.shardId()) == ShardOutcome.FAIL && request.getBulkShardBatch() != null) {
+                // the local primary takes its own reference, as TransportShardBulkAction does, and still holds it when the shard
+                // listener fails
+                SourceBatch batch = request.getBulkShardBatch().getBatch();
+                batch.mustIncRef();
+                assertTrue(runningPrimaryBatch.compareAndSet(null, batch));
+            }
+        });
+        assertThat(scenario.toString(), result.batchShards(), equalTo(dispatchedShards(scenario)));
+        assertExpectedBatchItems(scenario, result.response());
+        assertThat(scenario + " still counts batch bytes", indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
+
+        SourceBatch batch = runningPrimaryBatch.get();
+        assertNotNull(scenario.toString(), batch);
+        assertThat(scenario + " released the running primary's batch", recycler.activePageCount(), greaterThan(0));
+        for (int i = 0; i < batch.docCount(); i++) {
+            assertNotNull(batch.row(i));
+        }
+
+        assertTrue(scenario + " primary did not hold the last reference", batch.decRef());
+        assertBatchesReleased(scenario);
     }
 
     /** A blocked cluster fails the bulk before dispatch and releases the pre-built batch. */
@@ -1613,6 +1650,17 @@ public class BulkOperationTests extends ESTestCase {
      * coordinating bytes, short-circuited batches count too, and the count is back to 0 once the bulk completes.
      */
     private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state) throws IOException {
+        BatchResult result = runBatchBulk(scenario, state, request -> {});
+        assertBatchesReleased(scenario);
+        return result;
+    }
+
+    /**
+     * Like {@link #runBatchBulk(BatchScenario, ClusterState)}, but first hands every shard request to {@code onShardRequest}, and
+     * leaves checking that the batches were released to the caller.
+     */
+    private BatchResult runBatchBulk(BatchScenario scenario, ClusterState state, Consumer<BulkShardRequest> onShardRequest)
+        throws IOException {
         BulkRequest bulkRequest = scenario.providedBatch() ? providedBatchRequest(scenario) : xContentBatchRequest(scenario);
         Map<ShardId, Exception> shortCircuited = new HashMap<>();
         scenario.outcomes().forEach((shardId, outcome) -> {
@@ -1626,6 +1674,7 @@ public class BulkOperationTests extends ESTestCase {
         long totalCoordinatingRequestsBefore = indexingPressure.stats().getTotalCoordinatingRequests();
         AtomicLong sentBatchBytes = new AtomicLong();
         NodeClient client = getNodeClient((request, listener) -> {
+            onShardRequest.accept(request);
             if (request.getBulkShardBatch() != null) {
                 batchShards.add(request.shardId());
                 sentBatchBytes.addAndGet(request.getBulkShardBatch().getBatch().ramBytesUsed());
@@ -1652,7 +1701,6 @@ public class BulkOperationTests extends ESTestCase {
         safeAwait(completed);
         assertThat(scenario.toString(), completions.get(), equalTo(1));
         assertThat(scenario + " took no batch pages", obtainedBatchPages.get(), greaterThan(0));
-        assertThat(scenario + " still holds batch pages", recycler.activePageCount(), equalTo(0));
         IndexingPressureStats pressure = indexingPressure.stats();
         long chargedBytes = pressure.getTotalCoordinatingBytes() - totalCoordinatingBytesBefore;
         if (shortCircuited.isEmpty()) {
@@ -1660,13 +1708,18 @@ public class BulkOperationTests extends ESTestCase {
         } else {
             assertThat(scenario + " did not count the short-circuited batches", chargedBytes, greaterThan(sentBatchBytes.get()));
         }
-        assertThat(scenario + " still counts batch bytes", pressure.getCurrentCoordinatingBytes(), equalTo(0L));
         assertThat(
             scenario + " counted batches as coordinating requests",
             pressure.getTotalCoordinatingRequests(),
             equalTo(totalCoordinatingRequestsBefore)
         );
         return new BatchResult(response.get(), failure.get(), batchShards);
+    }
+
+    /** Checks that the bulk returned every batch page and no longer counts any batch as coordinating bytes. */
+    private void assertBatchesReleased(BatchScenario scenario) {
+        assertThat(scenario + " still holds batch pages", recycler.activePageCount(), equalTo(0));
+        assertThat(scenario + " still counts batch bytes", indexingPressure.stats().getCurrentCoordinatingBytes(), equalTo(0L));
     }
 
     /** The write shards that the scenario lets the bulk dispatch to. */

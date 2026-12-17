@@ -25,7 +25,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 
 /**
- * Tests that reads of a closed batch, directly or through a slice, trip assertions.
+ * Tests that a batch keeps its memory while any reference remains, and that reads after the last release, directly or through a
+ * slice, trip assertions.
  */
 public class EscfBatchCloseTests extends ESTestCase {
 
@@ -91,6 +92,53 @@ public class EscfBatchCloseTests extends ESTestCase {
             assertNotNull(batch.row(batch.docCount() - 1));
             assertNotNull(batch.data());
             batch.close();
+        }
+    }
+
+    public void testReferenceKeepsBatchAfterOwnerCloses() throws IOException {
+        try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
+            EscfBatch batch = encode(recycler, between(1, 20));
+            SourceRow row = batch.row(between(0, batch.docCount() - 1));
+            assertTrue(batch.tryIncRef());
+
+            batch.close();
+            assertThat(recycler.activePageCount(), greaterThan(0));
+            assertNotNull(batch.row(batch.docCount() - 1));
+            assertNotNull(batch.data());
+
+            assertTrue(batch.decRef());
+            assertThat(recycler.activePageCount(), equalTo(0));
+            assertFalse(batch.tryIncRef());
+            assertReadsTripAssertion(batch, row, "batch already closed");
+        }
+    }
+
+    /** Covers a slice of a slice too. */
+    public void testSliceReferenceKeepsBatch() throws IOException {
+        try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
+            EscfBatch batch = encode(recycler, between(2, 20));
+            EscfBatch slice = randomSlice(randomSlice(batch));
+            SourceRow sliceRow = slice.row(between(0, slice.docCount() - 1));
+            assertTrue(slice.tryIncRef());
+
+            batch.close();
+            assertThat(recycler.activePageCount(), greaterThan(0));
+            assertNotNull(batch.row(batch.docCount() - 1));
+            assertNotNull(slice.row(slice.docCount() - 1));
+
+            assertTrue(slice.decRef());
+            assertThat(recycler.activePageCount(), equalTo(0));
+            assertReadsTripAssertion(slice, sliceRow, "slice read after its batch closed");
+        }
+    }
+
+    public void testOwnerClosesOnce() throws IOException {
+        try (MockBytesRefRecycler recycler = new MockBytesRefRecycler()) {
+            EscfBatch batch = encode(recycler, between(1, 20));
+            assertTrue(batch.tryIncRef());
+            batch.close();
+            assertTrips("batch already closed", batch::close);
+            assertTrue(batch.decRef());
         }
     }
 

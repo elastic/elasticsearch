@@ -727,19 +727,49 @@ public class ExpansionPlanTests extends ESTestCase {
 
     /** The levels of the list inside the element, for each way to write it; {@code items} adds three of its own. */
     public void testLevelsOfAListInsideTheElementForEachEncoding() {
-        for (String encoding : ENCODINGS) {
-            for (String repetition : List.of("optional", "required")) {
-                String inner = list(repetition, "parts", encoding, "optional int64 n; optional int64 m;");
-                String text = collection("standard", "optional int64 x; " + inner, false);
-                ExpansionPlan plan = resolve(text, "items", parts(value("n", DataType.LONG)));
-                boolean elementOptional = encoding.equals("standard") || encoding.equals("wrapper");
-                // The list if it is optional, its repeated group, and its element if that is a group of its own and optional.
-                int elementDef = 3 + (repetition.equals("optional") ? 1 : 0) + 1 + (elementOptional ? 1 : 0);
-                assertEquals(text, new ExpansionPlan.Step("items.parts", 2, elementDef, elementOptional), plan.steps().get(1));
-                assertEquals(text, 2, plan.reference().descriptor().getMaxRepetitionLevel());
-                assertEquals(text, elementDef + 1, plan.reference().maxDefLevel());
+        for (String outer : ENCODINGS) {
+            for (String encoding : ENCODINGS) {
+                for (String repetition : List.of("optional", "required")) {
+                    String inner = list(repetition, "parts", encoding, "optional int64 n; optional int64 m;");
+                    String text = collection(outer, "optional int64 x; " + inner, false);
+                    ExpansionPlan plan = resolve(text, "items", value("x", DataType.LONG), parts(value("n", DataType.LONG)));
+                    // items and its repeated group, and its element if that is a group of its own and optional.
+                    int outerDef = 2 + (outer.equals("standard") || outer.equals("wrapper") ? 1 : 0);
+                    assertEquals(text, outerDef, plan.steps().get(0).elementDefLevel());
+                    boolean elementOptional = encoding.equals("standard") || encoding.equals("wrapper");
+                    // The same for the list inside, which can be required.
+                    int elementDef = outerDef + (repetition.equals("optional") ? 1 : 0) + 1 + (elementOptional ? 1 : 0);
+                    assertEquals(text, new ExpansionPlan.Step("items.parts", 2, elementDef, elementOptional), plan.steps().get(1));
+                    assertEquals(text, 2, plan.reference().descriptor().getMaxRepetitionLevel());
+                    assertEquals(text, elementDef + 1, plan.reference().maxDefLevel());
+                    assertEquals(text, List.of("x", "parts.n"), readChildren(plan));
+                }
             }
         }
+    }
+
+    /**
+     * A repeated group in the element, without the annotation of a list, is a list of structs: inference describes it as one,
+     * and so does the format. Its element is the group itself, which is never null.
+     */
+    public void testRepeatedGroupInTheElementIsAListOfStructs() {
+        String text = collection("standard", "optional int64 x; repeated group parts { optional int64 n; }", false);
+        Resolved resolved = resolveItems(text, value("x", DataType.LONG), parts(value("n", DataType.LONG)));
+        ExpansionPlan plan = resolved.plan();
+        assertEquals(
+            List.of(new ExpansionPlan.Step("items", 1, 3, true), new ExpansionPlan.Step("items.parts", 2, 4, false)),
+            plan.steps()
+        );
+        assertEquals(List.of("x", "parts.n"), readChildren(plan));
+        assertEquals("items.list.element.parts.n", String.join(".", plan.reference().descriptor().getPath()));
+        assertNullReasons(resolved);
+        // At the top of the file such a group is a struct whose columns are multivalued, and no list to expand.
+        Resolved top = ExpansionPlan.resolve(
+            MessageTypeParser.parseMessageType("message m { repeated group items { optional int64 x; } }"),
+            request("items", value("x", DataType.LONG)),
+            FILE
+        );
+        assertNull(top.plan());
     }
 
     public void testListInsideARepeatedFieldOfTheElementEndsTheChain() {
@@ -907,7 +937,7 @@ public class ExpansionPlanTests extends ESTestCase {
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return ExpansionRequest.of(DatasetField.list(column, true, DatasetField.struct("element", true, byName)));
+        return ExpansionRequest.ofChain(DatasetField.list(column, true, DatasetField.struct("element", true, byName)));
     }
 
     private static DatasetField value(String name, DataType type) {

@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
+import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -64,9 +65,9 @@ final class ListExpander implements Releasable {
         /** Where this leaf says the list has no element. */
         final MissingElements missing;
 
-        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker) {
+        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, MissingElements missing, CircuitBreaker breaker) {
             this.name = name;
-            this.missing = MissingElements.of(plan, breaker);
+            this.missing = missing;
             this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, LIST_DEPTH, breaker, missing);
         }
 
@@ -91,7 +92,11 @@ final class ListExpander implements Releasable {
         }
 
         RuntimeException readFailure(RuntimeException e) {
-            return ParquetReadFailures.wrap(e, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+            // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
+            RuntimeException cause = e instanceof BufferUnderflowException
+                ? new IllegalArgumentException("the page ends before its values", e)
+                : e;
+            return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
         }
 
         @Override
@@ -111,11 +116,12 @@ final class ListExpander implements Releasable {
             String name,
             PageReader pages,
             ColumnInfo info,
+            MissingElements missing,
             CircuitBreaker breaker,
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, breaker);
+            super(name, info.descriptor(), pages, missing, breaker);
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
@@ -147,6 +153,12 @@ final class ListExpander implements Releasable {
             return block;
         }
 
+        /** The values as a query gets them, given the ones {@link #read} returned, which this releases. */
+        @Nullable
+        Block convert(@Nullable Block inFile, BlockFactory blockFactory) {
+            return inFile;
+        }
+
         @Nullable
         private Block readValues(KeptEntries kept, BlockFactory blockFactory) {
             try {
@@ -169,9 +181,9 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * A child whose values may fail to convert. It converts after the values are read and checked against the elements that
-     * are missing, so that a conversion neither fails on nor warns about a value of a damaged file, and only the kept entries,
-     * so that a value in another row neither warns nor fails.
+     * A child whose values may fail to convert. It converts after the values of every child are read and checked against the
+     * reference, so that a conversion neither fails on nor warns about a value of a damaged file, and only the kept entries, so
+     * that a value in another row neither warns nor fails.
      */
     private final class ConvertedChild extends Child {
         private final ColumnInfo info;
@@ -185,20 +197,21 @@ final class ListExpander implements Releasable {
             String name,
             PageReader pages,
             ColumnInfo info,
+            MissingElements missing,
             CircuitBreaker breaker,
             SkipWarnings coercion,
             @Nullable Consumer<String> sink,
             @Nullable IntConsumer failedPositions
         ) {
-            super(slot, name, pages, info.fileTyped(), breaker, coercion, sink);
+            super(slot, name, pages, info.fileTyped(), missing, breaker, coercion, sink);
             this.info = info;
             this.coercion = coercion;
             this.failedPositions = failedPositions;
         }
 
         @Override
-        Block read(KeptEntries kept, BlockFactory blockFactory) {
-            try (Block inFile = super.read(kept, blockFactory)) {
+        Block convert(@Nullable Block inFile, BlockFactory blockFactory) {
+            try (inFile) {
                 return inFile == null
                     ? null
                     : DeclaredTypeCoercions.castBlock(
@@ -247,6 +260,7 @@ final class ListExpander implements Releasable {
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
+    private final boolean allPages;
     /** Which of the kept entries of the current batch have a value that could not be converted and are to be dropped. */
     private final BitSet failed = new BitSet();
     private final int rowGroup;
@@ -265,6 +279,8 @@ final class ListExpander implements Releasable {
     private int rows;
     private boolean continuesRow;
     private boolean rowMayContinue;
+    /** Whether the last entry read is the one of a null or empty list, whose row then cannot go on. */
+    private boolean lastEntryHasNoList;
 
     /** Whether the last row read was kept. A batch that continues it follows that. */
     private boolean lastRowKept;
@@ -296,6 +312,7 @@ final class ListExpander implements Releasable {
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
+        this.allPages = allPages;
         this.rowGroup = rowGroup;
         assert plan.steps().size() == 1 : "one mapping, from an entry to its row, cannot expand " + plan.steps();
         Leaf reference = null;
@@ -304,6 +321,8 @@ final class ListExpander implements Releasable {
             ColumnInfo info = field.info();
             if (info != null) {
                 PageReader leafPages = pages.apply(info.descriptor());
+                boolean isReference = info == plan.reference();
+                MissingElements missing = isReference ? MissingElements.withLists(plan, breaker) : MissingElements.of(plan, breaker);
                 boolean mayFail = ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
                 IntConsumer failedPositions = dropsFailed ? failed::set : null;
                 Child child = mayFail
@@ -312,20 +331,21 @@ final class ListExpander implements Releasable {
                         field.name(),
                         leafPages,
                         info,
+                        missing,
                         breaker,
                         coercionWarnings,
                         informationalWarningSink,
                         failedPositions
                     )
-                    : new Child(slot, field.name(), leafPages, info, breaker, coercionWarnings, informationalWarningSink);
+                    : new Child(slot, field.name(), leafPages, info, missing, breaker, coercionWarnings, informationalWarningSink);
                 children.add(child);
                 leaves.add(child);
-                reference = info == plan.reference() ? child : reference;
+                reference = isReference ? child : reference;
             }
         }
         if (reference == null) {
             ColumnDescriptor leaf = plan.reference().descriptor();
-            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker);
+            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), MissingElements.withLists(plan, breaker), breaker);
             leaves.add(reference);
         }
         this.reference = reference;
@@ -357,18 +377,13 @@ final class ListExpander implements Releasable {
             throw startsInsideRow(reference.name);
         }
         if (left == 0) {
-            if (rowsRead != rowsInGroup) {
-                throw malformed(
-                    "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
-                    reference.name,
-                    rowsRead,
-                    rowsBeforeGroup,
-                    rowsInGroup
-                );
-            }
+            checkAllRowsRead();
             return false;
         }
         continuesRow = startsRow == false;
+        if (continuesRow && lastEntryHasNoList) {
+            throw goesOnWithoutList(rowsBeforeGroup + rowsRead);
+        }
         int count = Math.min(maxEntries, left);
         if (continuesRow) {
             count = starts.nextSet(0, count);
@@ -392,9 +407,31 @@ final class ListExpander implements Releasable {
         return true;
     }
 
-    /** Whether there is another batch. Reads on to the next page with entries, as the last pages can have none. */
+    /**
+     * Whether there is another batch. Reads on to the next page with entries, as the last pages can have none, and fails
+     * after the last when the row group did not have the rows its metadata says.
+     */
     boolean hasMore() {
-        return reference.entriesLeftInPage() > 0;
+        if (reference.entriesLeftInPage() > 0) {
+            return true;
+        }
+        // With only the first pages, the rows after them are not here to count.
+        if (allPages) {
+            checkAllRowsRead();
+        }
+        return false;
+    }
+
+    private void checkAllRowsRead() {
+        if (rowsRead != rowsInGroup) {
+            throw malformed(
+                "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
+                reference.name,
+                rowsRead,
+                rowsBeforeGroup,
+                rowsInGroup
+            );
+        }
     }
 
     /** How many file rows start in this batch: what to read of the columns outside the list. 0 when it continues a row. */
@@ -425,6 +462,14 @@ final class ListExpander implements Releasable {
             for (Child child : children) {
                 blocks[child.slot] = child.read(kept, blockFactory);
             }
+            checkListsWithoutElements();
+            // Only now, with every child checked against the reference: a conversion must not fail on, or warn about, a value
+            // of a damaged file.
+            for (Child child : children) {
+                Block inFile = blocks[child.slot];
+                blocks[child.slot] = null;
+                blocks[child.slot] = child.convert(inFile, blockFactory);
+            }
             if (continuesRow == false) {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
             }
@@ -439,9 +484,11 @@ final class ListExpander implements Releasable {
                 leaf.pages.drop(entries);
                 leaf.missing.drop(entries);
             }
-            success = true;
+            // Before the blocks are the caller's: an allocation that fails here still releases them.
             int[] outputRows = length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length);
-            return new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - kept.count, failed.cardinality());
+            Expanded expanded = new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - kept.count, failed.cardinality());
+            success = true;
+            return expanded;
         } finally {
             if (success == false) {
                 Releasables.close(blocks);
@@ -538,6 +585,24 @@ final class ListExpander implements Releasable {
                 childHasNone ? reference.name : child.name
             );
         }
+    }
+
+    /** A null or empty list has one entry, which starts its row, and the next entry starts another row. */
+    private void checkListsWithoutElements() {
+        EntryBits starts = reference.pages.rowStarts();
+        EntryBits withoutList = reference.missing.withoutList();
+        // The entry after the last one read is not known yet: the next batch says whether it goes on in this row.
+        int followed = Math.min(entries, starts.size() - 1);
+        int goesOn = withoutList.firstSetWithout(starts, 1, followed);
+        int entry = Math.min(withoutList.firstSetWithout(starts, 0, entries), goesOn < followed ? goesOn : entries);
+        if (entry < entries) {
+            throw goesOnWithoutList(rowsBeforeGroup + rowsRead + starts.cardinality(entry + 1));
+        }
+        lastEntryHasNoList = followed < entries && withoutList.get(entries - 1);
+    }
+
+    private IllegalArgumentException goesOnWithoutList(long row) {
+        return malformed("[%s] has no list in row [%d] and goes on in it", reference.name, row);
     }
 
     private IllegalArgumentException startsInsideRow(String name) {

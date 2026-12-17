@@ -65,10 +65,36 @@ public class ExpansionRequestTests extends ESTestCase {
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
     }
 
+    /** Only {@link ExpansionRequest#ofChain} expands a list inside the element. The plain request refuses it, as any other list. */
+    public void testListOfStructsInTheElementIsRefusedUnlessAChainIsAskedFor() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("amount", AMOUNT)));
+        DatasetField detail = DatasetField.struct("detail", true, Map.of("parts", parts));
+        DatasetField column = listOf(Map.of("qty", QTY, "detail", detail));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        assertEquals("cannot expand [orders.items]: [orders.items.detail.parts] is a list or a map", e.getMessage());
+        assertEquals("orders.items.detail.parts", ExpansionRequest.ofChain(column).inner().column());
+    }
+
+    /** What the element of an inner list may not hold is refused with the inner list's name. */
+    public void testRefusalInsideAnInnerListNamesIt() {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.value("element", DataType.KEYWORD, true));
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("qty", QTY, "tags", tags)));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(listOf(Map.of("parts", parts))));
+        assertEquals("cannot expand [orders.items.parts]: [orders.items.parts.tags] is a list or a map", e.getMessage());
+        DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
+        DatasetField both = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("a", a, "b", b)));
+        e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(listOf(Map.of("parts", both))));
+        assertEquals(
+            "cannot expand [orders.items.parts]: [orders.items.parts.a] and [orders.items.parts.b] are both lists of structs",
+            e.getMessage()
+        );
+    }
+
     public void testListOfStructsInTheElementIsExpandedToo() {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("amount", AMOUNT)));
         DatasetField detail = DatasetField.struct("detail", true, Map.of("parts", parts));
-        ExpansionRequest request = ExpansionRequest.of(listOf(Map.of("qty", QTY, "detail", detail)));
+        ExpansionRequest request = ExpansionRequest.ofChain(listOf(Map.of("qty", QTY, "detail", detail)));
         assertEquals(List.of("orders.items.qty"), List.copyOf(request.children().keySet()));
         ExpansionRequest inner = request.inner();
         assertEquals("orders.items.detail.parts", inner.column());
@@ -82,20 +108,21 @@ public class ExpansionRequestTests extends ESTestCase {
         }
         assertFalse(request.produces("orders.items.detail"));
         assertFalse(inner.produces("orders.items.qty"));
+        assertNull(ExpansionRequest.ofChain(listOf(Map.of("qty", QTY))).inner());
         assertNull(ExpansionRequest.of(listOf(Map.of("qty", QTY))).inner());
     }
 
     public void testTwoListsOfStructsInOneElementAreRefused() {
         DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
-        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(listOf(Map.of("a", a, "b", b))));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(listOf(Map.of("a", a, "b", b))));
         assertEquals("cannot expand [orders.items]: [orders.items.a] and [orders.items.b] are both lists of structs", e.getMessage());
     }
 
     public void testListOfListsInTheElementIsRefused() {
         DatasetField inner = DatasetField.list("element", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField column = listOf(Map.of("grid", DatasetField.list("grid", true, inner)));
-        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(column));
         assertEquals("cannot expand [orders.items]: [orders.items.grid] is a list or a map", e.getMessage());
     }
 
@@ -103,7 +130,7 @@ public class ExpansionRequestTests extends ESTestCase {
     public void testChildOfAnInnerListWithThePathOfAnOuterFieldIsRefused() {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField column = listOf(Map.of("parts", parts, "parts.qty", DatasetField.value("parts.qty", DataType.LONG, true)));
-        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(column));
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.parts.qty]", e.getMessage());
     }
 
@@ -112,7 +139,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField b = DatasetField.list("b", true, DatasetField.struct("element", true, Map.of("qty", QTY)));
         DatasetField a = DatasetField.list("a", true, DatasetField.struct("element", true, Map.of("b", b)));
         DatasetField column = listOf(Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
-        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.ofChain(column));
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
     }
 

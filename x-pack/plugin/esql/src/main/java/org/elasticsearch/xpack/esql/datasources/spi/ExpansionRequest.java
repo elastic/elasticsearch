@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Nullable;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -18,8 +19,8 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
- * A list of structs to expand into one row per element, checked and named in one way, whichever format reads it. Its element can
- * hold one more list of structs to expand, and that one another, which gives a chain.
+ * A list of structs to expand into one row per element, checked and named in one way, whichever format reads it. A request
+ * made by {@link #ofChain} also expands the one list of structs that an element can hold, and that one's, which gives a chain.
  */
 public final class ExpansionRequest {
 
@@ -28,6 +29,10 @@ public final class ExpansionRequest {
     @Nullable
     private final ExpansionRequest inner;
     private final SortedMap<String, DatasetField> allChildren;
+
+    private ExpansionRequest(String column, SortedMap<String, DatasetField> children) {
+        this(column, children, null);
+    }
 
     private ExpansionRequest(String column, SortedMap<String, DatasetField> children, @Nullable ExpansionRequest inner) {
         this.column = column;
@@ -41,11 +46,38 @@ public final class ExpansionRequest {
     }
 
     /**
-     * @param list the list, with only the children to read; a child that is a list of structs is expanded too
+     * @param list the list, with only the children to read
+     * @throws IllegalArgumentException when {@code list} is not a list of structs, a child is itself a list or a map, or two
+     *                                  children have the same path
+     */
+    public static ExpansionRequest of(DatasetField list) {
+        DatasetField element = list.element();
+        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+            throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
+        }
+        SortedMap<String, DatasetField> children = new TreeMap<>();
+        element.leaves().forEach((path, fields) -> {
+            String name = list.name() + "." + path;
+            if (fields.size() > 1) {
+                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
+            }
+            DatasetField child = fields.getFirst();
+            if (child.kind() != DatasetField.Kind.VALUE) {
+                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
+            }
+            children.put(name, child.withName(name));
+        });
+        return new ExpansionRequest(list.name(), children);
+    }
+
+    /**
+     * As {@link #of}, but a child that is a list of structs is expanded too, and its list of structs, which gives a chain.
+     * Only what reads a chain asks for one: {@link #of} refuses such a child, so that nothing expands an inner list unasked.
+     *
      * @throws IllegalArgumentException when {@code list} is not a list of structs, a child is a list of anything else or a map,
      *                                  an element holds two lists of structs, or two children have the same path
      */
-    public static ExpansionRequest of(DatasetField list) {
+    public static ExpansionRequest ofChain(DatasetField list) {
         ExpansionRequest request = chain(list);
         Set<String> names = new HashSet<>();
         for (ExpansionRequest step = request; step != null; step = step.inner) {
@@ -71,8 +103,8 @@ public final class ExpansionRequest {
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
         ExpansionRequest inner = null;
-        for (Map.Entry<String, List<DatasetField>> leaf : element.leaves().entrySet()) {
-            String name = list.name() + "." + leaf.getKey();
+        for (Map.Entry<String, List<DatasetField>> leaf : namedLeaves(list, element).entrySet()) {
+            String name = leaf.getKey();
             if (leaf.getValue().size() > 1) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
             }
@@ -93,8 +125,25 @@ public final class ExpansionRequest {
         return new ExpansionRequest(list.name(), children, inner);
     }
 
+    /** The leaves of the element by the name a projection uses for each: the list's name, a dot, and the path. */
+    private static SortedMap<String, List<DatasetField>> namedLeaves(DatasetField list, DatasetField element) {
+        SortedMap<String, List<DatasetField>> named = new TreeMap<>();
+        element.leaves().forEach((path, fields) -> named.put(list.name() + "." + path, fields));
+        return named;
+    }
+
     private static boolean isListOfStructs(DatasetField field) {
         return field.element() != null && field.element().kind() == DatasetField.Kind.STRUCT;
+    }
+
+    /**
+     * This request with only the children that {@code names} has: what a read of those columns decodes. The list is still
+     * expanded when none is left.
+     */
+    public ExpansionRequest reading(Collection<String> names) {
+        SortedMap<String, DatasetField> read = new TreeMap<>(children);
+        read.keySet().retainAll(names);
+        return new ExpansionRequest(column, read, inner == null ? null : inner.reading(names));
     }
 
     /** The list's name. */

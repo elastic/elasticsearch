@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -125,13 +124,18 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         for (ExpansionRequest list = request; list != null; list = list.inner()) {
             String column = list.column();
             int listDepth = steps.size() + 1;
+            // In an element a repeated group is a list without the annotation. At the top of a file it is a struct.
+            boolean inElement = listDepth > 1;
             String[] below = find(
                 scope,
                 scopeName == null ? column : column.substring(scopeName.length() + 1),
-                ExpansionPlan::isListOfStructs
+                field -> isListOfStructs(field) || (inElement && isRepeatedStruct(field))
             );
             int elementDepth = below == null ? 0 : describedDepth + below.length + 1;
-            String otherShape = below == null ? null : otherShape(fileSchema, append(scopePath, below), elementDepth, listDepth);
+            String[] repeatedPath = below == null ? null : repeatedPath(fileSchema, append(scopePath, below), inElement);
+            String otherShape = below == null
+                ? null
+                : otherShape(fileSchema, append(scopePath, below), repeatedPath, elementDepth, listDepth);
             if (below == null || otherShape != null) {
                 if (otherShape != null) {
                     nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column, otherShape, "a list of structs"));
@@ -141,11 +145,10 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
                 list.allChildren().keySet().forEach(name -> fields.add(new Field(name, found, null)));
                 break;
             }
-            String[] listPath = append(scopePath, below);
-            GroupType collection = fileSchema.getType(listPath).asGroupType();
-            GroupType element = ParquetFormatReader.listElement(collection).asGroupType();
-            Type repeated = collection.getType(0);
-            String[] repeatedPath = append(listPath, repeated.getName());
+            Type repeated = fileSchema.getType(repeatedPath);
+            GroupType collection = fileSchema.getType(append(scopePath, below)).asGroupType();
+            // A repeated group without the annotation is its own element.
+            GroupType element = collection == repeated ? collection : ParquetFormatReader.listElement(collection).asGroupType();
             // Two-level lists use the repeated group itself as the element.
             String[] elementPath = element == repeated ? repeatedPath : append(repeatedPath, element.getName());
             int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
@@ -190,19 +193,43 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
     }
 
     /**
+     * The path of the repeated field of the list of structs at {@code listPath}, or {@code null} when that is not one.
+     *
+     * @param inElement whether the list is looked for in an element, where a repeated group is a list without the annotation
+     */
+    @Nullable
+    private static String[] repeatedPath(MessageType fileSchema, String[] listPath, boolean inElement) {
+        Type collection = fileSchema.getType(listPath);
+        if (isListOfStructs(collection)) {
+            return append(listPath, collection.asGroupType().getType(0).getName());
+        }
+        return inElement && isRepeatedStruct(collection) ? listPath : null;
+    }
+
+    /** As inference sees it: a field of a struct that is repeated is a list, and a group that is no list or map a struct. */
+    private static boolean isRepeatedStruct(Type field) {
+        return ParquetFormatReader.single(field) == false && ParquetFormatReader.isStruct(field);
+    }
+
+    /**
      * What the file holds at {@code listPath} when that is not a list of structs to expand as the list number {@code listDepth}
      * of a chain, or {@code null} when it is one.
      *
+     * @param repeatedPath what {@link #repeatedPath} gives for it
      * @param elementDepth the depth of the list's element as inference counts it
      */
     @Nullable
-    private static String otherShape(MessageType fileSchema, String[] listPath, int elementDepth, int listDepth) {
-        Type collection = fileSchema.getType(listPath);
+    private static String otherShape(
+        MessageType fileSchema,
+        String[] listPath,
+        @Nullable String[] repeatedPath,
+        int elementDepth,
+        int listDepth
+    ) {
         // Inference describes a list's element only up to a depth.
-        if (isListOfStructs(collection) == false || elementDepth > DatasetField.MAX_DEPTH) {
-            return describe(collection);
+        if (repeatedPath == null || elementDepth > DatasetField.MAX_DEPTH) {
+            return describe(fileSchema.getType(listPath));
         }
-        String[] repeatedPath = append(listPath, collection.asGroupType().getType(0).getName());
         if (fileSchema.getMaxRepetitionLevel(repeatedPath) != listDepth) {
             return "a repeated list, or a list inside a repeated field";
         }
@@ -248,48 +275,6 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             }
         }
         return null;
-    }
-
-    /**
-     * Whether {@code name} is, in this file, a field of the element of {@code list} and not a value outside it. A name the file
-     * does not have at all is neither: it is a missing column like any other.
-     */
-    static boolean isChildInFile(MessageType fileSchema, String list, String name) {
-        if (name.startsWith(list + ".") == false || find(fileSchema, name, Type::isPrimitive) != null) {
-            return false;
-        }
-        String[] listPath = listOfStructs(fileSchema, list);
-        if (listPath == null) {
-            return false;
-        }
-        GroupType element = ParquetFormatReader.listElement(fileSchema.getType(listPath).asGroupType()).asGroupType();
-        return find(element, name.substring(list.length() + 1), field -> true) != null;
-    }
-
-    /**
-     * Whether a condition on {@code name} is on what the read turns into rows: a name the request produces, whatever the
-     * file holds, or a column of the list's elements in this file. A reader cannot apply such a condition to file rows.
-     */
-    static boolean isOfExpandedList(MessageType fileSchema, ExpansionRequest request, String name) {
-        return request.produces(name) || isChildInFile(fileSchema, request.column(), name);
-    }
-
-    /**
-     * As above, for a column that a filter in Parquet's own form names by its path in the file. Every path below the list
-     * counts, as such a filter can only name a column the file has.
-     */
-    static boolean isOfExpandedList(MessageType fileSchema, ExpansionRequest request, ColumnPath column) {
-        if (request.produces(column.toDotString())) {
-            return true;
-        }
-        String[] list = listOfStructs(fileSchema, request.column());
-        return list != null && isBelow(column.toArray(), list);
-    }
-
-    /** The path of {@code list} in this file when it is a list of structs there, and {@code null} when it is not. */
-    private static String[] listOfStructs(MessageType fileSchema, String list) {
-        String[] path = find(fileSchema, list, ExpansionPlan::isListOfStructs);
-        return path != null && isListOfStructs(fileSchema.getType(path)) ? path : null;
     }
 
     static boolean isListOfStructs(Type field) {

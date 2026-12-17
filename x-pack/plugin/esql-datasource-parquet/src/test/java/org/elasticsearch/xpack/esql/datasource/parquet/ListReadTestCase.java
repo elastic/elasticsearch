@@ -307,7 +307,7 @@ public abstract class ListReadTestCase extends ESTestCase {
         for (DatasetField child : children) {
             byName.put(child.name(), child);
         }
-        return ExpansionRequest.of(DatasetField.list("items", true, DatasetField.struct("element", true, byName)));
+        return ExpansionRequest.ofChain(DatasetField.list("items", true, DatasetField.struct("element", true, byName)));
     }
 
     static DatasetField value(String name, DataType type) {

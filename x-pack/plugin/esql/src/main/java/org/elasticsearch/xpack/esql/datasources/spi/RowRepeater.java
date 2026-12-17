@@ -20,8 +20,9 @@ import org.elasticsearch.core.Releasables;
 
 /**
  * Repeats the rows of a batch once per element of an expanded list, for the columns outside the list. The result equals
- * {@link Block#filter}, without copying strings where that can be avoided. A dictionary made here can hold equal strings twice,
- * and strings that no row has. Grouping handles both, as each row of a block with such a dictionary has one value.
+ * {@link Block#filter}, without copying strings where the output uses them densely enough for a dictionary to pay off. A
+ * dictionary made here can hold equal strings twice, and strings that no row has. Grouping handles both, as each row of a
+ * block with such a dictionary has one value.
  * <p>
  * Serves one batch, so that its string columns can share their ordinals.
  */
@@ -64,15 +65,31 @@ public final class RowRepeater implements Releasable {
         // An Arrow block's vector is a view that does not keep the block's buffers, so its strings are copied.
         if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
-            if (encoded != null) {
+            if (encoded != null && usesDensely(encoded.getOrdinalsBlock(), encoded.getDictionaryVector())) {
                 return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
             }
             BytesRefVector vector = strings.asVector();
-            if (vector != null && vector.isConstant() == false) {
+            if (encoded == null && vector != null && vector.isConstant() == false && OrdinalBytesRefBlock.isDense(rows.length, rowCount)) {
                 return withDictionary(rowOrdinals(), vector);
             }
         }
         return block.filter(true, rows);
+    }
+
+    /**
+     * Whether the output has enough values for the dictionary's size, as {@link OrdinalBytesRefBlock#isDense} counts a block's.
+     * What groups or evaluates by dictionary entry does work for every entry, so a dictionary that the output barely uses
+     * costs more than copying the few strings.
+     */
+    private boolean usesDensely(IntBlock ordinals, BytesRefVector dictionary) {
+        if (ordinals.asVector() != null) {
+            return OrdinalBytesRefBlock.isDense(rows.length, dictionary.getPositionCount());
+        }
+        long values = 0;
+        for (int row : rows) {
+            values += ordinals.getValueCount(row);
+        }
+        return OrdinalBytesRefBlock.isDense(values, dictionary.getPositionCount());
     }
 
     private static Block withDictionary(Block ordinals, BytesRefVector dictionary) {

@@ -14,7 +14,7 @@ import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasables;
+import org.elasticsearch.core.Releasable;
 
 import java.util.List;
 
@@ -39,10 +39,14 @@ import java.util.List;
  * emits one for any run of one repeated value, including every one-row run) prevents that and
  * the chunks are copied value by value.
  *
- * <p>Ownership contract: on success every input chunk is closed and the caller owns the returned
- * block. On a throw the helper closes nothing — the caller's existing catch/finally is responsible
- * for releasing the chunks (see {@link PageColumnReader#readBatchSparse} and
- * {@link ParquetColumnExtractor}).
+ * <p>Ownership contract: on success every input chunk is closed (for a single chunk, that chunk is
+ * returned unchanged) and the caller owns the returned block. If replacement allocation fails, this
+ * helper closes nothing — the caller's existing catch/finally is responsible for releasing the
+ * chunks (see {@link PageColumnReader#readBatchSparse} and {@link ParquetColumnExtractor}). Once the
+ * replacement is allocated and release of multiple inputs begins, {@link #concat} closes every
+ * input chunk (and the replacement if any input close fails) before rethrowing; callers whose own
+ * cleanup handler still holds the input collection must use {@link #concatKeepInputs} and clear
+ * their collection before releasing inputs.
  */
 final class BlockChunks {
 
@@ -60,10 +64,26 @@ final class BlockChunks {
      * assert fires if two genuinely different (non-{@code NULL}) element types reach the same concat,
      * which would indicate an upstream decode bug rather than a benign null run.
      *
-     * <p>Closes every input chunk on success only; on a throw the caller must release them. A single
-     * chunk is handed back as the result, which transfers its ownership the same way.
+     * <p>Closes every input chunk on success; if allocation fails, leaves all inputs open for the
+     * caller. If closing any input fails after allocation, closes all remaining inputs and the
+     * replacement before rethrowing. A single chunk is handed back as the result, transferring its
+     * ownership the same way.
      */
     static Block concat(List<Block> chunks, BlockFactory blockFactory) {
+        Releasable[] inputs = chunks.size() > 1 ? chunks.toArray(Releasable[]::new) : null;
+        Block result = concatKeepInputs(chunks, blockFactory);
+        if (inputs != null) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(result, inputs);
+        }
+        return result;
+    }
+
+    /**
+     * Allocates and populates the concatenated block without closing {@code chunks} (for a single
+     * chunk, returns that chunk unchanged). On throw nothing has been returned and every input
+     * chunk remains open for the caller to release.
+     */
+    static Block concatKeepInputs(List<Block> chunks, BlockFactory blockFactory) {
         assert chunks.isEmpty() == false : "concat requires at least one chunk";
         if (chunks.size() == 1) {
             return chunks.get(0);
@@ -81,12 +101,7 @@ final class BlockChunks {
         }
 
         if (type == ElementType.NULL) {
-            // Allocate before closing so a breaker trip inside newConstantNullBlock leaves the chunks
-            // untouched for the caller to release, honouring the "closes nothing on throw" contract
-            // (mirrors the typed path, which closes only after build()).
-            Block result = blockFactory.newConstantNullBlock(total);
-            closeChunks(chunks);
-            return result;
+            return blockFactory.newConstantNullBlock(total);
         }
 
         if (type == ElementType.BYTES_REF) {
@@ -94,9 +109,8 @@ final class BlockChunks {
             // of copying every value's bytes. Null when the chunks are not all ordinal over that one
             // dictionary (plain pages, constant runs, another chunk's dictionary) or the merge would
             // be sparse over it: copy values below.
-            Block merged = concatSharedDictionary(chunks, total, blockFactory);
+            Block merged = concatSharedDictionary(chunks, blockFactory);
             if (merged != null) {
-                closeChunks(chunks);
                 return merged;
             }
         }
@@ -105,30 +119,30 @@ final class BlockChunks {
             for (Block chunk : chunks) {
                 builder.copyFrom(chunk, 0, chunk.getPositionCount());
             }
-            Block result = builder.build();
-            // Close only after build() succeeds so the throw path leaves every chunk for the caller
-            // to release (closing incrementally would leave the list half-closed on a mid-loop throw).
-            closeChunks(chunks);
-            return result;
+            return builder.build();
         }
     }
 
     /**
      * Concatenates the chunks into one ordinal block by copying only their ordinals, when every
      * chunk is either an {@link OrdinalBytesRefBlock} over the same dictionary instance or an
-     * all-null {@code ConstantNullBlock}, and the merged positions are dense over that dictionary
-     * ({@link OrdinalBytesRefBlock#isDense}). A sparse result is copied instead: consumers with a
-     * dictionary fast path do work proportional to the dictionary, and a sparse block is cheap to
-     * copy. Dictionaries are compared by identity only, as comparing contents costs as much as the
-     * copy this avoids. Returns {@code null}, having allocated nothing, when the chunks do not
-     * qualify. Closes no chunk; on success the result holds its own dictionary reference.
+     * all-null {@code ConstantNullBlock}, and the merged values are dense over that dictionary
+     * ({@link OrdinalBytesRefBlock#isDense}, counting values rather than positions as its instance
+     * form does). A sparse result is copied instead: consumers with a dictionary fast path do work
+     * proportional to the dictionary, and a sparse block is cheap to copy. Dictionaries are
+     * compared by identity only, as comparing contents costs as much as the copy this avoids.
+     * Returns {@code null}, having allocated nothing, when the chunks do not qualify. Closes no
+     * chunk; on success the result holds its own dictionary reference.
      */
     @Nullable
-    private static OrdinalBytesRefBlock concatSharedDictionary(List<Block> chunks, int totalPositions, BlockFactory blockFactory) {
+    private static OrdinalBytesRefBlock concatSharedDictionary(List<Block> chunks, BlockFactory blockFactory) {
         BytesRefVector dictionary = null;
         Block.MvOrdering mvOrdering = null;
         int estimatedValues = 0;
+        long nonNullValues = 0;
         for (Block chunk : chunks) {
+            // An all-null chunk holds no values; an ordinal chunk's count is read once, as it may scan nulls.
+            int chunkValues = 0;
             if (chunk instanceof OrdinalBytesRefBlock ordinal) {
                 BytesRefVector chunkDictionary = ordinal.getDictionaryVector();
                 if (dictionary == null) {
@@ -139,13 +153,15 @@ final class BlockChunks {
                 } else if (mvOrdering != ordinal.mvOrdering()) {
                     mvOrdering = Block.MvOrdering.UNORDERED;
                 }
+                chunkValues = ordinal.getOrdinalsBlock().getTotalValueCount();
+                nonNullValues += chunkValues;
             } else if (chunk.elementType() != ElementType.NULL) {
                 return null;
             }
             // A null position still takes a slot in the builder, a multivalued one takes one per value.
-            estimatedValues += Math.max(chunk.getPositionCount(), chunk.getTotalValueCount());
+            estimatedValues += Math.max(chunk.getPositionCount(), chunkValues);
         }
-        if (dictionary == null || OrdinalBytesRefBlock.isDense(totalPositions, dictionary.getPositionCount()) == false) {
+        if (dictionary == null || OrdinalBytesRefBlock.isDense(nonNullValues, dictionary.getPositionCount()) == false) {
             return null;
         }
         IntBlock mergedOrdinals;
@@ -160,11 +176,5 @@ final class BlockChunks {
         // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
         dictionary.incRef();
         return new OrdinalBytesRefBlock(mergedOrdinals, dictionary);
-    }
-
-    private static void closeChunks(List<Block> chunks) {
-        for (Block chunk : chunks) {
-            Releasables.closeExpectNoException(chunk);
-        }
     }
 }

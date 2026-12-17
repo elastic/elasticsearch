@@ -262,9 +262,6 @@ public class PushExpressionToFieldLoadGoldenTests extends GoldenTestCase {
     // ---- Subquery test ----
 
     public void testPushableFunctionsInSubqueries() {
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        assumeTrue("Subqueries are allowed", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND_WITHOUT_IMPLICIT_LIMIT.isEnabled());
-
         runGoldenTest("""
             from all_types, (from all_types | eval s = length(text) | keep s)
             | eval t = v_dot_product(dense_vector, [1, 2, 3])

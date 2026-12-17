@@ -256,9 +256,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = newSink(crankyFactory.breaker());
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
+        var crankySink = newSink(breaker);
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
         int written = 0;
         boolean tripped = false;
         for (int i = 0; i < 1000; i++) {
@@ -273,9 +273,9 @@ public class IntoPageWriterTests extends ComputeTestCase {
             client.answer(CREATED);
             written += actions;
         }
-        assertTrue(tripped);
+        assertTrue("cranky breaker did not trip", tripped);
         assertThat(client.bulks, empty());
-        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 
@@ -296,6 +296,53 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertFalse(driverContext.hasPendingAsyncActions());
         assertThat(sink.failure(), nullValue());
         assertThat(writer.stats(), equalTo(noFailures(2, 2)));
+    }
+
+    /** An async STOP runs the stop hooks of the driver: the writer drops what it is offered from then on. */
+    public void testStopDropsLaterPagesAndFinishesWithWhatWasTaken() {
+        writer.consume(page("h1"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue("a write was cut", driverContext.runStopHooks());
+        assertFalse("nothing is left to cut", driverContext.runStopHooks());
+        writer.consume(page("h2"));
+        writer.finish();
+        assertThat("no page is written after the stop", client.bulks, hasSize(1));
+        assertFalse("the bulk in flight still settles", writer.isFinished());
+
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(client.bulks, empty());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+    }
+
+    /** A stopped query answers as soon as it can: the rows that were taken but not sent are dropped, not sent after the stop. */
+    public void testStopDropsTheRowsThatWereNotSent() {
+        writer.consume(page("sent"));
+        writer.consume(page("held"));
+        assertThat(client.bulks, hasSize(1));
+
+        assertTrue(driverContext.runStopHooks());
+        assertTrue("a stopped writer does not wait for capacity", writer.isBlocked().listener().isDone());
+        writer.finish();
+        client.answer(CREATED);
+        assertThat("the held rows are not sent", client.bulks, empty());
+        assertTrue(writer.isFinished());
+        assertThat(sink.failure(), nullValue());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
+        assertThat(driverContext.breaker().getUsed(), equalTo(0L));
+        assertFalse(driverContext.hasPendingAsyncActions());
+    }
+
+    public void testStopAfterTheLastPageCutsNothing() {
+        writer.consume(page("h1"));
+        writer.finish();
+        assertFalse("the write is winding down on its own", driverContext.runStopHooks());
+        client.answer(CREATED);
+        assertTrue(writer.isFinished());
+        assertThat(writer.stats(), equalTo(noFailures(1, 1)));
     }
 
     public void testCloseAfterFinishKeepsTheAsyncActionUntilBulksSettle() {
@@ -337,16 +384,10 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCloseAfterFailureReleasesTheAsyncAction() {
-        Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
-        expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
-                values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(63).add(BigInteger.ONE)));
-                exactWriter.consume(new Page(values.build()));
-            }
-        });
+        IntoPageWriter sourceWriter = sourceColumnSink(IntoOptions.DEFAULT).create(driverContext);
+        expectThrows(EsqlIllegalArgumentException.class, () -> sourceWriter.consume(multiValuedSourcePage()));
         assertTrue(driverContext.hasPendingAsyncActions());
-        exactWriter.close();
+        sourceWriter.close();
         assertFalse(driverContext.hasPendingAsyncActions());
     }
 
@@ -868,7 +909,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
             new ReferenceAttribute(Source.EMPTY, IdFieldMapper.NAME, DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, "host", DataType.KEYWORD)
         );
-        sink = IntoPageWriter.Factory.createFactory(bulks(), client, factory.breaker(), DEST, columns, INDEX, options, writesToDataStream);
+        sink = newSink(factory.breaker(), columns, options, writesToDataStream);
         return sink.create(driverContext);
     }
 
@@ -904,7 +945,16 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     private IntoPageWriter.Factory newSink(CircuitBreaker breaker, List<Attribute> columns, IntoOptions options) {
-        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, false);
+        return newSink(breaker, columns, options, false);
+    }
+
+    private IntoPageWriter.Factory newSink(
+        CircuitBreaker breaker,
+        List<Attribute> columns,
+        IntoOptions options,
+        boolean writesToDataStream
+    ) {
+        return IntoPageWriter.Factory.createFactory(bulks(), client, breaker, DEST, columns, INDEX, options, writesToDataStream);
     }
 
     /** Replaces the default {@link #sink} and {@link #writer} with ones that run under {@code keep_going}. */
@@ -913,17 +963,32 @@ public class IntoPageWriterTests extends ComputeTestCase {
         writer = sink.create(driverContext);
     }
 
-    public void testUnsignedLongAboveLongMaxIsRejected() {
-        BigInteger big = BigInteger.TWO.pow(63).add(BigInteger.ONE);
+    public void testUnsignedLongAboveLongMaxIsSentAsADecimalString() throws IOException {
         Attribute column = new ReferenceAttribute(Source.EMPTY, "n", DataType.UNSIGNED_LONG);
-        var exactWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
-        EsqlIllegalArgumentException e = expectThrows(EsqlIllegalArgumentException.class, () -> {
-            try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
-                values.appendLong(NumericUtils.asLongUnsigned(big));
-                exactWriter.consume(new Page(values.build()));
-            }
-        });
-        assertThat(e.getMessage(), containsString("unsigned_long"));
+        var unsignedWriter = newSink(driverContext.breaker(), List.of(column)).create(driverContext);
+        try (LongBlock.Builder values = factory.newLongBlockBuilder(1)) {
+            values.appendLong(NumericUtils.asLongUnsigned(BigInteger.TWO.pow(64).subtract(BigInteger.ONE)));
+            unsignedWriter.consume(new Page(values.build()));
+        }
+        assertThat(sources(client.bulks.getFirst()), equalTo(List.of(Map.of("n", "18446744073709551615"))));
+        client.answer(CREATED);
+    }
+
+    /** A sink of one {@code SOURCE} column named {@code doc}. */
+    private IntoPageWriter.Factory sourceColumnSink(IntoOptions options) {
+        Attribute column = new ReferenceAttribute(Source.EMPTY, "doc", DataType.SOURCE);
+        return newSink(driverContext.breaker(), List.of(column), options);
+    }
+
+    /** One row holding two SOURCE objects, which cannot be written as one document field. */
+    private Page multiValuedSourcePage() {
+        try (BytesRefBlock.Builder values = factory.newBytesRefBlockBuilder(1)) {
+            values.beginPositionEntry()
+                .appendBytesRef(new BytesRef("{\"n\":1}"))
+                .appendBytesRef(new BytesRef("{\"n\":2}"))
+                .endPositionEntry();
+            return new Page(values.build());
+        }
     }
 
     public void testPipelineDestinationIsRejected() {

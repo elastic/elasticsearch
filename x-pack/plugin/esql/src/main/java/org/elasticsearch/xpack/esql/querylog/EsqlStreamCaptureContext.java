@@ -7,19 +7,13 @@
 
 package org.elasticsearch.xpack.esql.querylog;
 
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
-import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
-import org.elasticsearch.xpack.esql.action.EsqlQueryProfile;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.session.Result;
 
-import java.util.Arrays;
-import java.util.Map;
 import java.util.Optional;
-import java.util.stream.Collectors;
 
 /**
  * {@link EsqlCaptureContext} for streaming queries ({@code POST /_query/stream}), which never build an
@@ -57,50 +51,12 @@ class EsqlStreamCaptureContext extends EsqlCaptureContext {
     }
 
     @Override
-    public String[] getIndices() {
-        return executionInfo.getClusters()
-            .values()
-            .stream()
-            .flatMap(
-                cluster -> Arrays.stream(Strings.splitStringByCommaToArray(cluster.getIndexExpression()))
-                    .map(ind -> RemoteClusterAware.buildRemoteIndexName(cluster.getClusterAlias(), ind))
-            )
-            .toArray(String[]::new);
-    }
-
-    @Override
-    public Map<String, String> getClusters() {
-        return executionInfo.getClusters()
-            .entrySet()
-            .stream()
-            .collect(Collectors.toMap(Map.Entry::getKey, e -> e.getValue().getStatus().toString()));
-    }
-
-    @Override
-    public Optional<ShardInfo> shardInfo() {
-        return Optional.of(EsqlCaptureContext.getShardInfo(executionInfo));
-    }
-
-    @Override
-    Optional<EsqlQueryProfile> getQueryProfile() {
-        return Optional.ofNullable(executionInfo.queryProfile());
+    Optional<EsqlExecutionInfo> executionInfo() {
+        return Optional.of(executionInfo);
     }
 
     @Override
     Optional<RollupCounters> getRollupCounters() {
-        var ci = result.completionInfo();
-        return Optional.of(
-            new RollupCounters(
-                ci.documentsFound(),
-                ci.valuesLoaded(),
-                ci.rowsEmitted(),
-                ci.bytesRead(),
-                ci.readNanos(),
-                ci.readCpuNanos(),
-                ci.cpuNanos(),
-                ci.driverNanos(),
-                ci.searchLoad()
-            )
-        );
+        return Optional.of(RollupCounters.of(result.completionInfo()));
     }
 }

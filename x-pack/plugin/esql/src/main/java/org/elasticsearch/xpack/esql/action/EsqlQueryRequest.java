@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
 import java.io.IOException;
@@ -53,6 +54,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
     public static TimeValue DEFAULT_WAIT_FOR_COMPLETION = TimeValue.timeValueSeconds(1);
 
     private boolean async;
+    private DirectClient directClient = DirectClient.NONE;
 
     private String query;
     private boolean columnar;
@@ -121,6 +123,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
      */
     EsqlQueryRequest(EsqlQueryRequest source) {
         this.async = source.async;
+        this.directClient = source.directClient;
         this.query = source.query;
         this.columnar = source.columnar;
         this.profile = source.profile;
@@ -140,6 +143,14 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         this.requestSettings.putAll(source.requestSettings);
         this.canonicalRequestSettings.putAll(source.canonicalRequestSettings);
         this.tables.putAll(source.tables);
+    }
+
+    /**
+     * Whether the query returns every row it produces, with no default limit added and no cap on an explicit one. Only a request that
+     * streams its pages out without holding them asks for this, so it is never set from a request body or sent to another node.
+     */
+    public boolean unlimitedResults() {
+        return false;
     }
 
     /**
@@ -220,6 +231,22 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     public boolean async() {
         return async;
+    }
+
+    /**
+     * The client that sent this query, for usage telemetry. It is not serialized.
+     */
+    public DirectClient directClient() {
+        return directClient;
+    }
+
+    /**
+     * Sets the client that sent this query. It is not serialized, so only the REST handlers set it; any other request keeps
+     * {@link DirectClient#NONE}.
+     */
+    public EsqlQueryRequest setDirectClient(DirectClient directClient) {
+        this.directClient = Objects.requireNonNull(directClient);
+        return this;
     }
 
     /**
@@ -390,8 +417,15 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     @Override
     public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        var status = new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
-        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, status);
+        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, newTaskStatus(taskId));
+    }
+
+    /**
+     * The status of the task of this request, which is what the tasks API and the list of running queries show for it. Every task
+     * of an ES|QL query has this status, so that the list of running queries can read it off any of them.
+     */
+    protected final EsqlQueryStatus newTaskStatus(TaskId taskId) {
+        return new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
     }
 
     private static class EsqlQueryRequestTask extends CancellableTask {

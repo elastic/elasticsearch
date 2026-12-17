@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -31,11 +32,13 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionReg
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate.Grouping;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -131,7 +134,10 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
      */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        if (grouping() == WITHOUT) {
+        boolean isLimitRatio = definition() == PromqlBuiltinFunctionDefinitions.LIMIT_RATIO;
+        // A without partition is a packing of its own next to the series' one, derived from it after the per-series
+        // aggregate, which takes the label container functions. limit_ratio samples series, not partitions.
+        if (grouping() == WITHOUT && isLimitRatio == false && context.enableTsMetaFunctions() == false) {
             throw new VerificationException("function [{}] is not yet supported with [{}]", functionName(), WITHOUT.name());
         }
 
@@ -140,10 +146,13 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         // its sampling key is solely the input vector's identity, so outer partitions are neither required
         // from the child nor materialized below.
         List<String> partitions = TranslationContext.mapFinite(groupings());
-        boolean isLimitRatio = definition() == PromqlBuiltinFunctionDefinitions.LIMIT_RATIO;
+        if (grouping() == WITHOUT) {
+            partitions = context.withoutLabels(partitions, child());
+        }
+        TranslationSchema partitioning = grouping() == WITHOUT ? open(partitions) : finite(partitions);
         TranslationSchema childRequired = isLimitRatio
             ? union(context.required(), open())
-            : union(union(context.required(), open()), finite(partitions));
+            : union(union(context.required(), open()), partitioning);
         IntermediateResult childResult = context.withRequired(childRequired).translate(child());
         if (childResult.kind().constant) {
             if (isLimitRatio) {
@@ -155,7 +164,10 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             return childResult;
         }
 
-        var schema = isLimitRatio ? childResult.schema() : union(childResult.schema(), finite(partitions));
+        if (grouping() == WITHOUT) {
+            partitioning = withoutPartitioning(childResult.schema(), partitions);
+        }
+        var schema = isLimitRatio ? childResult.schema() : union(childResult.schema(), partitioning);
 
         var promqlCtx = new PromqlContext(context.time(), AggregateFunction.NO_WINDOW, childResult.step(), context.configuration());
         IntermediateResult aggregated = childResult.kind().afterInitialAggregation
@@ -163,7 +175,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             : context.collapse(childResult, schema, childResult.value());
         LogicalPlan result = isLimitRatio
             ? emitLimitRatioFilter(context, aggregated)
-            : emitTopNBy(context, aggregated, partitions, promqlCtx);
+            : emitTopNBy(context, aggregated, partitioning, promqlCtx);
         return aggregated.with(result, aggregated.schema(), aggregated.value());
     }
 
@@ -171,14 +183,16 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
     private LogicalPlan emitTopNBy(
         TranslationContext context,
         IntermediateResult table,
-        List<String> partitions,
+        TranslationSchema partitioning,
         PromqlContext promqlContext
     ) {
-        ReductionGrouping grouping = reductionGrouping(context, table, partitions);
+        ReductionGrouping grouping = reductionGrouping(context, table, partitioning);
         var order = (Order) buildEsqlFunction(table.value(), promqlContext);
         // Prometheus converts k with an integer cast: `topk(1.5, v)` keeps one series, and a k below one keeps none.
         Expression k = new ToInteger(source(), new Floor(source(), parameters().getFirst()));
-        return new TopNBy(source(), grouping.plan(), order != null ? List.of(order) : List.of(), k, grouping.groupings());
+        LogicalPlan ranked = new TopNBy(source(), grouping.plan(), order != null ? List.of(order) : List.of(), k, grouping.groupings());
+        // a partition defined only to rank by leaves with the ranking: the table keeps its one label container
+        return grouping.plan() == table.plan() ? ranked : new Project(source(), ranked, table.plan().output());
     }
 
     /**
@@ -204,31 +218,25 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
             addIfMissing(keys, series);
         } else {
             // No series blob: the rows are groups. Their identity is the concrete grouping
-            // underneath -- packed label sets when the schema packs labels away (for example
-            // sum without), else the grain label columns. Packings hold only dimensions, never
-            // the step, so the identity is stable across steps.
-            var resolvedSkips = new ArrayList<Set<String>>();
-            for (Set<String> skip : TranslationContext.finestFirst(table.schema().skips())) {
-                Attribute packing = context.packed(table, skip);
-                if (packing != null) {
-                    addIfMissing(keys, packing);
-                    resolvedSkips.add(skip);
-                }
+            // underneath -- the finest packed label set when the schema packs labels away (for
+            // example sum without), else the grain label columns. A coarser packing an enclosing
+            // node asks for adds no identity and would tie the sample to that node, so it is not
+            // hashed. Packings hold only dimensions, never the step, so the identity is stable
+            // across steps.
+            Set<String> finest = table.schema().finestSkip();
+            Attribute packing = finest == null ? null : context.packed(table, finest);
+            if (packing != null) {
+                addIfMissing(keys, packing);
             }
-            // A finite label carried inside any packing adds no identity: the packing already
+            // A finite label carried inside the packing adds no identity: the packing already
             // determines it (for example pod inside _timeseries$region). The surviving labels
             // sort by name so grouping-key order cannot change the hashed bytes.
-            table.schema()
-                .labels()
-                .stream()
-                .filter(label -> resolvedSkips.stream().allMatch(skip -> skip.contains(label)))
-                .sorted()
-                .forEach(label -> {
-                    Attribute carrier = table.label(label);
-                    // Guaranteed by emitRegroup, which resolves every schema label (null-filling missing ones).
-                    assert carrier != null : "invariant: grouping label [" + label + "] must be carried by the input";
-                    addIfMissing(keys, carrier);
-                });
+            table.schema().labels().stream().filter(label -> packing == null || finest.contains(label)).sorted().forEach(label -> {
+                Attribute carrier = table.label(label);
+                // Guaranteed by emitRegroup, which resolves every schema label (null-filling missing ones).
+                assert carrier != null : "invariant: grouping label [" + label + "] must be carried by the input";
+                addIfMissing(keys, carrier);
+            });
         }
         // Validated at analysis (ResolvePromqlFunctions): a foldable numeric non-NaN literal.
         double ratio = ((Number) parameters().getFirst().fold(FoldContext.small())).doubleValue();
@@ -260,13 +268,31 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
      * A partition label absent from every series ranks as one partition, like Prometheus, via a null-carrying
      * {@link Eval} over the collapsed table.
      */
-    private ReductionGrouping reductionGrouping(TranslationContext context, IntermediateResult table, List<String> partitions) {
+    private ReductionGrouping reductionGrouping(TranslationContext context, IntermediateResult table, TranslationSchema partitioning) {
         var groupings = new ArrayList<Expression>();
         groupings.add(table.step());
         LogicalPlan plan = table.plan();
-        if (grouping() == AcrossSeriesAggregate.Grouping.BY) {
+        if (partitioning.isOpen()) {
+            // The packing of every label but the listed ones, plus each label column the packing may not hold: one a
+            // relabel derived. A label column the packing holds too adds nothing to the partition.
+            Set<String> skip = partitioning.finestSkip();
+            NamedExpression packing = context.signature(table, skip);
+            if (packing == null) {
+                throw new IllegalStateException("packing " + skip + " must be carried by the reduced table");
+            }
+            if (packing instanceof Alias derived) {
+                plan = new Eval(context.cmd().source(), plan, List.of(derived));
+            }
+            groupings.add(packing.toAttribute());
+            for (String label : table.schema().labels()) {
+                Attribute carrier = table.label(label);
+                if (skip.contains(label) == false && carrier != null) {
+                    groupings.add(carrier);
+                }
+            }
+        } else {
             var nulls = new ArrayList<Alias>();
-            for (String partition : partitions) {
+            for (String partition : partitioning.labels()) {
                 Attribute carrier = table.label(partition);
                 if (carrier == null) {
                     // a partition label absent from every series ranks as one partition, like Prometheus
@@ -283,4 +309,25 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
     }
 
     private record ReductionGrouping(LogicalPlan plan, List<Expression> groupings) {}
+
+    /**
+     * The partition of a {@code without (partitions)} over a translated child: every label of the child's series but the
+     * listed ones. That is the finest packing of the child already leaving them out (a {@code without} below leaves out
+     * its own labels as well), the child's label columns but the listed ones when it has no packing (a {@code by} below),
+     * and otherwise a packing of its own, derived from the series' one.
+     */
+    private static TranslationSchema withoutPartitioning(TranslationSchema child, List<String> partitions) {
+        Set<String> skip = child.skips()
+            .stream()
+            .filter(s -> s.containsAll(partitions))
+            .min(Comparator.comparingInt(Set::size))
+            .orElse(null);
+        if (skip != null) {
+            return open(skip);
+        }
+        if (child.isOpen() == false) {
+            return finite(child.labels().stream().filter(label -> partitions.contains(label) == false).toList());
+        }
+        return open(partitions);
+    }
 }

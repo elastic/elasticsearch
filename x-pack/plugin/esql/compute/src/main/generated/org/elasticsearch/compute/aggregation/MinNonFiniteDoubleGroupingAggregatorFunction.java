@@ -89,7 +89,7 @@ public final class MinNonFiniteDoubleGroupingAggregatorFunction implements Group
         }
       };
     }
-    return new GroupingAggregatorFunction.AddInput() {
+    var addInput = new GroupingAggregatorFunction.AddInput() {
       @Override
       public void add(int positionOffset, IntArrayBlock groupIds) {
         addRawInput(positionOffset, groupIds, vVector);
@@ -109,6 +109,7 @@ public final class MinNonFiniteDoubleGroupingAggregatorFunction implements Group
       public void close() {
       }
     };
+    return MinNonFiniteDoubleAggregator.wrapAddInput(addInput, state, vVector);
   }
 
   private void addRawInput(int positionOffset, IntArrayBlock groups, DoubleBlock vBlock) {

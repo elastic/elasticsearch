@@ -7,14 +7,17 @@
 
 package org.elasticsearch.xpack.diskbbq;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.vectors.VectorsFormatProvider;
+import org.elasticsearch.indices.breaker.BreakerSettings;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.plugins.CircuitBreakerPlugin;
 import org.elasticsearch.xpack.core.LocalStateCompositeXPackPlugin;
 
 import java.nio.file.Path;
 
-public final class LocalStateDiskBBQ extends LocalStateCompositeXPackPlugin {
+public final class LocalStateDiskBBQ extends LocalStateCompositeXPackPlugin implements CircuitBreakerPlugin {
     private final DiskBBQPlugin plugin;
 
     public LocalStateDiskBBQ(final Settings settings, final Path configPath) {
@@ -32,5 +35,15 @@ public final class LocalStateDiskBBQ extends LocalStateCompositeXPackPlugin {
     @Override
     public VectorsFormatProvider getVectorsFormatProvider() {
         return plugin.getVectorsFormatProvider();
+    }
+
+    @Override
+    public BreakerSettings getCircuitBreaker(Settings settings) {
+        return plugin.getCircuitBreaker(settings);
+    }
+
+    @Override
+    public void setCircuitBreaker(CircuitBreaker circuitBreaker) {
+        plugin.setCircuitBreaker(circuitBreaker);
     }
 }

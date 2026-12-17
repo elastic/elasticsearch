@@ -28,7 +28,6 @@ import org.elasticsearch.compute.data.BytesRefArrayUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.IntBlock;
-import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
@@ -61,7 +60,8 @@ import java.util.function.IntConsumer;
  *   <li>Assembles into ESQL {@link Block}s</li>
  * </ol>
  *
- * <p>Only handles flat columns (maxRepLevel == 0). List columns must use the row-at-a-time path.
+ * <p>Handles flat columns, and a child of an expanded list through {@link ChildPageReader}, whose rows are then the list's
+ * entries and which is read without {@link RowRanges}. Other list columns must use the row-at-a-time path.
  *
  * <p>When {@link RowRanges} are provided, pages whose row span does not overlap the selected
  * ranges are skipped entirely in {@link #loadNextPage()}. This is a safety net for the
@@ -107,10 +107,17 @@ final class PageColumnReader implements Releasable {
 
     private static final ByteBuffer EMPTY_BYTE_BUFFER = ByteBuffer.allocate(0).asReadOnlyBuffer();
 
+    /** Survivors counted between density checks in {@link #survivorsAreDense}. */
+    private static final int DENSITY_CHUNK = 256;
+
     private final PageReader pageReader;
     private final ColumnDescriptor descriptor;
     private final ColumnInfo info;
+    /** The column's name in warnings and failures. */
+    private final String name;
     private final RowRanges rowRanges;
+    /** Set by the latest {@link #readSurvivors}: the bulk arm ran. */
+    private boolean lastReadWasBulk;
     /** Per-value declared-coercion failure sink ({@code null} = strict); see the 6-arg constructor. */
     @Nullable
     private final SkipWarnings coercionWarnings;
@@ -126,6 +133,7 @@ final class PageColumnReader implements Releasable {
     @Nullable
     private IntConsumer failedPositionSink;
     private final int maxDefLevel;
+    private final int maxRepLevel;
 
     private Dictionary dictionary;
     private boolean dictionaryLoaded;
@@ -140,14 +148,26 @@ final class PageColumnReader implements Releasable {
     private BytesRefVector cachedDictVector;
     private Dictionary cachedDictVectorSource;
     /**
-     * KEYWORD view of {@link DictionaryValueDecoder#getDictionaryBytesRefs} with each entry already
-     * passed through {@link Utf8Sanitizer#sanitize}. Built once per {@link Dictionary} so the
-     * constant-ordinal path and {@link #appendDictPrefix} never re-sanitize per row.
+     * Decoded view of {@link DictionaryValueDecoder#getDictionaryBytesRefs} with each entry already
+     * passed through {@link Utf8Sanitizer#sanitize} (for KEYWORD) or {@link ParquetColumnDecoding#encodeRawFlbaIp}
+     * (for raw binary IP). Built once per {@link Dictionary} so the constant-ordinal path and
+     * {@link #appendDictPrefix} never re-encode per row.
      */
     private BytesRef[] cachedSanitizedDict;
     private Dictionary cachedSanitizedDictSource;
 
-    private final DefinitionLevelDecoder defDecoder = new DefinitionLevelDecoder();
+    /** Whether batches record their dictionary ids, see {@link #recordDictionaryIds}. */
+    private boolean recordIds;
+    @Nullable
+    private IntegerDictionaryIds.ChunkDictionary chunkDictionary;
+    /** Ids of the batch being decoded, {@code null} when not recorded; see {@link IntegerDictionaryIds}. */
+    @Nullable
+    private int[] batchIds;
+    private boolean batchHasPlainRows;
+    @Nullable
+    private IntegerDictionaryIds lastIds;
+
+    private final DefinitionLevelDecoder defDecoder;
     private final PlainValueDecoder plainDecoder = new PlainValueDecoder();
     private final DictionaryValueDecoder dictDecoder = new DictionaryValueDecoder();
     private ValuesReader fallbackReader;
@@ -199,13 +219,53 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
+        this(
+            pageReader,
+            descriptor,
+            info,
+            String.join(".", descriptor.getPath()),
+            rowRanges,
+            coercionWarnings,
+            informationalWarningSink,
+            new DefinitionLevelDecoder()
+        );
+    }
+
+    /** A reader of a child of a list, named as a query names it. */
+    static PageColumnReader ofListChild(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink
+    ) {
+        assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
+        assert descriptor.getMaxRepetitionLevel() <= 1 : name + " is below an inner list, so its values are not one per entry";
+        DefinitionLevelDecoder levels = new DefinitionLevelDecoder();
+        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, levels);
+    }
+
+    private PageColumnReader(
+        PageReader pageReader,
+        ColumnDescriptor descriptor,
+        ColumnInfo info,
+        String name,
+        @Nullable RowRanges rowRanges,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink,
+        DefinitionLevelDecoder defDecoder
+    ) {
+        this.defDecoder = defDecoder;
         this.pageReader = pageReader;
         this.descriptor = descriptor;
         this.info = info;
+        this.name = name;
         this.rowRanges = rowRanges;
         this.coercionWarnings = coercionWarnings;
         this.informationalWarningSink = informationalWarningSink;
         this.maxDefLevel = descriptor.getMaxDefinitionLevel();
+        this.maxRepLevel = descriptor.getMaxRepetitionLevel();
         this.columnExhausted = false;
         this.rowPositionInRowGroup = 0;
         this.currentPageConsumed = 0;
@@ -223,6 +283,36 @@ final class PageColumnReader implements Releasable {
         this.failedPositionSink = sink;
     }
 
+    /**
+     * Makes each batch of a dictionary-encoded chunk record its {@link IntegerDictionaryIds}, read back through
+     * {@link #dictionaryIds}, when {@link #hasIntegerDictionaryIds} holds for the column.
+     */
+    void recordDictionaryIds() {
+        recordIds = hasIntegerDictionaryIds(info);
+    }
+
+    /**
+     * Whether a pushed filter can be tested on the column's dictionary entries instead of its rows: a flat signed
+     * INT32 read as integer or INT64 read as long, whose decoded values are the raw ones -- no declared cast, date
+     * format, or unsigned, temporal or decimal annotation.
+     */
+    static boolean hasIntegerDictionaryIds(ColumnInfo info) {
+        boolean rawSigned = info.logicalType() == null
+            || (info.logicalType() instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation intType && intType.isSigned());
+        return rawSigned
+            && info.maxRepLevel() == 0
+            && info.dateFormatter() == null
+            && info.esqlType() == info.fileEsqlType()
+            && ((info.esqlType() == DataType.INTEGER && info.parquetType() == PrimitiveType.PrimitiveTypeName.INT32)
+                || (info.esqlType() == DataType.LONG && info.parquetType() == PrimitiveType.PrimitiveTypeName.INT64));
+    }
+
+    /** The dictionary ids of the last batch, when it emitted {@code block} and recorded them. */
+    @Nullable
+    IntegerDictionaryIds dictionaryIds(Block block) {
+        return lastIds != null && lastIds.block() == block ? lastIds : null;
+    }
+
     Block readBatch(int maxRows, BlockFactory blockFactory) {
         // Declared-type coercion beyond the fused pairs: decode the column at the file's own type
         // with the arms below, then coerce the block to the declared type. Per-value failures
@@ -230,7 +320,7 @@ final class PageColumnReader implements Releasable {
         // response Warning, a null sink (fail_fast) fails the read.
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        if (DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
+        if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
             Block physical = decodeBatchAs(fileType, maxRows, blockFactory);
             try {
                 return DeclaredTypeCoercions.castBlock(
@@ -239,7 +329,7 @@ final class PageColumnReader implements Releasable {
                     declared,
                     info.dateFormatter(),
                     blockFactory,
-                    String.join(".", descriptor.getPath()),
+                    name,
                     coercionWarnings,
                     failedPositionSink
                 );
@@ -267,6 +357,33 @@ final class PageColumnReader implements Releasable {
     }
 
     private Block readBatchAs(DataType type, int maxRows, BlockFactory blockFactory) {
+        lastIds = null;
+        batchHasPlainRows = false;
+        batchIds = recordIds && dictionary != null ? chunkDictionary(blockFactory).ids(maxRows) : null;
+        try {
+            Block block = decodeAs(type, maxRows, blockFactory);
+            if (batchIds != null) {
+                lastIds = new IntegerDictionaryIds(block, chunkDictionary, batchIds, batchHasPlainRows);
+            }
+            return block;
+        } finally {
+            batchIds = null;
+        }
+    }
+
+    private IntegerDictionaryIds.ChunkDictionary chunkDictionary(BlockFactory blockFactory) {
+        if (chunkDictionary == null) {
+            chunkDictionary = new IntegerDictionaryIds.ChunkDictionary(
+                dictionary,
+                info.esqlType() == DataType.LONG,
+                blockFactory.breaker()
+            );
+        }
+        assert chunkDictionary.dictionary() == dictionary : "a reader reads a single chunk";
+        return chunkDictionary;
+    }
+
+    private Block decodeAs(DataType type, int maxRows, BlockFactory blockFactory) {
         // WARNING: the dispatching logic below is duplicated in ParquetFormatReader#readColumnBlock
         // KEEP IN SYNC!
         return switch (type) {
@@ -283,7 +400,8 @@ final class PageColumnReader implements Releasable {
                 yield readLongBatch(maxRows, blockFactory, type == DataType.UNSIGNED_LONG);
             }
             case DOUBLE -> readDoubleBatch(maxRows, blockFactory);
-            case KEYWORD, TEXT -> readBytesBatch(maxRows, blockFactory);
+            case KEYWORD, TEXT -> readBytesBatch(maxRows, blockFactory, null);
+            case IP -> readBytesBatch(maxRows, blockFactory, ParquetColumnDecoding.requireRawIpDecode(info));
             case DATETIME -> readDatetimeBatch(maxRows, blockFactory);
             case DATE_NANOS -> readDateNanosBatch(maxRows, blockFactory);
             default -> {
@@ -295,69 +413,194 @@ final class PageColumnReader implements Releasable {
 
     /**
      * Filters a block to retain only the positions specified by {@code positions}.
-     * On success the source block is closed and the caller owns the returned block. On failure
-     * ownership stays with the caller — {@code readBatchFiltered} and the late-materialization
-     * call sites rely on this to release the source themselves.
+     * On success the source block is closed and the caller owns the returned block. If allocation
+     * of the replacement fails, ownership of {@code source} stays with the caller; if closing
+     * {@code source} fails after allocation, the replacement is closed and the close failure is
+     * rethrown with {@code source} already released. Callers that hold {@code source} in an owned
+     * array should use {@link #filterBlockKeepSource} and replace the slot before closing
+     * {@code source}.
      *
-     * @param source        the block to filter; ownership transfers on success only — if this method
-     *                       throws, the caller still owns {@code source} and must release it
+     * @param source        the block to filter
      * @param positions     the positions to retain (ascending, no duplicates)
      * @param survivorCount the number of valid entries in {@code positions}
      * @param blockFactory  the factory used to create replacement blocks
      * @return a new block containing only the selected positions
      */
     static Block filterBlock(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
-        if (survivorCount == source.getPositionCount()) {
-            return source;
+        Block filtered = filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+        if (filtered != source) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(filtered, source);
         }
-        if (survivorCount == 0) {
-            // Allocate before consuming the source: newConstantNullBlock charges the breaker and can
-            // throw, and if it does the caller must still own source exactly once. Closing first
-            // leaves a released block in the caller's array for its cleanup path to release again.
-            Block empty = blockFactory.newConstantNullBlock(0);
-            source.close();
-            return empty;
-        }
-        if (positions.length != survivorCount) {
-            positions = Arrays.copyOf(positions, survivorCount);
-        }
-        boolean keepDictionary = source instanceof OrdinalBytesRefBlock ordinal
-            && OrdinalBytesRefBlock.isDense(survivorCount, ordinal.getDictionaryVector().getPositionCount());
-        Block filtered = keepDictionary
-            ? filterKeepingDictionary((OrdinalBytesRefBlock) source, positions, blockFactory)
-            : source.filter(false, positions);
-        source.close();
         return filtered;
     }
 
     /**
-     * Filters only the ordinals and keeps the dictionary vector, which every batch of the column
-     * chunk shares. {@link OrdinalBytesRefBlock#filter} would copy every surviving value's bytes
-     * instead. The caller does this only when the survivors are dense over the dictionary
-     * ({@link OrdinalBytesRefBlock#isDense}): consumers with a dictionary fast path (hashing,
-     * per-entry evaluation, lookups) do work proportional to the dictionary, which only pays
-     * off then, and a sparse filtered block is cheap to copy. Survivors without nulls that all
-     * hold one value become a constant block, as {@link #buildOrdinalResult} does for a batch.
+     * Allocates and returns a filtered copy of {@code source} without closing {@code source} (or
+     * returns {@code source} itself when all positions survive). Callers that own {@code source} in
+     * an array or local variable record the replacement before closing {@code source}, so a release
+     * failure on {@code source} never re-closes {@code source} or leaks the replacement.
+     */
+    static Block filterBlockKeepSource(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
+        if (survivorCount == source.getPositionCount()) {
+            return source;
+        }
+        if (survivorCount == 0) {
+            return blockFactory.newConstantNullBlock(0);
+        }
+        if (positions.length != survivorCount) {
+            positions = Arrays.copyOf(positions, survivorCount);
+        }
+        return source instanceof OrdinalBytesRefBlock ordinal
+            ? filterOrdinal(ordinal, positions, blockFactory)
+            : source.filter(false, positions);
+    }
+
+    /**
+     * Filters {@code source}, always taking ownership of {@code source}: on any
+     * {@link RuntimeException} or {@link Error} during filtering, {@code source} is closed with
+     * the failure preserved; if closing {@code source} fails after allocation, the replacement is
+     * closed and the close failure is rethrown without double-closing {@code source}.
+     */
+    static Block filterAndRelease(Block source, int[] positions, int survivorCount, BlockFactory blockFactory) {
+        Block filtered;
+        try {
+            filtered = filterBlockKeepSource(source, positions, survivorCount, blockFactory);
+        } catch (RuntimeException | Error e) {
+            ParquetReadFailures.closePreservingCause(e, source);
+            throw e;
+        }
+        if (filtered != source) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(filtered, source);
+        }
+        return filtered;
+    }
+
+    /**
+     * Filters an ordinal block. Survivors that each hold the same single value become a constant
+     * block, as {@link #buildOrdinalResult} does for a batch, even when rows that were filtered out
+     * are null; a constant holds no dictionary ref, so the dictionary size does not matter. Otherwise,
+     * when the survivors are dense over the dictionary ({@link OrdinalBytesRefBlock#isDense}), only
+     * the ordinals are filtered and the dictionary vector, which every batch of the column chunk
+     * shares, is kept. {@link OrdinalBytesRefBlock#filter} would copy every surviving value's bytes
+     * instead, which is what a sparse result gets: consumers with a dictionary fast path (hashing,
+     * per-entry evaluation, lookups) do work proportional to the dictionary, which only pays off
+     * when dense, and a sparse filtered block is cheap to copy.
      * Leaves {@code source} open; on a throw nothing has been taken from it.
      */
-    private static BytesRefBlock filterKeepingDictionary(OrdinalBytesRefBlock source, int[] positions, BlockFactory blockFactory) {
+    private static Block filterOrdinal(OrdinalBytesRefBlock source, int[] positions, BlockFactory blockFactory) {
         BytesRefVector dictionary = source.getDictionaryVector();
-        IntVector ordinalsVector = source.getOrdinalsBlock().asVector();
-        if (ordinalsVector != null) {
-            int first = ordinalsVector.getInt(positions[0]);
-            boolean constant = true;
-            for (int i = 1; i < positions.length && constant; i++) {
-                constant = ordinalsVector.getInt(positions[i]) == first;
-            }
-            if (constant) {
-                // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
-                return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(first, new BytesRef()), positions.length);
-            }
+        IntBlock sourceOrdinals = source.getOrdinalsBlock();
+        int constantOrdinal = constantOrdinal(sourceOrdinals, positions);
+        if (constantOrdinal >= 0) {
+            // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
+            return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(constantOrdinal, new BytesRef()), positions.length);
         }
-        IntBlock ordinals = source.getOrdinalsBlock().filter(false, positions);
+        if (survivorsAreDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
+            return source.filter(false, positions);
+        }
+        IntBlock ordinals = sourceOrdinals.filter(false, positions);
         // Nothing below can throw, so the dictionary ref is handed to the result as soon as it is taken.
         dictionary.incRef();
         return new OrdinalBytesRefBlock(ordinals, dictionary);
+    }
+
+    /**
+     * Whether the non-null values at {@code positions} are dense over the dictionary, counting
+     * values as {@link OrdinalBytesRefBlock#isDense()} counts a whole block's: a null takes a position
+     * but gives a dictionary fast path nothing to work on. The count is checked against the threshold
+     * between fixed-size chunks rather than per survivor, so the counting loop keeps no exit branch,
+     * yet stops once dense survivors settle the answer instead of scanning all of them.
+     */
+    private static boolean survivorsAreDense(IntBlock ordinals, int[] positions, int dictionarySize) {
+        if (ordinals.asVector() != null) {
+            return OrdinalBytesRefBlock.isDense(positions.length, dictionarySize);
+        }
+        long values = 0;
+        for (int start = 0; start < positions.length; start += DENSITY_CHUNK) {
+            int end = Math.min(start + DENSITY_CHUNK, positions.length);
+            for (int i = start; i < end; i++) {
+                values += ordinals.getValueCount(positions[i]);
+            }
+            if (OrdinalBytesRefBlock.isDense(values, dictionarySize)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the ordinal every position holds when each holds exactly one value and it is the same,
+     * or {@code -1}. The source block may have nulls or multivalues at positions that were filtered out.
+     */
+    private static int constantOrdinal(IntBlock ordinals, int[] positions) {
+        int first = -1;
+        for (int position : positions) {
+            if (ordinals.getValueCount(position) != 1) {
+                return -1;
+            }
+            int ordinal = ordinals.getInt(ordinals.getFirstValueIndex(position));
+            if (first == -1) {
+                first = ordinal;
+            } else if (ordinal != first) {
+                return -1;
+            }
+        }
+        return first;
+    }
+
+    /**
+     * Survivor fraction of a batch at or above which {@link #readSurvivors} bulk-decodes.
+     * Per-run decode is ahead at about 1% survivors; bulk is ahead from about 10% on
+     * (4k-row shuffled pages). Below this, and for a single contiguous run at any density,
+     * per-run stays.
+     */
+    static final int BULK_DECODE_MIN_SURVIVOR_PERCENT = 10;
+
+    /**
+     * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
+     * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
+     * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
+     * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
+     *
+     * <p>Bulk is safe only when {@link #rowRanges} is null or {@link RowRanges#isAll()}. A filtered
+     * page store omits gaps, and the positions are source coordinates.
+     */
+    Block readSurvivors(int sourceRows, BlockFactory blockFactory, int[] positions, int count) {
+        lastReadWasBulk = preferBulkDecode(rowRanges == null || rowRanges.isAll(), info, sourceRows, positions, count);
+        // The batches read below are filtered or concatenated into new blocks, which no ids could be looked up by.
+        boolean record = recordIds;
+        recordIds = false;
+        try {
+            if (lastReadWasBulk) {
+                return readBatchFiltered(sourceRows, blockFactory, positions, count);
+            }
+            return readBatchSparse(sourceRows, blockFactory, positions, count);
+        } finally {
+            recordIds = record;
+        }
+    }
+
+    /** Whether the latest {@link #readSurvivors} took the bulk arm. */
+    boolean lastReadWasBulk() {
+        return lastReadWasBulk;
+    }
+
+    /**
+     * Whether {@link #readSurvivors} should bulk-decode this batch. Package-visible so tests can
+     * pin the choice without a reader.
+     */
+    static boolean preferBulkDecode(boolean allPagesPresent, ColumnInfo info, int sourceRows, int[] positions, int count) {
+        if (allPagesPresent == false || positions == null || count <= 1 || sourceRows <= 0) {
+            return false;
+        }
+        if ((long) count * 100 < (long) sourceRows * BULK_DECODE_MIN_SURVIVOR_PERCENT) {
+            return false;
+        }
+        // One run is already a single decode of exactly the survivors.
+        if (positions[count - 1] - positions[0] == count - 1) {
+            return false;
+        }
+        return ParquetColumnDecoding.decodeCanFailOrWarn(info) == false;
     }
 
     /**
@@ -369,7 +612,8 @@ final class PageColumnReader implements Releasable {
      * then cast, so the cast costs survivors rather than the whole batch and a value the filter
      * rejects is never converted: under a strict policy it does not fail the read, and under a
      * lenient one it does not produce a warning. Cast failures are therefore reported in survivor
-     * coordinates; the only caller (late materialization) never arms {@link #failedPositionSink}.
+     * coordinates. Callers ({@link #readSurvivors} and late materialization) do not arm
+     * {@link #failedPositionSink}.
      * Columns read without a page reader (LIST columns) do not come through here and are still
      * cast before the filter, as are casts fused into the decode itself (see
      * {@link DeclaredTypeCoercions#fusedInDecode(DataType, DataType, boolean)}, e.g. string to datetime).
@@ -390,20 +634,10 @@ final class PageColumnReader implements Releasable {
         }
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        boolean castSurvivors = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        boolean castSurvivors = ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null);
         assert castSurvivors == false || failedPositionSink == null : "cast failures would be reported in survivor coordinates";
         Block full = castSurvivors ? decodeBatchAs(fileType, maxRows, blockFactory) : readBatch(maxRows, blockFactory);
-        Block survivors;
-        try {
-            // filterBlock closes `full` on success; on the `source.filter(...)` allocation
-            // failure it does NOT, so we explicitly release the source here to avoid leaking
-            // the full-batch block (and its breaker reservation) back up to the caller, which
-            // never saw the reference.
-            survivors = filterBlock(full, survivorPositions, survivorCount, blockFactory);
-        } catch (RuntimeException e) {
-            ParquetReadFailures.closePreservingCause(e, full);
-            throw e;
-        }
+        Block survivors = filterAndRelease(full, survivorPositions, survivorCount, blockFactory);
         if (castSurvivors == false) {
             return survivors;
         }
@@ -414,7 +648,7 @@ final class PageColumnReader implements Releasable {
                 declared,
                 info.dateFormatter(),
                 blockFactory,
-                String.join(".", descriptor.getPath()),
+                name,
                 coercionWarnings,
                 failedPositionSink
             );
@@ -485,13 +719,12 @@ final class PageColumnReader implements Releasable {
         // policy the same value fails, after the whole batch has decoded rather than at its own run.
         DataType declared = info.esqlType();
         DataType fileType = info.fileEsqlType();
-        boolean coerceOnce = DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null);
+        boolean coerceOnce = ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null);
 
         List<Block> chunks = new ArrayList<>();
         int cursor = 0;
         int runStart = 0;
 
-        Block joined;
         try {
             while (runStart < survivorCount) {
                 int pos = survivorPositions[runStart];
@@ -518,24 +751,26 @@ final class PageColumnReader implements Releasable {
             if (trailing > 0) {
                 skipRows(trailing);
             }
+        } catch (RuntimeException | Error e) {
+            for (Block chunk : chunks) {
+                ParquetReadFailures.closePreservingCause(e, chunk);
+            }
+            throw e;
+        }
 
+        Block joined;
+        try {
             if (chunks.size() == 1) {
                 joined = chunks.get(0);
+                chunks.clear();
             } else {
                 // Exact-count guard: the sparse loop must have decoded exactly survivorCount rows across
                 // the chunks. This caught a real page-skip miscount and stays local to this path because
                 // the gather path in ParquetColumnExtractor has no such fixed 1:1 relationship.
                 assert sumPositions(chunks) == survivorCount : "chunk total " + sumPositions(chunks) + " != expected " + survivorCount;
-                // BlockChunks.concat resolves the element type from the first non-NULL chunk (so a
-                // null-leading run cannot poison a ConstantNullBlock builder) and closes the chunks on
-                // success; on a throw the catch below releases them.
-                joined = BlockChunks.concat(chunks, blockFactory);
+                joined = concatAndRelease(chunks, blockFactory);
             }
-            // The list owns nothing from here: concat closed what it consumed, the single-chunk arm
-            // handed its block over. The coercion below is outside this try so its throw cannot reach
-            // a catch that would close those blocks again.
-            chunks.clear();
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
             for (Block chunk : chunks) {
                 ParquetReadFailures.closePreservingCause(e, chunk);
             }
@@ -552,13 +787,23 @@ final class PageColumnReader implements Releasable {
                 declared,
                 info.dateFormatter(),
                 blockFactory,
-                String.join(".", descriptor.getPath()),
+                name,
                 coercionWarnings,
                 failedPositionSink
             );
         } finally {
             joined.close();
         }
+    }
+
+    static Block concatAndRelease(List<Block> chunks, BlockFactory blockFactory) {
+        Releasable[] consumed = chunks.size() > 1 ? chunks.toArray(Releasable[]::new) : null;
+        Block joined = BlockChunks.concatKeepInputs(chunks, blockFactory);
+        chunks.clear();
+        if (consumed != null) {
+            ParquetReadFailures.closeConsumedOrReleaseReplacement(joined, consumed);
+        }
+        return joined;
     }
 
     private static int sumPositions(List<Block> chunks) {
@@ -590,7 +835,12 @@ final class PageColumnReader implements Releasable {
         return loadNextPage();
     }
 
-    private boolean loadNextPage() {
+    @Nullable
+    private PrefetchedPageReader prefetchedPageReaderOrNull() {
+        return maxRepLevel == 0 && pageReader instanceof PrefetchedPageReader p ? p : null;
+    }
+
+    private void finishCurrentPageRemainder() {
         if (physicalPageValueCount > 0 && currentPageConsumed < physicalPageValueCount) {
             int remainder = physicalPageValueCount - currentPageConsumed;
             if (remainder > 0) {
@@ -600,11 +850,69 @@ final class PageColumnReader implements Releasable {
                 currentPageConsumed = physicalPageValueCount;
             }
         }
+    }
+
+    private void clearCurrentPage() {
+        currentPageValueCount = 0;
+        physicalPageValueCount = 0;
+        currentPageConsumed = 0;
+        currentDefLevelBytes = null;
+        currentValueBytes = null;
+        fallbackReader = null;
+        useFallbackReader = false;
+    }
+
+    private static final long NO_SKIP_TARGET = -1L;
+
+    private enum PrefetchSkipOutcome {
+        EXHAUSTED,
+        DISCARDED,
+        REACHED_TARGET,
+        READ_PAGE
+    }
+
+    private PrefetchSkipOutcome trySkipNextPrefetchedPage(PrefetchedPageReader prefetched, long skipTarget) {
+        PrefetchedPageReader.PageHeaderMeta meta = prefetched.peekNextPageMeta();
+        if (meta == null) {
+            columnExhausted = true;
+            clearCurrentPage();
+            return PrefetchSkipOutcome.EXHAUSTED;
+        }
+        if (meta.rowCount() > 0) {
+            long pageStart = Math.max(meta.firstRowIndex(), rowPositionInRowGroup);
+            long pageEnd = pageStart + meta.rowCount();
+            if ((rowRanges != null && rowRanges.overlaps(pageStart, pageEnd) == false)
+                || (skipTarget != NO_SKIP_TARGET && pageEnd <= skipTarget)) {
+                rowPositionInRowGroup = pageEnd;
+                prefetched.discardNextPage();
+                clearCurrentPage();
+                return PrefetchSkipOutcome.DISCARDED;
+            }
+            if (skipTarget != NO_SKIP_TARGET && pageStart >= skipTarget) {
+                rowPositionInRowGroup = pageStart;
+                return PrefetchSkipOutcome.REACHED_TARGET;
+            }
+        }
+        return PrefetchSkipOutcome.READ_PAGE;
+    }
+
+    private boolean loadNextPage() {
+        finishCurrentPageRemainder();
+        PrefetchedPageReader prefetched = (rowRanges != null && rowRanges.isAll() == false) ? prefetchedPageReaderOrNull() : null;
         while (true) {
+            if (prefetched != null) {
+                PrefetchSkipOutcome outcome = trySkipNextPrefetchedPage(prefetched, NO_SKIP_TARGET);
+                if (outcome == PrefetchSkipOutcome.EXHAUSTED) {
+                    return false;
+                }
+                if (outcome == PrefetchSkipOutcome.DISCARDED) {
+                    continue;
+                }
+            }
             DataPage page = pageReader.readPage();
             if (page == null) {
                 columnExhausted = true;
-                physicalPageValueCount = 0;
+                clearCurrentPage();
                 return false;
             }
 
@@ -703,6 +1011,16 @@ final class PageColumnReader implements Releasable {
         }
     }
 
+    /** How many positions are left in the current page, loading the next one when it is used up; 0 after the last. */
+    int positionsLeftInPage() {
+        while (ensurePage()) {
+            if (availableInPage() > 0) {
+                return availableInPage();
+            }
+        }
+        return 0;
+    }
+
     private int availableInPage() {
         return currentPageValueCount - currentPageConsumed;
     }
@@ -734,10 +1052,31 @@ final class PageColumnReader implements Releasable {
         // (pendingPrejumped += rowPositionInRowGroup - target) is only correct when
         // target measures how far the caller wants to advance from the current cursor.
         long target = rowPositionInRowGroup + count;
+        PrefetchedPageReader prefetched = prefetchedPageReaderOrNull();
         while (rowPositionInRowGroup < target) {
-            if (ensurePage() == false) {
-                break;
+            if (currentPageConsumed >= currentPageValueCount && prefetched != null && columnExhausted == false) {
+                finishCurrentPageRemainder();
+                if (rowPositionInRowGroup >= target) {
+                    pendingPrejumped += rowPositionInRowGroup - target;
+                    break;
+                }
+                PrefetchSkipOutcome outcome = trySkipNextPrefetchedPage(prefetched, target);
+                if (outcome == PrefetchSkipOutcome.EXHAUSTED) {
+                    break;
+                }
+                if (outcome == PrefetchSkipOutcome.DISCARDED) {
+                    if (rowPositionInRowGroup >= target) {
+                        pendingPrejumped += rowPositionInRowGroup - target;
+                        break;
+                    }
+                    continue;
+                }
+                if (outcome == PrefetchSkipOutcome.REACHED_TARGET) {
+                    pendingPrejumped += rowPositionInRowGroup - target;
+                    break;
+                }
             }
+            boolean hasPage = ensurePage();
             if (rowPositionInRowGroup >= target) {
                 // ensurePage advanced past target via a firstRowIndex / excluded-page jump in
                 // loadNextPage (page-filtered prefetch with a survivor-range gap wider than
@@ -745,6 +1084,9 @@ final class PageColumnReader implements Releasable {
                 // page-consumed state. Bank the surplus so the next skip credits it instead of the
                 // physical cursor advancing again, since the caller still counts those source rows.
                 pendingPrejumped += rowPositionInRowGroup - target;
+                break;
+            }
+            if (hasPage == false) {
                 break;
             }
             int fromPage = (int) Math.min(target - rowPositionInRowGroup, availableInPage());
@@ -782,9 +1124,17 @@ final class PageColumnReader implements Releasable {
     }
 
     private void readIntsDispatch(int[] values, int offset, int count) {
+        readIntsDispatch(values, offset, count, null);
+    }
+
+    /** As above, also leaving each value's dictionary id ({@code -1} off dictionary pages) in {@code ids}, when given. */
+    private void readIntsDispatch(int[] values, int offset, int count, @Nullable int[] ids) {
         if (currentEncoding.usesDictionary()) {
-            dictDecoder.readInts(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
+            dictDecoder.readInts(values, offset, count, dictionary, ids);
+            return;
+        }
+        markPlainIds(ids, offset, count);
+        if (useFallbackReader) {
             for (int i = 0; i < count; i++) {
                 values[offset + i] = fallbackReader.readInteger();
             }
@@ -794,14 +1144,29 @@ final class PageColumnReader implements Releasable {
     }
 
     private void readLongsDispatch(long[] values, int offset, int count) {
+        readLongsDispatch(values, offset, count, null);
+    }
+
+    /** As {@link #readIntsDispatch(int[], int, int, int[])}, for longs. */
+    private void readLongsDispatch(long[] values, int offset, int count, @Nullable int[] ids) {
         if (currentEncoding.usesDictionary()) {
-            dictDecoder.readLongs(values, offset, count, dictionary);
-        } else if (useFallbackReader) {
+            dictDecoder.readLongs(values, offset, count, dictionary, ids);
+            return;
+        }
+        markPlainIds(ids, offset, count);
+        if (useFallbackReader) {
             for (int i = 0; i < count; i++) {
                 values[offset + i] = fallbackReader.readLong();
             }
         } else {
             plainDecoder.readLongs(values, offset, count);
+        }
+    }
+
+    private void markPlainIds(@Nullable int[] ids, int offset, int count) {
+        if (ids != null) {
+            Arrays.fill(ids, offset, offset + count, -1);
+            batchHasPlainRows = true;
         }
     }
 
@@ -960,7 +1325,7 @@ final class PageColumnReader implements Releasable {
         int remaining = maxRows;
         while (remaining > 0 && ensurePage()) {
             int fromPage = Math.min(remaining, availableInPage());
-            readIntsDispatch(values, offset + produced, fromPage);
+            readIntsDispatch(values, offset + produced, fromPage, batchIds);
             advancePosition(fromPage);
             produced += fromPage;
             remaining -= fromPage;
@@ -973,12 +1338,25 @@ final class PageColumnReader implements Releasable {
             return;
         }
         if (nonNullCount == totalRows) {
-            readIntsDispatch(values, offset, nonNullCount);
+            readIntsDispatch(values, offset, nonNullCount, batchIds);
             return;
         }
         int[] packed = UninitializedArrays.newIntArray(nonNullCount);
-        readIntsDispatch(packed, 0, nonNullCount);
+        int[] packedIds = packedIds(nonNullCount);
+        readIntsDispatch(packed, 0, nonNullCount, packedIds);
         scatter(packed, values, nulls, offset, totalRows);
+        scatterIds(packedIds, nulls, offset, totalRows);
+    }
+
+    @Nullable
+    private int[] packedIds(int nonNullCount) {
+        return batchIds == null ? null : UninitializedArrays.newIntArray(nonNullCount);
+    }
+
+    private void scatterIds(@Nullable int[] packedIds, WordMask nulls, int offset, int totalRows) {
+        if (packedIds != null) {
+            scatter(packedIds, batchIds, nulls, offset, totalRows);
+        }
     }
 
     // --- Long ---
@@ -1038,15 +1416,7 @@ final class PageColumnReader implements Releasable {
         int remaining = maxRows;
         while (remaining > 0 && ensurePage()) {
             int fromPage = Math.min(remaining, availableInPage());
-            if (currentEncoding.usesDictionary()) {
-                dictDecoder.readLongs(values, offset + produced, fromPage, dictionary);
-            } else if (useFallbackReader) {
-                for (int i = 0; i < fromPage; i++) {
-                    values[offset + produced + i] = fallbackReader.readLong();
-                }
-            } else {
-                plainDecoder.readLongs(values, offset + produced, fromPage);
-            }
+            readLongsDispatch(values, offset + produced, fromPage, batchIds);
             advancePosition(fromPage);
             produced += fromPage;
             remaining -= fromPage;
@@ -1059,12 +1429,14 @@ final class PageColumnReader implements Releasable {
             return;
         }
         if (nonNullCount == totalRows) {
-            readLongsDispatch(values, offset, nonNullCount);
+            readLongsDispatch(values, offset, nonNullCount, batchIds);
             return;
         }
         long[] packed = UninitializedArrays.newLongArray(nonNullCount);
-        readLongsDispatch(packed, 0, nonNullCount);
+        int[] packedIds = packedIds(nonNullCount);
+        readLongsDispatch(packed, 0, nonNullCount, packedIds);
         scatter(packed, values, nulls, offset, totalRows);
+        scatterIds(packedIds, nulls, offset, totalRows);
     }
 
     // --- Int32 widened to Long ---
@@ -1358,10 +1730,10 @@ final class PageColumnReader implements Releasable {
         }
     }
 
-    // --- BytesRef (KEYWORD/TEXT) ---
+    // --- BytesRef (KEYWORD/TEXT/IP) ---
 
-    private Block readBytesBatch(int maxRows, BlockFactory blockFactory) {
-        boolean isUuid = info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+    private Block readBytesBatch(int maxRows, BlockFactory blockFactory, @Nullable ParquetColumnDecoding.IpDecode ipDecode) {
+        boolean isUuid = ipDecode == null && info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
         // Dictionary-encoded chunk: emit an OrdinalBytesRefBlock so downstream BlockHash can
         // hash only k dictionary entries instead of N row values. Skip for UUID, where each
         // value needs per-row byte formatting that the ordinal path does not perform.
@@ -1370,12 +1742,12 @@ final class PageColumnReader implements Releasable {
         // ensurePage() only loads the page the batch would read first anyway; nothing is consumed. An empty batch
         // skips the peek: it reads nothing, and loading a page could still move the row position under RowRanges.
         if (dictionary != null && isUuid == false && (maxRows == 0 || ensurePage() == false || currentEncoding.usesDictionary())) {
-            return readBytesBatchAsOrdinals(maxRows, blockFactory);
+            return readBytesBatchAsOrdinals(maxRows, blockFactory, ipDecode);
         }
         if (maxDefLevel == 0) {
-            return readRequiredBytesBatch(maxRows, blockFactory, isUuid);
+            return readRequiredBytesBatch(maxRows, blockFactory, isUuid, ipDecode);
         }
-        return readOptionalBytesBatch(maxRows, blockFactory, isUuid);
+        return readOptionalBytesBatch(maxRows, blockFactory, isUuid, ipDecode);
     }
 
     /**
@@ -1393,7 +1765,12 @@ final class PageColumnReader implements Releasable {
      * While a batch is still empty or constant, the flat tail is a scratch buffer for the next PLAIN chunk, as the
      * per-chunk packed buffer was before, so a constant batch stays constant however large it is.
      */
-    private Block readRequiredBytesBatch(int maxRows, BlockFactory blockFactory, boolean isUuid) {
+    private Block readRequiredBytesBatch(
+        int maxRows,
+        BlockFactory blockFactory,
+        boolean isUuid,
+        @Nullable ParquetColumnDecoding.IpDecode ipDecode
+    ) {
         FlatBytesRefAccumulator flat = new FlatBytesRefAccumulator(maxRows, blockFactory.maxPrimitiveArrayBytes());
         BytesRefArray array = null;
         BytesRef constant = null;
@@ -1403,6 +1780,7 @@ final class PageColumnReader implements Releasable {
             while (remaining > 0 && ensurePage()) {
                 int fromPage = Math.min(remaining, availableInPage());
                 if (isUuid == false && canBulkAppendPlain()) {
+                    assert ipDecode == null;
                     if (fromPage > 0) {
                         int chunkBytes = plainDecoder.plainPayloadBytes(fromPage);
                         int[] ends = new int[fromPage];
@@ -1453,7 +1831,7 @@ final class PageColumnReader implements Releasable {
                     }
                 } else {
                     BytesRef[] vals = readBinaryValues(fromPage);
-                    materializeBinaries(vals, fromPage, isUuid);
+                    materializeBinaries(vals, fromPage, isUuid, ipDecode);
                     if (array == null && flat.isEmpty() == false) {
                         array = startSlowBytesBatch(flat, null, produced, totalBytes(vals, fromPage), fromPage, maxRows, blockFactory);
                     }
@@ -1541,7 +1919,12 @@ final class PageColumnReader implements Releasable {
      * {@link BlockFactory#maxPrimitiveArrayBytes()}, moves the batch to a {@link BytesRefBlock.Builder} for good.
      * Unlike the required path there is no constant detection here, as before.
      */
-    private Block readOptionalBytesBatch(int maxRows, BlockFactory blockFactory, boolean isUuid) {
+    private Block readOptionalBytesBatch(
+        int maxRows,
+        BlockFactory blockFactory,
+        boolean isUuid,
+        @Nullable ParquetColumnDecoding.IpDecode ipDecode
+    ) {
         FlatBytesRefAccumulator flat = new FlatBytesRefAccumulator(maxRows, blockFactory.maxPrimitiveArrayBytes());
         BytesRefBlock.Builder builder = null;
         int produced = 0;
@@ -1553,6 +1936,7 @@ final class PageColumnReader implements Releasable {
                 WordMask pageNulls = buffers.valueSelection(fromPage);
                 int nonNull = defDecoder.readBatch(fromPage, pageNulls, 0);
                 if (isUuid == false && canBulkAppendPlain()) {
+                    assert ipDecode == null;
                     byte[] packed = null;
                     int[] ends = null;
                     int packedLen = 0;
@@ -1600,7 +1984,7 @@ final class PageColumnReader implements Releasable {
                 } else {
                     BytesRef[] vals = nonNull > 0 ? readBinaryValues(nonNull) : null;
                     if (vals != null) {
-                        materializeBinaries(vals, nonNull, isUuid);
+                        materializeBinaries(vals, nonNull, isUuid, ipDecode);
                     }
                     if (firstPageBytes < 0 && nonNull > 0) {
                         firstPageBytes = totalBytes(vals, nonNull);
@@ -1669,7 +2053,13 @@ final class PageColumnReader implements Releasable {
         return builder;
     }
 
-    private void materializeBinaries(BytesRef[] vals, int count, boolean isUuid) {
+    private void materializeBinaries(BytesRef[] vals, int count, boolean isUuid, @Nullable ParquetColumnDecoding.IpDecode ipDecode) {
+        if (ipDecode != null) {
+            for (int i = 0; i < count; i++) {
+                vals[i] = ParquetColumnDecoding.encodeRawFlbaIpEntry(ipDecode, vals[i]);
+            }
+            return;
+        }
         if (isUuid) {
             for (int i = 0; i < count; i++) {
                 BytesRef raw = vals[i];
@@ -1844,7 +2234,7 @@ final class PageColumnReader implements Releasable {
         return values;
     }
 
-    private Block readBytesBatchAsOrdinals(int maxRows, BlockFactory blockFactory) {
+    private Block readBytesBatchAsOrdinals(int maxRows, BlockFactory blockFactory, @Nullable ParquetColumnDecoding.IpDecode ipDecode) {
         int[] ordinals = ValueArrays.ints(maxRows, maxDefLevel > 0);
         WordMask nulls = maxDefLevel > 0 ? buffers.nullsMask(maxRows) : null;
         int produced = 0;
@@ -1878,19 +2268,25 @@ final class PageColumnReader implements Releasable {
             remaining -= fromPage;
         }
         if (fallback) {
-            return finishMaterializedFallback(ordinals, nulls, produced, remaining, blockFactory);
+            return finishMaterializedFallback(ordinals, nulls, produced, remaining, blockFactory, ipDecode);
         }
-        return buildOrdinalResult(ordinals, nulls, produced, blockFactory);
+        return buildOrdinalResult(ordinals, nulls, produced, blockFactory, ipDecode);
     }
 
-    private Block buildOrdinalResult(int[] ordinals, WordMask nulls, int produced, BlockFactory blockFactory) {
+    private Block buildOrdinalResult(
+        int[] ordinals,
+        WordMask nulls,
+        int produced,
+        BlockFactory blockFactory,
+        @Nullable ParquetColumnDecoding.IpDecode ipDecode
+    ) {
         if (produced == 0) {
             return blockFactory.newConstantNullBlock(0);
         }
         if (nulls != null && nulls.popCount() == produced) {
             return blockFactory.newConstantNullBlock(produced);
         }
-        BytesRef[] dict = sanitizedKeywordDict();
+        BytesRef[] dict = transformedDict(ipDecode);
         // Non-null, all-equal indices: emit a constant block to skip the ordinal indirection.
         if (nulls == null || nulls.isEmpty()) {
             int constantOrdinal = detectConstantOrdinal(ordinals, produced);
@@ -1958,7 +2354,7 @@ final class PageColumnReader implements Releasable {
         boolean success = false;
         try {
             for (BytesRef entry : entries) {
-                // entries come from sanitizedKeywordDict(); already well-formed UTF-8.
+                // entries come from transformedDict(); already sanitized UTF-8 or 16-byte IP.
                 array.append(entry);
             }
             vector = parent.newBytesRefArrayVector(array, entries.length);
@@ -1991,38 +2387,51 @@ final class PageColumnReader implements Releasable {
     }
 
     /**
-     * Dictionary entries for KEYWORD, sanitized once per {@link Dictionary}. Constant blocks and
-     * mixed-encoding fallback prefixes consume this view instead of calling {@link Utf8Sanitizer}
-     * per row.
+     * Dictionary entries for KEYWORD (UTF-8 sanitized) or raw binary IP (16-byte network order),
+     * transformed once per {@link Dictionary}. Constant blocks and mixed-encoding fallback
+     * prefixes consume this view instead of re-transforming entries per row.
      */
-    private BytesRef[] sanitizedKeywordDict() {
+    private BytesRef[] transformedDict(@Nullable ParquetColumnDecoding.IpDecode ipDecode) {
         if (cachedSanitizedDict != null && cachedSanitizedDictSource == dictionary) {
             return cachedSanitizedDict;
         }
         BytesRef[] raw = dictDecoder.getDictionaryBytesRefs(dictionary);
-        BytesRef[] sanitized = raw;
+        BytesRef[] transformed = raw;
         for (int i = 0; i < raw.length; i++) {
-            BytesRef cleaned = Utf8Sanitizer.sanitize(raw[i]);
-            if (cleaned != raw[i]) {
-                if (sanitized == raw) {
-                    sanitized = Arrays.copyOf(raw, raw.length);
+            BytesRef entry = raw[i];
+            BytesRef mapped = ipDecode != null
+                ? ParquetColumnDecoding.encodeRawFlbaIpEntry(ipDecode, entry)
+                : Utf8Sanitizer.sanitize(entry);
+            if (mapped != entry) {
+                if (transformed == raw) {
+                    transformed = Arrays.copyOf(raw, raw.length);
                 }
-                sanitized[i] = cleaned;
+                transformed[i] = mapped;
             }
         }
-        cachedSanitizedDict = sanitized;
+        cachedSanitizedDict = transformed;
         cachedSanitizedDictSource = dictionary;
-        return sanitized;
+        return transformed;
     }
 
     @Override
     public void close() {
+        lastIds = null;
+        Releasables.close(chunkDictionary);
+        chunkDictionary = null;
         releaseCachedDictVector();
         cachedSanitizedDict = null;
         cachedSanitizedDictSource = null;
     }
 
-    private Block finishMaterializedFallback(int[] ordinals, WordMask nulls, int produced, int remaining, BlockFactory blockFactory) {
+    private Block finishMaterializedFallback(
+        int[] ordinals,
+        WordMask nulls,
+        int produced,
+        int remaining,
+        BlockFactory blockFactory,
+        @Nullable ParquetColumnDecoding.IpDecode ipDecode
+    ) {
         int total = produced + remaining;
         WordMask combinedNulls = nulls;
         BytesRefBlock.Builder builder = null;
@@ -2041,7 +2450,7 @@ final class PageColumnReader implements Releasable {
                 }
             }
             if (prefixHasValue) {
-                BytesRef[] dict = sanitizedKeywordDict();
+                BytesRef[] dict = transformedDict(ipDecode);
                 builder = blockFactory.newBytesRefBlockBuilder(total, dictPrefixBytes(dict, ordinals, combinedNulls, produced));
                 appendDictPrefix(builder, dict, ordinals, combinedNulls, produced);
             }
@@ -2050,7 +2459,7 @@ final class PageColumnReader implements Releasable {
                 int fromPage = Math.min(remaining, availableInPage());
                 if (combinedNulls == null) {
                     BytesRef[] vals = readBinaryValues(fromPage);
-                    materializeBinaries(vals, fromPage, false);
+                    materializeBinaries(vals, fromPage, false, ipDecode);
                     if (builder == null) {
                         builder = blockFactory.newBytesRefBlockBuilder(total, totalBytes(vals, fromPage));
                     }
@@ -2060,7 +2469,7 @@ final class PageColumnReader implements Releasable {
                     int nonNull = defDecoder.readBatch(fromPage, pageNulls, 0);
                     BytesRef[] vals = nonNull > 0 ? readBinaryValues(nonNull) : null;
                     if (vals != null) {
-                        materializeBinaries(vals, nonNull, false);
+                        materializeBinaries(vals, nonNull, false, ipDecode);
                     }
                     for (int i = 0; i < fromPage; i++) {
                         if (pageNulls.get(i)) {
@@ -2139,13 +2548,13 @@ final class PageColumnReader implements Releasable {
             // both reused as-is), then parse each value with the column's declared format (ISO default) via the
             // shared scalar. An unparseable value follows the read's error policy through onCoercionFailure:
             // a live sink nulls the position + warns, a null sink (fail_fast) fails the read.
-            Block bytes = readBytesBatch(maxRows, blockFactory);
+            Block bytes = readBytesBatch(maxRows, blockFactory, null);
             try {
                 return ParquetColumnDecoding.bytesBlockToDatetimeMillis(
                     bytes,
                     info.dateFormatter(),
                     blockFactory,
-                    String.join(".", descriptor.getPath()),
+                    name,
                     coercionWarnings,
                     failedPositionSink
                 );
@@ -2261,7 +2670,7 @@ final class PageColumnReader implements Releasable {
                 if (needsShrinking(produced, maxRows)) values = Arrays.copyOf(values, produced);
                 return blockFactory.newLongArrayVector(values, produced).asBlock();
             }
-            ParquetColumnDecoding.warnTimestampOutOfRange(info, informationalWarningSink);
+            ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
             Block allNull = ConstantBlockDetection.tryAllNull(overflow.toBitSet(), produced, blockFactory);
             if (allNull != null) {
                 return allNull;
@@ -2290,7 +2699,7 @@ final class PageColumnReader implements Releasable {
         }
         boolean anyOverflow = scaleDateNanosMasked(values, produced, micros, nulls);
         if (anyOverflow) {
-            ParquetColumnDecoding.warnTimestampOutOfRange(info, informationalWarningSink);
+            ParquetColumnDecoding.warnTimestampOutOfRange(name, informationalWarningSink);
         }
         if (nulls.isEmpty()) {
             Block constant = ConstantBlockDetection.tryConstantLong(values, produced, blockFactory);

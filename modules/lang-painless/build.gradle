@@ -95,15 +95,23 @@ def generateContextCluster = testClusters.register("generateContextCluster") {
     testDistribution = 'DEFAULT'
 }
 
+interface InjectedExec {
+    @Inject
+    ExecOperations getExecOps()
+}
+def injectedExec = objects.newInstance(InjectedExec)
+
 tasks.register("generateContextDoc", DefaultTestClustersTask) {
     dependsOn sourceSets.doc.runtimeClasspath
     useCluster generateContextCluster
+    def docClasspath = sourceSets.doc.runtimeClasspath
+    def execOps = injectedExec.execOps
     doFirst {
-        project.javaexec {
+        execOps.javaexec {
             mainClass = 'org.elasticsearch.painless.ContextDocGenerator'
-            classpath = sourceSets.doc.runtimeClasspath
+            classpath = docClasspath
             systemProperty "cluster.uri", "${-> generateContextCluster.get().singleNode().getAllHttpSocketURI().get(0)}"
-        }.assertNormalExitValue()
+        }
     }
 }
 /**********************************************
@@ -116,14 +124,18 @@ def generateContextApiSpecCluster = testClusters.register("generateContextApiSpe
 tasks.register("generateContextApiSpec", DefaultTestClustersTask) {
     dependsOn sourceSets.doc.runtimeClasspath
     useCluster generateContextApiSpecCluster
+    def docClasspath = sourceSets.doc.runtimeClasspath
+    def execOps = injectedExec.execOps
+    def jdksrc = providers.systemProperty("jdksrc")
+    def packageSources = providers.systemProperty("packageSources")
     doFirst {
-        project.javaexec {
+        execOps.javaexec {
             mainClass = 'org.elasticsearch.painless.ContextApiSpecGenerator'
-            classpath = sourceSets.doc.runtimeClasspath
+            classpath = docClasspath
             systemProperty "cluster.uri", "${-> generateContextApiSpecCluster.get().singleNode().getAllHttpSocketURI().get(0)}"
-            systemProperty "jdksrc", providers.systemProperty("jdksrc").getOrNull()
-            systemProperty "packageSources", providers.systemProperty("packageSources").getOrNull()
-        }.assertNormalExitValue()
+            systemProperty "jdksrc", jdksrc.getOrNull()
+            systemProperty "packageSources", packageSources.getOrNull()
+        }
     }
 }
 

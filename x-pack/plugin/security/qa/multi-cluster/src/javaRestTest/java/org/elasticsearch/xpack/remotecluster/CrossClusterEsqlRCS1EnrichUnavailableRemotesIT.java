@@ -206,6 +206,7 @@ public class CrossClusterEsqlRCS1EnrichUnavailableRemotesIT extends AbstractRemo
             fulfillingCluster.start();
             closeFulfillingClusterClient();
             initFulfillingClusterClient();
+            removeRemoteCluster("my_remote_cluster");
         }
     }
 
@@ -231,6 +232,7 @@ public class CrossClusterEsqlRCS1EnrichUnavailableRemotesIT extends AbstractRemo
             fulfillingCluster.start();
             closeFulfillingClusterClient();
             initFulfillingClusterClient();
+            removeRemoteCluster("my_remote_cluster");
         }
     }
 

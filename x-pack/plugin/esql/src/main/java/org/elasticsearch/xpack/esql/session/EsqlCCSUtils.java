@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndexComponentSelector;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -540,11 +541,14 @@ public class EsqlCCSUtils {
             }
             Cluster cluster = executionInfo.getCluster(clusterAlias);
             if (cluster.getStatus() == Cluster.Status.RUNNING) {
-                Cluster.Status finalStatus = (Objects.requireNonNullElse(cluster.getFailedShards(), 0) > 0
-                    || cluster.getFailures().isEmpty() == false) ? Cluster.Status.PARTIAL : Cluster.Status.SUCCESSFUL;
-                executionInfo.swapCluster(clusterAlias, (k, v) -> new Cluster.Builder(v).setStatus(finalStatus).build());
+                executionInfo.swapCluster(clusterAlias, (k, v) -> new Cluster.Builder(v).setStatus(completedStatus(v)).build());
             }
         }
+    }
+
+    public static Cluster.Status completedStatus(Cluster cluster) {
+        boolean failed = Objects.requireNonNullElse(cluster.getFailedShards(), 0) > 0 || cluster.getFailures().isEmpty() == false;
+        return failed ? Cluster.Status.PARTIAL : Cluster.Status.SUCCESSFUL;
     }
 
     /**
@@ -581,7 +585,8 @@ public class EsqlCCSUtils {
         Throwable unwrapped = ExceptionsHelper.unwrapCause(e);
         if (unwrapped instanceof IndexNotFoundException
             || unwrapped instanceof ElasticsearchSecurityException
-            || unwrapped instanceof TaskCancelledException) {
+            || unwrapped instanceof TaskCancelledException
+            || unwrapped instanceof SearchSliceMissingException) {
             return false;
         }
         return true;

@@ -10,10 +10,6 @@ package org.elasticsearch.xpack.stateless.reshard;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.NoShardAvailableActionException;
-import org.elasticsearch.action.admin.indices.refresh.TransportShardRefreshAction;
-import org.elasticsearch.action.support.replication.BasicReplicationRequest;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
 import org.elasticsearch.cluster.ProjectState;
@@ -34,7 +30,6 @@ import org.elasticsearch.cluster.routing.RerouteService;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingRoleStrategy;
-import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.service.MasterServiceTaskQueue;
@@ -74,7 +69,6 @@ public class ReshardIndexService {
     private static final Logger logger = LogManager.getLogger(ReshardIndexService.class);
 
     private final IndicesService indicesService;
-    private final NodeClient client;
     private final ReshardMetrics reshardMetrics;
     private final SplitCompletionTracker splitCompletionTracker;
 
@@ -85,14 +79,12 @@ public class ReshardIndexService {
 
     public ReshardIndexService(
         final IndicesService indicesService,
-        final NodeClient client,
         final ReshardMetrics reshardMetrics,
         final ClusterService clusterService,
         final ShardRoutingRoleStrategy shardRoutingRoleStrategy,
         final RerouteService rerouteService
     ) {
         this.indicesService = indicesService;
-        this.client = client;
         this.reshardMetrics = reshardMetrics;
         this.splitCompletionTracker = new SplitCompletionTracker();
 
@@ -389,38 +381,29 @@ public class ReshardIndexService {
                     // will not need to retry this and can move a splitting shard to DONE.
                     // It would also be fine to just wait for the next flush after delete completes, but assuming we don't split often
                     // the cost of this flush should amortize well.
-                    engine.flush(/* force */ true, /* waitIfOngoing */ true, runListener.delegateFailureAndWrap((refreshListener, r) -> {
-                        // Perform a refresh on this shard before returning, so that the shard does not get marked as DONE until the
-                        // search shard has seen the result of the delete operation. The search shard stops filtering search requests
-                        // when it sees the shard is DONE, and this will cause it to return unowned documents if it doesn't see
-                        // the delete operation first.
-                        // If the refresh fails, this operation will fail and higher level retry will restart at the delete step.
-                        logger.debug("flushed unowned document delete for shard {}, waiting for refresh", shardId);
-                        final var splitShardCountSummary = SplitShardCountSummary.forIndexing(
-                            indexShard.indexSettings().getIndexMetadata(),
-                            shardId.getId()
+                    engine.flush(/* force */ true, /* waitIfOngoing */ true, runListener.delegateFailureAndWrap((notifiedListener, r) -> {
+                        // Notify the search shards of the commit with the delete and wait for a response before returning so the shard does
+                        // not get marked as DONE until the search shard has seen the result of the delete operation. The search shard stops
+                        // filtering search requests when it sees the shard is DONE, and this will cause it to return unowned documents if
+                        // it doesn't see the delete operation first. If the notification fails, this operation will fail and higher level
+                        // retry will restart at the delete step.
+                        final long flushedGeneration = r.generation();
+                        logger.debug(
+                            "flushed unowned document delete for shard {} at generation [{}], notifying search shards",
+                            shardId,
+                            flushedGeneration
                         );
-                        final var refreshRequest = new BasicReplicationRequest(shardId, splitShardCountSummary);
-                        client.execute(
-                            TransportShardRefreshAction.TYPE,
-                            refreshRequest,
-                            refreshListener.delegateFailure((inner, response) -> {
-                                if (response.getShardInfo().getSuccessful() < response.getShardInfo().getTotal()) {
-                                    logger.debug("refresh after delete unowned failed for shard {}", shardId);
-                                    if (response.getShardInfo().getFailures().length > 0) {
-                                        inner.onFailure(response.getShardInfo().getFailures()[0]);
-                                    } else {
-                                        // Most likely the shard is unavailable and it would be ok to succeed here and rely on
-                                        // the target shard picking up delete as part of recovery. But there isn't much down side to
-                                        // being conservative in this case, since it just leaves filters in place a little longer.
-                                        // We do have to synthesize a failure since the original is deliberately suppressed when
-                                        // the shard is unavailable.
-                                        inner.onFailure(new NoShardAvailableActionException(shardId));
-                                    }
-                                } else {
-                                    logger.debug("refresh after delete unowned succeeded for shard {}", shardId);
-                                    inner.onResponse(null);
-                                }
+                        // The upload path sends its own notification for this commit but doesn't expose the response, so send
+                        // another one to wait on.
+                        indexEngine.notifySearchShardsOfUploadedCommit(
+                            flushedGeneration,
+                            notifiedListener.delegateFailure((inner, notified) -> {
+                                logger.debug(
+                                    "search shards saw the unowned document delete at generation [{}] for shard {}",
+                                    flushedGeneration,
+                                    shardId
+                                );
+                                inner.onResponse(null);
                             })
                         );
                     }));

@@ -844,6 +844,10 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/delete", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/stats", request, authentication), is(true));
 
+        // On-prem usage store
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/write", request, authentication));
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/totals", request, authentication));
+
         // Project Routing
         assertTrue(kibanaRole.cluster().check("cluster:admin/project_routing/delete", request, authentication));
         assertTrue(kibanaRole.cluster().check("cluster:monitor/project_routing/get", request, authentication));
@@ -4735,7 +4739,8 @@ public class ReservedRolesStoreTests extends ESTestCase {
                 "monitoring_user",
                 "alertzero_threat_hunt",
                 "alertzero_rule_tuning",
-                "alertzero_rule_coverage"
+                "alertzero_rule_coverage",
+                "alertzero_attack_discovery"
             )
         );
     }
@@ -4788,8 +4793,23 @@ public class ReservedRolesStoreTests extends ESTestCase {
         }
     }
 
+    public void testAlertZeroAttackDiscoveryRoleRemoteIndices() {
+        final Role role = alertZeroRole("alertzero_attack_discovery");
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.sample", TransportSearchAction.TYPE.name(), true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", ResolveIndexAction.NAME, true);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportIndexAction.NAME, false);
+        assertRemoteAllowed(role, "logs-endpoint.events.process-sample", TransportDeleteIndexAction.TYPE.name(), false);
+        // The data view's other streams, and the entity store, stay local.
+        assertRemoteAllowed(role, "logs-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, "entities-latest-sample", TransportSearchAction.TYPE.name(), false);
+        assertRemoteAllowed(role, ".alerts-security.alerts-default", TransportSearchAction.TYPE.name(), false);
+        // Attack Discovery alerts are written on this cluster.
+        assertRemoteAllowed(role, ".alerts-security.attack.discovery.alerts-default", TransportSearchAction.TYPE.name(), false);
+    }
+
     public void testAlertZeroWorkerRolesWithoutRemoteIndices() {
-        for (String roleName : List.of("alertzero_alert_triage", "alertzero_attack_discovery", "alertzero_endpoint_analysis")) {
+        for (String roleName : List.of("alertzero_alert_triage", "alertzero_endpoint_analysis")) {
             final RoleDescriptor roleDescriptor = ReservedRolesStore.roleDescriptor(roleName);
             assertNotNull(roleDescriptor);
             assertThat(roleName, roleDescriptor.hasRemoteIndicesPrivileges(), is(false));

@@ -69,11 +69,21 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
 
+    // NOTE: upstream main already holds version 4 (VERSION_MEMBERSHIP_FILTER) and this branch predates it. This is numbered
+    // to follow it, so the rebase has nothing to renumber in the format.
+
+    /**
+     * A string column's summary records whether its counts add up to the non-null values it was taken over, which is what
+     * proves that its terms, with the dictionary's, name every value. Metadata of an older version has no such byte, and
+     * a summary read from it is reported as not proven.
+     */
+    public static final FormatVersion VERSION_SUMMARY_COUNTS_EVERY_VALUE = new FormatVersion(5);
+
     /** The length a reader reports for a part whose length the metadata of its format version does not record. */
     public static final long UNKNOWN_LENGTH = -1;
 
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_NO_NULL_SLOTS;
+    public static final FormatVersion CURRENT = VERSION_SUMMARY_COUNTS_EVERY_VALUE;
 
     public FormatVersion {
         if (version < 0) {

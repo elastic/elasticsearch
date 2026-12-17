@@ -320,6 +320,8 @@ public class IndexVersions {
     public static final IndexVersion DISK_BBQ_ES970_FORMAT = def(9_145_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_ID_FIELD = def(9_146_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_NO_NULL_SLOTS = def(9_147_0_00, Version.LUCENE_10_5_2);
+    // NOTE: ids 9_148 to 9_151 are taken upstream. This is numbered to follow them, so the rebase has nothing to renumber.
+    public static final IndexVersion COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE = def(9_152_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

@@ -518,14 +518,16 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * An index created on or after {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} writes {@link FormatVersion#VERSION_NO_NULL_SLOTS}. One
-     * created before it keeps its older format, whether it drops nulls or keeps a document of only nulls.
+     * An index created on or after {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} writes no null slots, in
+     * {@link FormatVersion#VERSION_NO_NULL_SLOTS} or a later version. One created before it keeps its older format, whether it drops nulls or keeps a document of only nulls.
      */
     public void testAnIndexThatDropsNullsWritesNoNullSlots() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         final List<String> docs = List.of("[null]", "[\"a\", null]", "\"\"", "[]", "[null, null]", "\"b\"");
         final Map<IndexVersion, FormatVersion> formats = Map.of(
             IndexVersion.current(),
+            FormatVersion.CURRENT,
+            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
             FormatVersion.VERSION_NO_NULL_SLOTS,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS),
             FormatVersion.VERSION_VALUES_LENGTH,

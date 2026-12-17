@@ -150,8 +150,18 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * @param countsLength how many bytes they occupy
      * @param numValues    the values a dictionary would have to name, which the counts are a share of, so
      *                     null slots are not among them: a null is named by an ordinal of its own
+     * @param countsEveryValue whether the counts add up to {@code numValues}. They are lower bounds, so then every value
+     *                     is one of the summarised terms. False where they fall short, and in metadata of a format version
+     *                     that did not record it, where nothing is known
      */
-    record Summary(ValueStream.Metadata terms, long countsOffset, long countsLength, long numValues, BestCoverage bestCoverage) {
+    record Summary(
+        ValueStream.Metadata terms,
+        long countsOffset,
+        long countsLength,
+        long numValues,
+        BestCoverage bestCoverage,
+        boolean countsEveryValue
+    ) {
 
         boolean hasTerms() {
             return countsLength > 0;
@@ -534,6 +544,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             out.writeVLong(summary.numValues());
             out.writeVLong(summary.bestCoverage().cap());
             out.writeVLong(summary.bestCoverage().namedValues());
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_SUMMARY_COUNTS_EVERY_VALUE)) {
+                out.writeByte((byte) (summary.countsEveryValue() ? 1 : 0));
+            }
         }
     }
 
@@ -619,13 +632,15 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         final long summaryValues = in.readVLong();
         final long bestCoverageCap = in.readVLong();
         final long bestCoverageValues = in.readVLong();
+        final boolean countsEveryValue = formatVersion.onOrAfter(FormatVersion.VERSION_SUMMARY_COUNTS_EVERY_VALUE) && in.readByte() == 1;
         return column.withSummary(
             new Summary(
                 summaryTerms,
                 countsOffset,
                 countsLength,
                 summaryValues,
-                BestCoverage.of(bestCoverageValues, summaryValues, bestCoverageCap)
+                BestCoverage.of(bestCoverageValues, summaryValues, bestCoverageCap),
+                countsEveryValue
             )
         );
     }

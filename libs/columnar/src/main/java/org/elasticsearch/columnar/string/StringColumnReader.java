@@ -350,6 +350,8 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
     /**
      * The summary's own terms in byte order, or null if none (including when the summary is the dictionary, see
      * {@link #dictionaryTerms}). Only frequent terms are kept, so rare values may be missing.
+     * Each call opens a fresh single-threaded reader whose terms are valid until its next read, as for
+     * {@link #dictionaryTerms}, so a caller merging the two lists holds terms from both readers.
      */
     public ValueStream.Reader summaryTerms() throws IOException {
         final StringColumnMetadata.Summary summary = meta.summary();
@@ -359,34 +361,21 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         return summary.terms().open(inputs);
     }
 
-    /** The most summary-count bytes {@link #namesEveryValue} reads; past it the column is reported as not proven. */
-    static final long MAX_COUNTS_BYTES_TO_PROVE_COMPLETE = 64 * 1024;
-
     /**
      * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value (they may overlap).
-     * True if nothing escaped or the summary's lower-bound counts sum to the non-null values; false means "not proven".
+     * True if a dictionary names every value, there are no non-null values, or the summary's counts were recorded as
+     * adding up to the non-null values. False means "not proven", not that a value is missing; it is also what a column
+     * written before the format recorded the proof reports for its summary.
      */
-    public boolean namesEveryValue() throws IOException {
-        return namesEveryValue(MAX_COUNTS_BYTES_TO_PROVE_COMPLETE);
-    }
-
-    /** {@link #namesEveryValue()} with the counts cap given, so a test can reach it without writing a summary that large. */
-    boolean namesEveryValue(long maxCountsBytes) throws IOException {
+    public boolean namesEveryValue() {
         if (hasDictionary() && escapeCount() == 0) {
             return true;
         }
-        final long nonNullValues = meta.numValues() - meta.numNullSlots();
-        if (nonNullValues == 0) {
+        if (meta.numValues() - meta.numNullSlots() == 0) {
             return true;
         }
         final StringColumnMetadata.Summary summary = meta.summary();
-        if (summary == null || summary.hasTerms() == false || summary.countsLength() > maxCountsBytes) {
-            return false;
-        }
-        if (summary.numValues() != nonNullValues) {
-            return false;
-        }
-        return SummaryFormat.sumCounts(summary, inputs, nonNullValues) == nonNullValues;
+        return summary != null && summary.hasTerms() && summary.countsEveryValue();
     }
 
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */

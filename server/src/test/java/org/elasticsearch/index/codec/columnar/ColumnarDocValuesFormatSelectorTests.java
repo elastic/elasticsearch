@@ -74,11 +74,27 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
             FormatVersion.VERSION_VALUES_LENGTH,
             ColumnarDocValuesFormatSelector.writeVersion(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS))
         );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS));
+        assertEquals(
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS)
+        );
+        assertEquals(
+            FormatVersion.VERSION_NO_NULL_SLOTS,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(
+                    IndexVersions.COLUMNAR_NO_NULL_SLOTS,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE)
+                )
+            )
+        );
+        assertEquals(
+            FormatVersion.CURRENT,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE)
+        );
         assertEquals(
             FormatVersion.CURRENT,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current())
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE, IndexVersion.current())
             )
         );
     }
@@ -86,7 +102,7 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
     /** An index written without null slots has mappers that drop every null, so none reaches the codec. */
     public void testAnIndexWrittenWithoutNullSlotsDropsNulls() {
         final IndexVersion created = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current());
-        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS, ColumnarDocValuesFormatSelector.writeVersion(created));
+        assertTrue(ColumnarDocValuesFormatSelector.writeVersion(created).onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS));
         assertTrue(ColumnarNullPolicy.dropsNulls(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), created));
     }
 

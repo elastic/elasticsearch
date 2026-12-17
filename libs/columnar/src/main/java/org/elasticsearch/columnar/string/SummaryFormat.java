@@ -41,7 +41,7 @@ final class SummaryFormat {
         final IndexOutput data = outputs.data();
         final int size = vocabulary.summarySize();
         if (size == 0) {
-            return new StringColumnMetadata.Summary(null, 0, 0, numValues, vocabulary.bestCoverage());
+            return new StringColumnMetadata.Summary(null, 0, 0, numValues, vocabulary.bestCoverage(), numValues == 0);
         }
         ValueStream.Metadata terms = null;
         if (dictionaryHoldsTheTerms == false) {
@@ -54,35 +54,21 @@ final class SummaryFormat {
             terms = writer.finish();
         }
         final long countsOffset = data.getFilePointer();
+        long counted = 0;
         for (int ordinal = 0; ordinal < size; ordinal++) {
-            data.writeVLong(vocabulary.summaryCountOf(ordinal));
+            final long count = vocabulary.summaryCountOf(ordinal);
+            data.writeVLong(count);
+            counted += count;
         }
         return new StringColumnMetadata.Summary(
             terms,
             countsOffset,
             data.getFilePointer() - countsOffset,
             numValues,
-            vocabulary.bestCoverage()
+            vocabulary.bestCoverage(),
+            // The counts are lower bounds, so where they add up to the values each one is exactly its term's.
+            counted == numValues
         );
-    }
-
-    /**
-     * The sum of the summary's counts, or -1 once it passes {@code limit}. Lives beside {@link #write} and
-     * {@link #read} so they share the encoding.
-     */
-    static long sumCounts(StringColumnMetadata.Summary summary, ColumnInputs inputs, long limit) throws IOException {
-        // Cloned rather than read in place: the caller's own reads are interleaved with these.
-        final IndexInput in = inputs.data().clone();
-        in.seek(summary.countsOffset());
-        final long end = summary.countsOffset() + summary.countsLength();
-        long sum = 0;
-        while (in.getFilePointer() < end) {
-            sum += in.readVLong();
-            if (sum > limit) {
-                return -1;
-            }
-        }
-        return sum;
     }
 
     /** Reads {@code size} terms from {@code source} and the counts written beside them. */

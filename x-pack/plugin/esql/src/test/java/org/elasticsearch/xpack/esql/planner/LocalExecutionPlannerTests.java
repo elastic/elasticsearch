@@ -610,8 +610,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         LocalExecutionPlanner planner = planner(
             new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
         );
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
             () -> planner.plan(
                 "test",
                 FoldContext.small(),

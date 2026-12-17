@@ -1,5 +1,6 @@
 area: ES|QL
-issues: []
+issues:
+ - 111545
 pr: 170203
 summary: Fix `FROM` error on indices with no mapped fields
 type: bug

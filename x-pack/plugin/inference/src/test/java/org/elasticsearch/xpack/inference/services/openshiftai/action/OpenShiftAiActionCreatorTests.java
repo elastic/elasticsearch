@@ -66,7 +66,6 @@ import static org.mockito.Mockito.mock;
 public class OpenShiftAiActionCreatorTests extends ESTestCase {
 
     // Field names
-    private static final String N_FIELD_NAME = "n";
     private static final String STREAM_FIELD_NAME = "stream";
     private static final String MESSAGES_FIELD_NAME = "messages";
     private static final String ROLE_FIELD_NAME = "role";
@@ -90,7 +89,6 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
     private static final String INPUT_TO_TRUNCATE = "super long input";
     private static final List<float[]> EMBEDDINGS_VALUE = List.of(new float[] { 0.0123F, -0.0123F });
     private static final List<String> DOCUMENTS_VALUE = List.of("Luke");
-    private static final int N_VALUE = 1;
     private static final boolean RETURN_DOCUMENTS_DEFAULT_VALUE = true;
     private static final boolean RETURN_DOCUMENTS_OVERRIDDEN_VALUE = false;
     private static final int TOP_N_DEFAULT_VALUE = 2;
@@ -307,7 +305,6 @@ public class OpenShiftAiActionCreatorTests extends ESTestCase {
                 is(List.of(Map.of(ROLE_FIELD_NAME, ROLE_VALUE, CONTENT_FIELD_NAME, INPUT_ENTRY_VALUE)))
             );
             assertThat(requestMap.get(MODEL_FIELD_NAME), is(MODEL_VALUE));
-            assertThat(requestMap.get(N_FIELD_NAME), is(N_VALUE));
             assertThat(requestMap.get(STREAM_FIELD_NAME), is(false));
         }
     }

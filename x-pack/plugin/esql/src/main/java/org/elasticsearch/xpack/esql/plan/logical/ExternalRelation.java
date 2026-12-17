@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -334,7 +335,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             Attribute same = outputByName.get(field.name());
             if (same instanceof ReferenceAttribute
                 && same.dataType() == field.dataType()
-                && same.nullable() == Analyzer.datasetFieldNullability(field)) {
+                && same.nullable() == DatasetNestedAttribute.nullability(field)) {
                 attributes.add(same);
             } else {
                 attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));

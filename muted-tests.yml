@@ -631,3 +631,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
   issue: https://github.com/elastic/elasticsearch/issues/170716
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testStartStopStatus
+  issue: https://github.com/elastic/elasticsearch/issues/170740

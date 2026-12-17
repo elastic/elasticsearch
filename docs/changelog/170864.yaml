@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168280
+pr: 170864
+summary: "Size SORT memory by rows, not by LIMIT"
+type: bug

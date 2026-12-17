@@ -19,25 +19,36 @@ import java.util.HexFormat;
 
 /**
  * {@link UserDefinedPredicate} over string-backed Parquet {@code BINARY} columns declared as ES|QL
- * {@code ip}, matching dictionary entries against either a sorted set of 16-byte IPv6/IPv4-mapped
- * point values or a single inclusive/exclusive bound via {@link StringUtils#parseIP(String)}.
+ * {@code ip}, matching dictionary entries against sorted closed 16-byte IPv6/IPv4-mapped intervals
+ * {@code [lo[i], hi[i]]} via {@link StringUtils#parseIP(String)}.
  */
+// FQN required: FilterApi.userDefined requires Serializable, while checkstyle bans importing java.io.Serializable.
 final class IpIntervalSetPredicate extends UserDefinedPredicate<Binary> implements java.io.Serializable {
 
     private static final int IP_BYTES = 16;
+    private static final byte[][] EMPTY = new byte[0][];
+    private static final byte[] MIN_IP = new byte[IP_BYTES];
+    private static final byte[] MAX_IP = filledMaxIp();
+    private static final IpIntervalSetPredicate EMPTY_PREDICATE = new IpIntervalSetPredicate(EMPTY, EMPTY);
 
-    @Nullable
-    private final byte[][] points;
-    @Nullable
-    private final byte[] bound;
-    private final boolean isLower;
-    private final boolean inclusive;
+    private static byte[] filledMaxIp() {
+        byte[] max = new byte[IP_BYTES];
+        Arrays.fill(max, (byte) 0xFF);
+        return max;
+    }
 
-    private IpIntervalSetPredicate(@Nullable byte[][] points, @Nullable byte[] bound, boolean isLower, boolean inclusive) {
-        this.points = points;
-        this.bound = bound;
-        this.isLower = isLower;
-        this.inclusive = inclusive;
+    private final byte[][] lo;
+    private final byte[][] hi;
+
+    private IpIntervalSetPredicate(byte[][] lo, byte[][] hi) {
+        assert lo.length == hi.length;
+        this.lo = lo;
+        this.hi = hi;
+    }
+
+    /** Returns an interval-set predicate that matches no IP address. */
+    static IpIntervalSetPredicate empty() {
+        return EMPTY_PREDICATE;
     }
 
     /** Creates a sorted point-set predicate matching any 16-byte entry in {@code rawPoints}. */
@@ -52,21 +63,51 @@ final class IpIntervalSetPredicate extends UserDefinedPredicate<Binary> implemen
         if (copy.length > 1) {
             Arrays.sort(copy, (a, b) -> Arrays.compareUnsigned(a, 0, IP_BYTES, b, 0, IP_BYTES));
         }
-        return new IpIntervalSetPredicate(copy, null, false, false);
+        return new IpIntervalSetPredicate(copy, copy);
     }
 
     /** Creates a single-bound predicate comparing normalized 16-byte addresses against {@code ip16}. */
     static IpIntervalSetPredicate bound(byte[] ip16, boolean isLower, boolean inclusive) {
-        return new IpIntervalSetPredicate(null, requireIp16(ip16), isLower, inclusive);
+        byte[] b = requireIp16(ip16);
+        if (isLower) {
+            byte[] start = inclusive ? b : increment(b);
+            if (start == null) {
+                return empty();
+            }
+            return new IpIntervalSetPredicate(new byte[][] { start }, new byte[][] { MAX_IP });
+        } else {
+            byte[] end = inclusive ? b : decrement(b);
+            if (end == null) {
+                return empty();
+            }
+            return new IpIntervalSetPredicate(new byte[][] { MIN_IP }, new byte[][] { end });
+        }
     }
 
-    static boolean isAll(byte[] ip16, byte b) {
-        for (byte x : ip16) {
-            if (x != b) {
-                return false;
+    @Nullable
+    static byte[] increment(byte[] ip16) {
+        byte[] next = Arrays.copyOf(ip16, IP_BYTES);
+        for (int i = IP_BYTES - 1; i >= 0; i--) {
+            int v = (next[i] & 0xFF) + 1;
+            next[i] = (byte) v;
+            if (v <= 0xFF) {
+                return next;
             }
         }
-        return true;
+        return null;
+    }
+
+    @Nullable
+    static byte[] decrement(byte[] ip16) {
+        byte[] prev = Arrays.copyOf(ip16, IP_BYTES);
+        for (int i = IP_BYTES - 1; i >= 0; i--) {
+            int v = (prev[i] & 0xFF) - 1;
+            prev[i] = (byte) v;
+            if (v >= 0) {
+                return prev;
+            }
+        }
+        return null;
     }
 
     @Nullable
@@ -99,24 +140,19 @@ final class IpIntervalSetPredicate extends UserDefinedPredicate<Binary> implemen
     }
 
     private boolean contains(byte[] addr, int offset) {
-        if (points != null) {
-            int low = 0;
-            int high = points.length - 1;
-            while (low <= high) {
-                int mid = (low + high) >>> 1;
-                int cmp = Arrays.compareUnsigned(points[mid], 0, IP_BYTES, addr, offset, offset + IP_BYTES);
-                if (cmp < 0) {
-                    low = mid + 1;
-                } else if (cmp > 0) {
-                    high = mid - 1;
-                } else {
-                    return true;
-                }
+        int low = 0;
+        int high = lo.length - 1;
+        while (low <= high) {
+            int mid = (low + high) >>> 1;
+            if (Arrays.compareUnsigned(addr, offset, offset + IP_BYTES, lo[mid], 0, IP_BYTES) < 0) {
+                high = mid - 1;
+            } else if (Arrays.compareUnsigned(addr, offset, offset + IP_BYTES, hi[mid], 0, IP_BYTES) > 0) {
+                low = mid + 1;
+            } else {
+                return true;
             }
-            return false;
         }
-        int cmp = Arrays.compareUnsigned(addr, offset, offset + IP_BYTES, bound, 0, IP_BYTES);
-        return isLower ? (inclusive ? cmp >= 0 : cmp > 0) : (inclusive ? cmp <= 0 : cmp < 0);
+        return false;
     }
 
     @Override
@@ -136,10 +172,16 @@ final class IpIntervalSetPredicate extends UserDefinedPredicate<Binary> implemen
 
     @Override
     public String toString() {
-        return "IpIntervalSetPredicate["
-            + (points != null
-                ? "points=" + points.length
-                : (isLower ? (inclusive ? ">=" : ">") : (inclusive ? "<=" : "<")) + HexFormat.of().formatHex(bound))
-            + "]";
+        if (lo.length == 0) {
+            return "IpIntervalSetPredicate[empty]";
+        }
+        if (lo.length == 1) {
+            HexFormat hex = HexFormat.of();
+            if (Arrays.equals(lo[0], hi[0])) {
+                return "IpIntervalSetPredicate[" + hex.formatHex(lo[0]) + "]";
+            }
+            return "IpIntervalSetPredicate[" + hex.formatHex(lo[0]) + ".." + hex.formatHex(hi[0]) + "]";
+        }
+        return "IpIntervalSetPredicate[intervals=" + lo.length + "]";
     }
 }

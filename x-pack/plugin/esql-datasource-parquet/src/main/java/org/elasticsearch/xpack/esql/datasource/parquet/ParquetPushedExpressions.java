@@ -641,6 +641,11 @@ final class ParquetPushedExpressions {
         return boundColumns == null || boundColumns.contains(ne.name());
     }
 
+    /** Defensive guard for unanalyzed/unit-test expressions where implicit casting has not run. */
+    private static boolean isIncompatibleIpLiteral(DataType fieldType, Expression literal) {
+        return fieldType == DataType.IP && literal.dataType() != DataType.IP;
+    }
+
     private TranslatedExpr translateExpressionWithExactness(
         Expression expr,
         MessageType schema,
@@ -659,7 +664,7 @@ final class ParquetPushedExpressions {
             }
             String name = ne.name();
             DataType dataType = ne.dataType();
-            if (dataType == DataType.IP && bc.right().dataType() != DataType.IP) {
+            if (isIncompatibleIpLiteral(dataType, bc.right())) {
                 return TranslatedExpr.NONE;
             }
             Object value = literalValueOf(bc.right());
@@ -865,7 +870,7 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
-            if (ne.dataType() == DataType.IP && mvContains.right().dataType() != DataType.IP) {
+            if (isIncompatibleIpLiteral(ne.dataType(), mvContains.right())) {
                 return TranslatedExpr.NONE;
             }
             Object value = scalarBoundOf(mvContains.right());
@@ -904,7 +909,7 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
-            if (ne.dataType() == DataType.IP && mvIntersects.right().dataType() != DataType.IP) {
+            if (isIncompatibleIpLiteral(ne.dataType(), mvIntersects.right())) {
                 return TranslatedExpr.NONE;
             }
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
@@ -999,7 +1004,7 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
-            if (ne.dataType() == DataType.IP && mvGreater.bound().dataType() != DataType.IP) {
+            if (isIncompatibleIpLiteral(ne.dataType(), mvGreater.bound())) {
                 return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvGreater.bound());
@@ -1027,7 +1032,7 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
-            if (ne.dataType() == DataType.IP && mvLess.bound().dataType() != DataType.IP) {
+            if (isIncompatibleIpLiteral(ne.dataType(), mvLess.bound())) {
                 return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvLess.bound());
@@ -1358,9 +1363,7 @@ final class ParquetPushedExpressions {
             return null;
         }
         byte[] ip = IpIntervalSetPredicate.extractIpBytes(value);
-        if (ip == null
-            || (op == PredicateOp.LT && IpIntervalSetPredicate.isAll(ip, (byte) 0))
-            || (op == PredicateOp.GT && IpIntervalSetPredicate.isAll(ip, (byte) 0xFF))) {
+        if (ip == null) {
             return null;
         }
         IpIntervalSetPredicate udp = switch (op) {
@@ -2057,7 +2060,7 @@ final class ParquetPushedExpressions {
             if (item instanceof Literal lit) {
                 Object val = lit.value();
                 if (val != null) {
-                    if (dataType == DataType.IP && lit.dataType() != DataType.IP) {
+                    if (isIncompatibleIpLiteral(dataType, lit)) {
                         return null;
                     }
                     rawValues.add(val);

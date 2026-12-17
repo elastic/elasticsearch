@@ -3846,33 +3846,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /**
      * Restricts page-index prefetch to the columns a plan actually consumes, so a full scan does not
      * pay for ColumnIndex/OffsetIndex bytes nothing reads. Index ranges are only used when a Parquet
-     * {@link FilterPredicate} drives {@code RowRanges} ({@code pageRangeFilterActive}), for the
-     * dynamic-threshold sort column, or for unfiltered {@code LIMIT} (OffsetIndex on projected
-     * columns so the first-window prefix can skip unread pages). Returns {@code null} sets
-     * (unrestricted, legacy behavior) when a filter is active but its predicate columns can't be
-     * enumerated ({@code predicateColumnPaths == null}). {@code unfilteredLimitBudget} is the
-     * unfiltered-LIMIT row budget; callers must pass {@link FormatReader#NO_LIMIT} for filtered,
-     * late-mat, and TopN limits so this does not fetch OffsetIndex bytes nothing reads.
+     * {@link FilterPredicate} narrows page ranges ({@code pageRangeColumnPaths}), for the
+     * dynamic-threshold sort column, for late-materialization clipping ({@code lateMaterializationActive}),
+     * or for unfiltered {@code LIMIT} (OffsetIndex on projected columns so the first-window prefix
+     * can skip unread pages). Returns {@code null} sets (unrestricted, legacy behavior) when a filter
+     * is active but its predicate columns can't be enumerated ({@code predicateColumnPaths == null}).
+     * {@code unfilteredLimitBudget} is the unfiltered-LIMIT row budget; callers must pass
+     * {@link FormatReader#NO_LIMIT} for filtered, late-mat, and TopN limits so this does not fetch
+     * OffsetIndex bytes nothing reads.
      */
-    static IndexColumnPaths computeIndexColumnPaths(
-        boolean filteringRequired,
-        boolean pageRangeFilterActive,
-        Set<String> predicateColumnPaths,
-        String thresholdColumn,
-        MessageType projectedSchema,
-        int unfilteredLimitBudget
-    ) {
-        return computeIndexColumnPaths(
-            filteringRequired,
-            pageRangeFilterActive ? predicateColumnPaths : Set.of(),
-            filteringRequired,
-            predicateColumnPaths,
-            thresholdColumn,
-            projectedSchema,
-            unfilteredLimitBudget
-        );
-    }
-
     static IndexColumnPaths computeIndexColumnPaths(
         boolean filteringRequired,
         @Nullable Set<String> pageRangeColumnPaths,

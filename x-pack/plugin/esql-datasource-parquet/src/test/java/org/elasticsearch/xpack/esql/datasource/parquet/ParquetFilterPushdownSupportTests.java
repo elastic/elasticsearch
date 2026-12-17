@@ -1451,7 +1451,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
     }
 
     /**
-     * PR3 dictionary-pruning and permanent {@code IS NULL} guard: {@code DataType.IP} value
+     * Dictionary-pruning and permanent {@code IS NULL} guard: {@code DataType.IP} value
      * predicates translate to {@link IpIntervalSetPredicate}-backed {@link Operators.UserDefined}
      * filters, whereas {@code ip IS NULL} must permanently remain {@code null} because unparseable
      * strings become nulls after decoding while physical {@code null_count} is 0.
@@ -1465,7 +1465,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         Attribute ipCol = attr("src_ip", DataType.IP);
 
         assertTrue(
-            "PR3 translates ip == to UserDefined IpIntervalSetPredicate",
+            "translates ip == to UserDefined IpIntervalSetPredicate",
             new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(
                 schema
             ) instanceof Operators.UserDefined<?, ?>

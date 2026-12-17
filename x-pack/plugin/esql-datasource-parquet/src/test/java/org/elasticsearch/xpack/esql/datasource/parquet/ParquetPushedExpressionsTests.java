@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
@@ -3547,10 +3548,14 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
     }
 
     /** The predicate {@code expr} alone would push, or {@code null} when it declines. */
+    private static FilterPredicate predicateFor(MessageType schema, Expression expr) {
+        return new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema);
+    }
+
     public void testDeclaredIpToFilterPredicateAcceptance() {
         MessageType schema = Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test");
-        BytesRef ip1 = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("10.0.0.1");
-        BytesRef ip2 = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("10.0.0.2");
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef ip2 = StringUtils.parseIP("10.0.0.2");
         Attribute srcIp = attr("src_ip", DataType.IP);
 
         assertTrue(predicateFor(schema, eq("src_ip", DataType.IP, ip1)) instanceof Operators.UserDefined<?, ?>);
@@ -3596,8 +3601,8 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
     }
 
     public void testDeclaredIpPhysicalTypeAndAnnotationGate() {
-        BytesRef ip1 = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("10.0.0.1");
-        BytesRef ip2 = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("10.0.0.2");
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef ip2 = StringUtils.parseIP("10.0.0.2");
         Attribute srcIp = attr("src_ip", DataType.IP);
         Expression eqExpr = eq("src_ip", DataType.IP, ip1);
         Expression inExpr = new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), lit(ip2, DataType.IP)));
@@ -3646,9 +3651,9 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .named("label")
             .named("test");
         Attribute srcIp = attr("src_ip", DataType.IP);
-        BytesRef ip1 = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("10.0.0.1");
-        BytesRef minIp = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("::");
-        BytesRef maxIp = org.elasticsearch.xpack.esql.core.util.StringUtils.parseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef minIp = StringUtils.parseIP("::");
+        BytesRef maxIp = StringUtils.parseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
 
         // IS NULL and NOT(IS NOT NULL) decline; IS NOT NULL pushes on BINARY, declines on FLBA16 / LIST / REPEATED
         assertNull(predicateFor(schema, new IsNull(Source.EMPTY, srcIp)));
@@ -3677,9 +3682,13 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             )
         );
 
-        // Extreme boundaries: < :: and > ffff:... decline; <= :: and >= ffff:... push
-        assertNull(predicateFor(schema, new LessThan(Source.EMPTY, srcIp, lit(minIp, DataType.IP), null)));
-        assertNull(predicateFor(schema, new GreaterThan(Source.EMPTY, srcIp, lit(maxIp, DataType.IP), null)));
+        // Extreme boundaries: < :: and > ffff:... produce empty interval-set predicates; <= :: and >= ffff:... push
+        FilterPredicate ltMin = predicateFor(schema, new LessThan(Source.EMPTY, srcIp, lit(minIp, DataType.IP), null));
+        assertTrue(ltMin instanceof Operators.UserDefined<?, ?>);
+        assertSame(IpIntervalSetPredicate.empty(), ((Operators.UserDefined<?, ?>) ltMin).getUserDefinedPredicate());
+        FilterPredicate gtMax = predicateFor(schema, new GreaterThan(Source.EMPTY, srcIp, lit(maxIp, DataType.IP), null));
+        assertTrue(gtMax instanceof Operators.UserDefined<?, ?>);
+        assertSame(IpIntervalSetPredicate.empty(), ((Operators.UserDefined<?, ?>) gtMax).getUserDefinedPredicate());
         assertTrue(
             predicateFor(schema, new LessThanOrEqual(Source.EMPTY, srcIp, lit(minIp, DataType.IP), null)) instanceof Operators.UserDefined<
                 ?,
@@ -3692,7 +3701,7 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             ) instanceof Operators.UserDefined<?, ?>
         );
 
-        // Literal type gate (P3-4): 16-byte KEYWORD literal must decline across all IP value operators
+        // Literal type gate: 16-byte KEYWORD literal must decline across all IP value operators
         BytesRef fake16ByteKw = new BytesRef("2001:db8:0:0::12");
         assertEquals(16, fake16ByteKw.length);
         Literal kw16 = lit(fake16ByteKw, DataType.KEYWORD);
@@ -3764,10 +3773,6 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .toTranslatedFilter(schema, Map.of());
         assertNotNull(translated.predicate());
         assertFalse(translated.allConjunctsExact());
-    }
-
-    private static FilterPredicate predicateFor(MessageType schema, Expression expr) {
-        return new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema);
     }
 
     /**

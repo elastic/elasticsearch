@@ -14445,6 +14445,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFullScanEmitsNothing() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             null,
@@ -14464,6 +14465,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsFilteredQuery() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14486,6 +14488,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         MessageType projected = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named("b").named("schema");
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            Set.of("a"),
             true,
             Set.of("a"),
             null,
@@ -14507,6 +14510,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsThresholdOnly() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             "a",
@@ -14524,6 +14528,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsLegacyFilterIsUnrestricted() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             true,
+            null,
             true,
             null,
             null,
@@ -14543,6 +14548,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
     public void testComputeIndexColumnPathsPushdownWithoutFilterPredicate() {
         ParquetFormatReader.IndexColumnPaths paths = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             Set.of("a"),
             null,

@@ -62,7 +62,7 @@ public class IpIntervalSetPredicateTests extends ESTestCase {
         assertTrue(sorted.keep(bin("::ffff:10.0.0.1")));
         assertTrue(sorted.keep(bin("2001:DB8::1")));
         assertFalse(sorted.keep(bin("10.0.0.2")));
-        assertTrue(sorted.toString().contains("points=4"));
+        assertTrue(sorted.toString().contains("intervals=4"));
 
         byte[][] many = new byte[500][];
         for (int i = 0; i < 500; i++) {
@@ -92,12 +92,29 @@ public class IpIntervalSetPredicateTests extends ESTestCase {
         IpIntervalSetPredicate lte = IpIntervalSetPredicate.bound(ip("10.0.0.1"), false, true);
         assertTrue(lte.keep(bin("::ffff:10.0.0.1")));
         assertFalse(lte.keep(bin("10.0.0.2")));
-        assertTrue(lte.toString().contains("<="));
+        assertTrue(lte.toString().contains(".."));
 
-        assertTrue(IpIntervalSetPredicate.isAll(ip("::"), (byte) 0));
-        assertFalse(IpIntervalSetPredicate.isAll(ip("::1"), (byte) 0));
-        assertTrue(IpIntervalSetPredicate.isAll(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), (byte) 0xFF));
-        assertFalse(IpIntervalSetPredicate.isAll(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"), (byte) 0xFF));
+        IpIntervalSetPredicate empty = IpIntervalSetPredicate.empty();
+        assertFalse(empty.keep(bin("::")));
+        assertFalse(empty.keep(bin("10.0.0.1")));
+        assertFalse(empty.keep(bin("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assertTrue(empty.toString().contains("empty"));
+
+        // Exclusive bounds past MIN/MAX yield empty predicates
+        IpIntervalSetPredicate ltMin = IpIntervalSetPredicate.bound(ip("::"), false, false);
+        assertFalse(ltMin.keep(bin("::")));
+        IpIntervalSetPredicate gtMax = IpIntervalSetPredicate.bound(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true, false);
+        assertFalse(gtMax.keep(bin("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+
+        assertNull(IpIntervalSetPredicate.decrement(ip("::")));
+        assertArrayEquals(ip("::"), IpIntervalSetPredicate.decrement(ip("::1")));
+        assertArrayEquals(
+            ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe"),
+            IpIntervalSetPredicate.decrement(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"))
+        );
+        assertNull(IpIntervalSetPredicate.increment(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")));
+        assertArrayEquals(ip("::1"), IpIntervalSetPredicate.increment(ip("::")));
+        assertArrayEquals(ip("10.0.1.0"), IpIntervalSetPredicate.increment(ip("10.0.0.255")));
     }
 
     public void testExtractIpBytesAndValidation() {

@@ -13,6 +13,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.SortedMap;
+import java.util.TreeMap;
+
 /**
  * A dataset column that is a list or a map: the {@link NestedAttribute} whose field is a {@link DatasetField}.
  */
@@ -27,8 +32,56 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         @Nullable NameId id,
         boolean synthetic
     ) {
-        super(source, qualifier, name, field, nullability, id, synthetic);
+        this(source, qualifier, name, field, field.name(), nullability, id, synthetic);
+    }
+
+    public DatasetFieldAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        DatasetField field,
+        String sourcePath,
+        Nullability nullability,
+        @Nullable NameId id,
+        boolean synthetic
+    ) {
+        super(source, qualifier, name, field, sourcePath, nullability, id, synthetic);
         assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
+    }
+
+    /**
+     * The column a query plans with for a field of a dataset's schema. A list or a map carries its field. It is not synthetic:
+     * a dataset's columns are user-addressable, and name resolution skips synthetic attributes.
+     */
+    public static ReferenceAttribute column(Source source, DatasetField field) {
+        return column(source, field, field.name(), field.name());
+    }
+
+    private static ReferenceAttribute column(Source source, DatasetField field, String name, String sourcePath) {
+        Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+        return switch (field.kind()) {
+            case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
+            case LIST, MAP -> new DatasetFieldAttribute(source, null, name, field, sourcePath, nullability, null, false);
+        };
+    }
+
+    /** A list of structs has children. A list of values or of lists, and a map, have none. */
+    @Override
+    public SortedMap<String, List<Attribute>> children(Source source) {
+        SortedMap<String, List<Attribute>> children = new TreeMap<>();
+        DatasetField element = field().element();
+        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+            return children;
+        }
+        element.leaves().forEach((path, fields) -> {
+            List<Attribute> columns = new ArrayList<>(fields.size());
+            for (DatasetField leaf : fields) {
+                // Nullable whatever the field says: a row whose list has no elements has no value for it
+                columns.add(column(source, leaf.withNullability(true), name() + "." + path, sourcePath() + "." + path));
+            }
+            children.put(path, columns);
+        });
+        return children;
     }
 
     @Override
@@ -46,11 +99,11 @@ public final class DatasetFieldAttribute extends NestedAttribute {
         NameId id,
         boolean synthetic
     ) {
-        return new DatasetFieldAttribute(source, qualifier, name, field(), nullability, id, synthetic);
+        return new DatasetFieldAttribute(source, qualifier, name, field(), sourcePath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, DatasetFieldAttribute::new, qualifier(), name(), field(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, DatasetFieldAttribute::new, qualifier(), name(), field(), sourcePath(), nullable(), id(), synthetic());
     }
 }

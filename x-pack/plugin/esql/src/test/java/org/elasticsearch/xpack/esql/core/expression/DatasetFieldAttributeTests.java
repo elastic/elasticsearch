@@ -11,8 +11,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
+import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 
 public class DatasetFieldAttributeTests extends ESTestCase {
@@ -95,5 +98,40 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertThat(renamed.dataType(), equalTo(DataType.UNSUPPORTED));
         assertThat(renamed.nullable(), equalTo(Nullability.TRUE));
         assertSame(ANSWERS, ((DatasetFieldAttribute) renamed).field());
+    }
+
+    /**
+     * The children of a list of structs are columns named after the column, whatever it was renamed to. A list below an
+     * element is the same attribute, knows where it is in the source, and gives its own children the same way.
+     */
+    public void testChildrenAreColumnsNamedAfterTheColumn() {
+        DatasetField pn = DatasetField.value("pn", DataType.KEYWORD, true);
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("e", true, Map.of("pn", pn)));
+        DatasetField qty = DatasetField.value("qty", DataType.LONG, false);
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("qty", qty, "parts", parts)));
+        DatasetFieldAttribute renamed = (DatasetFieldAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
+        assertThat(renamed.sourcePath(), equalTo("items"));
+
+        SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
+        assertThat(children.keySet(), contains("parts", "qty"));
+        Attribute value = children.get("qty").getFirst();
+        assertThat(value.getClass(), equalTo(ReferenceAttribute.class));
+        assertThat(value.name(), equalTo("i.qty"));
+        assertThat(value.dataType(), equalTo(DataType.LONG));
+        assertThat(value.nullable(), equalTo(Nullability.TRUE));
+
+        DatasetFieldAttribute inner = (DatasetFieldAttribute) children.get("parts").getFirst();
+        assertThat(inner.name(), equalTo("i.parts"));
+        assertThat(inner.sourcePath(), equalTo("items.parts"));
+        Attribute below = inner.children(Source.EMPTY).get("pn").getFirst();
+        assertThat(below.name(), equalTo("i.parts.pn"));
+        assertThat(below.dataType(), equalTo(DataType.KEYWORD));
+    }
+
+    public void testAListOfValuesAndAMapHaveNoChildren() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        assertTrue(attribute(ANSWERS).children(Source.EMPTY).isEmpty());
+        assertTrue(attribute(DatasetField.map("tags", true, key, value)).children(Source.EMPTY).isEmpty());
     }
 }

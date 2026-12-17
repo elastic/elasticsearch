@@ -13,7 +13,9 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
+import java.util.List;
 import java.util.Objects;
+import java.util.SortedMap;
 
 /**
  * A column whose value has children that a schema defines, such as a dataset's list of structs or the parent of an index's
@@ -29,24 +31,46 @@ import java.util.Objects;
  */
 public abstract sealed class NestedAttribute extends ReferenceAttribute permits DatasetFieldAttribute, IndexNestedAttribute {
     private final SchemaField<?> field;
+    private final String sourcePath;
 
     protected NestedAttribute(
         Source source,
         @Nullable String qualifier,
         String name,
         SchemaField<?> field,
+        String sourcePath,
         Nullability nullability,
         @Nullable NameId id,
         boolean synthetic
     ) {
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
         this.field = field;
+        this.sourcePath = sourcePath;
     }
 
     /** The field keeps its own name when the attribute is renamed. */
     public SchemaField<?> field() {
         return field;
     }
+
+    /**
+     * Where the field is in its source: the names from the top down to it, joined by dots. It is the field's own name for a
+     * column of the source, and {@code items.parts} for the list {@code parts} below an element of {@code items}, whatever
+     * the query renamed either column to.
+     */
+    public String sourcePath() {
+        return sourcePath;
+    }
+
+    /**
+     * The columns that stand for what is below one element of this column, by their path below it: {@code qty}, and
+     * {@code dims.w} for a value inside the struct {@code dims}. Each is named after this column, as {@code items.qty} is. A
+     * path has more than one column when its fields share a name.
+     * <p>
+     * A list or a map below the element is a {@link NestedAttribute} of the same source, whose {@link #sourcePath} starts
+     * with this one's, so it gives its own children the same way. Each call gives new columns.
+     */
+    public abstract SortedMap<String, List<Attribute>> children(Source source);
 
     @Override
     public Attribute withDataType(DataType type) {
@@ -72,12 +96,12 @@ public abstract sealed class NestedAttribute extends ReferenceAttribute permits 
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), field);
+        return Objects.hash(super.innerHashCode(ignoreIds), field, sourcePath);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (NestedAttribute) o;
-        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field);
+        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(sourcePath, other.sourcePath);
     }
 }

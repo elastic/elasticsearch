@@ -15,7 +15,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -29,7 +31,14 @@ public class NestedAttributeTests extends ESTestCase {
     private static final EsField ITEMS = new EsField(
         "items",
         DataType.UNSUPPORTED,
-        Map.of("sku", leaf("sku", DataType.KEYWORD), "qty", leaf("qty", DataType.LONG)),
+        Map.of(
+            "sku",
+            leaf("sku", DataType.KEYWORD),
+            "qty",
+            leaf("qty", DataType.LONG),
+            "dims",
+            new EsField("dims", DataType.OBJECT, Map.of("w", leaf("w", DataType.DOUBLE)), false, EsField.TimeSeriesFieldType.NONE)
+        ),
         false,
         EsField.TimeSeriesFieldType.NONE
     );
@@ -96,5 +105,22 @@ public class NestedAttributeTests extends ESTestCase {
     public void testWithDataTypeIsRefused() {
         Exception e = expectThrows(UnsupportedOperationException.class, () -> attribute(ITEMS).withDataType(DataType.KEYWORD));
         assertThat(e.getMessage(), equalTo("IndexNestedAttribute obtains its type from the contained EsField."));
+    }
+
+    /**
+     * The children are the fields of one nested object, named after the column and holding the field a shard loads. An
+     * object is walked into. A renamed column still reads from where its field is in the index.
+     */
+    public void testChildrenAreTheFieldsOfOneNestedObject() {
+        NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", attribute(ITEMS)).toAttribute();
+        assertThat(renamed.sourcePath(), equalTo("items"));
+
+        SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
+        assertThat(children.keySet(), contains("dims.w", "qty", "sku"));
+        FieldAttribute qty = (FieldAttribute) children.get("qty").getFirst();
+        assertThat(qty.name(), equalTo("i.qty"));
+        assertThat(qty.dataType(), equalTo(DataType.LONG));
+        assertSame(ITEMS.children().get("qty"), qty.field());
+        assertThat(children.get("dims.w").getFirst().name(), equalTo("i.dims.w"));
     }
 }

@@ -13,6 +13,11 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 
+import java.util.List;
+import java.util.Map;
+import java.util.SortedMap;
+import java.util.TreeMap;
+
 /**
  * The parent of an index's nested objects, as a column: the {@link NestedAttribute} whose field is an {@link EsField}. The
  * fields of one nested object are the field's children.
@@ -28,7 +33,44 @@ public final class IndexNestedAttribute extends NestedAttribute {
         @Nullable NameId id,
         boolean synthetic
     ) {
-        super(source, qualifier, name, field, nullability, id, synthetic);
+        this(source, qualifier, name, field, field.getName(), nullability, id, synthetic);
+    }
+
+    public IndexNestedAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        EsField field,
+        String sourcePath,
+        Nullability nullability,
+        @Nullable NameId id,
+        boolean synthetic
+    ) {
+        super(source, qualifier, name, field, sourcePath, nullability, id, synthetic);
+    }
+
+    /**
+     * One column for each field of a nested object, holding that field as the shards load it. An object is walked into. An
+     * index has no type yet for a nested object below another, so one is not told apart from its other fields here.
+     */
+    @Override
+    public SortedMap<String, List<Attribute>> children(Source source) {
+        SortedMap<String, List<Attribute>> children = new TreeMap<>();
+        collect(source, "", field().children(), children);
+        return children;
+    }
+
+    private void collect(Source source, String prefix, Map<String, EsField> fields, SortedMap<String, List<Attribute>> children) {
+        for (EsField child : fields.values()) {
+            String path = prefix + child.getName();
+            if (child.getDataType() == DataType.OBJECT) {
+                collect(source, path + ".", child.children(), children);
+                continue;
+            }
+            String childName = name() + "." + path;
+            String parentName = childName.substring(0, childName.lastIndexOf('.'));
+            children.put(path, List.of(new FieldAttribute(source, parentName, null, childName, child)));
+        }
     }
 
     @Override
@@ -46,11 +88,11 @@ public final class IndexNestedAttribute extends NestedAttribute {
         NameId id,
         boolean synthetic
     ) {
-        return new IndexNestedAttribute(source, qualifier, name, field(), nullability, id, synthetic);
+        return new IndexNestedAttribute(source, qualifier, name, field(), sourcePath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, IndexNestedAttribute::new, qualifier(), name(), field(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, IndexNestedAttribute::new, qualifier(), name(), field(), sourcePath(), nullable(), id(), synthetic());
     }
 }

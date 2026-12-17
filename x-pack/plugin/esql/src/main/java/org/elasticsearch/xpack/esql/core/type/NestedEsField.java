@@ -23,7 +23,7 @@ import java.util.TreeMap;
  */
 public final class NestedEsField extends EsField implements ChildTypes {
     private final Map<String, EsField> nestedFields;
-    private SortedMap<String, EsField> lazyChildFields;
+    private volatile SortedMap<String, EsField> lazyChildFields;
 
     public NestedEsField(EsField field, Map<String, EsField> nestedFields) {
         super(
@@ -39,12 +39,7 @@ public final class NestedEsField extends EsField implements ChildTypes {
         this.nestedFields = nestedFields;
     }
 
-    /** The fields of one nested object, by their name in it. */
-    public Map<String, EsField> nestedFields() {
-        return nestedFields;
-    }
-
-    /** The fields under this one are those of one nested object, and not the properties. */
+    /** The fields under this one are those of one nested object, by their name in it, and not the properties. */
     @Override
     public Map<String, EsField> children() {
         return nestedFields;
@@ -74,7 +69,11 @@ public final class NestedEsField extends EsField implements ChildTypes {
     @Nullable
     public DataType childType(String path) {
         EsField child = childFields().get(path);
-        return child == null ? null : child.getDataType();
+        if (child == null) {
+            return null;
+        }
+        // a nested object below this one is no value, whatever type its field has
+        return child instanceof NestedEsField ? DataType.UNSUPPORTED : child.getDataType();
     }
 
     @Override

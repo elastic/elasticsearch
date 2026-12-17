@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -20,11 +21,14 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * A {@link NestedAttribute} carries the field of its source. {@link DatasetFieldAttributeTests} covers a dataset's; these
@@ -72,7 +76,7 @@ public class NestedAttributeTests extends ESTestCase {
         IndexNestedReference items = attribute(ITEMS);
         assertSame(ITEMS, items.field());
         assertThat(items.dataType(), equalTo(DataType.UNSUPPORTED));
-        assertThat(items.field().nestedFields().get("qty").dataType(), equalTo(DataType.LONG));
+        assertThat(items.field().children().get("qty").dataType(), equalTo(DataType.LONG));
     }
 
     /** {@code RENAME items AS i} and {@code EVAL i = items}: the column's new name does not rename its field. */
@@ -290,6 +294,7 @@ public class NestedAttributeTests extends ESTestCase {
             IndexNestedReference items = attribute(field);
             assertThat(items.childFields().keySet(), contains("parts", "qty"));
             assertSame(parts, items.childField("parts"));
+            assertThat(field.childType("parts"), equalTo(DataType.UNSUPPORTED));
             assertNull(items.childField("parts.id"));
             assertNull(items.childField("parts.stray"));
 
@@ -320,32 +325,44 @@ public class NestedAttributeTests extends ESTestCase {
         assertSame(ITEMS, view.childTypes());
     }
 
-    /** As a schema field, the fields under the parent of nested objects are those of one nested object. */
-    public void testTheChildrenOfTheFieldAreTheNestedFields() {
-        NestedEsField field = new NestedEsField(
-            new EsField(
-                "items",
-                DataType.UNSUPPORTED,
-                Map.of("stray", leaf("stray", DataType.LONG)),
-                false,
-                EsField.TimeSeriesFieldType.NONE
-            ),
-            Map.of("qty", leaf("qty", DataType.LONG))
-        );
-        assertThat(field.children().keySet(), contains("qty"));
-        assertThat(field.getProperties().keySet(), contains("stray"));
-        assertThat(field.childFields().keySet(), contains("qty"));
-        assertNull(field.childType("stray"));
+    /**
+     * A child whose type conflicts across indices is the unsupported attribute an index's column of that field is, with the
+     * types and the reason, and a field with conflicting time series roles is one too.
+     */
+    public void testAChildWithConflictingTypesSaysSo() {
+        InvalidMappedField conflict = new InvalidMappedField("v", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
+        NestedEsField field = nested(Map.of("v", conflict));
+        Attribute child = new Alias(Source.EMPTY, "i", attribute(field)).toAttribute() instanceof IndexNestedReference renamed
+            ? renamed.children(Source.EMPTY).get("v")
+            : null;
+        assertThat(child, instanceOf(UnsupportedAttribute.class));
+        UnsupportedAttribute unsupported = (UnsupportedAttribute) child;
+        assertThat(unsupported.name(), equalTo("i.v"));
+        assertThat(unsupported.field().getOriginalTypes(), containsInAnyOrder("keyword", "long"));
+        assertThat(unsupported.unresolvedMessage(), startsWith("Cannot use field [i.v] due to ambiguities being mapped as"));
+        assertThat(field.childType("v"), equalTo(DataType.UNSUPPORTED));
     }
 
-    /** The field stays the parent of nested objects through what rebuilds a field, and two are equal by their nested fields. */
-    public void testTheFieldKeepsItsNestedFields() {
-        assertThat(ITEMS.withProperties(Map.of("x", leaf("x", DataType.LONG))), instanceOf(NestedEsField.class));
-        assertThat(((NestedEsField) ITEMS.withProperties(Map.of())).nestedFields(), equalTo(ITEMS.nestedFields()));
-        assertThat(((NestedEsField) ITEMS.withDataType(DataType.OBJECT)).nestedFields(), equalTo(ITEMS.nestedFields()));
-        assertSame(ITEMS, ITEMS.withDataType(DataType.UNSUPPORTED));
-        assertEquals(nested(Map.of("a", leaf("a", DataType.LONG))), nested(Map.of("a", leaf("a", DataType.LONG))));
-        assertNotEquals(nested(Map.of("a", leaf("a", DataType.LONG))), nested(Map.of("b", leaf("b", DataType.LONG))));
-        assertNotEquals(nested(Map.of()), new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
+    /** The child fields are collected once, and what is given cannot be changed. */
+    public void testChildFieldsAreCollectedOnce() {
+        IndexNestedReference items = attribute(ITEMS);
+        assertSame(items.childFields(), items.childFields());
+        assertSame(ITEMS.childFields(), ITEMS.childFields());
+        expectThrows(UnsupportedOperationException.class, () -> items.childFields().clear());
+        expectThrows(UnsupportedOperationException.class, () -> ITEMS.childFields().clear());
+    }
+
+    /** The plain reference a merge of several branches gives keeps what the column has but the field. */
+    public void testMergeOutputOfSeveralBranchesKeepsTheRest() {
+        NameId id = new NameId();
+        IndexNestedReference items = new IndexNestedReference(Source.EMPTY, "q", "i", ITEMS, "items", Nullability.FALSE, null, true);
+        Attribute existing = new ReferenceAttribute(Source.EMPTY, null, "i", DataType.UNSUPPORTED, Nullability.TRUE, id, false);
+        Attribute dropped = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(existing), false).getFirst();
+        assertThat(dropped.getClass(), equalTo(ReferenceAttribute.class));
+        assertThat(dropped.qualifier(), equalTo("q"));
+        assertThat(dropped.name(), equalTo("i"));
+        assertThat(dropped.nullable(), equalTo(Nullability.FALSE));
+        assertThat(dropped.id(), equalTo(id));
+        assertTrue(dropped.synthetic());
     }
 }

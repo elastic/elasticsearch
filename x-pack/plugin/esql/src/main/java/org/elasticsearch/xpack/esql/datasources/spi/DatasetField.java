@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -155,7 +156,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
      * than one field when two fields of the element share it.
      */
     public SortedMap<String, List<DatasetField>> childFields() {
-        return isListOfStructs() ? element().leaves() : new TreeMap<>();
+        return isListOfStructs() ? element().leaves() : Collections.emptySortedMap();
     }
 
     /**
@@ -165,7 +166,13 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     @Override
     @Nullable
     public DataType childType(String path) {
-        List<DatasetField> fields = childFields().get(path);
+        return childType(childFields(), path);
+    }
+
+    /** {@link #childType(String)} from child fields that were already collected, see {@link #childFields}. */
+    @Nullable
+    public static DataType childType(SortedMap<String, List<DatasetField>> childFields, String path) {
+        List<DatasetField> fields = childFields.get(path);
         if (fields == null) {
             return null;
         }

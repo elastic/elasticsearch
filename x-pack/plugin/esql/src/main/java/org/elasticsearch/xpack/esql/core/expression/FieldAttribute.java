@@ -306,7 +306,7 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
      * The attribute of a field as an index maps it. A field of an unsupported type, and a time series field whose role differs
      * across indices, are unsupported attributes that say why, so that a query that uses one fails with that message.
      */
-    public static FieldAttribute ofMappedField(Source source, String parentName, String name, EsField field, boolean synthetic) {
+    public static FieldAttribute ofMappedField(Source source, @Nullable String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
             return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
         }

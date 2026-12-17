@@ -11,9 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedReference;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -152,23 +150,7 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         assertEquals(reference, copyInstance(column, TransportVersion.current()));
     }
 
-    /**
-     * The parent of an index's nested objects as a relation gives it is written with its field as a plain {@link EsField}, so
-     * the bytes are those of a field attribute without the nested fields.
-     */
-    public void testNestedEsFieldIsWrittenAsEsField() throws IOException {
-        EsField plain = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-        NestedEsField nested = new NestedEsField(
-            plain,
-            Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
-        );
-        NameId id = new NameId();
-        FieldAttribute column = new FieldAttribute(Source.EMPTY, null, null, "items", nested, Nullability.TRUE, id, false);
-        FieldAttribute expected = new FieldAttribute(Source.EMPTY, null, null, "items", plain, Nullability.TRUE, id, false);
-        assertEquals(wireBytes(expected, TransportVersion.current()), wireBytes(column, TransportVersion.current()));
-    }
-
-    private BytesReference wireBytes(Attribute attribute, TransportVersion version) throws IOException {
+    private BytesReference wireBytes(ReferenceAttribute attribute, TransportVersion version) throws IOException {
         BytesStreamOutput out = new BytesStreamOutput();
         out.setTransportVersion(version);
         new PlanStreamOutput(out, configuration()).writeNamedWriteable(attribute);

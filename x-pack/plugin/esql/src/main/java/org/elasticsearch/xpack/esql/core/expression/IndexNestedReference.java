@@ -35,7 +35,7 @@ import java.util.TreeMap;
 public final class IndexNestedReference extends ReferenceAttribute implements NestedAttribute<EsField> {
     private final NestedEsField field;
     private final String fieldPath;
-    private SortedMap<String, List<EsField>> lazyChildFields;
+    private volatile SortedMap<String, List<EsField>> lazyChildFields;
 
     /**
      * @param fieldPath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
@@ -74,19 +74,20 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
     }
 
     /**
-     * An attribute with the type the mapping gives the field. A field of a type a query cannot use is an unsupported attribute
-     * that says so, and a nested object below this one is an {@link IndexNestedReference}. What a shard loads for a child, and
-     * how a type that conflicts across indices is cast, is for the planning of the read, from {@link #childField} and
-     * {@link #fieldPath}.
+     * An attribute with the type the mapping gives the field. A field a query cannot use is the unsupported attribute an
+     * index's column of that field is, which says why: a type that is not supported, or one that conflicts across indices,
+     * see {@link FieldAttribute#flagTypeConflicts}. A nested object below this one is an {@link IndexNestedReference}. What a
+     * shard loads for a child, and how a conflicting type is cast, is for the planning of the read, from {@link #childField}
+     * and {@link #fieldPath}.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, EsField child) {
-        String childPath = fieldPath + "." + path;
         if (child instanceof NestedEsField inner) {
-            return new IndexNestedReference(source, null, name, inner, childPath, Nullability.TRUE, null, false);
+            return new IndexNestedReference(source, null, name, inner, fieldPath + "." + path, Nullability.TRUE, null, false);
         }
-        return FieldAttribute.ofMappedField(source, null, childPath, child, false) instanceof UnsupportedAttribute unsupported
-            ? unsupported.withName(name)
+        Attribute mapped = FieldAttribute.ofMappedField(source, null, name, child, false).flagTypeConflicts();
+        return mapped instanceof UnsupportedAttribute
+            ? mapped
             : new ReferenceAttribute(source, null, name, child.getDataType(), Nullability.TRUE, null, false);
     }
 
@@ -113,9 +114,7 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
 
     @Override
     public Attribute withDataType(DataType type) {
-        throw new UnsupportedOperationException(
-            getClass().getSimpleName() + " obtains its type from the contained " + field.getClass().getSimpleName() + "."
-        );
+        throw new UnsupportedOperationException("IndexNestedReference obtains its type from the contained NestedEsField.");
     }
 
     @Override

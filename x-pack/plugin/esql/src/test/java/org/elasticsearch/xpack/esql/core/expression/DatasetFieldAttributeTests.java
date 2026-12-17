@@ -170,7 +170,6 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         );
         DatasetFieldAttribute renamed = (DatasetFieldAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
         ChildTypes schema = MapLike.childTypesOf(renamed);
-        assertSame(items, schema);
         assertThat(schema.childType("dims.w"), equalTo(DataType.DOUBLE));
         assertThat(schema.childType("parts"), equalTo(DataType.UNSUPPORTED));
         assertNull(schema.childType("dims"));
@@ -188,6 +187,10 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertThat(ambiguous.field().getOriginalTypes(), contains("keyword", "long"));
         assertThat(ambiguous.unresolvedMessage(), equalTo("Cannot use field [i.a.b]: [i] has more than one field of that name"));
         children.forEach((path, child) -> assertThat(path, schema.childType(path), equalTo(child.dataType())));
+        // the field answers the same, and the attribute collects its child fields once
+        children.keySet().forEach(path -> assertThat(path, items.childType(path), equalTo(schema.childType(path))));
+        assertSame(renamed.childFields(), renamed.childFields());
+        expectThrows(UnsupportedOperationException.class, () -> renamed.childFields().clear());
     }
 
     /** Only a list whose element is a struct can be expanded, and only it has children. */

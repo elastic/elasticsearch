@@ -30,7 +30,7 @@ import java.util.SortedMap;
 public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;
     private final String fieldPath;
-    private SortedMap<String, List<DatasetField>> lazyChildFields;
+    private volatile SortedMap<String, List<DatasetField>> lazyChildFields;
 
     public DatasetFieldAttribute(
         Source source,
@@ -79,7 +79,6 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
     public SortedMap<String, List<DatasetField>> childFields() {
         SortedMap<String, List<DatasetField>> childFields = lazyChildFields;
         if (childFields == null) {
-            // the field is a record and walks its schema on each call
             lazyChildFields = childFields = Collections.unmodifiableSortedMap(field.childFields());
         }
         return childFields;
@@ -105,9 +104,10 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
         return fieldPath;
     }
 
+    /** The field's answer, from the child fields this attribute keeps: the field is a record and walks its schema on each call. */
     @Override
     public ChildTypes childTypes() {
-        return field;
+        return path -> DatasetField.childType(childFields(), path);
     }
 
     @Override
@@ -117,9 +117,7 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
 
     @Override
     public Attribute withDataType(DataType type) {
-        throw new UnsupportedOperationException(
-            getClass().getSimpleName() + " obtains its type from the contained " + field.getClass().getSimpleName() + "."
-        );
+        throw new UnsupportedOperationException("DatasetFieldAttribute obtains its type from the contained DatasetField.");
     }
 
     @Override

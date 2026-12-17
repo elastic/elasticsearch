@@ -50,6 +50,8 @@ public final class Expressions {
      *   keeps its single mapped type on the {@link ReferenceAttribute} so it surfaces through a
      *   {@link org.elasticsearch.xpack.esql.plan.logical.MergePlan} output.</li>
      *   <li>A {@link NestedAttribute} becomes a plain {@link ReferenceAttribute}, unless {@code keepNestedFields}.</li>
+     *   <li>A {@link FieldAttribute} that is the parent of an index's nested objects becomes a reference that carries its field,
+     *   see {@link NestedAttribute#of}, when {@code keepNestedFields}.</li>
      *   <li>An {@link ExternalMetadataAttribute} is rebuilt as the same subtype with the preserved id. The
      *   "virtual column" identity must survive operators that re-class their output (e.g. {@code MergePlan.refreshOutput()})
      *   because downstream rules such as {@code Analyzer.planWithoutSyntheticAttributes} (which strips
@@ -98,14 +100,14 @@ public final class Expressions {
                     id,
                     ua.isAlwaysNull()
                 );
-                case NestedAttribute<?> na when keepNestedFields == false -> new ReferenceAttribute(
-                    exp.source(),
-                    exp.toAttribute().qualifier(),
-                    exp.name(),
-                    exp.dataType(),
-                    exp.nullable(),
+                case ReferenceAttribute ra when ra instanceof NestedAttribute<?> && keepNestedFields == false -> new ReferenceAttribute(
+                    ra.source(),
+                    ra.qualifier(),
+                    ra.name(),
+                    ra.dataType(),
+                    ra.nullable(),
                     id,
-                    exp.synthetic()
+                    ra.synthetic()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
                 // the parent of an index's nested objects keeps its field as a reference, as a rename of it does

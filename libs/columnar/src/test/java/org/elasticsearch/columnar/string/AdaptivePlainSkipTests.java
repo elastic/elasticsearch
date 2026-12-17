@@ -18,16 +18,13 @@ public class AdaptivePlainSkipTests extends ESTestCase {
         final int tooFew = randomIntBetween(Integer.MIN_VALUE, AdaptivePlainSkip.MIN_BOUND_BYTES - 1);
         final int tooMany = randomIntBetween(AdaptivePlainSkip.MAX_BOUND_BYTES + 1, Integer.MAX_VALUE);
         for (final int bytes : new int[] { tooFew, tooMany }) {
-            final IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> AdaptivePlainSkip.DEFAULT.withBoundBytes(bytes)
-            );
+            final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> new AdaptivePlainSkip(true, bytes));
             assertThat(e.getMessage(), containsString("boundBytes must be in [1, 256], got " + bytes));
         }
     }
 
     public void testTheOptionsKeepTheSettingsThroughOtherChanges() {
-        final AdaptivePlainSkip skip = AdaptivePlainSkip.DEFAULT.withBoundBytes(randomIntBetween(1, 256));
+        final AdaptivePlainSkip skip = new AdaptivePlainSkip(true, randomIntBetween(1, 256));
         final StringColumnOptions options = StringColumnOptions.DEFAULT.withAdaptivePlainSkip(skip);
         assertEquals(skip, options.adaptivePlainSkip());
         assertEquals(skip, options.withSizes(StringColumnOptions.DEFAULT_SIZES).adaptivePlainSkip());

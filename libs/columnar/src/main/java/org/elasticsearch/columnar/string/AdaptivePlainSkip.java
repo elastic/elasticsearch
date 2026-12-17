@@ -40,9 +40,6 @@ public record AdaptivePlainSkip(boolean enabled, int boundBytes) {
     /** The bound length that a writer uses unless it is told otherwise. It is a heuristic and was not tuned. */
     public static final int DEFAULT_BOUND_BYTES = 64;
 
-    /** Records the bounds with {@link #DEFAULT_BOUND_BYTES}. */
-    public static final AdaptivePlainSkip DEFAULT = of(true);
-
     public AdaptivePlainSkip {
         if (boundBytes < MIN_BOUND_BYTES || boundBytes > MAX_BOUND_BYTES) {
             throw new IllegalArgumentException(
@@ -57,10 +54,6 @@ public record AdaptivePlainSkip(boolean enabled, int boundBytes) {
     }
 
     public AdaptivePlainSkip withEnabled(boolean enabled) {
-        return new AdaptivePlainSkip(enabled, boundBytes);
-    }
-
-    public AdaptivePlainSkip withBoundBytes(int boundBytes) {
         return new AdaptivePlainSkip(enabled, boundBytes);
     }
 }

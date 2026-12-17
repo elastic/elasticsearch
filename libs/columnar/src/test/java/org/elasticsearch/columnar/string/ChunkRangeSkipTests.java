@@ -231,7 +231,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
         try (Directory directory = newDirectory()) {
             final ChunkRangeWriter writer = new ChunkRangeWriter(
                 column.values.length,
-                StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes))
+                StringColumnOptions.DEFAULT.withAdaptivePlainSkip(new AdaptivePlainSkip(true, boundBytes))
             );
             for (int slot = 0; slot < column.values.length; slot++) {
                 if (slot >= 4 && slot < 8) {
@@ -428,7 +428,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
         final ChunkRangeWriter writer = new ChunkRangeWriter(
             column.values.length,
-            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withBoundBytes(boundBytes))
+            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(new AdaptivePlainSkip(true, boundBytes))
         );
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {

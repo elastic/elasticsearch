@@ -152,7 +152,7 @@ final class PlainSkipFixture implements Closeable {
             owners,
             false,
             ChunkRangeSkip.INSTANCE,
-            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT)
+            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.of(true))
         );
     }
 

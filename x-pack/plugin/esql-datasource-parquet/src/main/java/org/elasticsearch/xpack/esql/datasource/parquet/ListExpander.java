@@ -56,13 +56,10 @@ final class ListExpander implements Releasable {
     private class Leaf implements Releasable {
         final String name;
         final ChildPageReader pages;
-        /** Where this leaf says the list has no element. */
-        final MissingElements missing;
 
-        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, MissingElements missing, CircuitBreaker breaker) {
+        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker) {
             this.name = name;
-            this.missing = missing;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, MissingElements.of(plan, breaker));
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. */
@@ -70,14 +67,16 @@ final class ListExpander implements Releasable {
             return pages.readPage() != null;
         }
 
-        /** How many entries there are before the next page is needed; 0 after the last. Reads on over pages without any. */
-        int entriesLeftInPage() {
+        /**
+         * How many entries are known and not yet read, after reading on over pages until there are {@code wanted} of them or
+         * the row group ends.
+         */
+        int entriesKnown(long wanted) {
             EntryBits starts = pages.rowStarts();
             try {
-                while (starts.size() == 0) {
-                    if (readPage() == false) {
-                        return 0;
-                    }
+                boolean more = true;
+                while (more && starts.size() < wanted) {
+                    more = readPage();
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);
@@ -95,7 +94,7 @@ final class ListExpander implements Releasable {
 
         @Override
         public void close() {
-            Releasables.close(pages, missing);
+            pages.close();
         }
     }
 
@@ -110,21 +109,20 @@ final class ListExpander implements Releasable {
             String name,
             PageReader pages,
             ColumnInfo info,
-            MissingElements missing,
             CircuitBreaker breaker,
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, missing, breaker);
+            super(name, info.descriptor(), pages, breaker);
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
         }
 
-        /** The decoder holds the page, so it asks for the next one. */
+        /** The decoder asks for the page when it gets to its values. */
         @Override
         boolean readPage() {
-            return values.positionsLeftInPage() > 0;
+            return pages.readAhead();
         }
 
         Block read(BlockFactory blockFactory) {
@@ -186,48 +184,65 @@ final class ListExpander implements Releasable {
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.rowGroup = rowGroup;
+        boolean success = false;
+        try {
+            this.reference = readLeaves(pages, breaker, coercionWarnings, informationalWarningSink);
+            long expected = reference.pages.getTotalValueCount();
+            for (Leaf child : leaves) {
+                if (child.pages.getTotalValueCount() != expected) {
+                    throw malformed(
+                        "[%s] has [%d] entries in the row group after row [%d] where [%s] has [%d]",
+                        child.name,
+                        child.pages.getTotalValueCount(),
+                        rowsBeforeGroup,
+                        reference.name,
+                        expected
+                    );
+                }
+            }
+            success = true;
+        } finally {
+            if (success == false) {
+                Releasables.close(leaves);
+            }
+        }
+    }
+
+    /** Fills {@link #leaves} and {@link #children}, and gives the leaf that drives the batches. */
+    private Leaf readLeaves(
+        Function<ColumnDescriptor, PageReader> pages,
+        CircuitBreaker breaker,
+        @Nullable SkipWarnings coercionWarnings,
+        @Nullable Consumer<String> informationalWarningSink
+    ) {
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
             Field field = plan.fields().get(slot);
             ColumnInfo info = field.info();
             if (info != null) {
                 PageReader leafPages = pages.apply(info.descriptor());
-                boolean isReference = info == plan.reference();
-                MissingElements missing = isReference ? MissingElements.withLists(plan, breaker) : MissingElements.of(plan, breaker);
-                Child child = new Child(slot, field.name(), leafPages, info, missing, breaker, coercionWarnings, informationalWarningSink);
+                Child child = new Child(slot, field.name(), leafPages, info, breaker, coercionWarnings, informationalWarningSink);
                 children.add(child);
                 leaves.add(child);
-                reference = isReference ? child : reference;
+                reference = info == plan.reference() ? child : reference;
             }
         }
         if (reference == null) {
             ColumnDescriptor leaf = plan.reference().descriptor();
-            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), MissingElements.withLists(plan, breaker), breaker);
+            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker);
             leaves.add(reference);
         }
-        this.reference = reference;
-        long expected = reference.pages.getTotalValueCount();
-        for (Leaf child : leaves) {
-            if (child.pages.getTotalValueCount() != expected) {
-                throw malformed(
-                    "[%s] has [%d] entries in the row group after row [%d] where [%s] has [%d]",
-                    child.name,
-                    child.pages.getTotalValueCount(),
-                    rowsBeforeGroup,
-                    reference.name,
-                    expected
-                );
-            }
-        }
+        return reference;
     }
 
     /**
-     * Moves to the next batch, of at most {@code maxEntries} entries; {@code false} after the last. A row is split over
-     * batches only when it has more entries than that, or when it goes on in the next page.
+     * Moves to the next batch, of at most {@code maxEntries} entries; {@code false} after the last. A batch is filled over
+     * as many pages as it takes, so a row is split over batches only when it has more entries than that.
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
-        int left = reference.entriesLeftInPage();
+        // One more than a batch takes, to know whether its last row goes on.
+        int left = reference.entriesKnown(maxEntries + 1L);
         EntryBits starts = reference.pages.rowStarts();
         boolean startsRow = left == 0 || starts.get(0);
         if (rowsRead == 0 && startsRow == false) {
@@ -260,7 +275,8 @@ final class ListExpander implements Releasable {
                 rowsBeforeGroup
             );
         }
-        rowMayContinue = count < left ? starts.get(count) == false : reference.pages.allPagesRead() == false;
+        // With no entry after the batch, the row group has no more.
+        rowMayContinue = count < left && starts.get(count) == false;
         return true;
     }
 
@@ -269,7 +285,7 @@ final class ListExpander implements Releasable {
      * after the last when the row group did not have the rows its metadata says.
      */
     boolean hasMore() {
-        if (reference.entriesLeftInPage() > 0) {
+        if (reference.entriesKnown(1) > 0) {
             return true;
         }
         checkAllRowsRead();
@@ -321,7 +337,6 @@ final class ListExpander implements Releasable {
             rowsRead += rows;
             for (Leaf leaf : leaves) {
                 leaf.pages.drop(entries);
-                leaf.missing.drop(entries);
             }
             success = true;
             return new Expanded(blocks, rowOf, rowMayContinue);
@@ -352,24 +367,34 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** A child that says an entry has no element where the reference has one, or the other way round. */
+    /**
+     * A child that says something else than the reference of the list or its element at an entry: that one has an element
+     * where the other has none, or that the list is null where the other has an empty one or a null element.
+     */
     private void checkMissingElements(Child child) {
-        int entry = child.missing.firstDifference(reference.missing, entries);
-        if (entry < entries) {
-            boolean childHasNone = child.missing.isMissing(entry);
-            throw malformed(
-                "[%s] has no element in row [%d] where [%s] has one",
-                childHasNone ? child.name : reference.name,
-                rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1),
-                childHasNone ? reference.name : child.name
-            );
+        MissingElements expected = reference.pages.missing();
+        MissingElements missing = child.pages.missing();
+        int entry = missing.firstDifference(expected, entries);
+        if (entry == entries) {
+            return;
         }
+        long row = rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1);
+        boolean childHasNone = missing.isMissing(entry);
+        if (childHasNone == expected.isMissing(entry)) {
+            throw malformed("[%s] and [%s] have no element in row [%d] for different reasons", child.name, reference.name, row);
+        }
+        throw malformed(
+            "[%s] has no element in row [%d] where [%s] has one",
+            childHasNone ? child.name : reference.name,
+            row,
+            childHasNone ? reference.name : child.name
+        );
     }
 
     /** A null or empty list has one entry, which starts its row, and the next entry starts another row. */
     private void checkListsWithoutElements() {
         EntryBits starts = reference.pages.rowStarts();
-        EntryBits withoutList = reference.missing.withoutList();
+        EntryBits withoutList = reference.pages.missing().withoutList();
         // The entry after the last one read is not known yet: the next batch says whether it goes on in this row.
         int followed = Math.min(entries, starts.size() - 1);
         int goesOn = withoutList.firstSetWithout(starts, 1, followed);

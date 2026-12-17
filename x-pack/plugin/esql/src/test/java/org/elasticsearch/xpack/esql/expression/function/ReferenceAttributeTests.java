@@ -12,7 +12,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NestedReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -144,6 +146,20 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         );
         assertEquals(wireBytes(reference, TransportVersion.current()), wireBytes(column, TransportVersion.current()));
         assertEquals(reference, copyInstance(column, TransportVersion.current()));
+    }
+
+    /** The parent of an index's nested objects is written as the field attribute it extends, so a peer reads that one. */
+    public void testNestedFieldAttributeIsWrittenAsFieldAttribute() throws IOException {
+        EsField qty = new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+        EsField field = new EsField("items", DataType.UNSUPPORTED, Map.of("qty", qty), false, EsField.TimeSeriesFieldType.NONE);
+        NameId id = new NameId();
+        FieldAttribute column = new NestedFieldAttribute(Source.EMPTY, "orders", null, "orders.items", field, Nullability.TRUE, id, false);
+        FieldAttribute plain = new FieldAttribute(Source.EMPTY, "orders", null, "orders.items", field, Nullability.TRUE, id, false);
+        BytesStreamOutput written = new BytesStreamOutput();
+        new PlanStreamOutput(written, configuration()).writeNamedWriteable(column);
+        BytesStreamOutput expected = new BytesStreamOutput();
+        new PlanStreamOutput(expected, configuration()).writeNamedWriteable(plain);
+        assertEquals(expected.bytes(), written.bytes());
     }
 
     private BytesReference wireBytes(ReferenceAttribute attribute, TransportVersion version) throws IOException {

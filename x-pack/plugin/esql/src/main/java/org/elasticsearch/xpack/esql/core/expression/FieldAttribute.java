@@ -302,7 +302,8 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
                 continue;
             }
             String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
-            Map<String, EsField> below = field.children();
+            // The properties, as a field can give other children than the fields mapped below it
+            Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
             field = field.withWidenedSmallNumeric();
             if (DataType.isPrimitive(field.getDataType())) {
                 columns.accept(ofMappedField(source, parentName, name, field, field instanceof NestedScopeField));

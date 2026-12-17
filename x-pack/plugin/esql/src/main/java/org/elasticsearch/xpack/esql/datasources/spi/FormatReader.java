@@ -287,10 +287,12 @@ public interface FormatReader extends Closeable {
      * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
      * below an expanded column never binds to a top-level file column of the same dotted name.
      * <p>
-     * Batch sizes and row limits apply to the rows after expanding. A pushed filter reads the other columns only.
+     * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
+     * follows the error mode for its element's row. A bad value in another column is handled as without an expansion. A
+     * file whose list is damaged fails the read in every error mode. A pushed filter reads the other columns only.
      * <p>
      * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
-     * may not list the field.
+     * may not list the field. The reader converts it as it would a top-level column of the same types.
      * <p>
      * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
      * expands returns one that does not. A format that expands refuses more than one

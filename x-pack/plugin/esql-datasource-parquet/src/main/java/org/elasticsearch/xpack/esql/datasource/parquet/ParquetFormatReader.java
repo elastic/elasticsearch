@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.bytes.ByteBufferInputStream;
@@ -2656,7 +2657,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             boolean declared = declaredTypeColumns.contains(name);
-            boolean declaredCoercible = declared && DeclaredTypeCoercions.supports(actualInFile, attr.dataType());
+            boolean declaredCoercible = declared && supportsParquetDeclaredCoercion(actualInFile, attr.dataType());
             if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
                 boundPhysicalPaths.put(name, null);
             }
@@ -2742,6 +2743,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     @Override
     public List<String> fileExtensions() {
         return FILE_EXTENSIONS;
+    }
+
+    static boolean supportsParquetDeclaredCoercion(DataType from, DataType to) {
+        return DeclaredTypeCoercions.supports(from, to) || (from == DataType.LONG && to == DataType.IP);
+    }
+
+    @Override
+    public boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return supportsParquetDeclaredCoercion(from, to);
     }
 
     @Override
@@ -4544,23 +4554,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 desc = descByDottedPath.get(attr.name());
             }
             if (desc != null) {
-                LogicalTypeAnnotation logicalType = desc.getPrimitiveType().getLogicalTypeAnnotation();
                 // Declared per-column date format, keyed by the physical name the reader sees (the attribute name at
                 // this point). Resolved once per iterator; consumed only by the string->datetime coerced decode.
                 String declaredPattern = dateFormats.get(attr.name());
-                columnInfos[i] = new ColumnInfo(
-                    desc,
-                    desc.getPrimitiveType().getPrimitiveTypeName(),
-                    attr.dataType(),
-                    desc.getMaxDefinitionLevel(),
-                    desc.getMaxRepetitionLevel(),
-                    logicalType,
-                    declaredPattern != null ? DateFormatter.forPattern(declaredPattern) : null,
-                    // The file's own ESQL rendering of the leaf primitive (the element type for LIST
-                    // columns) — the physical half of a declared-type coercion. When it differs from
-                    // the attribute's declared type, the decode paths read at this type and coerce.
-                    convertParquetTypeToEsql(desc.getPrimitiveType())
-                );
+                DateFormatter formatter = declaredPattern != null ? DateFormatter.forPattern(declaredPattern) : null;
+                columnInfos[i] = ColumnInfo.of(desc, attr.dataType(), formatter);
             }
         }
         return columnInfos;
@@ -5080,7 +5078,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return schema.list(name, true, describe(field, name, depth + 1, true, schema));
     }
 
-    private static boolean isStruct(Type field) {
+    static boolean isStruct(Type field) {
         return field.isPrimitive() == false && isListMapOrVariant(field.asGroupType()) == false;
     }
 
@@ -5098,7 +5096,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return single(keyAndValue.getType(0)) && single(keyAndValue.getType(1)) ? keyAndValue : null;
     }
 
-    private static boolean single(Type field) {
+    static boolean single(Type field) {
         return field.isRepetition(Type.Repetition.REPEATED) == false;
     }
 
@@ -5123,7 +5121,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * is not a LIST with a single repeated field.
      */
     @Nullable
-    private static Type listElement(GroupType group) {
+    static Type listElement(GroupType group) {
         if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
             || group.getFieldCount() != 1) {
             return null;
@@ -5296,7 +5294,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             DataType actualInFile = convertParquetTypeToEsql(resolved);
             // The lossy-narrowing coercion escape is reserved for DECLARED columns; an inferred target may only widen.
             boolean declared = declaredTypeColumns.contains(attr.name());
-            boolean declaredCoercible = declared && DeclaredTypeCoercions.supports(actualInFile, attr.dataType());
+            boolean declaredCoercible = declared && supportsParquetDeclaredCoercion(actualInFile, attr.dataType());
             if (plannerTypeCompatibleWithFileDerivedType(attr.dataType(), actualInFile) == false && declaredCoercible == false) {
                 String outcome = "returning null";
                 if (declared && errorPolicy.isStrict()) {
@@ -5878,7 +5876,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // response Warning, fail_fast fails the read (null sink from coercionWarnings()).
             DataType declared = info.esqlType();
             DataType fileType = info.fileEsqlType();
-            if (DeclaredTypeCoercions.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
+            if (ParquetColumnDecoding.needsBlockCast(fileType, declared, info.dateFormatter() != null)) {
                 Block physical = readColumnBlock(cr, listReader, info.fileTyped(), rowsToRead, colIndex, null);
                 try {
                     return DeclaredTypeCoercions.castBlock(
@@ -5931,9 +5929,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     yield readLongColumn(cr, info.maxDefLevel(), rowsToRead, info.esqlType() == DataType.UNSIGNED_LONG);
                 }
                 case DOUBLE -> readDoubleColumn(cr, info, rowsToRead);
-                case KEYWORD, TEXT -> {
+                case KEYWORD, TEXT, IP -> {
                     long totalRows = rowGroup.getRowCount();
-                    long scaledHint = totalRows > 0 ? (columnUncompressedBytes[colIndex] * rowsToRead) / totalRows : 0L;
+                    long scaledHint = info.esqlType() == DataType.IP
+                        ? (long) rowsToRead * InetAddressPoint.BYTES
+                        : (totalRows > 0 ? (columnUncompressedBytes[colIndex] * rowsToRead) / totalRows : 0L);
                     yield readBytesRefColumn(cr, info, rowsToRead, scaledHint);
                 }
                 case DATETIME -> readDatetimeColumn(cr, info, rowsToRead, attributes.get(colIndex).name(), failedPositionSink);
@@ -6092,7 +6092,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
 
         private Block readBytesRefColumn(ColumnReader cr, ColumnInfo info, int rows, long byteHint) {
-            boolean isUuid = info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+            ParquetColumnDecoding.IpDecode ipDecode = info.esqlType() == DataType.IP
+                ? ParquetColumnDecoding.requireRawIpDecode(info)
+                : null;
+            boolean isUuid = ipDecode == null && info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+            byte[] dst16 = ipDecode != null ? new byte[InetAddressPoint.BYTES] : null;
+            BytesRef scratch = dst16 != null ? new BytesRef(dst16) : null;
             try (
                 var builder = byteHint > 0
                     ? blockFactory.newBytesRefBlockBuilder(rows, byteHint)
@@ -6101,11 +6106,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 for (int i = 0; i < rows; i++) {
                     if (info.maxDefLevel() > 0 && cr.getCurrentDefinitionLevel() < info.maxDefLevel()) {
                         builder.appendNull();
-                    } else if (isUuid) {
-                        byte[] bytes = cr.getBinary().getBytes();
-                        builder.appendBytesRef(new BytesRef(ParquetColumnDecoding.uuidText(bytes, 0, bytes.length)));
                     } else {
-                        builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(cr.getBinary().getBytes())));
+                        byte[] bytes = cr.getBinary().getBytes();
+                        if (ipDecode != null) {
+                            ParquetColumnDecoding.encodeRawFlbaIp(ipDecode, bytes, 0, bytes.length, dst16);
+                            builder.appendBytesRef(scratch);
+                        } else if (isUuid) {
+                            builder.appendBytesRef(new BytesRef(ParquetColumnDecoding.uuidText(bytes, 0, bytes.length)));
+                        } else {
+                            builder.appendBytesRef(Utf8Sanitizer.sanitize(new BytesRef(bytes)));
+                        }
                     }
                     cr.consume();
                 }

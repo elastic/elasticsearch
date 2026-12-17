@@ -963,6 +963,25 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /**
+     * With a limit only the first pages of a row group are fetched, so the rows of the list are not counted against the row
+     * group's. A list that has fewer rows than the limit reads still fails, when the read asks for a batch it does not have.
+     */
+    public void testListThatEndsBeforeTheRowsALimitReads() throws IOException {
+        Elem elem = new Elem(1L, "a");
+        dictionary = false;
+        codec = CompressionCodecName.UNCOMPRESSED;
+        byte[] base = write("standard", Collections.nCopies(3000, List.of(elem)), 20_000, 3000, i -> "c");
+        byte[] donor = write("standard", Collections.nCopies(50, List.of(elem)), 20_000, 3000, i -> "c");
+        byte[] file = spliceLeaf(base, donor, "x");
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.x"), 20).rowLimit(95).build();
+        Exception e = expectThrows(ListExpansionException.class, () -> read(reader(X), asyncStorage(file, new AtomicLong()), ctx));
+        assertThat(e.getMessage(), containsString("[items.x] has no entries left after row [50] of the row group, where ["));
+        // The whole row group counts the rows instead.
+        Exception all = expectThrows(Exception.class, () -> read(reader(X), storage(file), context(List.of("id", "items.x"), 20)));
+        assertThat(all.getMessage(), containsString("[items.x] has [50] rows in the row group after row [0], which has [3000]"));
+    }
+
     /** A list with other rows than the row group fails when the batch is cut, and says where. */
     public void testListWithMoreRowsThanTheRowGroupFails() throws IOException {
         Elem elem = new Elem(1L, "a");

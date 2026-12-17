@@ -20,7 +20,7 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -40,7 +40,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 
 /**
- * Appends an ES|QL {@link Page} into an {@link EscfBatchBuilder}, one column at a time: a page holds its values by column, and
+ * Appends an ES|QL {@link Page} into an {@link EscfColumnBatchBuilder}, one column at a time: a page holds its values by column, and
  * so does the batch, so each block is read in one pass and its type is resolved once, not for every row.
  */
 final class PageToEscfBatch {
@@ -48,26 +48,26 @@ final class PageToEscfBatch {
 
     private static final int NO_SKIPPED_COLUMN = -1;
 
-    /** Appends the page to partition 0 of {@code batch}. */
-    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types) {
+    /** Appends the page to {@code batch}. */
+    static void append(EscfColumnBatchBuilder batch, Page page, List<String> names, List<DataType> types) {
         append(batch, page, names, types, NO_SKIPPED_COLUMN);
     }
 
     /**
-     * As {@link #append(EscfBatchBuilder, Page, List, List)}, but leaves out the column at {@code skippedColumn}, unless that is
+     * As {@link #append(EscfColumnBatchBuilder, Page, List, List)}, but leaves out the column at {@code skippedColumn}, unless that is
      * {@link #NO_SKIPPED_COLUMN}.
      */
-    static void append(EscfBatchBuilder batch, Page page, List<String> names, List<DataType> types, int skippedColumn) {
+    static void append(EscfColumnBatchBuilder batch, Page page, List<String> names, List<DataType> types, int skippedColumn) {
         append(batch, page, names, types, skippedColumn, null);
     }
 
     /**
-     * As {@link #append(EscfBatchBuilder, Page, List, List, int)}, but appends only the rows at the positions {@code rows}, in that
+     * As {@link #append(EscfColumnBatchBuilder, Page, List, List, int)}, but appends only the rows at the positions {@code rows}, in that
      * order, unless that is {@code null}, which appends all of them. Reads the page in place, with no copy of it. If it throws,
      * {@code batch} may hold some columns of the page and must be discarded.
      */
     static void append(
-        EscfBatchBuilder batch,
+        EscfColumnBatchBuilder batch,
         Page page,
         List<String> names,
         List<DataType> types,
@@ -84,9 +84,9 @@ final class PageToEscfBatch {
             if (c == skippedColumn || block.areAllValuesNull()) {
                 continue;
             }
-            appendColumn(batch.column(0, names.get(c)), types.get(c), block, rows, count, scratch);
+            appendColumn(batch.column(names.get(c)), types.get(c), block, rows, count, scratch);
         }
-        batch.commitRows(0, count);
+        batch.commitRows(count);
     }
 
     /** What the columns of a page share while they are appended. */

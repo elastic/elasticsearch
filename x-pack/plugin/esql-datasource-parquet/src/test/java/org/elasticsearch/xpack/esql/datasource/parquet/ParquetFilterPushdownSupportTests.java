@@ -1567,7 +1567,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             assertEquals(Set.of("src_ip"), ((ParquetPushedExpressions) result.pushedFilter()).predicateColumnNames());
         }
 
-        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR column
+        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR
+        // column into Phase 1 late materialization, while predicateColumnNames() tracks it for
+        // FilterPredicate dictionary preloading.
         Expression compoundOr = new Or(
             Source.EMPTY,
             new And(
@@ -1580,7 +1582,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(compoundOr));
         FilterPushdownSupport.PushdownResult compoundResult = support.pushFilters(List.of(compoundOr));
         assertTrue(compoundResult.hasPushedFilter());
-        assertEquals(Set.of("src_ip", "tag"), ((ParquetPushedExpressions) compoundResult.pushedFilter()).predicateColumnNames());
+        ParquetPushedExpressions compoundPushed = (ParquetPushedExpressions) compoundResult.pushedFilter();
+        assertEquals(Set.of("src_ip", "tag", "dst_ip"), compoundPushed.predicateColumnNames());
+        assertEquals(Set.of("src_ip", "tag"), compoundPushed.lateMaterializationColumnNames());
     }
 
     public void testCidrMatchDeclineGuards() {

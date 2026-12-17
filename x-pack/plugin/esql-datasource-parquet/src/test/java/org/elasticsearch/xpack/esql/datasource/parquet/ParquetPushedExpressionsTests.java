@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -42,6 +43,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInte
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvRLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -3547,7 +3549,152 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         }
     }
 
-    /** The predicate {@code expr} alone would push, or {@code null} when it declines. */
+    /** Acceptance test: root CIDR_MATCH translates to IpIntervalSetPredicate. */
+    public void testCidrMatchToFilterPredicateAcceptance() {
+        MessageType schema = Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        FilterPredicate singleBlock = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)))
+        );
+        assertTrue(singleBlock instanceof Operators.UserDefined<?, ?>);
+        assertTrue(((Operators.UserDefined<?, ?>) singleBlock).getUserDefinedPredicate() instanceof IpIntervalSetPredicate);
+
+        FilterPredicate multiBlock = predicateFor(
+            schema,
+            new CIDRMatch(
+                Source.EMPTY,
+                srcIp,
+                List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD), lit(new BytesRef("2001:db8::/32"), DataType.TEXT))
+            )
+        );
+        assertTrue(multiBlock instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate multiUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) multiBlock).getUserDefinedPredicate();
+        assertEquals(2, multiUdp.intervalCount());
+
+        FilterPredicate singleAddr = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.1"), DataType.KEYWORD)))
+        );
+        assertTrue(singleAddr instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate singleUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) singleAddr).getUserDefinedPredicate();
+        assertEquals(1, singleUdp.intervalCount());
+    }
+
+    /**
+     * <b>Guard test</b>: invalid/non-foldable CIDR blocks, {@code NOT(CIDR_MATCH)},
+     * {@code OR} with {@code CIDR_MATCH}, {@code FLBA(16)} / {@code LIST<string>}, and
+     * {@code toPruningFilterPredicate} ({@code allowBinary == false}) decline the CIDR UDP arm,
+     * while {@code AND} and {@code OR(AND(..., CIDR_MATCH), ...)} translate with
+     * {@code allConjunctsExact == false} and stay in sync with {@code predicateColumnNames()}.
+     */
+    public void testCidrMatchGuards() {
+        MessageType schema = Types.buildMessage()
+            .optional(INT64)
+            .named("id")
+            .optional(BINARY)
+            .as(stringType())
+            .named("src_ip")
+            .optional(BINARY)
+            .as(stringType())
+            .named("label")
+            .named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        // Invalid or non-foldable CIDR blocks decline
+        for (Expression badSpec : List.of(
+            lit(new BytesRef("::ffff:10.0.0.0/104"), DataType.KEYWORD),
+            lit(new BytesRef("not-a-cidr"), DataType.KEYWORD),
+            lit(new BytesRef("999.0.0.0/8"), DataType.KEYWORD),
+            new Concat(Source.EMPTY, lit(new BytesRef("10.0.0.0"), DataType.KEYWORD), List.of(lit(new BytesRef("/8"), DataType.KEYWORD))),
+            attr("label", DataType.KEYWORD)
+        )) {
+            assertNull(
+                "Expected null for bad CIDR spec " + badSpec,
+                predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(badSpec)))
+            );
+        }
+
+        Expression validCidr = new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)));
+        Expression idGeZero = new GreaterThanOrEqual(Source.EMPTY, attr("id", DataType.LONG), lit(0L, DataType.LONG), null);
+        Expression labelEq = eq("label", DataType.KEYWORD, new BytesRef("web"));
+        FilterPredicate expectedCidr = predicateFor(schema, validCidr);
+        FilterPredicate expectedLabel = FilterApi.eq(FilterApi.binaryColumn("label"), Binary.fromString("web"));
+        assertNotNull(expectedCidr);
+
+        // NOT(CIDR_MATCH) declines native filter translation (evaluated via late-mat + FilterExec)
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, validCidr)));
+
+        // CIDR_MATCH inside AND translates both arms (inexact); OR(CIDR_MATCH, ...) declines via canConvert
+        ParquetPushedExpressions.TranslatedFilter andTranslated = new ParquetPushedExpressions(
+            List.of(new And(Source.EMPTY, validCidr, labelEq))
+        ).toTranslatedFilter(schema, Map.of());
+        assertTrue(andTranslated.predicate() instanceof Operators.And);
+        Operators.And leftCidrAnd = (Operators.And) andTranslated.predicate();
+        assertEquals(expectedCidr.toString(), leftCidrAnd.getLeft().toString());
+        assertEquals(expectedLabel, leftCidrAnd.getRight());
+        assertFalse(andTranslated.allConjunctsExact());
+        FilterPredicate rightCidrPred = predicateFor(schema, new And(Source.EMPTY, labelEq, validCidr));
+        assertTrue(rightCidrPred instanceof Operators.And);
+        Operators.And rightCidrAnd = (Operators.And) rightCidrPred;
+        assertEquals(expectedLabel, rightCidrAnd.getLeft());
+        assertEquals(expectedCidr.toString(), rightCidrAnd.getRight().toString());
+        Expression directOr = new Or(Source.EMPTY, validCidr, labelEq);
+        assertFalse(ParquetFilterPushdownSupport.canConvert(directOr));
+        assertNull(predicateFor(schema, directOr));
+
+        // OR(AND(id >= 0, CIDR_MATCH), label == "web") emits Operators.Or containing the CIDR UDP
+        // and includes src_ip in predicateColumnNames() for dictionary preloading (while keeping
+        // src_ip out of lateMaterializationColumnNames()).
+        Expression orAndCidr = new Or(Source.EMPTY, new And(Source.EMPTY, idGeZero, validCidr), labelEq);
+        ParquetPushedExpressions orAndPushed = new ParquetPushedExpressions(List.of(orAndCidr));
+        ParquetPushedExpressions.TranslatedFilter orAndTranslated = orAndPushed.toTranslatedFilter(schema, Map.of());
+        assertTrue(orAndTranslated.predicate() instanceof Operators.Or);
+        assertFalse(orAndTranslated.allConjunctsExact());
+        Operators.Or translatedOr = (Operators.Or) orAndTranslated.predicate();
+        assertTrue(translatedOr.getLeft() instanceof Operators.And);
+        Operators.And translatedLeftAnd = (Operators.And) translatedOr.getLeft();
+        assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), translatedLeftAnd.getLeft());
+        assertEquals(expectedCidr.toString(), translatedLeftAnd.getRight().toString());
+        assertEquals(expectedLabel, translatedOr.getRight());
+        assertEquals(Set.of("src_ip", "id", "label"), orAndPushed.predicateColumnNames());
+        assertEquals(Set.of("id", "label"), orAndPushed.lateMaterializationColumnNames());
+
+        // NOT(OR(AND(...))) and AND(id >= 0, NOT(CIDR_MATCH)) exclude src_ip from both translation
+        // and predicateColumnNames().
+        ParquetPushedExpressions notOrAndPushed = new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, orAndCidr)));
+        assertNull(notOrAndPushed.toFilterPredicate(schema));
+        assertEquals(Set.of("id", "label"), notOrAndPushed.predicateColumnNames());
+
+        ParquetPushedExpressions andNotCidrPushed = new ParquetPushedExpressions(
+            List.of(new And(Source.EMPTY, idGeZero, new Not(Source.EMPTY, validCidr)))
+        );
+        FilterPredicate andNotCidrPred = andNotCidrPushed.toFilterPredicate(schema);
+        assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), andNotCidrPred);
+        assertEquals(Set.of("id"), andNotCidrPushed.predicateColumnNames());
+
+        // Non-string physical leaf and LIST<string> decline
+        MessageType flbaSchema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test");
+        assertNull(predicateFor(flbaSchema, validCidr));
+        MessageType listSchema = Types.buildMessage()
+            .optionalList()
+            .element(Types.optional(BINARY).as(stringType()).named("element"))
+            .named("src_ip")
+            .named("test");
+        assertNull(predicateFor(listSchema, validCidr));
+
+        // toPruningFilterPredicate (allowBinary == false) declines
+        assertNull(
+            new ParquetPushedExpressions(List.of(validCidr)).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                Map.of("src_ip", new String[] { "src_ip" })
+            )
+        );
+    }
+
     private static FilterPredicate predicateFor(MessageType schema, Expression expr) {
         return new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema);
     }

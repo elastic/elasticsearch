@@ -128,21 +128,20 @@ final class ListExpander implements Releasable {
         }
 
         /**
-         * The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. A value where the
-         * reference has no element fails here, before a conversion could turn it into a null.
+         * The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. A child that
+         * disagrees with the reference fails here, before a conversion could turn a value of a damaged file into a null.
          */
         @Nullable
         Block read(KeptEntries kept, BlockFactory blockFactory) {
             Block block = readValues(kept, blockFactory);
-            if (block != null) {
-                boolean success = false;
-                try {
-                    checkNoValues(this, block, kept);
-                    success = true;
-                } finally {
-                    if (success == false) {
-                        block.close();
-                    }
+            boolean success = false;
+            try {
+                checkRowStarts(this);
+                checkMissingElements(this);
+                success = true;
+            } finally {
+                if (success == false) {
+                    Releasables.close(block);
                 }
             }
             return block;
@@ -255,6 +254,7 @@ final class ListExpander implements Releasable {
     private final long rowsBeforeGroup;
     /** Which of the kept entries of the current batch have a value that could not be converted and are to be dropped. */
     private final BitSet failed = new BitSet();
+    private final int rowGroup;
 
     /** Every leaf that is read. */
     private final List<Leaf> leaves = new ArrayList<>();
@@ -281,6 +281,7 @@ final class ListExpander implements Releasable {
      * @param rowsInGroup     how many rows the file says the row group has
      * @param rowsBeforeGroup how many rows the file has before it, to name a row in a failure
      * @param dropsFailed     whether an element with a value that cannot be converted gives no row, rather than a null value
+     * @param rowGroup        which row group of the file this is, from 0, to name it in a failure
      */
     ListExpander(
         ExpansionPlan plan,
@@ -288,6 +289,7 @@ final class ListExpander implements Releasable {
         boolean allPages,
         long rowsInGroup,
         long rowsBeforeGroup,
+        int rowGroup,
         String fileLocation,
         CircuitBreaker breaker,
         boolean dropsFailed,
@@ -298,6 +300,7 @@ final class ListExpander implements Releasable {
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
+        this.rowGroup = rowGroup;
         assert plan.steps().size() == 1 : "one mapping, from an entry to its row, cannot expand " + plan.steps();
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
@@ -425,8 +428,6 @@ final class ListExpander implements Releasable {
         try {
             for (Child child : children) {
                 blocks[child.slot] = child.read(kept, blockFactory);
-                checkRowStarts(child);
-                checkMissingElements(child);
             }
             if (continuesRow == false) {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
@@ -529,28 +530,7 @@ final class ListExpander implements Releasable {
         return length;
     }
 
-    /** A child has no value where the reference has no element: in a null or empty list, or in a null element. */
-    private void checkNoValues(Child child, Block block, KeptEntries kept) {
-        int position = 0;
-        MissingElements missingElements = reference.missing;
-        int entry = missingElements.nextMissing(0, entries);
-        while (entry < entries) {
-            while (position < kept.count && kept.entry(position) < entry) {
-                position++;
-            }
-            if (position < kept.count && kept.entry(position) == entry && block.isNull(position) == false) {
-                throw malformed(
-                    "[%s] has a value in row [%d] where [%s] has no element",
-                    child.name,
-                    rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1),
-                    reference.name
-                );
-            }
-            entry = missingElements.nextMissing(entry + 1, entries);
-        }
-    }
-
-    /** A child that says an entry has no element where the reference has one, or the other way round, with a null in both. */
+    /** A child that says an entry has no element where the reference has one, or the other way round. */
     private void checkMissingElements(Child child) {
         int entry = child.missing.firstDifference(reference.missing, entries);
         if (entry < entries) {
@@ -570,7 +550,8 @@ final class ListExpander implements Releasable {
 
     private IllegalArgumentException malformed(String what, Object... args) {
         return new IllegalArgumentException(
-            Strings.format("Malformed Parquet LIST column [%s] in file [%s]: ", plan.column(), fileLocation) + Strings.format(what, args)
+            Strings.format("Malformed Parquet LIST column [%s] in file [%s] row group [%d]: ", plan.column(), fileLocation, rowGroup + 1)
+                + Strings.format(what, args)
         );
     }
 

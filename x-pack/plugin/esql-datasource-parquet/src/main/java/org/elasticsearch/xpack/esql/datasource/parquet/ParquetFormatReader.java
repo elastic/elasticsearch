@@ -1061,15 +1061,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** Only the optimized iterator expands; a read that would use the baseline one is refused. */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
-        if (columns.isEmpty()) {
+        if (columns.isEmpty() && expansion == null) {
             return this;
         }
         if (columns.size() > 1) {
             List<String> names = columns.stream().map(DatasetField::name).toList();
             throw new IllegalArgumentException("cannot expand [" + String.join(", ", names) + "]: only one column can be expanded");
         }
-        ExpansionRequest request = ExpansionRequest.of(columns.getFirst());
-        if (request.inner() != null) {
+        ExpansionRequest request = columns.isEmpty() ? null : ExpansionRequest.of(columns.getFirst());
+        if (request != null && request.inner() != null) {
             // ExpansionPlan finds such a list; ListExpander has one mapping, from an entry to its row.
             throw new IllegalArgumentException(
                 "cannot expand [" + request.column() + "]: [" + request.inner().column() + "] is a list inside its elements"
@@ -1256,7 +1256,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (counters == null) {
             return;
         }
-        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
+        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
         for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -3737,7 +3737,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             FilterCompat.isFilteringRequired(recordFilter),
             pageRangeColumnPaths,
             pushedExpressions != null,
-            predicateColumnPaths,
+            pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : null,
             dynamicThreshold != null ? dynamicThreshold.columnName() : null,
             projectedSchema,
             unfilteredLimit ? rowLimit : NO_LIMIT

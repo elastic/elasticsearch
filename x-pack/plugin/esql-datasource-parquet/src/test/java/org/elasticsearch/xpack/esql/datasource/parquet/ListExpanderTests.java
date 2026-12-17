@@ -49,6 +49,9 @@ import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
 
+    /** The row group the expander is told it reads, from 0. */
+    private static final int ROW_GROUP = 2;
+
     /** Where values that cannot be converted are reported, as null; {@code null} fails the read instead. */
     private SkipWarnings coercionWarnings;
     private boolean dropsFailed;
@@ -339,7 +342,7 @@ public class ListExpanderTests extends ListReadTestCase {
                 "y",
                 pages(page(reps(0, 0), defs(VALUE, VALUE), 1))
             );
-            assertMalformed("[items.y] has a value in row [102] where [items.x] has no element", pages, 2);
+            assertMalformed("[items.x] has no element in row [102] where [items.y] has one", pages, 2);
         }
     }
 
@@ -355,7 +358,7 @@ public class ListExpanderTests extends ListReadTestCase {
             IllegalArgumentException.class,
             () -> expand(plan(), pages::get, 3, 100, 64, row -> row > 0, blockFactory)
         );
-        assertThat(e.getMessage(), containsString("[items.y] has a value in row [103] where [items.x] has no element"));
+        assertThat(e.getMessage(), containsString("[items.x] has no element in row [103] where [items.y] has one"));
     }
 
     /** A child with a null where the reference has an element says whether it has the element too. */
@@ -416,7 +419,7 @@ public class ListExpanderTests extends ListReadTestCase {
             IllegalArgumentException.class,
             () -> expand(plan, pages::get, 2, 100, 64, row -> true, blockFactory)
         );
-        assertThat(e.getMessage(), containsString("[items.y] has a value in row [102] where [items.x] has no element"));
+        assertThat(e.getMessage(), containsString("[items.x] has no element in row [102] where [items.y] has one"));
     }
 
     public void testRowGroupStartingInsideARowFails() {
@@ -866,6 +869,7 @@ public class ListExpanderTests extends ListReadTestCase {
             allPages,
             rows,
             rowsBefore,
+            ROW_GROUP,
             FILE,
             factory.breaker(),
             dropsFailed,
@@ -898,7 +902,10 @@ public class ListExpanderTests extends ListReadTestCase {
             IllegalArgumentException.class,
             () -> expand(plan(), pages::get, rows, 100, 64, row -> true, blockFactory)
         );
-        assertThat(e.getMessage(), containsString("Malformed Parquet LIST column [items] in file [" + FILE + "]: "));
+        assertThat(
+            e.getMessage(),
+            containsString("Malformed Parquet LIST column [items] in file [" + FILE + "] row group [" + (ROW_GROUP + 1) + "]: ")
+        );
         assertThat(e.getMessage(), containsString(expected));
     }
 }

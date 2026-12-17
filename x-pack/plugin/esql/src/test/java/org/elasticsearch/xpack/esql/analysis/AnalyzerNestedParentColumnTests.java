@@ -21,7 +21,9 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
@@ -77,6 +79,42 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         FieldAttribute parent = (FieldAttribute) relation.output().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
         assertThat(parent.dataType(), equalTo(DataType.NESTED));
         assertThat(parent.synthetic(), is(false));
+    }
+
+    public void testTheChildrenOfTheParentAreNoColumnsOfTheIndex() {
+        EsRelation relation = onlyRelation(nestedAnalyzer().statement("FROM ne | NESTED_EXPAND items"));
+        List<String> columns = relation.output().stream().filter(a -> a.synthetic() == false).map(Attribute::name).toList();
+        assertThat(columns, hasItem("items"));
+        assertThat(columns.stream().filter(name -> name.startsWith("items.")).toList(), is(empty()));
+    }
+
+    public void testNoColumnCarriesTheChildrenOfItsCollectionAfterAnalysis() {
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | KEEP id, o",
+            "FROM ne | RENAME items AS p | EVAL o = p | KEEP id, o",
+            "FROM ne | EVAL o = items | NESTED_EXPAND items",
+            "FROM ne | WHERE NESTED_ANY(items.qty > 1)"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            List<Attribute> carrying = new ArrayList<>();
+            plan.forEachDown(p -> {
+                p.output().stream().filter(AnalyzerNestedParentColumnTests::carriesChildren).forEach(carrying::add);
+                p.forEachExpression(Attribute.class, a -> {
+                    if (carriesChildren(a)) {
+                        carrying.add(a);
+                    }
+                });
+            });
+            assertThat(query, carrying, is(empty()));
+            assertThat(query, mappedParent(plan).dataType(), equalTo(DataType.NESTED));
+        }
+    }
+
+    public void testReadingACopyOfACopyNamesTheCollectionItCameFrom() {
+        nestedAnalyzer().error(
+            "FROM ne | RENAME items AS p | EVAL o = p | WHERE o IS NOT NULL",
+            containsString("[o] is a nested collection [items]; read it with NESTED_EXPAND or NESTED_ANY")
+        );
     }
 
     public void testTheParentColumnIsNotInTheOutput() {
@@ -409,6 +447,15 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
         columns.sort(String::compareTo);
         return columns;
+    }
+
+    private static boolean carriesChildren(Attribute attribute) {
+        return (attribute instanceof NestedCollectionAttribute copy && copy.field() instanceof NestedEsField)
+            || (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField);
+    }
+
+    private static FieldAttribute mappedParent(LogicalPlan plan) {
+        return (FieldAttribute) onlyRelation(plan).output().stream().filter(a -> a.name().equals("items")).findFirst().orElseThrow();
     }
 
     private static EsRelation onlyRelation(LogicalPlan plan) {

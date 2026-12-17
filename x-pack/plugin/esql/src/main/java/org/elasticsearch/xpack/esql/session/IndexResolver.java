@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -731,6 +732,7 @@ public class IndexResolver {
             if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
                 throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
             }
+            giveCollectionsTheirChildren(rootFields, nestedNamespace.getProperties());
             rootFields.put(NestedScopeField.NAMESPACE, nestedNamespace);
         }
 
@@ -1193,6 +1195,49 @@ public class IndexResolver {
         }
         int dot = fc.name().lastIndexOf('.');
         return dot < 0 || NestedScopeField.pathFor(fc.name().substring(0, dot), fields) == null;
+    }
+
+    /**
+     * Gives the column of each nested collection the children that field discovery found under it, see {@link NestedEsField}, so
+     * that the column carries them wherever it is copied to. {@code scope} is the part of the private nested schema at the same level
+     * as {@code fields}.
+     */
+    private static void giveCollectionsTheirChildren(Map<String, EsField> fields, Map<String, EsField> scope) {
+        for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+            EsField field = entry.getValue();
+            EsField scoped = scope.get(entry.getKey());
+            if (scoped == null) {
+                continue;
+            }
+            if (field.getDataType() == NESTED) {
+                if (scoped instanceof NestedScopeField collection && collection.kind() == NestedScopeField.Kind.COLLECTION) {
+                    entry.setValue(new NestedEsField(field, childrenOf(collection)));
+                }
+            } else if (field.getProperties().isEmpty() == false) {
+                giveCollectionsTheirChildren(field.getProperties(), scoped.getProperties());
+            }
+        }
+    }
+
+    /**
+     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, an object
+     * holds its own children, and a collection under the collection is a column of the nested type with its own children.
+     */
+    private static Map<String, EsField> childrenOf(EsField scoped) {
+        Map<String, EsField> children = new TreeMap<>();
+        for (Map.Entry<String, EsField> entry : scoped.getProperties().entrySet()) {
+            String name = entry.getKey();
+            EsField child = entry.getValue();
+            if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.VALUE) {
+                children.put(name, field.leaf());
+            } else if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.COLLECTION) {
+                EsField collection = new EsField(name, NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+                children.put(name, new NestedEsField(collection, childrenOf(child)));
+            } else {
+                children.put(name, new EsField(name, OBJECT, childrenOf(child), false, EsField.TimeSeriesFieldType.NONE));
+            }
+        }
+        return children;
     }
 
     /**

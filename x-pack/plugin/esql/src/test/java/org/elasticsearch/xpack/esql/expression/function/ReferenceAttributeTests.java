@@ -13,10 +13,12 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
@@ -24,9 +26,11 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 public class ReferenceAttributeTests extends AbstractNamedExpressionSerializationTests<ReferenceAttribute> {
     @Override
@@ -123,6 +127,19 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
             assertEquals(wireBytes(reference, version), wireBytes(column, version));
             assertEquals(reference, copyInstance(column, version));
         }
+    }
+
+    /**
+     * A copy of a nested collection column is written as the reference it extends: the collection it carries is only needed while
+     * the plan is analyzed.
+     */
+    public void testNestedCollectionAttributeIsWrittenAsReferenceAttribute() throws IOException {
+        EsField items = new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+        NameId id = new NameId();
+        ReferenceAttribute column = new NestedCollectionAttribute(Source.EMPTY, null, "o", "items", items, Nullability.TRUE, id, false);
+        ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "o", DataType.NESTED, Nullability.TRUE, id, false);
+        assertThat(wireBytes(column, TransportVersion.current()), equalTo(wireBytes(reference, TransportVersion.current())));
+        assertThat(copyInstance(column, TransportVersion.current()), equalTo(reference));
     }
 
     private BytesReference wireBytes(ReferenceAttribute attribute, TransportVersion version) throws IOException {

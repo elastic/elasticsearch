@@ -8,110 +8,43 @@
 package org.elasticsearch.xpack.esql.analysis.rules;
 
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.NameId;
-import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
-
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * The parent of a nested object is a column of the rows it belongs to, of the nested type. {@code EVAL o = items} gives it another
- * name and a {@code RENAME} moves it, as for any column. Where a column came from is found by attribute id, so that a later column
- * of the same name, a {@code DROP} or a {@code KEEP} decide what a name means, as they do for any column.
+ * name and a {@code RENAME} moves it, as for any column, and the copy carries the collection, see {@link NestedCollectionAttribute}.
+ * So the collection a column stands for is read from the column itself.
  */
 public final class NestedReference {
     private NestedReference() {}
 
-    /** The mapped nested field each collection column in the rows {@code plan} produces came from, by attribute id. */
-    public static Map<NameId, FieldAttribute> origins(LogicalPlan plan) {
-        return collections(plan).origins();
+    /** Whether {@code plan} reads an index that maps a nested parent, the only place a collection column starts. */
+    public static boolean readsACollection(LogicalPlan plan) {
+        return plan.anyMatch(p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(a -> nestedPath(a) != null));
     }
 
     /**
-     * The mapped nested field each collection column came from, and the ids of all collection columns: the mapped parents, their
-     * copies, and the columns of a merge that a branch has as a collection column. A merge gives each column an attribute of its own,
-     * so those have no origin.
+     * The path of the nested object {@code attribute} is the column of: the mapped parent, or a copy of it. {@code null} for any other
+     * column, also for a column of a merge, which a branch fills with its own collection.
      */
-    public record CollectionColumns(Map<NameId, FieldAttribute> origins, Set<NameId> ids) {
-        private static final CollectionColumns NONE = new CollectionColumns(Map.of(), Set.of());
+    @Nullable
+    public static String collectionPath(Attribute attribute) {
+        return attribute instanceof NestedCollectionAttribute copy ? copy.path() : nestedPath(attribute);
     }
 
     /**
-     * Walks the plan from the leaves up, so an alias or a merge sees the collection columns of everything below it. A collection
-     * column starts at an index whose field discovery mapped a nested parent, so a plan without one has none, and only its relations
-     * are looked at.
-     */
-    public static CollectionColumns collections(LogicalPlan plan) {
-        if (plan.anyMatch(
-            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(a -> nestedPath(a) != null)
-        ) == false) {
-            return CollectionColumns.NONE;
-        }
-        Map<NameId, FieldAttribute> origins = new HashMap<>();
-        Set<NameId> ids = new HashSet<>();
-        plan.forEachUp(p -> {
-            if (p.resolved()) {
-                for (Attribute attribute : p.output()) {
-                    if (nestedPath(attribute) != null) {
-                        origins.put(attribute.id(), (FieldAttribute) attribute);
-                        ids.add(attribute.id());
-                    }
-                }
-            }
-            p.forEachExpression(Alias.class, alias -> {
-                if (alias.child() instanceof Attribute source) {
-                    FieldAttribute origin = origins.get(source.id());
-                    if (origin != null) {
-                        origins.put(alias.id(), origin);
-                    }
-                    if (ids.contains(source.id())) {
-                        ids.add(alias.id());
-                    }
-                }
-            });
-            if (p instanceof MergePlan merge && ids.isEmpty() == false && merge.resolved()) {
-                Set<String> inBranches = new HashSet<>();
-                for (LogicalPlan branch : merge.children()) {
-                    for (Attribute column : branch.output()) {
-                        if (ids.contains(column.id())) {
-                            inBranches.add(column.name());
-                        }
-                    }
-                }
-                for (Attribute column : merge.output()) {
-                    if (inBranches.contains(column.name())) {
-                        ids.add(column.id());
-                    }
-                }
-            }
-        });
-        return new CollectionColumns(origins, ids);
-    }
-
-    /** The nested path each collection column in the rows {@code plan} produces stands for, by attribute id. */
-    public static Map<NameId, String> collectionPaths(LogicalPlan plan) {
-        Map<NameId, String> paths = new HashMap<>();
-        origins(plan).forEach((id, origin) -> paths.put(id, origin.name()));
-        return paths;
-    }
-
-    /**
-     * Whether the expression is the column of a nested collection: the mapped parent, as {@link #nestedPath} says, or a copy of a
-     * collection column, such as an alias or a column of a merge, which has the nested type too.
+     * Whether the expression is the column of a nested collection: the mapped parent, as {@link #nestedPath} says, a copy of it, or a
+     * column of a merge, which has the nested type too.
      */
     public static boolean isCollectionColumn(Expression expression) {
-        return nestedPath(expression) != null || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
+        return nestedPath(expression) != null
+            || expression instanceof NestedCollectionAttribute
+            || (expression instanceof Attribute attribute && attribute.dataType() == DataType.NESTED);
     }
 
     /**
@@ -121,11 +54,6 @@ public final class NestedReference {
      */
     @Nullable
     public static String nestedPath(Expression expression) {
-        if (expression instanceof UnsupportedAttribute unsupported) {
-            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType())
-                ? unsupported.name()
-                : null;
-        }
-        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED ? field.name() : null;
+        return NestedCollectionAttribute.isMappedCollection(expression) ? ((Attribute) expression).name() : null;
     }
 }

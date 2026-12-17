@@ -136,6 +136,8 @@ public final class Alias extends NamedExpression {
             } else if (child instanceof DatasetFieldAttribute column) {
                 // a renamed dataset column still carries its field
                 attribute = new DatasetFieldAttribute(source(), null, name(), column.field(), nullable(), id(), synthetic());
+            } else if (NestedCollectionAttribute.copyOf(child, source(), name(), nullable(), id(), synthetic()) instanceof Attribute copy) {
+                attribute = copy;
             } else {
                 // the values analyzer carries across the aliasing boundary just like the data type: covers
                 // EVAL t = TO_TEXT(...) (child is the TO_TEXT) as well as RENAME t AS u and EVAL u = t (child is an

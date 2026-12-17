@@ -12,6 +12,8 @@ import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedCollectionAttribute;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -21,6 +23,7 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +34,9 @@ import java.util.Set;
  * {@code NESTED_ANY} read through it. Once they have, a plan that still reads a collection column as a value, in a {@code WHERE}, a
  * {@code STATS}, a function or a {@code FORK} branch, is rejected. Copying or moving it is not reading it, and the columns that are
  * left are not part of the result, nor of the rows {@code INTO} writes.
+ * <p>
+ * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
+ * leaves the plan without them, as it is written to other nodes.
  */
 public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
@@ -42,20 +48,79 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         if (plan.resolved() == false) {
             return plan;
         }
-        NestedReference.CollectionColumns found = NestedReference.collections(plan);
-        Set<NameId> collections = found.ids();
-        if (collections.isEmpty()) {
+        if (NestedReference.readsACollection(plan) == false) {
             return plan;
         }
-        Map<NameId, FieldAttribute> origins = found.origins();
+        Map<NameId, String> paths = new HashMap<>();
+        Set<NameId> collections = collectionColumns(plan, paths);
         Set<String> expanded = new HashSet<>();
         plan.forEachDown(NestedExpand.class, expand -> expanded.addAll(expandedColumns(expand)));
-        plan.forEachDown(p -> checkNoCollectionRead(p, origins, collections, expanded));
+        plan.forEachDown(p -> checkNoCollectionRead(p, paths, collections, expanded));
         LogicalPlan written = plan.transformDown(Into.class, into -> {
             LogicalPlan rows = withoutCollections(into.child(), collections);
             return rows == into.child() ? into : into.replaceChild(rows);
         });
-        return withoutCollections(written, collections);
+        return withoutCarriedChildren(withoutCollections(written, collections));
+    }
+
+    /** {@code plan} with the collection columns and their copies without the children they carry. */
+    private static LogicalPlan withoutCarriedChildren(LogicalPlan plan) {
+        return plan.transformUp(LogicalPlan.class, p -> p.transformExpressionsOnly(Attribute.class, NestedColumnBoundary::withoutChildren));
+    }
+
+    private static Attribute withoutChildren(Attribute attribute) {
+        if (attribute instanceof FieldAttribute field && field.field() instanceof NestedEsField nested) {
+            return field.withField(nested.withoutChildren());
+        }
+        if (attribute instanceof NestedCollectionAttribute copy && copy.field() instanceof NestedEsField nested) {
+            return new NestedCollectionAttribute(
+                copy.source(),
+                copy.qualifier(),
+                copy.name(),
+                copy.path(),
+                nested.withoutChildren(),
+                copy.nullable(),
+                copy.id(),
+                copy.synthetic()
+            );
+        }
+        return attribute;
+    }
+
+    /**
+     * The ids of the collection columns of {@code plan}, with the path of the nested object of each that is the mapped parent or a copy
+     * of it in {@code paths}. A column of a merge that a branch has as a collection column is one too: it has no path of its own, as
+     * each branch fills it with its own collection.
+     */
+    private static Set<NameId> collectionColumns(LogicalPlan plan, Map<NameId, String> paths) {
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachUp(p -> {
+            for (Attribute column : p.output()) {
+                if (NestedReference.isCollectionColumn(column)) {
+                    ids.add(column.id());
+                    String path = NestedReference.collectionPath(column);
+                    if (path != null) {
+                        paths.put(column.id(), path);
+                    }
+                }
+            }
+            if (p instanceof MergePlan merge && merge.resolved()) {
+                Set<String> inBranches = new HashSet<>();
+                for (LogicalPlan branch : merge.children()) {
+                    for (Attribute column : branch.output()) {
+                        if (ids.contains(column.id())) {
+                            inBranches.add(column.name());
+                        }
+                    }
+                }
+                for (Attribute column : merge.output()) {
+                    if (inBranches.contains(column.name())) {
+                        ids.add(column.id());
+                    }
+                }
+            }
+        });
+        return ids;
     }
 
     /**
@@ -81,12 +146,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         return visible.size() == plan.output().size() ? plan : new Project(plan.source(), plan, visible);
     }
 
-    private static void checkNoCollectionRead(
-        LogicalPlan plan,
-        Map<NameId, FieldAttribute> origins,
-        Set<NameId> collections,
-        Set<String> expanded
-    ) {
+    private static void checkNoCollectionRead(LogicalPlan plan, Map<NameId, String> paths, Set<NameId> collections, Set<String> expanded) {
         if (plan instanceof EsRelation || plan instanceof MergePlan || plan instanceof Project || plan instanceof NestedExpand) {
             return;
         }
@@ -94,24 +154,23 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
             eval.fields().forEach(field -> {
                 if (field.child() instanceof Attribute == false) {
                     field.child()
-                        .forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, origins, collections, expanded));
+                        .forEachDown(Attribute.class, attribute -> failIfCollectionColumn(attribute, paths, collections, expanded));
                 }
             });
             return;
         }
-        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, origins, collections, expanded));
+        plan.forEachExpression(Attribute.class, attribute -> failIfCollectionColumn(attribute, paths, collections, expanded));
     }
 
     private static void failIfCollectionColumn(
         Attribute attribute,
-        Map<NameId, FieldAttribute> origins,
+        Map<NameId, String> paths,
         Set<NameId> collections,
         Set<String> expanded
     ) {
         if (collections.contains(attribute.id())) {
             String column = attribute.name();
-            FieldAttribute origin = origins.get(attribute.id());
-            String path = origin == null ? column : origin.name();
+            String path = paths.getOrDefault(attribute.id(), column);
             Failure failure = expanded.contains(column)
                 ? Failure.fail(attribute, ALREADY_EXPANDED, column, path, column)
                 : Failure.fail(attribute, NOT_A_VALUE, column, path);

@@ -1088,7 +1088,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
                 && plan.anyMatch(NestedPredicate::usedBy) == false
-                && NestedReference.collectionPaths(plan).isEmpty()) {
+                && NestedReference.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();

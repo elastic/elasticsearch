@@ -16,6 +16,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
@@ -28,6 +29,7 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.aMapWithSize;
 import static org.hamcrest.Matchers.anEmptyMap;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.instanceOf;
@@ -236,6 +238,49 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(nested.withWidenedSmallNumeric(), instanceOf(NestedScopeField.class));
         assertThat(nested.withWidenedSmallNumeric().getDataType(), equalTo(DataType.INTEGER));
         assertThat(((NestedScopeField) nested.withWidenedSmallNumeric()).leaf().getDataType(), equalTo(DataType.INTEGER));
+    }
+
+    public void testTheNestedParentCarriesItsChildren() {
+        assumeNestedType();
+        NestedEsField items = (NestedEsField) resolve(true, nestedIndex("ne")).get("items");
+        assertThat(items.children().keySet(), contains("qty", "sku"));
+        assertThat(items.children().get("qty").getDataType(), equalTo(DataType.LONG));
+        assertThat(items.children().get("sku").getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(items.getProperties(), aMapWithSize(0));
+    }
+
+    public void testTheNestedParentCarriesItsChildrenApartFromTheRuntimeFieldsNamedUnderIt() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(true, runtimeIndex("rt"));
+        assertThat(((NestedEsField) mapping.get("items")).children().keySet(), contains("sku"));
+        assertThat(ordinary(mapping, "items", "calc").getDataType(), equalTo(DataType.LONG));
+    }
+
+    public void testTheNestedParentCarriesTheObjectsAndCollectionsUnderIt() {
+        assumeNestedType();
+        Map<String, EsField> children = ((NestedEsField) resolve(
+            true,
+            index(
+                "a",
+                field("items", "nested"),
+                field("items.dims", "object"),
+                field("items.dims.w", "long"),
+                field("items.parts", "nested"),
+                field("items.parts.pn", "keyword")
+            )
+        ).get("items")).children();
+        assertThat(children.get("dims").getDataType(), equalTo(DataType.OBJECT));
+        assertThat(children.get("dims").getProperties().get("w").getDataType(), equalTo(DataType.LONG));
+        assertThat(((NestedEsField) children.get("parts")).children().get("pn").getDataType(), equalTo(DataType.KEYWORD));
+    }
+
+    public void testANestedParentUnderAnObjectCarriesItsChildren() {
+        assumeNestedType();
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("o", "object"), field("o.items", "nested"), field("o.items.sku", "keyword"))
+        );
+        assertThat(((NestedEsField) mapping.get("o").getProperties().get("items")).children().keySet(), contains("sku"));
     }
 
     public void testRuntimeFieldNamedUnderANestedFieldIsAnOrdinaryColumnAndNoChild() {

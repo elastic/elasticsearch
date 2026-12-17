@@ -219,4 +219,39 @@ public class PlanningCpuTrackerTests extends ESTestCase {
         assertTrue(tracker.isMeteringCurrentThread());
         assertEquals(0L, tracker.finish());
     }
+
+    public void testMeterPostFinishAddsSynchronousWorkAndPreservesOnSubsequentFinish() {
+        FakeCpuClock clock = new FakeCpuClock();
+        PlanningCpuTracker tracker = new PlanningCpuTracker(clock);
+        tracker.meteredCpu(() -> {
+            clock.burn(100);
+            assertEquals(100L, tracker.finish());
+            // Execution or wait outside meterPostFinish stays dropped.
+            clock.burn(5000);
+            String result = tracker.meterPostFinish(() -> {
+                clock.burn(45);
+                return "ok";
+            });
+            assertEquals("ok", result);
+            clock.burn(5000);
+        });
+        assertEquals(145L, tracker.cpuNanos());
+        assertEquals(145L, tracker.finish());
+
+        // Thrown exceptions also commit CPU burned inside meterPostFinish.
+        RuntimeException failure = expectThrows(RuntimeException.class, () -> tracker.meterPostFinish(() -> {
+            clock.burn(30);
+            throw new RuntimeException("boom");
+        }));
+        assertEquals("boom", failure.getMessage());
+        assertEquals(175L, tracker.cpuNanos());
+        assertEquals(175L, tracker.finish());
+
+        // UNMETERED passes through without counting.
+        assertEquals("unmetered", PlanningCpuTracker.UNMETERED.meterPostFinish(() -> {
+            clock.burn(99);
+            return "unmetered";
+        }));
+        assertEquals(0L, PlanningCpuTracker.UNMETERED.cpuNanos());
+    }
 }

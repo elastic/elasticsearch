@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -79,6 +80,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
+import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -237,7 +239,31 @@ public abstract class FullTextFunction extends Function
 
     @Override
     public BiConsumer<LogicalPlan, Failures> postAnalysisPlanVerification() {
-        return FullTextFunction::checkFullTextQueryFunctions;
+        return (plan, failures) -> {
+            checkFullTextQueryFunctions(plan, failures);
+            checkRuntimeSearchAfterFuse(plan, failures);
+        };
+    }
+
+    /**
+     * Rejects a runtime search of the rows {@code FUSE} returns. {@code FUSE} replaces the metadata {@code _score} with
+     * a fused score that a later search does not add to, so the search would only filter the rows, and a {@code KNN}
+     * with no similarity threshold would do nothing at all. Whether a search should add to a fused score is undecided:
+     * a runtime match adds a whole number per term, which would swamp the small scores of a rank-based fusion.
+     * <p>
+     * The score is the problem whatever column is searched, so the rule goes by the position of the search and not by
+     * the column it reads. {@code HIGHLIGHT} is left alone: it marks matches up in the rows it is given and neither
+     * filters nor scores them. The functions without runtime search are already rejected after {@code FUSE} by
+     * {@link #checkCommandsBeforeExpression}.
+     */
+    private void checkRuntimeSearchAfterFuse(LogicalPlan plan, Failures failures) {
+        if (isRuntimeSearch() == false || plan instanceof Highlight || isInCurrentNode(plan, this) == false) {
+            return;
+        }
+        // FUSE is replaced when the plan is analyzed, this is the command that is left to tell it was there
+        if (IndependentSubqueryJoin.anyMatchInMainScope(plan, p -> p instanceof FuseScoreEval)) {
+            failures.add(fail(this, "[{}] {} cannot be used after FUSE. Search before FUSE instead.", functionName(), functionType()));
+        }
     }
 
     public boolean isRuntimeSearch() {
@@ -272,6 +298,11 @@ public abstract class FullTextFunction extends Function
                 checkScoreFunction(plan, failures, scoreFunction);
                 plan.forEachExpression(FullTextFunction.class, scoredFTFs::add);
             });
+            // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
+            plan.forEachExpression(
+                NestedPredicate.class,
+                predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
+            );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
         }
     }
@@ -310,6 +341,9 @@ public abstract class FullTextFunction extends Function
         if (condition instanceof Score) {
             failures.add(fail(condition, "[SCORE] function can't be used in WHERE or LOOKUP JOIN ON conditions"));
         }
+        // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
+        // run, and what may wrap it, only constrains the searches outside it.
+        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -325,7 +359,7 @@ public abstract class FullTextFunction extends Function
                     checkCommandsBeforeExpression(
                         plan,
                         plan,
-                        condition,
+                        outsideNestedAny,
                         functionClass,
                         lp -> (lp instanceof Filter
                             || lp instanceof OrderBy
@@ -342,7 +376,7 @@ public abstract class FullTextFunction extends Function
             checkCommandsBeforeExpression(
                 plan,
                 plan,
-                condition,
+                outsideNestedAny,
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
@@ -351,7 +385,7 @@ public abstract class FullTextFunction extends Function
                 failures
             );
         }
-        checkFullTextFunctionsParents(condition, failures);
+        checkFullTextFunctionsParents(outsideNestedAny, failures);
     }
 
     /**
@@ -990,10 +1024,22 @@ public abstract class FullTextFunction extends Function
 
     /**
      * Whether {@code expression} holds a search that adds to {@code _score}. A filter adds its searches' scores after
-     * it has filtered, so a predicate on {@code _score} has to run after that to see them.
+     * it has filtered, so a predicate on {@code _score} has to run after that to see them. The searches in the body of a
+     * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        return expression.anyMatch(e -> e instanceof FullTextFunction ftf && ftf.contributesToScore());
+        if (expression instanceof NestedPredicate) {
+            return false;
+        }
+        if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {
+            return true;
+        }
+        for (Expression child : expression.children()) {
+            if (containsScoringSearch(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private IndexedByShardId<ShardConfig> toShardConfigs(IndexedByShardId<? extends EsPhysicalOperationProviders.ShardContext> contexts) {

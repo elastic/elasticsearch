@@ -14,6 +14,7 @@ import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.DictionaryPageReadStore;
 import org.apache.parquet.column.statistics.BinaryStatistics;
+import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.filter2.dictionarylevel.DictionaryFilter;
@@ -25,12 +26,14 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.EnumSet;
@@ -376,6 +379,202 @@ public class DictionaryPruningTests extends ESTestCase {
         );
     }
 
+    public void testDirectLongProbeMatchesDictionaryFilter() {
+        // 15 sits inside min/max, so only the dictionary can drop the group.
+        BlockMetaData block = block(longCol("id", 0L, 100L));
+        DictionaryPage values = longs(10L, 20L, 30L);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> values);
+        FilterPredicate first = FilterApi.eq(FilterApi.longColumn("id"), 10L);
+        FilterPredicate last = FilterApi.eq(FilterApi.longColumn("id"), 30L);
+        FilterPredicate miss = FilterApi.eq(FilterApi.longColumn("id"), 15L);
+        for (FilterPredicate predicate : List.of(first, last, miss)) {
+            assertEquals(
+                predicate.toString(),
+                DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(predicate), block.getColumns(), store(pages)),
+                dropScanning(predicate, block, store(pages), "id")
+            );
+        }
+        assertFalse(dropScanning(first, block, store(pages), "id"));
+        assertFalse(dropScanning(last, block, store(pages), "id"));
+        RecordingStore missed = store(pages);
+        assertTrue(dropScanning(miss, block, missed, "id"));
+        assertEquals(List.of("id"), missed.reads);
+
+        ByteBuffer trailing = ByteBuffer.allocate(Long.BYTES * 2).order(ByteOrder.LITTLE_ENDIAN);
+        trailing.putLong(1L);
+        trailing.putLong(15L);
+        DictionaryPage oneEntry = page(trailing.array(), 1);
+        FilterPredicate hidden = FilterApi.eq(FilterApi.longColumn("id"), 15L);
+        assertEquals(
+            DictionaryFilter.canDrop(hidden, block.getColumns(), store(Map.of("id", () -> oneEntry))),
+            dropScanning(hidden, block, store(Map.of("id", () -> oneEntry)), "id")
+        );
+
+        DictionaryPage plainDictionary = page(longBytes(10L, 30L), 2, Encoding.PLAIN_DICTIONARY);
+        FilterPredicate legacy = FilterApi.eq(FilterApi.longColumn("id"), 30L);
+        assertFalse(dropScanning(legacy, block, store(Map.of("id", () -> plainDictionary)), "id"));
+
+        // HashSet, not Set.of: parquet-mr calls contains(null), and Set.of throws on that.
+        FilterPredicate inHit = FilterApi.in(FilterApi.longColumn("id"), hashSet(7L, 8L, 30L));
+        FilterPredicate inMiss = FilterApi.in(FilterApi.longColumn("id"), hashSet(7L, 8L, 9L));
+        assertFalse(dropScanning(inHit, block, store(pages), "id"));
+        assertTrue(dropScanning(inMiss, block, store(pages), "id"));
+        assertEquals(DictionaryFilter.canDrop(inHit, block.getColumns(), store(pages)), dropScanning(inHit, block, store(pages), "id"));
+        assertEquals(DictionaryFilter.canDrop(inMiss, block.getColumns(), store(pages)), dropScanning(inMiss, block, store(pages), "id"));
+    }
+
+    public void testAndOfEqualitiesDoesNotReadPastTheFirstMiss() {
+        BlockMetaData block = block(longCol("a", 0L, 100L), longCol("b", 0L, 100L));
+        FilterPredicate pred = FilterApi.and(FilterApi.eq(FilterApi.longColumn("a"), 9L), FilterApi.eq(FilterApi.longColumn("b"), 9L));
+        RecordingStore store = store(Map.of("a", () -> longs(1L, 2L), "b", () -> longs(9L)));
+        Map<String, Integer> scans = new HashMap<>();
+        DictionaryPruning.directScansForTests.set(scans);
+        try {
+            assertTrue(DictionaryPruning.canDrop(pred, block, store));
+        } finally {
+            DictionaryPruning.directScansForTests.remove();
+        }
+        assertEquals(List.of("a"), store.reads);
+        assertEquals(Map.of("a", 1), scans);
+    }
+
+    public void testScannedLeavesFoldBeforeTheLeftoverPass() {
+        // bytes has no min/max, so both ranges are left for DictionaryFilter. They come first, yet id is scanned first.
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(
+            chunk("bytes", PrimitiveType.PrimitiveTypeName.INT32, stats, PURE, 100L, 1L, 200L),
+            longCol("id", 0L, 100L)
+        );
+        FilterPredicate pred = FilterApi.and(
+            FilterApi.or(FilterApi.gt(FilterApi.intColumn("bytes"), 10), FilterApi.lt(FilterApi.intColumn("bytes"), 0)),
+            FilterApi.eq(FilterApi.longColumn("id"), 9L)
+        );
+        Map<String, Supplier<DictionaryPage>> hit = Map.of("bytes", () -> ints(0, 1), "id", () -> longs(9L));
+        RecordingStore folded = store(hit);
+        assertTrue(DictionaryFilter.canDrop(pred, block.getColumns(), store(hit)));
+        assertTrue(dropScanning(pred, block, folded, "id"));
+        assertEquals(List.of("id", "bytes", "bytes"), folded.reads);
+
+        RecordingStore missed = store(Map.of("bytes", () -> ints(0, 1), "id", () -> longs(1L)));
+        assertTrue(dropScanning(pred, block, missed, "id"));
+        assertEquals(List.of("id"), missed.reads);
+    }
+
+    public void testDoubleSignedZeroProbesBits() {
+        // No min/max. Double.compare treats +0 and -0 as equal, so a range of -0 would skip the read.
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = block(chunk("d", PrimitiveType.PrimitiveTypeName.DOUBLE, stats, PURE, 100L, 1L, 200L));
+        Map<String, Supplier<DictionaryPage>> negativeZero = Map.of("d", () -> doubles(-0.0d));
+        FilterPredicate eqPos = FilterApi.eq(FilterApi.doubleColumn("d"), +0.0d);
+        FilterPredicate eqNeg = FilterApi.eq(FilterApi.doubleColumn("d"), -0.0d);
+        for (FilterPredicate predicate : List.of(eqPos, eqNeg)) {
+            assertEquals(
+                predicate.toString(),
+                DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(predicate), block.getColumns(), store(negativeZero)),
+                dropScanning(predicate, block, store(negativeZero), "d")
+            );
+        }
+        assertTrue(dropScanning(eqPos, block, store(negativeZero), "d"));
+        assertFalse(dropScanning(eqNeg, block, store(negativeZero), "d"));
+    }
+
+    public void testInAboveDirectLimitUsesDictionaryFilter() {
+        BlockMetaData block = block(intCol("id", 0, 100));
+        Set<Integer> many = new java.util.HashSet<>();
+        for (int i = 0; i < DictionaryPruning.DIRECT_IN_LIMIT + 1; i++) {
+            many.add(i);
+        }
+        FilterPredicate in = FilterApi.in(FilterApi.intColumn("id"), many);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> ints(1));
+        Map<String, Integer> scans = new HashMap<>();
+        DictionaryPruning.directScansForTests.set(scans);
+        try {
+            assertEquals(
+                DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(in), block.getColumns(), store(pages)),
+                DictionaryPruning.canDrop(in, block, store(pages))
+            );
+        } finally {
+            DictionaryPruning.directScansForTests.remove();
+        }
+        assertTrue(scans.isEmpty());
+    }
+
+    public void testNullDictionaryPageDoesNotDropAndAMissingColumnDoes() {
+        BlockMetaData present = block(longCol("id", 0L, 100L));
+        FilterPredicate eq = FilterApi.eq(FilterApi.longColumn("id"), 9L);
+        RecordingStore unread = store(Map.of("id", () -> null));
+        Map<String, Integer> scans = new HashMap<>();
+        DictionaryPruning.directScansForTests.set(scans);
+        try {
+            assertFalse(DictionaryPruning.canDrop(eq, present, unread));
+            assertFalse(DictionaryFilter.canDrop(eq, present.getColumns(), store(Map.of("id", () -> null))));
+        } finally {
+            DictionaryPruning.directScansForTests.remove();
+        }
+        assertEquals(List.of("id"), unread.reads);
+        assertTrue(scans.isEmpty());
+
+        BlockMetaData missing = block(longCol("other", 0L, 100L));
+        RecordingStore noRead = store(Map.of());
+        assertTrue(DictionaryPruning.canDrop(eq, missing, noRead));
+        assertEquals(List.of(), noRead.reads);
+    }
+
+    public void testShortDictionaryPageFailsLikeDictionaryFilter() {
+        BlockMetaData block = block(longCol("id", 0L, 100L));
+        DictionaryPage shortPage = page(new byte[Integer.BYTES], 1);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> shortPage);
+        FilterPredicate eq = FilterApi.eq(FilterApi.longColumn("id"), 1L);
+        expectThrows(ParquetDecodingException.class, () -> DictionaryPruning.canDrop(eq, block, store(pages)));
+        expectThrows(
+            ParquetDecodingException.class,
+            () -> DictionaryFilter.canDrop(LogicalInverseRewriter.rewrite(eq), block.getColumns(), store(pages))
+        );
+    }
+
+    public void testNonPlainDictionaryEncodingFailsLikeDictionaryFilter() {
+        BlockMetaData block = block(longCol("id", 0L, 100L));
+        byte[] literal = longBytes(9L);
+        DictionaryPage encoded = page(literal, 1, Encoding.RLE);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", () -> encoded);
+        FilterPredicate eq = FilterApi.eq(FilterApi.longColumn("id"), 9L);
+        expectThrows(UnsupportedOperationException.class, () -> DictionaryPruning.canDrop(eq, block, store(pages)));
+        expectThrows(UnsupportedOperationException.class, () -> DictionaryFilter.canDrop(eq, block.getColumns(), store(pages)));
+    }
+
+    public void testDictionaryByteReadFailureDoesNotDrop() {
+        BlockMetaData block = block(longCol("id", 0L, 100L));
+        FilterPredicate eq = FilterApi.eq(FilterApi.longColumn("id"), 9L);
+        Map<String, Supplier<DictionaryPage>> pages = Map.of("id", DictionaryPruningTests::failingLongPage);
+        assertFalse(DictionaryPruning.canDrop(eq, block, store(pages)));
+        assertFalse(DictionaryFilter.canDrop(eq, block.getColumns(), store(pages)));
+    }
+
+    private static DictionaryPage failingLongPage() {
+        InputStream failing = new InputStream() {
+            @Override
+            public int read() throws IOException {
+                throw new IOException("dictionary bytes");
+            }
+        };
+        return new DictionaryPage(BytesInput.from(failing, Long.BYTES), Long.BYTES, 1, Encoding.PLAIN);
+    }
+
+    /** {@code true} when the group is dropped. Asserts the plain scan ran once for {@code column}. */
+    private static boolean dropScanning(FilterPredicate predicate, BlockMetaData block, DictionaryPageReadStore store, String column) {
+        Map<String, Integer> scans = new HashMap<>();
+        DictionaryPruning.directScansForTests.set(scans);
+        try {
+            boolean drop = DictionaryPruning.canDrop(predicate, block, store);
+            assertEquals(predicate.toString(), Map.of(column, 1), scans);
+            return drop;
+        } finally {
+            DictionaryPruning.directScansForTests.remove();
+        }
+    }
+
     private static BlockMetaData block(ColumnChunkMetaData... columns) {
         BlockMetaData block = new BlockMetaData();
         block.setRowCount(100);
@@ -443,6 +642,34 @@ public class DictionaryPruningTests extends ESTestCase {
         return set;
     }
 
+    private static Set<Long> hashSet(long... values) {
+        Set<Long> set = new java.util.HashSet<>();
+        for (long value : values) {
+            set.add(value);
+        }
+        return set;
+    }
+
+    private static DictionaryPage longs(long... values) {
+        return page(longBytes(values), values.length);
+    }
+
+    private static byte[] longBytes(long... values) {
+        ByteBuffer buf = ByteBuffer.allocate(values.length * Long.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (long value : values) {
+            buf.putLong(value);
+        }
+        return buf.array();
+    }
+
+    private static DictionaryPage doubles(double... values) {
+        ByteBuffer buf = ByteBuffer.allocate(values.length * Double.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (double value : values) {
+            buf.putDouble(value);
+        }
+        return page(buf.array(), values.length);
+    }
+
     private static DictionaryPage ints(int... values) {
         ByteBuffer buf = ByteBuffer.allocate(values.length * Integer.BYTES).order(ByteOrder.LITTLE_ENDIAN);
         for (int value : values) {
@@ -460,7 +687,11 @@ public class DictionaryPruningTests extends ESTestCase {
     }
 
     private static DictionaryPage page(byte[] raw, int count) {
-        return new DictionaryPage(BytesInput.from(raw), raw.length, count, Encoding.PLAIN);
+        return page(raw, count, Encoding.PLAIN);
+    }
+
+    private static DictionaryPage page(byte[] raw, int count, Encoding encoding) {
+        return new DictionaryPage(BytesInput.from(raw), raw.length, count, encoding);
     }
 
     private static RecordingStore store(Map<String, Supplier<DictionaryPage>> pages) {

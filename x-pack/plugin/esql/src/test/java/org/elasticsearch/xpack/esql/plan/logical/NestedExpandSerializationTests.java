@@ -12,13 +12,17 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
@@ -69,6 +73,29 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
         }
     }
 
+    /** It exists only on the coordinator. */
+    public void testDatasetExpansionIsNotSerialized() {
+        DatasetNestedExpand expand = datasetExpand(randomChild(0));
+        expectThrows(UnsupportedOperationException.class, () -> expand.writeTo(new BytesStreamOutput()));
+        expectThrows(UnsupportedOperationException.class, expand::getWriteableName);
+    }
+
+    public void testColumnIsPartOfEquality() {
+        LogicalPlan child = randomChild(0);
+        DatasetNestedExpand expand = datasetExpand(child);
+        assertEquals(expand, expand.replaceChild(child));
+        assertEquals(expand.hashCode(), expand.replaceChild(child).hashCode());
+        // Another attribute of the same name
+        assertNotEquals(expand, datasetExpand(child));
+        assertNotEquals(expand.hashCode(), datasetExpand(child).hashCode());
+    }
+
+    private static DatasetNestedExpand datasetExpand(LogicalPlan child) {
+        DatasetField field = DatasetField.list("answers", true, DatasetField.struct("e", true, Map.of()));
+        DatasetFieldAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, Nullability.TRUE, null, false);
+        return new DatasetNestedExpand(Source.EMPTY, child, column, List.of(), List.of());
+    }
+
     public void testRoundTripsChildrenTheTypesOfTwoIndicesMerged() throws IOException {
         SerializationTestUtils.assertSerialization(analyzedExpand("FROM ne_types | NESTED_EXPAND items | KEEP items.small | LIMIT 10"));
     }
@@ -81,7 +108,7 @@ public class NestedExpandSerializationTests extends AbstractLogicalPlanSerializa
     }
 
     public static NestedExpand analyzedExpand(String query) {
-        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         List<NestedExpand> found = new ArrayList<>();
         nestedAnalyzer(NestedExpand.VERSION).query(query).forEachDown(NestedExpand.class, found::add);
         return found.getFirst();

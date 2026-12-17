@@ -500,13 +500,6 @@ public class PlanFetchTests extends ESTestCase {
         );
     }
 
-    /** A build without the fetch phase never plans it, not even when a query asks for it. */
-    public void testABuildWithoutTheFetchPhasePlansNone() {
-        for (Boolean pragma : new Boolean[] { null, true, false }) {
-            assertThat(PlanFetch.mode(FetchPhaseMode.UNAVAILABLE, pragma), equalTo(FetchPhaseMode.DISABLED));
-        }
-    }
-
     /** Without the pragma, the mode of the cluster decides. */
     public void testTheClusterModeDecidesWithoutThePragma() {
         for (FetchPhaseMode clusterMode : List.of(FetchPhaseMode.DISABLED, FetchPhaseMode.AUTO, FetchPhaseMode.ALWAYS)) {

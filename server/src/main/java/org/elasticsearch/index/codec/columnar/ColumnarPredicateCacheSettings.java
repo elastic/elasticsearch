@@ -60,10 +60,35 @@ public final class ColumnarPredicateCacheSettings {
         Property.Dynamic
     );
 
+    /**
+     * The most memory one segment's cache may hold. An entry costs two bits a block of the segment, so this bounds how many
+     * queries a large segment remembers. It applies to the segments opened after it is changed.
+     */
+    public static final Setting<ByteSizeValue> SEGMENT_SIZE = Setting.byteSizeSetting(
+        "indices.columnar.predicate_cache.segment.size",
+        ByteSizeValue.ofBytes(BlockPredicateCache.DEFAULT_MAX_BYTES),
+        ByteSizeValue.ZERO,
+        ByteSizeValue.ofGb(1),
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
+    /**
+     * The most queries one segment's cache remembers, each an entry. It applies to the segments opened after it is changed.
+     */
+    public static final Setting<Integer> SEGMENT_QUERY_COUNT = Setting.intSetting(
+        "indices.columnar.predicate_cache.segment.query.count",
+        BlockPredicateCache.DEFAULT_MAX_ENTRIES,
+        1,
+        1 << 16,
+        Property.NodeScope,
+        Property.Dynamic
+    );
+
     private ColumnarPredicateCacheSettings() {}
 
     public static List<Setting<?>> settings() {
-        return List.of(ENABLED, BLOCK_SIZE, SIZE);
+        return List.of(ENABLED, BLOCK_SIZE, SIZE, SEGMENT_SIZE, SEGMENT_QUERY_COUNT);
     }
 
     private static int parseBlockSize(String value) {
@@ -95,6 +120,10 @@ public final class ColumnarPredicateCacheSettings {
         clusterSettings.addSettingsUpdateConsumer(ENABLED, BLOCK_SIZE, ColumnarPredicateCacheSettings::applyBlock);
         BlockPredicateCache.setMaxTotalBytes(clusterSettings.get(SIZE).getBytes());
         clusterSettings.addSettingsUpdateConsumer(SIZE, size -> BlockPredicateCache.setMaxTotalBytes(size.getBytes()));
+        BlockPredicateCache.setDefaultMaxBytes(clusterSettings.get(SEGMENT_SIZE).getBytes());
+        clusterSettings.addSettingsUpdateConsumer(SEGMENT_SIZE, size -> BlockPredicateCache.setDefaultMaxBytes(size.getBytes()));
+        BlockPredicateCache.setDefaultMaxEntries(clusterSettings.get(SEGMENT_QUERY_COUNT));
+        clusterSettings.addSettingsUpdateConsumer(SEGMENT_QUERY_COUNT, BlockPredicateCache::setDefaultMaxEntries);
     }
 
     private static void applyBlock(boolean enabled, int blockSize) {

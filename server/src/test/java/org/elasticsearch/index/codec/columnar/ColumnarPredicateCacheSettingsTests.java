@@ -31,6 +31,8 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
         // What the settings install is process-wide, so what a test sets must not reach the next.
         BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
         BlockPredicateCache.setMaxTotalBytes(BlockPredicateCache.DEFAULT_MAX_TOTAL_BYTES);
+        BlockPredicateCache.setDefaultMaxEntries(BlockPredicateCache.DEFAULT_MAX_ENTRIES);
+        BlockPredicateCache.setDefaultMaxBytes(BlockPredicateCache.DEFAULT_MAX_BYTES);
     }
 
     private static ClusterSettings clusterSettings(Settings settings) {
@@ -53,6 +55,8 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
         assertTrue(ColumnarPredicateCacheSettings.ENABLED.get(Settings.EMPTY));
         assertEquals(1024, (int) ColumnarPredicateCacheSettings.BLOCK_SIZE.get(Settings.EMPTY));
         assertEquals(ByteSizeValue.ofMb(32), ColumnarPredicateCacheSettings.SIZE.get(Settings.EMPTY));
+        assertEquals(ByteSizeValue.ofMb(1), ColumnarPredicateCacheSettings.SEGMENT_SIZE.get(Settings.EMPTY));
+        assertEquals(128, (int) ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT.get(Settings.EMPTY));
         assertEquals("the defaults are the library's", 1 << BlockPredicateCache.DEFAULT_BLOCK_SHIFT, 1024);
     }
 
@@ -143,5 +147,53 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
                 Settings.builder().put(ColumnarPredicateCacheSettings.SIZE.getKey(), "2gb").build()
             )
         );
+    }
+
+    public void testSegmentLimitsMustBeInRange() {
+        for (String invalid : new String[] { "0", "-1", Integer.toString((1 << 16) + 1), "abc" }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT.get(
+                    Settings.builder().put(ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT.getKey(), invalid).build()
+                )
+            );
+        }
+        for (String invalid : new String[] { "-1b", "2gb" }) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> ColumnarPredicateCacheSettings.SEGMENT_SIZE.get(
+                    Settings.builder().put(ColumnarPredicateCacheSettings.SEGMENT_SIZE.getKey(), invalid).build()
+                )
+            );
+        }
+    }
+
+    /** A segment opened after the limits are set holds no more queries, and no more bytes, than they allow. */
+    public void testSegmentLimitsApplyToSegmentsOpenedAfterwards() {
+        // Set while running, so that clearing it goes back to the default and not to a value the node started with.
+        final ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ColumnarPredicateCacheSettings.install(clusterSettings);
+        clusterSettings.applySettings(Settings.builder().put(ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT.getKey(), 2).build());
+        try (BlockPredicateCache cache = BlockPredicateCache.createDefault(MAX_DOC)) {
+            for (String key : new String[] { "a", "b", "c" }) {
+                assertNotNull(cache.states(key));
+            }
+            assertEquals("the oldest made room for the third", 2, cache.size());
+        }
+
+        // A segment too small to hold one entry remembers nothing.
+        clusterSettings.applySettings(Settings.builder().put(ColumnarPredicateCacheSettings.SEGMENT_SIZE.getKey(), "0b").build());
+        try (BlockPredicateCache cache = BlockPredicateCache.createDefault(MAX_DOC)) {
+            assertNull(cache.states("a"));
+        }
+
+        // Back to the defaults, which hold more than two.
+        clusterSettings.applySettings(Settings.EMPTY);
+        try (BlockPredicateCache cache = BlockPredicateCache.createDefault(MAX_DOC)) {
+            for (String key : new String[] { "a", "b", "c" }) {
+                assertNotNull(cache.states(key));
+            }
+            assertEquals(3, cache.size());
+        }
     }
 }

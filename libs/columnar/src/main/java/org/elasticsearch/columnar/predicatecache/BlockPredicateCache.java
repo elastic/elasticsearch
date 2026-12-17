@@ -103,10 +103,31 @@ public final class BlockPredicateCache implements Releasable {
         defaultBlockShift = checked(blockShift);
     }
 
+    /**
+     * The most entries, and the most bytes, a segment's cache is built to hold. Set like {@link #defaultBlockShift}, and like it
+     * they apply to the segments opened after they are set.
+     */
+    private static volatile int defaultMaxEntries = DEFAULT_MAX_ENTRIES;
+    private static volatile long defaultMaxBytes = DEFAULT_MAX_BYTES;
+
+    public static void setDefaultMaxEntries(int maxEntries) {
+        if (maxEntries < 1) {
+            throw new IllegalArgumentException("a segment's cache holds at least one entry, not [" + maxEntries + "]");
+        }
+        defaultMaxEntries = maxEntries;
+    }
+
+    public static void setDefaultMaxBytes(long maxBytes) {
+        if (maxBytes < 0) {
+            throw new IllegalArgumentException("a limit of [" + maxBytes + "] bytes is not a size");
+        }
+        defaultMaxBytes = maxBytes;
+    }
+
     /** The cache a segment of {@code maxDoc} documents starts with, or null when caching is off. */
     public static BlockPredicateCache createDefault(int maxDoc) {
         final int shift = defaultBlockShift;
-        return shift == 0 ? null : new BlockPredicateCache(maxDoc, shift, DEFAULT_MAX_ENTRIES);
+        return shift == 0 ? null : new BlockPredicateCache(maxDoc, shift, defaultMaxEntries, defaultMaxBytes);
     }
 
     private final int maxDoc;

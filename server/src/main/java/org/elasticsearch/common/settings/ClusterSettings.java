@@ -286,6 +286,8 @@ public final class ClusterSettings extends AbstractScopedSettings {
         ColumnarPredicateCacheSettings.ENABLED,
         ColumnarPredicateCacheSettings.BLOCK_SIZE,
         ColumnarPredicateCacheSettings.SIZE,
+        ColumnarPredicateCacheSettings.SEGMENT_SIZE,
+        ColumnarPredicateCacheSettings.SEGMENT_QUERY_COUNT,
         IndicesService.INDICES_ID_FIELD_DATA_ENABLED_SETTING,
         IndicesService.WRITE_DANGLING_INDICES_INFO_SETTING,
         Store.STORE_METRICS_ENABLED_SETTING,

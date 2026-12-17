@@ -320,19 +320,17 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // row through. A YES conjunct would then never be re-checked and the query would keep every row of
         // the widened file; retaining it in the FilterExec re-checks it on the cast page. RECHECK and NO
         // conjuncts already end up in the remainder, so this only adds the YES ones.
-        //
-        // Conjuncts on anything below an expanded column are held too: the reader filters file rows, before it expands them.
         Set<String> partitionColumnNames = externalExec.partitionColumnNames();
         Set<String> castColumnNames = externalExec.reconciliationCastColumnNames(referencedColumnNames(filters, partitionColumnNames));
-        List<Expression> heldConjuncts = new ArrayList<>();
+        List<Expression> partitionConjuncts = new ArrayList<>();
         List<Expression> castConjuncts = new ArrayList<>();
         List<Expression> pushableCandidates = new ArrayList<>();
-        if (partitionColumnNames.isEmpty() && castColumnNames.isEmpty() && externalExec.expandedColumns().isEmpty()) {
+        if (partitionColumnNames.isEmpty() && castColumnNames.isEmpty()) {
             pushableCandidates = filters;
         } else {
             for (Expression filter : filters) {
-                if (referencesAnyColumn(filter, partitionColumnNames) || externalExec.referencesBelowExpandedColumns(filter)) {
-                    heldConjuncts.add(filter);
+                if (referencesAnyColumn(filter, partitionColumnNames)) {
+                    partitionConjuncts.add(filter);
                 } else {
                     pushableCandidates.add(filter);
                     if (referencesAnyColumn(filter, castColumnNames)) {
@@ -386,9 +384,9 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
                 PhysicalNames.translateExpressionNames(result.pushedExpressions(), toLogical)
             );
 
-            // Combine the held conjuncts (always kept) with the SPI's remainder (mapped back to logical), if any,
+            // Combine partition conjuncts (always kept) with the SPI's remainder (mapped back to logical), if any,
             // and the conjuncts over reconciliation-cast columns the SPI did not already hand back.
-            List<Expression> remainder = new ArrayList<>(heldConjuncts);
+            List<Expression> remainder = new ArrayList<>(partitionConjuncts);
             if (result.hasRemainder()) {
                 List<Expression> spiRemainder = result.remainder().stream().filter(e -> derivedBounds.contains(e) == false).toList();
                 remainder.addAll(PhysicalNames.translateExpressionNames(spiRemainder, toLogical));

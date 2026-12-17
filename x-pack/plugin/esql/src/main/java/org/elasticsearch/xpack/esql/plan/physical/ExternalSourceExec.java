@@ -1450,11 +1450,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         return ExpandedColumns.isBelow(expandedColumns, columnName, declaredReadSpec.renames());
     }
 
-    /** Whether {@code expression} reads a field of a column this scan expands, which the reader cannot filter on. */
-    public boolean referencesBelowExpandedColumns(Expression expression) {
-        return ExpandedColumns.referencesBelow(expandedColumns, expression, declaredReadSpec.renames());
-    }
-
     public ExternalSourceExec withExpandedColumns(List<DatasetField> newExpandedColumns) {
         return new ExternalSourceExec(
             source(),

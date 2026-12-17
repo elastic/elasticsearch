@@ -84,6 +84,27 @@ public class EntryBitsTests extends ESTestCase {
         }
     }
 
+    /** Entries that are dropped as fast as they come are moved down in the array, so it stops growing. */
+    public void testChargeSettlesWhenEntriesAreDropped() {
+        try (EntryBits bits = new EntryBits(breaker)) {
+            bits.append(randomLong(), 64);
+            for (int i = 0; i < 100; i++) {
+                bits.append(randomLong(), 64);
+                bits.drop(64);
+            }
+            long settled = breaker.getUsed();
+            for (int i = 0; i < 10_000; i++) {
+                long word = randomLong();
+                bits.append(word, 64);
+                bits.drop(64);
+                assertEquals(64, bits.size());
+                assertEquals((word & 1) != 0, bits.get(0));
+            }
+            assertEquals(settled, breaker.getUsed());
+        }
+        assertEquals(0, breaker.getUsed());
+    }
+
     public void testGrowthIsCharged() {
         CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(4096));
         try (EntryBits bits = new EntryBits(limited)) {

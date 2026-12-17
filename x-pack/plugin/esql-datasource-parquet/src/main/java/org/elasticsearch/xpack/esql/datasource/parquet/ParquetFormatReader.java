@@ -68,6 +68,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -1406,7 +1407,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 decryptor.setFileCryptoMetaData(crypto.getEncryption_algorithm(), true, crypto.getKey_metadata());
                 metadata = converter.readParquetMetadata(in, options.getMetadataFilter(), decryptor, true, 0);
             }
-            return new ParsedParquetFooter(metadata, converter.exactness());
+            return new ParsedParquetFooter(metadata, converter.exactness(), footerStart);
         } finally {
             if (allocatedFooterBuffer != null) {
                 options.getAllocator().release(allocatedFooterBuffer);
@@ -2686,7 +2687,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ioWatermark
         );
         long footerStartNanos = System.nanoTime();
-        ParquetFileReader reader = openParquetFileCached(object, parquetInputFile, readOptionsBuilder().build(), counters);
+        ParsedParquetFooter parsedFooter = loadFooter(object, parquetInputFile, counters);
+        ParquetFileReader reader = openParquetFile(object, parquetInputFile, readOptionsBuilder().build(), parsedFooter.metadata());
         if (counters != null) {
             counters.addFooterRead(System.nanoTime() - footerStartNanos, sizeOrZero(object), reader.getFooter().getBlocks().size());
         }
@@ -2702,7 +2704,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // extractor scopes itself to the same set of row groups. {@link #readRange} below
             // threads the unranged footer separately so the extractor can address rows in the
             // file's full address space even on a range-restricted scan.
-            reader.getFooter(),
+            parsedFooter,
             // Full-file reads need no per-block file-global offset override — the iterator's
             // own row-group ordering already matches the file footer.
             null,
@@ -3304,17 +3306,18 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // ParquetFileReader.open with a range only retains blocks whose midpoint falls in the
         // range, making getFooter() unusable for other splits — so we must always derive the
         // range-filtered metadata from the unranged full footer via filterBlocksByRange.
-        ParquetMetadata fullFooter;
-        if (context.fileContext() instanceof ParquetMetadata cachedFooter) {
-            fullFooter = cachedFooter;
+        ParsedParquetFooter parsedFooter;
+        if (context.fileContext() instanceof ParsedParquetFooter cached) {
+            parsedFooter = cached;
         } else {
-            long footerStartNanos = System.nanoTime();
-            fullFooter = loadFooter(object, parquetInputFile, counters).metadata();
+            long t0 = System.nanoTime();
+            parsedFooter = loadFooter(object, parquetInputFile, counters);
             if (counters != null) {
-                counters.addFooterRead(System.nanoTime() - footerStartNanos, sizeOrZero(object), fullFooter.getBlocks().size());
+                counters.addFooterRead(System.nanoTime() - t0, sizeOrZero(object), parsedFooter.metadata().getBlocks().size());
             }
         }
-        context.setFileContext(fullFooter);
+        context.setFileContext(parsedFooter);
+        ParquetMetadata fullFooter = parsedFooter.metadata();
         ParquetMetadata rangeMetadata = filterBlocksByRange(fullFooter, rangeStart, rangeEnd);
         ParquetFileReader reader = openParquetFile(object, parquetInputFile, rangeOptions, rangeMetadata);
         // For range-restricted reads the iterator only sees a subset of the file's blocks, but
@@ -3342,7 +3345,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // The deferred extractor scopes itself to the file's full footer rather than the
             // range-filtered subset, so the produced extractor can resolve any file-global
             // identity even one that lands outside this split's row groups.
-            fullFooter,
+            parsedFooter,
             rangeBlockGlobalOffsets,
             // fullFooter was resolved (and stashed into the context) above, so the re-open path
             // always reuses it rather than risk a re-parse through the no-footer overload.
@@ -3409,7 +3412,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         int batchSize,
         int rowLimit,
         List<DatasetField> resolvedAttributes,
-        ParquetMetadata fullFooter,
+        ParsedParquetFooter fullFooter,
         long[] rangeBlockGlobalOffsets,
         FilteredReopener reopener,
         ErrorPolicy errorPolicy,
@@ -3561,7 +3564,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         FilterCompat.Filter recordFilter,
         @Nullable FilterPredicate pruningPredicate,
         long[] rowGroupFirstRowGlobalOverride,
-        ParquetMetadata fullFooter,
+        ParsedParquetFooter fullFooter,
         ErrorPolicy errorPolicy,
         @Nullable Consumer<String> warningSink,
         @Nullable SharedErrorBudget sharedErrorBudget,
@@ -3659,6 +3662,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
+        ParquetBloomProbe.Request selectiveBloom = null;
         // Footer-only STATISTICS, then preload dictionary/bloom only where those levels can still
         // drop a group. Dictionary pages are the columns DictionaryPruning selects: a range whose
         // bounds do not already decide the leaf, and a large dictionary. An exact bound that
@@ -3683,6 +3687,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             bloomUseful = new boolean[blocks.size()];
             dictionaryColumns = new ArrayList<>(Collections.nCopies(blocks.size(), Set.<String>of()));
             FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful, dictionaryColumns);
+            long fs = fullFooter.footerStart();
+            var cands = fs > 0L
+                ? ParquetBloomProbe.extractCandidates(pushedExpressions, reader.getFileMetaData().getSchema(), declaredDateFormats)
+                : List.<ParquetBloomProbe.Candidate>of();
+            selectiveBloom = cands.isEmpty() ? null : new ParquetBloomProbe.Request(cands, filterPredicate, fs);
         }
         PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preload(
             reader,
@@ -3699,7 +3708,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dictUseful,
             bloomUseful,
             dictionaryColumns,
-            statsSurvivors != null ? statsSurvivors : pruningSurvivors
+            statsSurvivors != null ? statsSurvivors : pruningSurvivors,
+            selectiveBloom
         );
         boolean metadataHandedOff = false;
         try {
@@ -3717,6 +3727,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     dictionaryColumns,
                     pruningSurvivors,
                     preloadedMetadata.preWarmedChunks(),
+                    preloadedMetadata,
                     fileLocation,
                     counters,
                     false
@@ -3825,7 +3836,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 triviallyPassesTemporalBounds,
                 triviallyPassesNonNegativeLongs,
                 this,
-                fullFooter,
+                fullFooter.metadata(),
                 dynamicThreshold,
                 resolveDynamicThresholdColumn(fileSchema, dynamicThreshold),
                 counters,
@@ -4037,6 +4048,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dictionaryColumns,
             null,
             preWarmedChunks,
+            null,
             fileLocation,
             counters,
             true
@@ -4084,6 +4096,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         @Nullable List<Set<String>> dictionaryColumns,
         @Nullable boolean[] pruningSurvivors,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        @Nullable PreloadedRowGroupMetadata preloadedMetadata,
         String fileLocation,
         @Nullable ParquetReaderCounters counters,
         boolean recordRowGroupFiltered
@@ -4120,8 +4133,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 if (bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
                     bloomCandidates.add(block);
                 } else {
-                    flags[i] = true;
-                    bloomSkipped++;
+                    ProbeResult selective = preloadedMetadata == null
+                        ? ProbeResult.NOT_APPLICABLE
+                        : preloadedMetadata.selectiveBloomResult(i);
+                    if (selective == ProbeResult.NOT_APPLICABLE) {
+                        flags[i] = true;
+                        bloomSkipped++;
+                    } else {
+                        flags[i] = selective != ProbeResult.DEFINITE_MISS;
+                    }
                 }
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);

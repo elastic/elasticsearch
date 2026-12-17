@@ -59,6 +59,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
@@ -636,6 +637,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         ).acceptedPragmaRisks(true);
         ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
         try {
+            assertTrue("victim must have pulled splits from broker", gate.victimPullSeen().await(30, TimeUnit.SECONDS));
             assertTrue("victim must request at least a 2nd exchange page", secondPageRequested.await(30, TimeUnit.SECONDS));
             assertTrue("victim must have pulled splits from broker", gate.victimPulled().get());
             victimDisconnected.set(true);
@@ -712,12 +714,15 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                         if (resp.splits().isEmpty() == false) {
                             victimPulled.set(true);
                             victimPullSeen.countDown();
+                        }
+                    }, resp -> {
+                        if (resp.splits().isEmpty() == false) {
                             releaseDeferred.run();
                         }
                     }), task);
                     return;
                 }
-                TransportChannel delegate = eofLatch == null ? channel : notifyChannel(channel, resp -> {
+                TransportChannel delegate = eofLatch == null ? channel : notifyChannel(channel, resp -> {}, resp -> {
                     if (resp.eof()) {
                         eofLatch.countDown();
                     }
@@ -785,7 +790,8 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
     private static TransportChannel notifyChannel(
         TransportChannel channel,
-        java.util.function.Consumer<NextExternalSplitsResponse> onResp
+        Consumer<NextExternalSplitsResponse> beforeSend,
+        Consumer<NextExternalSplitsResponse> afterSend
     ) {
         return new TransportChannel() {
             @Override
@@ -800,17 +806,23 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
             @Override
             public void sendResponse(TransportResponse response) {
+                if (response instanceof NextExternalSplitsResponse resp) {
+                    beforeSend.accept(resp);
+                }
                 channel.sendResponse(response);
                 if (response instanceof NextExternalSplitsResponse resp) {
-                    onResp.accept(resp);
+                    afterSend.accept(resp);
                 }
             }
 
             @Override
             public void sendResponse(TransportResponse response, CircuitBreaker breaker) {
+                if (response instanceof NextExternalSplitsResponse resp) {
+                    beforeSend.accept(resp);
+                }
                 channel.sendResponse(response, breaker);
                 if (response instanceof NextExternalSplitsResponse resp) {
-                    onResp.accept(resp);
+                    afterSend.accept(resp);
                 }
             }
 

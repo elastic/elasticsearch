@@ -665,7 +665,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
-                // Built once: the pruning conditions and every file's projection both ask it of the scan's columns.
+                // Built once and shared: both the pruning conditions and every file's projection use it.
                 Map<String, String> renames = context.declaredReadSpec().renames();
                 boolean expands = context.expandedColumns().isEmpty() == false;
                 Predicate<String> belowExpandedColumn = expands
@@ -675,7 +675,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
-                // On the base reader: every per-file reader the operator factory derives from it keeps the expansion.
+                // Set on the base reader, so every per-file reader the operator factory derives from it keeps the expansion.
                 if (expands) {
                     format = format.withExpansion(context.expandedColumns());
                 }
@@ -742,14 +742,14 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // Additionally, deferred extraction is disabled when skip_row is active with declared-type
                 // coercion columns: the extractor runs after the page shape is fixed and cannot drop rows
                 // that fail coercion; the columnar iterator must do the filtering at emit time instead.
-                // Nor does a read that expands read any column late: every column is read with the elements.
+                // A read that expands defers no column either: every column is read together with the elements.
                 boolean deferredExtraction = format instanceof ColumnExtractorAware
                     && context.deferredExtraction()
                     && dropsRowsOnCoercionFailure == false
                     && expands == false;
 
-                // Once per read, so the two stats arguments below cannot straddle a toggle. An expanding read harvests nothing:
-                // its rows are elements, and a count of them recorded as the file's would answer a later COUNT(*) wrongly.
+                // Once per read, so the two stats arguments below cannot straddle a toggle. A read that expands harvests
+                // nothing. Its rows are elements, so their count recorded as the file's row count would break a later COUNT(*).
                 boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && expands == false;
 
                 wirePagedRefill(context);
@@ -1019,8 +1019,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
         Map<String, String> renames = context.declaredReadSpec().renames();
         Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
         for (Attribute attr : attrs) {
-            // A column below an expanded column binds no condition: the reader matches conditions against the file's own
-            // columns and statistics, which do not have it.
+            // A column below a column to expand, such as items.qty, binds no condition. The reader matches conditions
+            // against the file's own columns and statistics, and those do not include it.
             if (isDataFieldBinding(attr)
                 && (partitionCols == null || partitionCols.contains(attr.name()) == false)
                 && belowExpandedColumn.test(attr.name()) == false) {

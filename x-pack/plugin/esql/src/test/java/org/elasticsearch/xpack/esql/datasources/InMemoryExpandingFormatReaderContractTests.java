@@ -13,7 +13,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.util.List;
 
-/** The shared expansion cases against the reader the planning side's tests read with. */
+/** Runs the shared expansion cases against the in-memory reader that the planner tests use. */
 public class InMemoryExpandingFormatReaderContractTests extends ExpansionContractTestCase {
 
     @Override

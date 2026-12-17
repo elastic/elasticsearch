@@ -88,7 +88,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private final FileList fileList;
     // Coordinator-only — not serialized. Drives FileSplit.readSchema + UBN SchemaAdaptingIterator.
     private final Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap;
-    // Registered dataset identifier (from FROM <dataset>), or null for a source read by path. Threaded
+    // Registered dataset identifier (from FROM <dataset>), or null for inline EXTERNAL. Threaded
     // to the operator factory so the per-file _index synthesizer can emit the user-facing name.
     @Nullable
     private final String datasetName;
@@ -393,8 +393,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation reads a path rather than
-     * a dataset. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
+     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
+     * {@code EXTERNAL} command path. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
      */
     @Nullable
     public String datasetName() {
@@ -539,8 +539,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
 
     @Override
     public List<Object> nodeProperties() {
-        // metadata.config() may carry SecureString (dataset path) or plaintext String (a source
-        // read by path) secrets. Keep them out of EXPLAIN / debug-log
+        // metadata.config() may carry SecureString (dataset path) or plaintext String (inline
+        // EXTERNAL path) secrets. Keep them out of EXPLAIN / debug-log
         // output. fileList and schemaMap are coordinator-only state, also omitted here.
         return List.of(sourcePath, output);
     }

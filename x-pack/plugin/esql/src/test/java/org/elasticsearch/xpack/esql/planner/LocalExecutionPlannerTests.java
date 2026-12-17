@@ -513,7 +513,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             .withExpandedColumns(List.of(ITEMS));
     }
 
-    /** The scan's column reaches the reader's context, in a form the reader can expand, beside the scan's columns. */
+    /** The column to expand reaches the reader's context next to the scan's columns, in a form the reader accepts. */
     public void testScanThatExpandsAColumnPassesItToTheReader() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(capturingRegistry(captured));
@@ -531,7 +531,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         ExpansionRequest.of(captured.get().expandedColumns().getFirst());
     }
 
-    /** Two columns to expand reach the reader's context as the scan holds them, in the scan's order. */
+    /** Two columns to expand reach the reader's context in the scan's order. */
     public void testScanThatExpandsTwoColumnsPassesThemInItsOrder() throws IOException {
         DatasetField tags = listOfStructs("tags", "code", DataType.KEYWORD);
         List<Attribute> attributes = List.of(
@@ -563,8 +563,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
-     * A scan narrowed to no element field reads no column at all, and the column still reaches the reader, so that it counts
-     * one row per element rather than one per file row.
+     * A scan narrowed to no element field projects no column at all. The column to expand still reaches the reader, so the
+     * read gives one row per element rather than one per file row.
      */
     public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
@@ -600,7 +600,10 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertEquals(List.of(), captured.get().expandedColumns());
     }
 
-    /** A source factory that hands no column to a reader's withExpansion refuses the scan rather than read it unexpanded. */
+    /**
+     * The planner refuses a scan that expands when its source type is not the file source. Only the file source hands the
+     * columns to the reader, so any other would read the scan without expanding it.
+     */
     public void testScanThatExpandsAColumnIsRefusedByASourceThatCannotExpand() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(
@@ -665,8 +668,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     /**
-     * Captures the context the planner builds, before the registry dispatches it, and answers as the file factory would: the
-     * file factory, the only one that expands, is not reachable from this package.
+     * Captures the context the planner builds and claims to be the file source, the only one that expands. The real file
+     * source factory is not reachable from this package.
      */
     private static OperatorFactoryRegistry capturingRegistry(AtomicReference<SourceOperatorContext> captured) {
         SourceOperatorFactoryProvider provider = capturingProvider(captured);

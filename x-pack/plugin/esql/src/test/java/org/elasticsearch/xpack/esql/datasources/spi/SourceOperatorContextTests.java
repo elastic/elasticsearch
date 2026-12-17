@@ -85,7 +85,7 @@ public class SourceOperatorContextTests extends ESTestCase {
         assertEquals(older, builder.minTransportVersion(older).build().minTransportVersion());
     }
 
-    /** Unset, a context expands nothing; set, it keeps its own copy of the columns. */
+    /** A context expands nothing by default. When set, it keeps its own immutable copy of the columns. */
     public void testExpandedColumns() {
         SourceOperatorContext.Builder builder = SourceOperatorContext.builder()
             .sourceType("file")

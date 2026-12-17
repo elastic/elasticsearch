@@ -3398,6 +3398,38 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(recordedBulksPerPage(), empty());
     }
 
+    /**
+     * Assert a page records no bulks per page when the job finishes after its first bulk was built and released the rest of the page,
+     * because the page didn't end on that bulk.
+     */
+    public void testJobFinishingWhileTheFirstBulkIsPreparedRecordsNoBulksPerPage() {
+        recordMetrics();
+        setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
+        final var action = new AtomicReference<DummyAsyncBulkByPaginatedSearchAction>();
+        final var finishOnce = new AtomicBoolean();
+        // The bulk's timeout is read after the rest of the page is handed to finishHim and before the bulk is sent
+        testRequest = new DummyAbstractBulkByPaginatedSearchRequest(new SearchRequest()) {
+            @Override
+            public TimeValue getTimeout() {
+                if (finishOnce.compareAndSet(false, true)) {
+                    action.get().finishHim(null);
+                }
+                return super.getTimeout();
+            }
+        };
+        action.set(new PageAction(NoopCircuitBreaker.INSTANCE));
+
+        final var page = page(10, DOC_SOURCE_BYTES);
+        action.get().setCurrentPaginatedSearchResponseForTests(page.consumable());
+
+        // Prepared on this thread so the recording has happened by the time it returns
+        action.get().prepareBulkRequest(System.nanoTime(), page.consumable());
+
+        assertThat(finishOnce.get(), equalTo(true));
+        assertThat(listener.isDone(), equalTo(true));
+        assertThat(recordedBulksPerPage(), empty());
+    }
+
     private static final int DOC_SOURCE_BYTES = 990;
 
     /** Fits three docs of {@link #DOC_SOURCE_BYTES} bytes, since each entry costs its source plus 50 bytes of overhead. */

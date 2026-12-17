@@ -96,7 +96,7 @@ Mapped fields are returned as columns as usual. Every unmapped field is returned
 - **Partially mapped fields behave as in `LOAD`.** Where a field is mapped in some of the queried indices only, {{esql}} reads it from the mapping where it exists and from `_source` where it doesn't, as long as the value can be converted to the type of the field. For a field whose type has no implicit conversion from `keyword`, such as `text`, the column is `null` for the documents of an index that doesn't map it, and a warning says so. For the documents of an index that doesn't map the field, the field stays part of `_unmapped_fields` either way, with its value from `_source`.
 
 :::{note}
-`_unmapped_fields` isn't a reserved name. If your query already has a column named `_unmapped_fields`, because the query refers to or creates it, because a view outputs it, or because an index maps a field of that name, that column is used instead and the unmapped fields aren't returned in it. A mapped field of that name does this for every index in the same `FROM`, and renaming the column doesn't bring the `_unmapped_fields` column back.
+`_unmapped_fields` isn't a reserved name. If your query already has a column with that name (because the query references or creates it, a view outputs it, or an index maps it), {{esql}} uses that column instead and omits the unmapped fields. A mapped `_unmapped_fields` field suppresses unmapped fields for every index in the same `FROM`, and renaming the column doesn't restore them.
 :::
 
 `LOAD_ALL` is a technical preview. For what it doesn't support yet, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).

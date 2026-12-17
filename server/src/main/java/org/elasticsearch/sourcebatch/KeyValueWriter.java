@@ -13,6 +13,7 @@ import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.common.util.ByteUtils;
 import org.elasticsearch.simdjson.SimdJsonSupport;
 import org.elasticsearch.simdjson.Utf8Value;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -22,7 +23,7 @@ import java.util.Objects;
  * Incremental serializer for KEY_VALUE binary blobs ({@code key_length(i32) + key + type(u8) + data}).
  * Wire format matches {@link SourceBatchEncodeHelper#serializeKeyValue}.
  */
-public final class KeyValueWriter {
+public final class KeyValueWriter implements ObjectFieldSink {
 
     private byte[] buffer = new byte[64];
     private int length;
@@ -110,6 +111,41 @@ public final class KeyValueWriter {
     public void writeNestedObjectField(String fieldName, byte[] nestedKvBytes) {
         writeKey(fieldName);
         writeNestedObjectValue(nestedKvBytes);
+    }
+
+    @Override
+    public void longField(ObjectField field, long value) {
+        writeLongField(field.name(), value);
+    }
+
+    @Override
+    public void doubleField(ObjectField field, double value) {
+        writeDoubleField(field.name(), value);
+    }
+
+    @Override
+    public void stringField(ObjectField field, XContentString.UTF8Bytes value) {
+        writeStringField(field.name(), value.bytes(), value.offset(), value.length());
+    }
+
+    @Override
+    public void nullField(ObjectField field) {
+        writeNullField(field.name());
+    }
+
+    @Override
+    public void longArrayField(ObjectField field, long[] values, int count) {
+        writeFixedArrayField(field.name(), SourceValueType.LONG, values, count);
+    }
+
+    @Override
+    public void doubleArrayField(ObjectField field, long[] rawBits, int count) {
+        writeFixedArrayField(field.name(), SourceValueType.DOUBLE, rawBits, count);
+    }
+
+    private void writeFixedArrayField(String name, byte type, long[] values, int count) {
+        byte[] packed = SourceBatchEncodeHelper.packFixedArray(type, values, new Object[count], count);
+        writeArrayField(name, new SourceBatchEncodeHelper.PackedArray(SourceValueType.FIXED_ARRAY, packed, null));
     }
 
     /** Opens a nested object field; call {@link #endObjectField()} when done. */

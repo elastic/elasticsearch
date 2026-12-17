@@ -16,7 +16,8 @@ import org.elasticsearch.core.Releasable;
  * {@code token} is valid only with the same directory, name prefix, recursive flag, and provider
  * config that produced it. On a parallel slot fan-out reducing scan, {@code slotIndex} names the
  * next slot to emit, {@code token} is that slot's continuation token (or {@code null} when starting
- * a new slot), and {@code fanOut} holds the coordinator's live parallel slot buffer. Every
+ * a new slot), and {@code fanOut} holds the coordinator's live parallel slot buffer; with a
+ * {@code CachedListingPager}, {@code slotIndex} is the next slice offset and {@code token == null}. Every
  * subsequent resume emitted during a fan-out must carry the exact same {@code fanOut} instance
  * because {@code ExternalSliceQueue} retains and closes only the initial continuation's handle; do
  * not copy a resume or swap in a different coordinator.
@@ -25,13 +26,34 @@ import org.elasticsearch.core.Releasable;
  * filters, used as the eager / paged-LIMIT {@code max_discovered_files} counter. Streamed
  * reducers count resident unclaimed files instead, so a STATS over a large glob is not capped by
  * the sum of every page.
+ * {@code prefixChainId} identifies the cached prefix chain ({@code > 0}) for live tail extension
+ * and token-rejection invalidation, or {@code -1L} when caching was disabled, the provider lacks
+ * durable continuation, or page-1 prefix publication was declined. Never carries a partition
+ * generation.
  */
-public record ListingResume(@Nullable String token, long listedSoFar, long keptSoFar, int slotIndex, @Nullable Releasable fanOut) {
+public record ListingResume(
+    @Nullable String token,
+    long listedSoFar,
+    long keptSoFar,
+    int slotIndex,
+    @Nullable Releasable fanOut,
+    long prefixChainId
+) {
     /** Sentinel {@code slotIndex} for single-prefix paged listing (non-fan-out). */
     public static final int NO_SLOT = -1;
 
     public ListingResume(String token, long listedSoFar, long keptSoFar) {
-        this(token, listedSoFar, keptSoFar, NO_SLOT, null);
+        this(token, listedSoFar, keptSoFar, NO_SLOT, null, -1L);
+    }
+
+    public ListingResume(@Nullable String token, long listedSoFar, long keptSoFar, int slotIndex, @Nullable Releasable fanOut) {
+        this(token, listedSoFar, keptSoFar, slotIndex, fanOut, -1L);
+    }
+
+    public ListingResume withPrefixChainId(long prefixChainId) {
+        return this.prefixChainId == prefixChainId
+            ? this
+            : new ListingResume(token, listedSoFar, keptSoFar, slotIndex, fanOut, prefixChainId);
     }
 
     public ListingResume {

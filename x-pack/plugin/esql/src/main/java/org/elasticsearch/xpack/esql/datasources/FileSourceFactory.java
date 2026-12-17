@@ -7,19 +7,20 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
+import org.elasticsearch.xpack.esql.datasources.cache.DatasetIdentity;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
@@ -41,7 +43,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
-import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
@@ -71,6 +72,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
@@ -631,17 +633,32 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StorageProvider storage;
             Closeable onClose = null;
             boolean transferred = false;
+            // The storage identity the resolver folded into this source's cache records: set when the lease is
+            // borrowed, which precedes any read and so any statistics contribution.
+            SetOnce<String> storageIdentity = new SetOnce<>();
             try {
                 if (config != null && config.isEmpty() == false) {
                     // Borrow on first storage use (operator get()), not at factory build, so a
                     // planned-but-never-started driver does not pin an SDK client forever.
-                    storage = new DeferredPoolLease(
-                        () -> storageRegistry.createProvider(path.scheme(), settings, ExternalSourceResolver.storageConfig(config))
-                    );
+                    storage = new DeferredPoolLease(() -> {
+                        Configured<StorageProvider> configured = storageRegistry.createProviderTrackingConsumedKeys(
+                            path.scheme(),
+                            settings,
+                            ExternalSourceResolver.storageConfig(config)
+                        );
+                        storageIdentity.trySet(configured.identity());
+                        return configured.value();
+                    });
                     onClose = storage;
                 } else {
                     storage = storageRegistry.provider(path);
+                    storageIdentity.set("");
                 }
+                // Same inputs, same derivation as ExternalSourceResolver#datasetIdentity, so the coordinator can match it.
+                String coordinatorIdentity = coordinatorIdentity(ExternalSourceResolver.storageConfig(config));
+                Supplier<String> statsProducer = () -> storageIdentity.get() == null
+                    ? null
+                    : DatasetIdentity.producerOf(storageIdentity.get(), coordinatorIdentity);
 
                 FormatReader prototype = formatRegistry.byName(
                     FormatNameResolver.datasetFormat(config, datasetResource(context), formatRegistry)
@@ -780,6 +797,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .readConfigFingerprinter(schema -> ReadConfigFingerprint.of(schema, context.declaredReadSpec()))
                     // For the split-less rails, which read one whole file and so have no per-split schema.
                     .unifiedReadSchema(context.unifiedSchema() == null ? null : context.unifiedSchema().attributes())
+                    .statsProducer(statsProducer)
                     .build();
                 transferred = true;
                 return built;
@@ -787,6 +805,44 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 if (transferred == false) {
                     IOUtils.closeWhileHandlingException(onClose);
                 }
+            }
+        };
+    }
+
+    static ActionListener<SplitDiscoveryResult> coalescingRefillListener(
+        ListingContinuation cont,
+        ExternalSliceQueue queue,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(SplitDiscoveryResult result) {
+                final SplitDiscoveryResult coalesced;
+                try {
+                    coalesced = coalesceRefillPage(result, queue.coalesceFloor());
+                } catch (Throwable t) {
+                    try {
+                        Releasables.close(result.planningReservation());
+                    } catch (Throwable closeErr) {
+                        if (t != closeErr) {
+                            t.addSuppressed(closeErr);
+                        }
+                    } finally {
+                        listener.onFailure(
+                            SplitDiscoveryPhase.wrapDiscoveryFailure(cont, t instanceof Exception e ? e : new RuntimeException(t))
+                        );
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    return;
+                }
+                listener.onResponse(coalesced);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
             }
         };
     }
@@ -817,19 +873,20 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     restorable,
                     cont.planningIo(),
                     ActionListener.wrap(listed -> {
-                        try {
-                            ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
-                                Releasables.close(listed.listingReservation());
-                                listener.onFailure(e);
-                            });
-                            runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
+                        ActionListener<SplitDiscoveryResult> wrapped = coalescingRefillListener(cont, queue, listener);
+                        FileSplitProvider.runWithListingLease(
+                            io,
+                            restorable,
+                            cancelled,
+                            cont.planningIo(),
+                            listed.listingReservation(),
+                            wrapped,
+                            claimLease -> {
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
-                                ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
-                            });
-                        } catch (Exception e) {
-                            Releasables.close(listed.listingReservation());
-                            listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
-                        }
+                                claimLease.run();
+                                files.planListedPageAsync(ctx, listed, io, wrapped);
+                            }
+                        );
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
                 );
                 return;
@@ -837,17 +894,21 @@ final class FileSourceFactory implements ExternalSourceFactory {
             runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
-                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
-                    listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
+                    files.planListedPageAsync(ctx, listed, io, coalescingRefillListener(cont, queue, listener));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
                 }
             });
         });
         if (provider instanceof FileSplitProvider files) {
-            queue.setPrefetch((cont, cancelled, listener) -> {
+            queue.setPrefetch((cont, abortBeforeList, listener) -> {
                 if (cont.resume().hasFanOut()) {
-                    SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                    if (abortBeforeList.getAsBoolean()) {
+                        listener.onFailure(new TaskCancelledException("cancelled"));
+                        return;
+                    }
+                    SplitDiscoveryContext ctx = cont.refillContext(abortBeforeList, cont.seed().listingMemory());
                     files.listListingPageAsync(
                         ctx,
                         prefetchCapPrior(queue),
@@ -861,26 +922,46 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     );
                     return;
                 }
-                runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                    // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
-                    // not resident until planned); planPage checks remainder plus this page.
-                    FileSplitProvider.ListedPage listed = files.listListingPage(
-                        cont.refillContext(cancelled, cont.seed().listingMemory()),
-                        prefetchCapPrior(queue)
-                    );
-                    listener.onResponse(listed.toPrefetch(cont.resume()));
-                });
-            });
-            queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
-                listener.onResponse(
-                    coalesceRefillPage(
-                        files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
-                        queue.coalesceFloor()
-                    )
+                List<Releasable> hooks = new CopyOnWriteArrayList<>();
+                Releasable registration = queue.registerPrefetchCancel(() -> hooks.forEach(StorageRetryCancellation::closeAbortBestEffort));
+                ActionListener<ExternalSliceQueue.PrefetchedPage> cleanupListener = ActionListener.runAfter(listener, registration::close);
+                runPagedIo(
+                    io,
+                    restorable,
+                    abortBeforeList,
+                    cont,
+                    cleanupListener,
+                    () -> StorageRetryCancellation.callWithCancelHooks(hooks, () -> {
+                        // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                        // not resident until planned); planPage checks remainder plus this page.
+                        FileSplitProvider.ListedPage listed = files.listListingPage(
+                            cont.refillContext(abortBeforeList, cont.seed().listingMemory()),
+                            prefetchCapPrior(queue),
+                            abortBeforeList
+                        );
+                        cleanupListener.onResponse(listed.toPrefetch(cont.resume()));
+                        return null;
+                    })
                 );
-            }));
-            queue.kickPrefetch();
+            });
+            queue.setPlanPage((page, cont, cancelled, listener) -> {
+                ActionListener<SplitDiscoveryResult> wrapped = coalescingRefillListener(cont, queue, listener);
+                FileSplitProvider.runWithListingLease(
+                    io,
+                    restorable,
+                    cancelled,
+                    cont.planningIo(),
+                    page.listingReservation(),
+                    wrapped,
+                    claimLease -> {
+                        files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
+                        SplitDiscoveryContext refillCtx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                        claimLease.run();
+                        files.planListedPageAsync(refillCtx, page, io, wrapped);
+                    }
+                );
+            });
+            queue.setPrefetchPublisher(files::publishPrefetchedPage);
         }
     }
 
@@ -912,28 +993,23 @@ final class FileSourceFactory implements ExternalSourceFactory {
         return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
     }
 
-    private static void runPagedIo(
+    private static <T> void runPagedIo(
         Executor io,
         Supplier<ThreadContext.StoredContext> restorable,
         BooleanSupplier cancelled,
         ListingContinuation cont,
-        ActionListener<?> listener,
+        ActionListener<T> listener,
         CheckedRunnable<Exception> body
     ) {
-        Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
-        restoring.execute(new AbstractRunnable() {
-            @Override
-            protected void doRun() throws Exception {
-                try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
-                    body.run();
-                }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
-            }
-        });
+        FileSplitProvider.runWithListingLease(
+            io,
+            restorable,
+            cancelled,
+            cont.planningIo(),
+            null,
+            listener.delegateResponse((l, e) -> l.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))),
+            claimLease -> body.run()
+        );
     }
 
     /**

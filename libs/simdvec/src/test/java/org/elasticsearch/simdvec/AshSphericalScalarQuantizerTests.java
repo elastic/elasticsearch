@@ -52,7 +52,11 @@ public class AshSphericalScalarQuantizerTests extends ESTestCase {
             for (int d : new int[] { 1, 3, 4, 7, 8, 15, 16, 17, 32, 129 }) {
                 int inOffset = randomIntBetween(1, 4);
                 int outOffset = randomIntBetween(1, 4);
-                float[] input = randomGaussianVector(inOffset + d);
+                // Keep the base dot product exact regardless of reduction order between the two calls.
+                float[] input = new float[inOffset + d];
+                for (int i = 0; i < input.length; i++) {
+                    input[i] = randomIntBetween(-1024, 1024) / 1024f;
+                }
                 // Include ties and the one-bit fallback for wider codes. Even negative zero carries a sign.
                 for (int pass = 0; pass < 3; pass++) {
                     if (pass > 0) {
@@ -76,6 +80,22 @@ public class AshSphericalScalarQuantizerTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testUnsignedLevelsAtGeneralThreshold() {
+        // Check both signs on and around a threshold, including signed zeros and a partial vector.
+        float below = Math.nextDown(49f);
+        float above = Math.nextUp(49f);
+        float[] input = { 49f, -49f, below, -below, above, -above, 0f, -0f, 98f };
+        float[] codes = new float[input.length];
+        byte[] levels = new byte[input.length];
+        var quantizer = quantizerFactory.apply(4);
+        quantizer.setGeneralOutput(input, 0, codes, 0, input.length, 7, 1, 49d, levels);
+        assertArrayEquals(new byte[] { 9, 6, 8, 7, 9, 6, 8, 7, 10 }, levels);
+        assertArrayEquals(new float[] { 1.5f, -1.5f, 0.5f, -0.5f, 1.5f, -1.5f, 0.5f, -0.5f, 2.5f }, codes, 0f);
+        float[] codesOnly = new float[input.length];
+        quantizer.setGeneralOutput(input, 0, codesOnly, 0, input.length, 7, 1, 49d, null);
+        assertArrayEquals(codes, codesOnly, 0f);
     }
 
     public void test2BitMagnitudes() {

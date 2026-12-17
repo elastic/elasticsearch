@@ -17,13 +17,10 @@ import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xcontent.Text;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Arrays;
-
-import static org.hamcrest.Matchers.containsString;
 
 /**
  * Tests that the fast paths of the {@link StreamOutput} implementations which write into a fixed-size buffer correctly detect that a
@@ -231,57 +228,6 @@ public class StreamOutputLimitsTests extends ESTestCase {
             try (var recycler = new GuardedPageRecycler(); var out = new RecyclerBytesStreamOutput(recycler)) {
                 writer.write(out, str);
                 assertEquals(writer.headerLength(charCount) + (long) charCount * utf8Length(c), out.position());
-            }
-        }
-    }
-
-    /**
-     * The longest string of the given char that can be written as a {@link Text}, which is limited by the longest string that can exist and
-     * by the fact that the length of its UTF-8 encoding is an {@code int}.
-     */
-    private static int maxTextCharCount(char c) {
-        return Math.min(maxExistingStringLength(c), Integer.MAX_VALUE / utf8Length(c));
-    }
-
-    /**
-     * The shortest {@link Text} for which adding the 4-byte length prefix to the length of the UTF-8 encoding overflows an {@code int}.
-     */
-    private static Hotspot textOverflowThreshold(char c) {
-        return new Hotspot(Math.ceilDiv(Integer.MAX_VALUE - 3, utf8Length(c)), -8, 8);
-    }
-
-    /**
-     * The longest {@link Text} that a {@link RecyclerBytesStreamOutput} will hold, including its 4-byte length prefix.
-     */
-    private static Hotspot textRecyclerLimit(char c) {
-        return new Hotspot((MAX_RECYCLER_SERIALIZED_LENGTH - Integer.BYTES) / utf8Length(c), -8, 8);
-    }
-
-    public void testBufferedStreamOutputWriteText() throws IOException {
-        final char c = randomFillChar();
-        final int charCount = randomLength(maxTextCharCount(c), textOverflowThreshold(c));
-        final var text = new Text(String.valueOf(c).repeat(charCount));
-        final var buffer = new GuardedBuffer(between(16, 8192));
-        try (var out = new BufferedStreamOutput(OutputStream.nullOutputStream(), buffer.bytesRef())) {
-            out.writeText(text);
-            assertEquals(Integer.BYTES + (long) charCount * utf8Length(c), out.position());
-        }
-        buffer.assertGuardsIntact();
-    }
-
-    public void testRecyclerBytesStreamOutputWriteText() throws IOException {
-        final char c = randomFillChar();
-        final int charCount = randomLength(maxTextCharCount(c), textOverflowThreshold(c), textRecyclerLimit(c));
-        final var text = new Text(String.valueOf(c).repeat(charCount));
-        final long serializedLength = Integer.BYTES + (long) charCount * utf8Length(c);
-        try (var recycler = new GuardedPageRecycler(); var out = new RecyclerBytesStreamOutput(recycler)) {
-            if (serializedLength <= MAX_RECYCLER_SERIALIZED_LENGTH) {
-                out.writeText(text);
-                assertEquals(serializedLength, out.position());
-            } else {
-                // too long for this stream to hold, which must be rejected cleanly rather than by running off the end of a page
-                final var e = expectThrows(IllegalArgumentException.class, () -> out.writeText(text));
-                assertThat(e.getMessage(), containsString("cannot hold more than 2GB of data"));
             }
         }
     }

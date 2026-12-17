@@ -497,7 +497,13 @@ public class ParquetListExpandTests extends ESTestCase {
 
     /** The strings of the other columns are not copied for each element. */
     public void testRepeatedStringsAreShared() throws IOException {
-        byte[] file = write("standard", Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"))), 20_000, 50, i -> "c" + i);
+        byte[] file = write(
+            "standard",
+            Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"), new Elem(3L, "u"))),
+            20_000,
+            50,
+            i -> "c" + i
+        );
         try (CloseableIterator<Page> pages = reader(X).read(storage(file), context(List.of("code", "items.x"), 100))) {
             Page page = pages.next();
             try {

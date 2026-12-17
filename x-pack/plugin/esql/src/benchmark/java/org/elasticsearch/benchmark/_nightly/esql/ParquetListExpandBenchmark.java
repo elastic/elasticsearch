@@ -198,7 +198,8 @@ public class ParquetListExpandBenchmark {
             }
             // A child that the reader cannot resolve reads as null, with the right number of rows.
             // And the repeated column, which a row count does not show: where every row is read, each output row has the name of its
-            // file row. With a filter or a limit only the row count is checked.
+            // file row. With a filter or a limit the names are not read.
+            boolean readsNames = query.equals("all");
             int row = 0;
             BytesRef scratch = new BytesRef();
             try (CloseableIterator<Page> pages = bench.pages()) {
@@ -210,7 +211,7 @@ public class ParquetListExpandBenchmark {
                             throw new AssertionError(cell + " read a null child");
                         }
                         BytesRefBlock names = page.getBlock(1);
-                        for (int p = 0; p < rows && query.equals("all"); p++, row++) {
+                        for (int p = 0; p < rows && readsNames; p++, row++) {
                             String name = names.getBytesRef(names.getFirstValueIndex(p), scratch).utf8ToString();
                             String expectedName = "the name of row " + row / elements;
                             if (expectedName.equals(name) == false) {

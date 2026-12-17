@@ -116,24 +116,8 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * The context of a read, with a random small batch size. Every read goes through
-     * {@link #readContext(List, int, List, Consumer, int)}, so a format that needs more in the context overrides that one.
-     *
-     * @param readSchema {@code null} unless a test passes one
-     * @param warnings   receives the read's warnings; some cases assert on them
-     */
-    protected FormatReadContext readContext(
-        List<String> projection,
-        int rowLimit,
-        @Nullable List<DatasetField> readSchema,
-        Consumer<String> warnings
-    ) {
-        return readContext(projection, rowLimit, readSchema, warnings, randomIntBetween(1, 3));
-    }
-
-    /**
-     * The context of a read with the given batch size. A format that needs more than the projection, the row limit, the
-     * read schema and the warning sink overrides this to add it, and must keep {@code batchSize}.
+     * The context of every read. A format that needs more than the projection, the row limit, the read schema and the
+     * warning sink overrides this to add it, and must keep {@code batchSize}.
      *
      * @param readSchema {@code null} unless a test passes one
      * @param warnings   receives the read's warnings; some cases assert on them
@@ -366,12 +350,21 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** A name below the expanded column reads the element's child, even when the file has a top-level column of that name. */
+    /**
+     * A name below the expanded column reads the element's child, even when the file has a top-level column of that name.
+     * Read without an expansion, the same name gives that top-level column, which shows the file has it.
+     */
     public void testANameBelowTheColumnNeverReadsATopLevelColumnOfThatName() throws IOException {
         StorageObject file = writeFile(
             List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z")))),
             ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN
         );
+        try (FormatReader reader = newReader()) {
+            assertEquals(
+                List.of(List.of(1L, TOP_LEVEL_ITEMS_QTY), List.of(2L, TOP_LEVEL_ITEMS_QTY)),
+                read(reader, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
+            );
+        }
         assertEquals(
             List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(2L, 30L)),
             readExpanded(file, items("qty"), List.of("id", "items.qty"), FormatReader.NO_LIMIT)
@@ -500,7 +493,10 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         return read(reader, file, projection, rowLimit, null);
     }
 
-    /** Like {@link #read(FormatReader, StorageObject, List, int)}, with a read schema in the read's context. */
+    /**
+     * Like {@link #read(FormatReader, StorageObject, List, int)}, with a read schema in the read's context. The batch size
+     * is random and small.
+     */
     protected final List<List<Object>> read(
         FormatReader reader,
         StorageObject file,
@@ -508,7 +504,8 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         int rowLimit,
         @Nullable List<DatasetField> readSchema
     ) throws IOException {
-        return read(reader, file, projection, readContext(projection, rowLimit, readSchema, warnings::add), size -> {});
+        int batchSize = randomIntBetween(1, 3);
+        return read(reader, file, projection, readContext(projection, rowLimit, readSchema, warnings::add, batchSize), size -> {});
     }
 
     /** Like {@link #read(FormatReader, StorageObject, List, int)}, with a fixed batch size. Each page's size goes to {@code pageSizes}. */

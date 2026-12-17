@@ -194,7 +194,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * The scan has no other column below it. See {@link ExpandedColumns#check}.
      * <p>
      * A reader that expands returns one row per element. A file row whose list is empty or missing gives one row of nulls.
-     * A file row skipped as bad gives no row. So the number of rows a file gives is not its row count.
+     * So the number of rows a file gives is not its row count.
      */
     private final List<DatasetField> expandedColumns;
 

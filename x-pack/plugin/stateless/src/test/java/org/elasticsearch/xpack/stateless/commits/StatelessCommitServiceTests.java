@@ -4548,6 +4548,31 @@ public class StatelessCommitServiceTests extends ESTestCase {
         }
     }
 
+    /** A merge blob that no BCC references yet is released when the shard is deleted and unregistered. */
+    public void testPendingMergeBlobIsReleasedWhenShardIsDeleted() throws Exception {
+        assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
+        Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        try (var testHarness = createNode(fileCapture(uploadedBlobs), fileCapture(uploadedBlobs), 1)) {
+            final var commitState = testHarness.commitService.getSafe(testHarness.shardId);
+            final var mergeBlob = randomMergeBlob();
+            final var reference = commitState.createBlobReference(
+                mergeBlob,
+                randomMergeBlobLocations(mergeBlob),
+                Set.of(randomIdentifier())
+            );
+            assertThat(commitState.getPendingMergeBlobReferences(), equalTo(Set.of(reference)));
+
+            testHarness.commitService.markIndexDeleting(List.of(testHarness.shardId));
+            testHarness.commitService.delete(testHarness.shardId);
+            testHarness.commitService.closeShard(testHarness.shardId);
+            testHarness.commitService.unregister(testHarness.shardId);
+
+            assertThat(reference.hasReferences(), is(false));
+            assertThat(commitState.getBlobReferenceMap().containsKey(mergeBlob), is(false));
+            assertThat(commitState.getPendingMergeBlobReferences(), empty());
+        }
+    }
+
     public void testReleaseUncommittedMergeBlobIgnoresOtherBlobsAndIsIdempotent() throws Exception {
         assumeTrue("merge blobs are not enabled", MERGE_BLOBS_ENABLED);
         Set<String> uploadedBlobs = Collections.newSetFromMap(new ConcurrentHashMap<>());

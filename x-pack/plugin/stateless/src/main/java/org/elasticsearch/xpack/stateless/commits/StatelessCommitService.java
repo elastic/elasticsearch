@@ -3231,6 +3231,13 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     blobReference.removeAllLocalCommitsRefs();
                     blobReference.removeAllGenerationalFilesRefs();
                 });
+                // A merge blob that no BCC references yet is skipped when the search nodes are cleared above, so release it explicitly
+                for (BlobReference pendingMergeBlobReference : pendingMergeBlobReferences) {
+                    // remove returns true only once, for the thread that releases the merge blob
+                    if (pendingMergeBlobReferences.remove(pendingMergeBlobReference)) {
+                        pendingMergeBlobReference.releaseUncommittedMergeBlob();
+                    }
+                }
             }
         }
 

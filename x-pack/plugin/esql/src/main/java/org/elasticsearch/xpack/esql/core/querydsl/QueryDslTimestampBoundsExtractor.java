@@ -105,7 +105,9 @@ public final class QueryDslTimestampBoundsExtractor {
      * @return extracted bounds, or {@code null} when no {@code @timestamp} range is found or bounds cannot be parsed
      */
     @Nullable
-    public static TimestampBounds extractTimestampBounds(@Nullable QueryBuilder filter)
+    public static TimestampBounds extractTimestampBounds(@Nullable QueryBuilder filter) {
+        return extractTimestampBounds(filter, null);
+    }
 
     /**
      * Extracts the {@code @timestamp} range bounds from a query DSL filter using the supplied {@code now} value

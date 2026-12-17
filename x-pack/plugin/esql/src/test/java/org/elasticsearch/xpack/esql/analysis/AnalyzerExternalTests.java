@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -59,6 +60,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.hamcrest.Matcher;
 
 import java.time.Instant;
@@ -1396,9 +1398,10 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
-     * A value column is the plain reference, whatever its type: the kind decides, not the type.
+     * A value column carries its field, whatever its type: the kind decides the class, not the type. It is otherwise the
+     * plain reference it is written as.
      */
-    public void testDatasetValueColumnIsAPlainReferenceAttribute() {
+    public void testDatasetValueColumnCarriesItsField() {
         Source source = new Source(1, 5, "id");
         for (DatasetField field : List.of(
             DatasetField.value("id", LONG, false),
@@ -1406,11 +1409,43 @@ public class AnalyzerExternalTests extends ESTestCase {
             DatasetField.value("odd", UNSUPPORTED, true)
         )) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(source, field);
-            Nullability nullability = DatasetNestedAttribute.nullability(field);
+            Nullability nullability = DatasetFieldAttribute.nullability(field);
+            assertThat(attribute.getClass(), equalTo(DatasetFieldAttribute.class));
+            assertSame(field, ((DatasetFieldAttribute) attribute).field());
+            assertThat(((DatasetFieldAttribute) attribute).fieldPath(), equalTo(field.name()));
             assertThat(
-                attribute,
-                equalTo(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false))
+                Join.makeReference(List.of(attribute)),
+                equalTo(List.of(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false)))
             );
+        }
+    }
+
+    /**
+     * The field is on a value column after the commands that pass a column through, and on no column a query makes from
+     * it: a rename or a copy of it is a plain reference, as one of an index's column is, and so is the output of a merge.
+     */
+    public void testValueColumnCarriesItsFieldUntilItIsRenamedCopiedOrMerged() {
+        DatasetField id = DatasetField.value("id", LONG, false);
+        List<DatasetField> schema = List.of(id, DatasetField.value("name", KEYWORD, true));
+        for (String commands : List.of("", " | WHERE id > 1", " | SORT id", " | LIMIT 5", " | KEEP id", " | EVAL x = id")) {
+            LogicalPlan analyzed = analyzeOverDataset(schema, "FROM sales" + commands);
+            for (LogicalPlan plan : List.of(analyzed, new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(analyzed))) {
+                Attribute column = plan.output().stream().filter(a -> a.name().equals("id")).findFirst().orElseThrow();
+                assertThat(commands, column.getClass(), equalTo(DatasetFieldAttribute.class));
+                assertSame(commands, id, ((DatasetFieldAttribute) column).field());
+            }
+        }
+        for (String commands : List.of(
+            " | RENAME id AS x | KEEP x",
+            " | EVAL x = id | KEEP x",
+            " | FORK (WHERE id > 1) (WHERE id < 1) | KEEP id"
+        )) {
+            LogicalPlan analyzed = analyzeOverDataset(schema, "FROM sales" + commands);
+            for (LogicalPlan plan : List.of(analyzed, new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(analyzed))) {
+                assertThat(commands, plan.output(), hasSize(1));
+                assertThat(commands, plan.output().get(0).getClass(), equalTo(ReferenceAttribute.class));
+                assertThat(commands, plan.output().get(0).dataType(), equalTo(LONG));
+            }
         }
     }
 

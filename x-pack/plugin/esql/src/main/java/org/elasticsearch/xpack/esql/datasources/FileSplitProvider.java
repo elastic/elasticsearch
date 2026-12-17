@@ -33,6 +33,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -7851,7 +7852,8 @@ public class FileSplitProvider implements SplitProvider {
         Set<String> renamedCols
     ) {
         final String fieldName;
-        if (ref.getClass() == ReferenceAttribute.class) {
+        if (ref.getClass() == ReferenceAttribute.class || ref.getClass() == DatasetFieldAttribute.class) {
+            // a dataset's value column, which carries its field until it is written and is a plain reference after
             fieldName = ref.name();
         } else if (ref.getClass() == FieldAttribute.class) {
             FieldAttribute fa = (FieldAttribute) ref;

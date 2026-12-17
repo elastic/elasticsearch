@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -135,6 +136,30 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {
             assertEquals(wireBytes(reference, version), wireBytes(column, version));
             assertEquals(reference, copyInstance(column, version));
+        }
+    }
+
+    /** A dataset's value column is written the same way: the bytes are those of the plain reference, on any version. */
+    public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
+        DatasetField field = DatasetField.value("id", DataType.LONG, false);
+        DatasetFieldAttribute column = DatasetFieldAttribute.column(Source.EMPTY, field);
+        assertEquals(DatasetFieldAttribute.class, column.getClass());
+        ReferenceAttribute reference = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "id",
+            DataType.LONG,
+            Nullability.FALSE,
+            column.id(),
+            false
+        );
+        assertEquals(reference.getWriteableName(), column.getWriteableName());
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(ToText.ESQL_TO_TEXT_VALUES_ANALYZER);
+        for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {
+            assertEquals(wireBytes(reference, version), wireBytes(column, version));
+            ReferenceAttribute copy = copyInstance(column, version);
+            assertEquals(ReferenceAttribute.class, copy.getClass());
+            assertEquals(reference, copy);
         }
     }
 

@@ -1213,7 +1213,7 @@ public final class SplitDiscoveryPhase {
     private static boolean matchesBoundAttribute(Attribute ref, Map<NameId, Attribute> attrsById) {
         Attribute current = attrsById.get(ref.id());
         if (current == null
-            || current.getClass() != ref.getClass()
+            || sameClassOnTheWire(current, ref) == false
             || current.dataType() != ref.dataType()
             || current.synthetic() != ref.synthetic()) {
             return false;
@@ -1231,5 +1231,13 @@ public final class SplitDiscoveryPhase {
                 && Objects.equals(currentFa.field().getName(), refFa.field().getName());
         }
         return false;
+    }
+
+    /**
+     * A dataset's column is written as the plain reference it extends, so the same column can carry its field on one side
+     * and not on the other.
+     */
+    private static boolean sameClassOnTheWire(Attribute current, Attribute ref) {
+        return current.getClass() == ref.getClass() || (current instanceof ReferenceAttribute && ref instanceof ReferenceAttribute);
     }
 }

@@ -23,7 +23,7 @@ import java.util.Objects;
 /**
  * Attribute based on a reference to an expression.
  */
-public sealed class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression permits DatasetNestedAttribute,
+public sealed class ReferenceAttribute extends TypedAttribute implements AnalyzedTextExpression permits DatasetFieldAttribute,
     IndexNestedAttribute {
     static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Attribute.class,

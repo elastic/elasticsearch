@@ -13,7 +13,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -333,15 +333,26 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<Attribute> attributes = new ArrayList<>(metadata.schema().size());
         for (DatasetField field : metadata.schema()) {
             Attribute same = outputByName.get(field.name());
-            if (same instanceof ReferenceAttribute
-                && same.dataType() == field.dataType()
-                && same.nullable() == DatasetNestedAttribute.nullability(field)) {
+            if (isColumnOf(same, field)) {
                 attributes.add(same);
             } else {
                 attributes.add(Analyzer.datasetFieldAsAttribute(Source.EMPTY, field));
             }
         }
         return attributes;
+    }
+
+    /**
+     * Whether {@code attribute} is the column of {@code field}. A column says its field. One read back from the wire is a
+     * plain reference that does not, and is matched by what the field gives a column instead.
+     */
+    private static boolean isColumnOf(@Nullable Attribute attribute, DatasetField field) {
+        if (attribute instanceof DatasetFieldAttribute column) {
+            return column.field().equals(field) && column.nullable() == DatasetFieldAttribute.nullability(field);
+        }
+        return attribute instanceof ReferenceAttribute
+            && attribute.dataType() == field.dataType()
+            && attribute.nullable() == DatasetFieldAttribute.nullability(field);
     }
 
     @Override

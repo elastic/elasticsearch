@@ -18,6 +18,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -385,14 +386,26 @@ public class FileSplitProviderPruningTests extends ESTestCase {
         ReferenceAttribute v = refAttr("v", DataType.INTEGER);
         Expression eq2024 = new Equals(SRC, year, new Literal(SRC, 2024, DataType.INTEGER));
 
-        // Real analyzed external sources emit ReferenceAttribute via Analyzer.datasetFieldAsAttribute.
+        // Real analyzed external sources emit a dataset column via Analyzer.datasetFieldAsAttribute, which carries its field.
+        assertEquals(DatasetFieldAttribute.class, year.getClass());
         assertEquals(List.of(p2024, defaultPath), discoverPaths(provider, yearFiles, List.of(year, v), SAFE_SKIP_ROW, List.of(eq2024)));
 
-        // Rebound ReferenceAttribute (same NameId/type/name, different nullability) -> rebound and pruned.
+        // Rebound ReferenceAttribute (same NameId/type/name, different nullability) -> rebound and pruned. The output is the
+        // plain reference a column is on a plan read back from the wire, and the condition still names the column with its field.
         ReferenceAttribute currentYear = new ReferenceAttribute(SRC, null, "year", DataType.INTEGER, Nullability.FALSE, year.id(), false);
         List<Expression> rebound = SplitDiscoveryPhase.boundPruningConditions(List.of(eq2024), List.of(currentYear));
         assertEquals(1, rebound.size());
         assertEquals(currentYear, rebound.getFirst().references().iterator().next());
+        assertSame(currentYear, rebound.getFirst().references().iterator().next());
+
+        // The other way round, and both sides read back: each binds and prunes the same.
+        Expression plainEq2024 = new Equals(SRC, currentYear, new Literal(SRC, 2024, DataType.INTEGER));
+        for (List<Attribute> output : List.<List<Attribute>>of(List.of(year, v), List.of(currentYear, v))) {
+            List<Expression> bound = SplitDiscoveryPhase.boundPruningConditions(List.of(plainEq2024), output);
+            assertEquals(1, bound.size());
+            assertSame(output.getFirst(), bound.getFirst().references().iterator().next());
+            assertEquals(List.of(p2024, defaultPath), discoverPaths(provider, yearFiles, output, SAFE_SKIP_ROW, List.of(plainEq2024)));
+        }
         assertEquals(
             List.of(p2024, defaultPath),
             discoverPaths(provider, yearFiles, List.of(currentYear, v), SAFE_SKIP_ROW, List.of(eq2024))

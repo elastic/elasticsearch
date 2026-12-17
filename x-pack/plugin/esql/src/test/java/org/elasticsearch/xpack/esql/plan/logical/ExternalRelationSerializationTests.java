@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -15,6 +16,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils.TestNameIdMapper;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -43,6 +45,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ExternalRelationSerializationTests extends AbstractLogicalPlanSerializationTests<ExternalRelation> {
@@ -240,7 +243,8 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     /**
      * An analyzed relation plans with attributes built from the schema's fields, so its {@code output} and its
      * {@code metadata.schema()} describe the same columns and {@link ExternalRelation#writeTo} writes both lists.
-     * Both must read back with the names, types and nullability they were written with.
+     * Both must read back with the names, types and nullability they were written with. A column carries its field only
+     * until it is written, so what is read back is the plain reference of each.
      */
     public void testAnalyzedOutputAndSchemaRoundTrip() throws IOException {
         List<DatasetField> schema = ExternalSchema.fieldsOf(randomFieldAttributes(1, 5, false));
@@ -257,9 +261,64 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
 
         ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
 
-        assertThat(roundTripped.output(), equalTo(output));
+        assertThat(output, everyItem(instanceOf(DatasetFieldAttribute.class)));
+        assertThat(roundTripped.output(), equalTo(plainReferences(output)));
         assertThat(roundTripped.metadata().schema(), equalTo(schema));
         assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
+    }
+
+    /**
+     * A schema column the relation outputs is written as that output attribute, which the stream writes once. That holds for
+     * a column that says its field and for the plain reference a relation read back from the wire has, so both relations
+     * write the same bytes. An output that is not the column of the schema's field is written apart from it, which is longer.
+     */
+    public void testSchemaColumnIsWrittenAsItsOutputAttribute() throws IOException {
+        DatasetField answers = DatasetField.list("answers", true, datasetColumn("e", DataType.KEYWORD, true));
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), answers);
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema);
+        int written = wireBytes(relationOf(schema, output)).length();
+        assertThat(wireBytes(relationOf(schema, plainReferences(output))).length(), equalTo(written));
+        assertThat(wireBytes(copyInstance(relationOf(schema, output), TransportVersion.current())).length(), equalTo(written));
+
+        // a column of another field under the same name, type and nullability
+        DatasetField otherAnswers = DatasetField.list("answers", true, datasetColumn("e", DataType.LONG, true));
+        List<Attribute> otherField = List.of(output.get(0), DatasetFieldAttribute.column(Source.EMPTY, otherAnswers));
+        assertThat(wireBytes(relationOf(schema, otherField)).length(), greaterThan(written));
+        // a column of the field whose nullability is no longer the field's, with and without the field
+        List<Attribute> otherNullability = List.of(output.get(0).withNullability(Nullability.TRUE), output.get(1));
+        assertThat(wireBytes(relationOf(schema, otherNullability)).length(), greaterThan(written));
+        assertThat(wireBytes(relationOf(schema, plainReferences(otherNullability))).length(), greaterThan(written));
+
+        // whichever way it is written, the schema reads back the same
+        for (List<Attribute> columns : List.of(output, plainReferences(output), otherField, otherNullability)) {
+            ExternalRelation roundTripped = copyInstance(relationOf(schema, columns), TransportVersion.current());
+            assertThat(
+                roundTripped.metadata().schema(),
+                equalTo(List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("answers", DataType.UNSUPPORTED, true)))
+            );
+            assertThat(roundTripped.output(), equalTo(plainReferences(columns)));
+        }
+    }
+
+    private static ExternalRelation relationOf(List<DatasetField> schema, List<Attribute> output) {
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://b/x.parquet", null, null, Map.of(), Map.of());
+        return new ExternalRelation(Source.EMPTY, metadata.location(), metadata, output, FileList.UNRESOLVED, Map.of());
+    }
+
+    private BytesReference wireBytes(ExternalRelation relation) throws IOException {
+        BytesStreamOutput out = new BytesStreamOutput();
+        out.setTransportVersion(TransportVersion.current());
+        new PlanStreamOutput(out, configuration()).writeNamedWriteable(relation);
+        return out.bytes();
+    }
+
+    /** Each attribute as the plain reference it is written as. */
+    private static List<Attribute> plainReferences(List<Attribute> attributes) {
+        return attributes.stream()
+            .<Attribute>map(
+                a -> new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic())
+            )
+            .toList();
     }
 
     /**
@@ -292,7 +351,7 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
                 roundTripped.output(),
                 equalTo(
                     List.of(
-                        output.get(0),
+                        new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.FALSE, output.get(0).id(), false),
                         new ReferenceAttribute(Source.EMPTY, null, "answers", DataType.UNSUPPORTED, Nullability.TRUE, answers.id(), false)
                     )
                 )

@@ -21,6 +21,7 @@ import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.search.NestedDocuments;
+import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceFilter;
 
 import java.util.ArrayList;
@@ -732,11 +733,15 @@ public final class MappingLookup {
             // columnar_stored leaves vectors out of its blob, so they are patched back in from the vector index or doc values.
             // A synthetic _source has no patch loader: the loader above already rebuilds them.
             var patchLoader = syntheticVectorsLoader(filter);
-            return patchLoader == null ? loader : new SourceLoader.SyntheticVectors(loader, patchLoader);
+            return patchLoader == null ? loader : new SourceLoader.SyntheticVectors(loader, patchLoader, storesFilteredSource());
         }
         var syntheticVectorsLoader = syntheticVectorsLoader(filter);
         if (syntheticVectorsLoader != null) {
-            return new SourceLoader.SyntheticVectors(removeExcludedSyntheticVectorFields(filter), syntheticVectorsLoader);
+            return new SourceLoader.SyntheticVectors(
+                removeExcludedSyntheticVectorFields(filter),
+                syntheticVectorsLoader,
+                storesFilteredSource()
+            );
         }
         if (nestedDocuments != null && nestedLookup != NestedLookup.EMPTY) {
             return new NestedStoredSourceLoader(filter, nestedDocuments);
@@ -771,6 +776,14 @@ public final class MappingLookup {
     public boolean storesFilteredSource() {
         SourceFieldMapper source = mapping.getMetadataMapperByClass(SourceFieldMapper.class);
         return isSourceEnabled && isSourceSynthetic == false && source != null && source.isComplete() == false;
+    }
+
+    /**
+     * Adds the vectors in {@code patches} back to {@code source}, a document read from the stored {@code _source} of this index.
+     * Unlike calling {@link SourceLoader#applySyntheticVectors} directly, this knows from the mapping whether that source was filtered.
+     */
+    public Source applySyntheticVectors(Source source, List<SourceLoader.SyntheticVectorPatch> patches) {
+        return SourceLoader.applySyntheticVectors(source, patches, storesFilteredSource());
     }
 
     private SourceFilter removeExcludedSyntheticVectorFields(@Nullable SourceFilter filter) {

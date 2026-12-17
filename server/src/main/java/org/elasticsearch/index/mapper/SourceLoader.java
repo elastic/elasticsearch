@@ -535,18 +535,21 @@ public interface SourceLoader {
     class SyntheticVectors implements SourceLoader {
         final SourceLoader sourceLoader;
         final SyntheticVectorsLoader patchLoader;
+        /** Whether the stored {@code _source} was filtered as it was indexed, see {@link MappingLookup#storesFilteredSource}. */
+        final boolean storesFilteredSource;
 
-        SyntheticVectors(@Nullable SourceFilter sourceFilter, SyntheticVectorsLoader patchLoader) {
-            this(sourceFilter == null ? FROM_STORED_SOURCE : new Stored(sourceFilter), patchLoader);
+        SyntheticVectors(@Nullable SourceFilter sourceFilter, SyntheticVectorsLoader patchLoader, boolean storesFilteredSource) {
+            this(sourceFilter == null ? FROM_STORED_SOURCE : new Stored(sourceFilter), patchLoader, storesFilteredSource);
         }
 
         /**
          * Patches vectors into the {@code _source} produced by {@code sourceLoader}. Used by {@code columnar_stored}, whose
          * blob is read back by a {@link Synthetic} loader rather than from a stored field.
          */
-        SyntheticVectors(SourceLoader sourceLoader, SyntheticVectorsLoader patchLoader) {
+        SyntheticVectors(SourceLoader sourceLoader, SyntheticVectorsLoader patchLoader, boolean storesFilteredSource) {
             this.sourceLoader = sourceLoader;
             this.patchLoader = patchLoader;
+            this.storesFilteredSource = storesFilteredSource;
         }
 
         @Override
@@ -581,7 +584,7 @@ public interface SourceLoader {
                     if (patches.size() == 0) {
                         return source;
                     }
-                    return applySyntheticVectors(source, patches);
+                    return applySyntheticVectors(source, patches, storesFilteredSource);
                 }
 
                 @Override
@@ -597,10 +600,12 @@ public interface SourceLoader {
      *
      * @param originalSource the original source object
      * @param patches        the list of patches to apply
+     * @param storesFilteredSource whether the stored {@code _source} was filtered by {@code includes} or {@code excludes} as it was
+     *                       indexed, in which case the order of its keys is not the order they were indexed in
      * @return a new {@link Source} with the patches applied
      */
-    static Source applySyntheticVectors(Source originalSource, List<SyntheticVectorPatch> patches) {
-        return originalSource.withMutations(map -> applyPatches("", map, patches));
+    static Source applySyntheticVectors(Source originalSource, List<SyntheticVectorPatch> patches, boolean storesFilteredSource) {
+        return originalSource.withMutations(map -> applyPatches("", map, patches, storesFilteredSource));
     }
 
     /**
@@ -610,7 +615,12 @@ public interface SourceLoader {
      * @param map      the map to apply patches to
      * @param patches  the list of patches to apply
      */
-    private static void applyPatches(String rootPath, Map<String, Object> map, List<SyntheticVectorPatch> patches) {
+    private static void applyPatches(
+        String rootPath,
+        Map<String, Object> map,
+        List<SyntheticVectorPatch> patches,
+        boolean storesFilteredSource
+    ) {
         for (SyntheticVectorPatch patch : patches) {
             if (patch instanceof LeafSyntheticVectorPath leaf) {
                 String key = extractRelativePath(rootPath, leaf.fullPath());
@@ -624,13 +634,13 @@ public interface SourceLoader {
                     // Either there are nested documents that are not an object under the key of the nested field, so their offsets
                     // cannot be looked up there, or the lookup does not return the objects in the order of their
                     // nested documents.
-                    applyNestedPatchesInParserOrder(nestedPath, map, nested);
+                    applyNestedPatchesInParserOrder(nestedPath, map, nested, storesFilteredSource);
                     continue;
                 }
                 for (SyntheticVectorPatch childPatch : nested.children()) {
                     if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
                         Map<String, Object> nestedMap = XContentMapValues.nodeMapValue(nestedMaps.get(offsetPatch.offset()), nestedPath);
-                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children());
+                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), storesFilteredSource);
                     } else {
                         throw new IllegalStateException(
                             "Unexpected child patch type of " + patch.getClass().getSimpleName() + " in nested structure."
@@ -653,7 +663,12 @@ public interface SourceLoader {
      * nested document. When there are fewer it is not known which ones are gone, and putting vectors into the wrong object would
      * go unnoticed, so it only goes on if none is left, where all of them are gone, and fails otherwise.
      */
-    private static void applyNestedPatchesInParserOrder(String nestedPath, Map<String, Object> map, NestedSyntheticVectorPath nested) {
+    private static void applyNestedPatchesInParserOrder(
+        String nestedPath,
+        Map<String, Object> map,
+        NestedSyntheticVectorPath nested,
+        boolean storesFilteredSource
+    ) {
         List<NestedOffsetSyntheticVectorPath> offsetPatches = new ArrayList<>(nested.children().size());
         for (SyntheticVectorPatch childPatch : nested.children()) {
             if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
@@ -669,7 +684,7 @@ public interface SourceLoader {
         }
 
         List<NestedObject> objects = new ArrayList<>();
-        collectNestedObjects(nestedPath.split("\\."), 0, map, objects);
+        collectNestedObjects(nestedPath.split("\\."), 0, map, objects, storesFilteredSource);
         boolean noneLeft = objects.isEmpty();
         if (noneLeft == false && objects.size() < offsetPatches.size()) {
             throw new IllegalStateException(
@@ -690,13 +705,14 @@ public interface SourceLoader {
             if (noneLeft) {
                 Map<String, Object> nestedMap = new LinkedHashMap<>();
                 added.add(nestedMap);
-                applyPatches(nested.fullPath(), nestedMap, offsetPatch.children());
+                applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), storesFilteredSource);
             } else {
                 NestedObject object = objects.get(offsetPatch.offset());
-                applyPatches(nested.fullPath(), object.map(), offsetPatch.children());
-                if (object.dottedKey() && object.map().size() != 1) {
+                applyPatches(nested.fullPath(), object.map(), offsetPatch.children(), storesFilteredSource);
+                if (object.dottedKeyRemainder() != null
+                    && (object.map().size() != 1 || object.map().get(object.dottedKeyRemainder()) != object.dottedKeyValue())) {
                     // The vectors of a document made from a dotted key are in the object of that key, which is changed where it is. One
-                    // that ended up next to it is in a map that is not part of _source.
+                    // that ended up next to it, or in place of it, is in a map that is not part of _source.
                     throw new IllegalStateException(
                         "Cannot add the vectors back to the nested field ["
                             + nestedPath
@@ -717,10 +733,16 @@ public interface SourceLoader {
      * goes through the value changes it in {@code _source}. Keys can also spell out only a part of the path, as for
      * {@link XContentMapValues#insertValue}.
      */
-    private static void collectNestedObjects(String[] pathElements, int index, Object current, List<NestedObject> objects) {
+    private static void collectNestedObjects(
+        String[] pathElements,
+        int index,
+        Object current,
+        List<NestedObject> objects,
+        boolean storesFilteredSource
+    ) {
         if (current instanceof List<?> list) {
             for (Object element : list) {
-                collectNestedObjects(pathElements, index, element, objects);
+                collectNestedObjects(pathElements, index, element, objects, storesFilteredSource);
             }
         } else if (current instanceof Map<?, ?> rawMap) {
             @SuppressWarnings("unchecked")
@@ -732,24 +754,40 @@ public interface SourceLoader {
                 prefixes[i] = prefixes[i - 1] + "." + pathElements[index + i];
             }
             String dottedKeyPrefix = prefixes[prefixes.length - 1] + ".";
+            int keysWithObjects = 0;
             for (Map.Entry<String, Object> entry : container.entrySet()) {
                 String key = withoutTrailingDots(entry.getKey());
                 if (key.startsWith(dottedKeyPrefix)) {
+                    String remainder = key.substring(dottedKeyPrefix.length());
                     Map<String, Object> dottedKeyObject = new LinkedHashMap<>();
-                    dottedKeyObject.put(key.substring(dottedKeyPrefix.length()), entry.getValue());
-                    objects.add(new NestedObject(dottedKeyObject, true));
+                    dottedKeyObject.put(remainder, entry.getValue());
+                    objects.add(new NestedObject(dottedKeyObject, remainder, entry.getValue()));
+                    keysWithObjects++;
                     continue;
                 }
                 for (int i = index; i < pathElements.length; i++) {
                     if (key.equals(prefixes[i - index])) {
+                        int before = objects.size();
                         if (i + 1 == pathElements.length) {
                             addNestedObjects(entry.getValue(), objects);
                         } else {
-                            collectNestedObjects(pathElements, i + 1, entry.getValue(), objects);
+                            collectNestedObjects(pathElements, i + 1, entry.getValue(), objects, storesFilteredSource);
+                        }
+                        if (objects.size() > before) {
+                            keysWithObjects++;
                         }
                         break;
                     }
                 }
+            }
+            if (keysWithObjects > 1 && storesFilteredSource) {
+                // which object is which depends on the order of the keys, and a filtered _source has lost it
+                throw new IllegalStateException(
+                    "Cannot add the vectors back to the nested field ["
+                        + String.join(".", pathElements)
+                        + "] of _source: its nested documents are made from more than one key, and the keys of a filtered _source "
+                        + "are not in the order they were indexed in"
+                );
             }
         }
     }
@@ -757,16 +795,24 @@ public interface SourceLoader {
     /**
      * A nested object found in {@code _source}.
      *
-     * @param map       the map the patches of its nested document go to
-     * @param dottedKey whether it was found as a dotted key, in which case {@code map} is not part of {@code _source}
+     * @param map                the map the patches of its nested document go to
+     * @param dottedKeyRemainder for an object found as a dotted key, the part of the key that is after the nested field, which is the
+     *                           only key of {@code map}. {@code null} for one that is a map of {@code _source}.
+     * @param dottedKeyValue     for an object found as a dotted key, the value of the key in {@code _source}, which the patches must
+     *                           change where it is: {@code map} is not part of {@code _source}
      */
-    record NestedObject(Map<String, Object> map, boolean dottedKey) {}
+    record NestedObject(Map<String, Object> map, @Nullable String dottedKeyRemainder, @Nullable Object dottedKeyValue) {
+
+        NestedObject(Map<String, Object> map) {
+            this(map, null, null);
+        }
+    }
 
     private static void addNestedObjects(Object value, List<NestedObject> objects) {
         if (value instanceof Map<?, ?> rawMap) {
             @SuppressWarnings("unchecked")
             Map<String, Object> object = (Map<String, Object>) rawMap;
-            objects.add(new NestedObject(object, false));
+            objects.add(new NestedObject(object));
         } else if (value instanceof List<?> list) {
             // arrays of arrays of nested objects are flattened, as in XContentMapValues#extractNestedSources
             for (Object element : list) {

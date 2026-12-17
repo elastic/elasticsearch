@@ -22,6 +22,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.FieldsVisitor;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperService;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
@@ -51,6 +52,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
     private int storedFieldsReaderOrd = -1;
     private StoredFieldsReader storedFieldsReader = null;
     private final SyntheticVectorsLoader syntheticVectorPatchLoader;
+    private final MappingLookup mappingLookup;
     private SyntheticVectorsLoader.Leaf syntheticVectorPatchLoaderLeaf;
 
     private final DocValuesOrdinalToRoutingLookup ordinalToRoutingLookup;
@@ -86,7 +88,8 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         this.lastSeenSeqNo = fromSeqNo - 1;
         final SeqNoBatchCollector.SeqNoBatch batch = nextBatch();
         this.maxDocIndex = batch.size();
-        this.syntheticVectorPatchLoader = mapperService.mappingLookup().syntheticVectorsLoader(null);
+        this.mappingLookup = mapperService.mappingLookup();
+        this.syntheticVectorPatchLoader = mappingLookup.syntheticVectorsLoader(null);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         boolean routingStoredAsDocValues = routingMapper != null && routingMapper.docValues();
         this.ordinalToRoutingLookup = routingStoredAsDocValues ? new DocValuesOrdinalToRoutingLookup() : null;
@@ -338,7 +341,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         if (patches.size() == 0) {
             return super.addSyntheticFields(source, segmentDocID);
         }
-        var newSource = SourceLoader.applySyntheticVectors(source, patches);
+        var newSource = mappingLookup.applySyntheticVectors(source, patches);
         return super.addSyntheticFields(newSource, segmentDocID);
     }
 

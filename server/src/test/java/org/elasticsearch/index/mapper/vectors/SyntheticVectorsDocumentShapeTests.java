@@ -69,20 +69,33 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
                   "name": { "type": "keyword" },
                   "vector7": %s,
                   "vector8": %s,
-                  "obj": { "properties": { "label": { "type": "keyword" }, "vector7": %s } }
+                  "obj": { "properties": { "label": { "type": "keyword" }, "vector7": %s } },
+                  "sub": {
+                    "type": "nested",
+                    "properties": { "secret1": { "type": "keyword" }, "vector7": %s }
+                  }
                 }
               },
               "flat": { "subobjects": false, "properties": { "v": { "type": "keyword" }, "v.vector7": %s } }
             }
           }
         }
-        """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
+        """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
 
     /** {@link #MAPPING} where the {@code _source} leaves out {@code nst.secret}. */
     private static final String MAPPING_WITH_EXCLUDES = MAPPING.replace(
         "\"_doc\": {",
         "\"_doc\": { \"_source\": { \"excludes\": [\"nst.secret\"] },"
     ).replace("\"name\": { \"type\": \"keyword\" }", "\"name\": { \"type\": \"keyword\" }, \"secret\": { \"type\": \"keyword\" }");
+
+    /**
+     * {@link #MAPPING} where the {@code _source} leaves out fields with a wildcard. A wildcard filters the stored {@code _source} through
+     * its map, which does not keep the order of the keys.
+     */
+    private static final String MAPPING_WITH_WILDCARD_EXCLUDES = MAPPING.replace(
+        "\"_doc\": {",
+        "\"_doc\": { \"_source\": { \"excludes\": [\"unused*\", \"nst.sub.secret*\"] },"
+    );
 
     /** A dotted key into a nested field is a nested document that has nothing left in {@code _source} once the vector is removed. */
     public void testDottedPathIntoNested() throws IOException {
@@ -211,7 +224,45 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
                 )
             )
         );
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> SourceLoader.applySyntheticVectors(source, patches));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> SourceLoader.applySyntheticVectors(source, patches, false)
+        );
+        assertTrue(e.getMessage(), e.getMessage().contains("not in the object of its dotted key"));
+    }
+
+    /**
+     * The order of the keys of a filtered {@code _source} is not the order the nested documents were made in, so which object is which
+     * cannot be told when the same nested field is reached by more than one key. It must not be guessed, whatever the order of the keys.
+     */
+    public void testFilteredSourceDoesNotKeepOrderOfKeys() {
+        for (String source : List.of("""
+            {"obj":{"nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]},"obj.nst":[{"name":"b"}]}""", """
+            {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b"}]}}""", """
+            {"nst.obj":{"label":"a"},"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""")) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2)
+            );
+            assertTrue(e.getMessage(), e.getMessage().contains("order"));
+        }
+    }
+
+    /** A filtered {@code _source} is fine when nothing depends on the order of its keys. */
+    public void testFilteredSourceWhenOrderDoesNotMatter() throws IOException {
+        String source = """
+            {"nst":[{"name":"a","vector7":[1.5,2.5,3.5]},{"name":"b"}]}""";
+        assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2);
+    }
+
+    /**
+     * The nested documents of a nested field that is under a dotted key of another one: what is left of them is in the value of that
+     * key, which the vectors must go into and not into a copy of it.
+     */
+    public void testNestedFieldUnderDottedKeyOfNestedField() {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, """
+            {"nst.sub":[{"vector7":[1.5,2.5,3.5]}]}""", """
+            {"nst.sub":[{"vector7":[1.5,2.5,3.5]}]}""", 2));
         assertTrue(e.getMessage(), e.getMessage().contains("not in the object of its dotted key"));
     }
 

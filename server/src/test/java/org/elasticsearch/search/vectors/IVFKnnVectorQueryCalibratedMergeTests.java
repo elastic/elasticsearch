@@ -302,7 +302,8 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
 
     /**
      * An auto-calibrated query rescores its merged candidates inside the query it rewrites to, which is never profiled itself,
-     * so those full-precision comparisons have to be reported with the approximate visits.
+     * so those full-precision comparisons have to be reported with the approximate visits. Runs a real search and profiles the
+     * original query afterwards, as the DFS phase does.
      */
     public void testAutoCalibrateRescoreIsCountedInVectorOps() throws IOException {
         final int k = 10;
@@ -329,14 +330,14 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                 var resolver = IvfQueryConfigResolver.from(true, false, 4, DenseVectorFieldMapper.DEFAULT_OVERSAMPLE, null);
                 VisitCountingQuery ivfQuery = new VisitCountingQuery(queryVector, k, resolver);
 
-                Query rewritten = ivfQuery.rewrite(searcher);
-                assertThat(rewritten, instanceOf(RescoreKnnVectorQuery.class));
-                int rescoredCandidates = searcher.count(((RescoreKnnVectorQuery) rewritten).innerQuery());
-                assertThat(rescoredCandidates, greaterThan(0));
+                // Same order as DfsPhase.singleKnnSearch: search (which rewrites), then profile the original query.
+                TopDocs results = searcher.search(ivfQuery, k);
+                assertThat(results.scoreDocs.length, equalTo(k));
+                assertThat(ivfQuery.rescored.get(), greaterThan((long) k));
 
                 QueryProfiler profiler = new QueryProfiler();
                 ivfQuery.profile(profiler);
-                assertThat(profiler.getVectorOpsCount(), equalTo(ivfQuery.visited.get() + rescoredCandidates));
+                assertThat(profiler.getVectorOpsCount(), equalTo(ivfQuery.visited.get() + ivfQuery.rescored.get()));
             }
         }
     }
@@ -344,6 +345,8 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
     /** Sums each leaf's approximate visit count, which the merged top docs report as their total hits. */
     private static class VisitCountingQuery extends IVFKnnFloatVectorQuery {
         private final AtomicLong visited = new AtomicLong();
+        /** Candidates handed to the exact pass, counted from the pool itself rather than from the code under test. */
+        private final AtomicLong rescored = new AtomicLong();
 
         VisitCountingQuery(float[] query, int k, IvfQueryConfigResolver resolver) {
             super(ESNextRescoreOversampleTestFixture.FIELD_NAME, query, k, 500, null, 1f, resolver);
@@ -360,6 +363,16 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
             TopDocs results = super.getLeafResults(ctx, filterWeight, knnCollectorManager, visitRatio, usePrecondition);
             visited.addAndGet(results.totalHits.value());
             return results;
+        }
+
+        @Override
+        Query getAutoRescoreQuery(IndexSearcher indexSearcher, Query approxTopN, int finalK, int rescoreK) {
+            try {
+                rescored.set(indexSearcher.count(approxTopN));
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+            return super.getAutoRescoreQuery(indexSearcher, approxTopN, finalK, rescoreK);
         }
     }
 

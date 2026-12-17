@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.bytes.ByteBufferInputStream;
@@ -5931,7 +5932,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 case KEYWORD, TEXT, IP -> {
                     long totalRows = rowGroup.getRowCount();
                     long scaledHint = info.esqlType() == DataType.IP
-                        ? (long) rowsToRead * ParquetColumnDecoding.IP_BYTES
+                        ? (long) rowsToRead * InetAddressPoint.BYTES
                         : (totalRows > 0 ? (columnUncompressedBytes[colIndex] * rowsToRead) / totalRows : 0L);
                     yield readBytesRefColumn(cr, info, rowsToRead, scaledHint);
                 }
@@ -6095,7 +6096,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 ? ParquetColumnDecoding.requireRawIpDecode(info)
                 : null;
             boolean isUuid = ipDecode == null && info.logicalType() instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
-            byte[] dst16 = ipDecode != null ? new byte[ParquetColumnDecoding.IP_BYTES] : null;
+            byte[] dst16 = ipDecode != null ? new byte[InetAddressPoint.BYTES] : null;
             BytesRef scratch = dst16 != null ? new BytesRef(dst16) : null;
             try (
                 var builder = byteHint > 0

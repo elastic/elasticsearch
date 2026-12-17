@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
+import org.apache.lucene.document.InetAddressPoint;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.ColumnReader;
@@ -45,7 +46,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.DateTimeException;
 import java.time.Duration;
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -650,11 +650,10 @@ final class ParquetColumnDecoding {
 
     // ---- Binary IP decode classification ----
 
-    /** Byte width of an ES|QL {@code ip} block value (16-byte network-order IPv6 / IPv4-mapped). */
-    static final int IP_BYTES = 16;
-
     /** Byte width of a raw IPv4 {@code FIXED_LEN_BYTE_ARRAY(4)} value. */
     static final int IPV4_BYTES = 4;
+
+    private static final byte[] IPV4_PREFIX = new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1 };
 
     /**
      * How a Parquet binary column is decoded into an ES|QL {@code ip} block:
@@ -680,7 +679,7 @@ final class ParquetColumnDecoding {
         }
         LogicalTypeAnnotation logical = primitiveType.getLogicalTypeAnnotation();
         int length = primitiveType.getTypeLength();
-        if (length == IP_BYTES && (logical == null || logical instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation)) {
+        if (length == InetAddressPoint.BYTES && (logical == null || logical instanceof LogicalTypeAnnotation.UUIDLogicalTypeAnnotation)) {
             return IpDecode.RAW_FLBA_16;
         }
         if (length == IPV4_BYTES && logical == null) {
@@ -716,7 +715,7 @@ final class ParquetColumnDecoding {
      */
     static void encodeRawFlbaIp(IpDecode decode, byte[] src, int off, int len, byte[] dst16) {
         int expectedLen = switch (decode) {
-            case RAW_FLBA_16 -> IP_BYTES;
+            case RAW_FLBA_16 -> InetAddressPoint.BYTES;
             case RAW_FLBA_4 -> IPV4_BYTES;
             case STRING_CAST -> throw new IllegalArgumentException("Unexpected IpDecode for raw FLBA IP conversion: " + decode);
         };
@@ -726,12 +725,10 @@ final class ParquetColumnDecoding {
             );
         }
         if (decode == IpDecode.RAW_FLBA_16) {
-            System.arraycopy(src, off, dst16, 0, IP_BYTES);
+            System.arraycopy(src, off, dst16, 0, InetAddressPoint.BYTES);
         } else {
-            Arrays.fill(dst16, 0, 10, (byte) 0);
-            dst16[10] = (byte) 0xFF;
-            dst16[11] = (byte) 0xFF;
-            System.arraycopy(src, off, dst16, 12, IPV4_BYTES);
+            System.arraycopy(IPV4_PREFIX, 0, dst16, 0, IPV4_PREFIX.length);
+            System.arraycopy(src, off, dst16, IPV4_PREFIX.length, IPV4_BYTES);
         }
     }
 
@@ -740,10 +737,10 @@ final class ParquetColumnDecoding {
      * else encodes into a 16-byte buffer.
      */
     static BytesRef encodeRawFlbaIpEntry(IpDecode decode, BytesRef raw) {
-        if (decode == IpDecode.RAW_FLBA_16 && raw.length == IP_BYTES) {
+        if (decode == IpDecode.RAW_FLBA_16 && raw.length == InetAddressPoint.BYTES) {
             return raw;
         }
-        byte[] dst16 = new byte[IP_BYTES];
+        byte[] dst16 = new byte[InetAddressPoint.BYTES];
         encodeRawFlbaIp(decode, raw.bytes, raw.offset, raw.length, dst16);
         return new BytesRef(dst16);
     }
@@ -1865,7 +1862,7 @@ final class ParquetColumnDecoding {
             Runnable appender;
             if (info.esqlType() == DataType.IP) {
                 IpDecode decode = requireRawIpDecode(info);
-                byte[] dst16 = new byte[IP_BYTES];
+                byte[] dst16 = new byte[InetAddressPoint.BYTES];
                 BytesRef scratch = new BytesRef(dst16);
                 appender = () -> {
                     byte[] bytes = input.reader().getBinary().getBytes();

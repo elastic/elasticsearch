@@ -2401,15 +2401,16 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
 
     /**
      * <b>Guard test</b> for the physical type matrix of declared {@code ip} columns:
-     * {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, {@code BINARY DECIMAL}, {@code LIST<string>},
-     * and bare {@code repeated BINARY}.
+     * raw {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, raw {@code FIXED_LEN_BYTE_ARRAY(4)},
+     * unannotated {@code BINARY} text, {@code BINARY DECIMAL}, {@code LIST<string>}, and bare
+     * {@code repeated BINARY}.
      *
      * <p>Scenario: each physical representation is read with declared {@code DataType.IP} under
      * {@link ErrorPolicy#PERMISSIVE}. Asserts that the pushed path matches the unpushed path and
      * fixed expected ID sets for {@code ==}, {@code IN}, and {@code IS NULL}. An ungated
-     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} either mis-prunes ASCII-in-FLBA16,
-     * falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/{@code BINARY DECIMAL},
-     * or throws / drops rows on repeated/list columns.
+     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} mis-prunes raw binary or text
+     * encodings, falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/
+     * {@code BINARY DECIMAL}, or throws / drops rows on repeated/list columns.
      */
     public void testDeclaredIpPhysicalTypeMatrixGuard() throws IOException {
         List<Expression> uncoercibleFilters = List.of(

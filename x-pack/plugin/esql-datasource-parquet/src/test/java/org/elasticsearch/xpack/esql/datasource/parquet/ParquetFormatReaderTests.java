@@ -17655,7 +17655,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         ColumnInfo flba4Info = ColumnInfo.of(new ColumnDescriptor(new String[] { "ip" }, flba4, 1, 0), DataType.IP, null);
         assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba16Info));
         assertFalse(ParquetColumnDecoding.decodeCanFailOrWarn(flba4Info));
-        // decodeCanNull remains conservative until F1c-1 filter pushdown lands.
+        // decodeCanNull remains conservative until raw-IP filter pushdown lands.
         assertTrue(ParquetColumnDecoding.decodeCanNull(flba16, DataType.IP, null));
         assertTrue(ParquetColumnDecoding.decodeCanNull(flba4, DataType.IP, null));
     }

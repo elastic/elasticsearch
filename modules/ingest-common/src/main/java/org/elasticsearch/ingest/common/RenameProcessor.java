@@ -94,7 +94,12 @@ public final class RenameProcessor extends AbstractProcessor {
             String[] elements = path.toString().split("\\.");
             if (elements.length > 1) {
                 String parentPath = String.join(".", Arrays.copyOf(elements, elements.length - 1));
-                Object parent = document.getFieldValue(parentPath, Object.class, true);
+                // A namespace root is always a map, even if the source has a field of the same name.
+                Object parent = switch (parentPath) {
+                    case IngestDocument.INGEST_KEY -> document.getIngestMetadata();
+                    case IngestDocument.SOURCE_KEY -> document.getSource();
+                    default -> document.getFieldValue(parentPath, Object.class, true);
+                };
                 if (parent instanceof List<?>) {
                     @SuppressWarnings("unchecked")
                     List<Object> list = (List<Object>) parent;

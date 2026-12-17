@@ -9,29 +9,22 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
-import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
-import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.Fetch;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
-import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
@@ -42,11 +35,9 @@ import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
-import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
 
 /**
  * Plans the fetch phase for a {@code TopN} that the data nodes and the coordinator both apply.
@@ -85,7 +76,8 @@ import static org.elasticsearch.transport.RemoteClusterAware.isRemoteIndexName;
  * and {@code ts} across it. The data nodes plan their side as they plan any other. Node-level late materialization cuts
  * the rows of a node's shards once more, and loads the eager columns the cut doesn't read for the survivors only.
  * <p>
- * {@link #demand} decides which columns cross the exchange as values. {@link #shape} lists the plans the rule accepts.
+ * {@link #demand} decides which columns cross the exchange as values, from the columns {@link DocLineage} traces back to
+ * the documents of the rows. {@link #shape} lists the plans the rule accepts.
  * Both are about correctness only. {@link #paysOff} then decides whether an accepted plan is likely faster with the
  * fetch phase. Every other plan keeps loading its columns eagerly, unchanged, and the rule logs why at debug level.
  * <p>
@@ -170,8 +162,8 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
      *     <li>commands above the cut that can run on the coordinator, see {@link #isSupportedAfterCut},</li>
      *     <li>the cut, the {@code TopN} closest to the relation that isn't local,</li>
      *     <li>commands between the cut and the relation that keep the document of each row and run on the data nodes,
-     *     see {@link #isSupportedBeforeCut},</li>
-     *     <li>one {@code STANDARD} or {@code TIME_SERIES} relation, on the local cluster,</li>
+     *     and one {@code STANDARD} or {@code TIME_SERIES} relation, on the local cluster, so {@link DocLineage} traces
+     *     the rows of the cut back to their documents,</li>
      *     <li>no column named {@code _doc}, the name of the document column the rule adds,</li>
      *     <li>at least one column the query only needs after the cut, and that can be fetched.</li>
      * </ol>
@@ -195,7 +187,6 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         if (leaf instanceof EsRelation == false) {
             return new Declined("[" + leaf.nodeName() + "] is not an index relation");
         }
-        EsRelation relation = (EsRelation) leaf;
 
         int cutIndex = chain.size() - 1;
         while (cutIndex >= 0 && isCut(chain.get(cutIndex)) == false) {
@@ -209,27 +200,23 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
                 return new Declined("[" + node.nodeName() + "] runs after the cut");
             }
         }
-        for (UnaryPlan node : chain.subList(cutIndex + 1, chain.size())) {
-            if (isSupportedBeforeCut(node) == false) {
-                return new Declined("[" + node.nodeName() + "] runs before the cut");
+        UnaryPlan cut = chain.get(cutIndex);
+        DocLineage.Traced lineage;
+        switch (DocLineage.ofCut(cut)) {
+            case DocLineage.Lost lost -> {
+                return new Declined(lost.reason());
             }
-        }
-        if (relation.indexMode() != IndexMode.STANDARD && relation.indexMode() != IndexMode.TIME_SERIES) {
-            return new Declined("[" + relation.indexMode() + "] relation");
-        }
-        if (isLocal(relation) == false) {
-            return new Declined("the relation reads a remote cluster");
+            case DocLineage.Traced traced -> lineage = traced;
         }
         if (namesADocColumn(plan)) {
             return new Declined("the query names a column [_doc]");
         }
 
-        UnaryPlan cut = chain.get(cutIndex);
-        Demand demand = demand(plan, cut, relation);
+        Demand demand = demand(plan, cut, lineage);
         if (demand.deferred().isEmpty()) {
             return new Declined("the cut reads every column, or the others cannot be fetched");
         }
-        return new Candidate(cut, relation, demand);
+        return new Candidate(cut, lineage.relation(), demand);
     }
 
     /**
@@ -270,38 +257,30 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     /**
      * Splits the columns that cross the exchange into the ones the coordinator needs as values to cut and the ones it
      * only needs for the rows that survive. A column of the cut's output crosses the exchange when the cut or a command
-     * above it reads it, or the query returns it. It is deferred when all of these hold:
-     * <ul>
-     *     <li>the relation produces it, so the document is enough to load it,</li>
-     *     <li>{@link Fetchability#isFetchable} accepts it,</li>
-     *     <li>the cut does not read it. A sort key crosses the exchange even when the query does not return it.</li>
-     *     <li>no command before the cut reads its values. The data node loads those for every row the command sees, so
-     *     the fetch would read them a second time. In {@code SORT a + 1 | LIMIT 10 | KEEP a}, the sort key is an
-     *     {@code EVAL} of {@code a}, so {@code a} is eager.</li>
-     * </ul>
+     * above it reads it, or the query returns it. It is deferred when the document of each row can load it after the
+     * cut, see {@link DocLineage}: the relation produces it, {@link Fetchability#isFetchable} accepts it, no command
+     * before the cut reads its values, and the cut doesn't read it. A sort key crosses the exchange even when the query
+     * does not return it. In {@code SORT a + 1 | LIMIT 10 | KEEP a}, the sort key is an {@code EVAL} of {@code a}, so
+     * {@code a} is eager.
+     * <p>
      * Everything else stays eager, which keeps the fetch partial rather than all or nothing: {@code _score}, values
      * computed before the cut, and fields that may be unmapped all keep crossing as values. Renames are not followed: a
      * rename after the cut reads its source column after the cut, so the source column is deferred.
      *
-     * @param plan the whole plan. Its output and the commands above the cut read the columns that cross the exchange.
-     * @param cut  the cut, a command of {@code plan}
+     * @param plan    the whole plan. Its output and the commands above the cut read the columns that cross the exchange.
+     * @param cut     the cut, a command of {@code plan}
+     * @param lineage the lineage of the rows the cut keeps, see {@link DocLineage#ofCut}
      */
-    static Demand demand(LogicalPlan plan, UnaryPlan cut, EsRelation relation) {
+    static Demand demand(LogicalPlan plan, UnaryPlan cut, DocLineage.Traced lineage) {
         AttributeSet requiredAfterCut = requiredAfterCut(plan, cut);
-        AttributeSet relationOutput = relation.outputSet();
         AttributeSet readByCut = cut.references();
-        AttributeSet loadedBeforeTheCut = loadedBeforeTheCut(cut.child());
         List<Attribute> eager = new ArrayList<>();
         List<Attribute> deferred = new ArrayList<>();
         for (Attribute attribute : cut.output()) {
             if (requiredAfterCut.contains(attribute) == false && readByCut.contains(attribute) == false) {
                 continue;
             }
-            boolean defer = relationOutput.contains(attribute)
-                && Fetchability.isFetchable(attribute)
-                && readByCut.contains(attribute) == false
-                && loadedBeforeTheCut.contains(attribute) == false;
-            (defer ? deferred : eager).add(attribute);
+            (lineage.loadable().contains(attribute) ? deferred : eager).add(attribute);
         }
         return new Demand(List.copyOf(eager), List.copyOf(deferred));
     }
@@ -313,41 +292,6 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             required.addAll(node.references());
         }
         return required.build();
-    }
-
-    /**
-     * The attributes whose values a command before the cut reads, so the data node loads them before the cut.
-     * <p>
-     * Filters don't count: Lucene usually answers them without loading values. Projections don't count either: they only
-     * pass columns on. A field passed straight to a function the loader may compute itself, like {@code LENGTH(message)},
-     * doesn't count. The data node may load the length and never the message, and only the data node can tell. Where
-     * these guesses are wrong, the column is read twice, once before the cut and once by the fetch.
-     */
-    private static AttributeSet loadedBeforeTheCut(LogicalPlan beforeTheCut) {
-        AttributeSet.Builder loaded = AttributeSet.builder();
-        beforeTheCut.forEachDown(UnaryPlan.class, command -> {
-            if (command instanceof Filter || command instanceof Project) {
-                return;
-            }
-            for (Expression expression : command.expressions()) {
-                collectValueReads(expression, loaded);
-            }
-        });
-        return loaded.build();
-    }
-
-    private static void collectValueReads(Expression expression, AttributeSet.Builder reads) {
-        if (expression instanceof Attribute attribute) {
-            reads.add(attribute);
-            return;
-        }
-        boolean mayFuseIntoTheLoad = expression instanceof BlockLoaderExpression;
-        for (Expression child : expression.children()) {
-            if (mayFuseIntoTheLoad && child instanceof FieldAttribute) {
-                continue;
-            }
-            collectValueReads(child, reads);
-        }
     }
 
     /**
@@ -366,42 +310,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return (command instanceof ExecutesOn executesOn && executesOn.executesOn() == ExecuteLocation.REMOTE) == false;
     }
 
-    /**
-     * A command before the cut runs on the data nodes, where {@code _doc} names the document of each row. It must keep
-     * that tie, see {@link DocPreserving}. {@code MV_EXPAND} repeats a row for each value, and every copy keeps the
-     * {@code _doc} of its document. The mapper must also send the command to the data nodes with the relation, see
-     * {@code Mapper#mapUnary}: not a command that only runs on the coordinator, and no pipeline breaker but the local
-     * cuts the optimizer copies there.
-     */
-    private static boolean isSupportedBeforeCut(LogicalPlan command) {
-        if (command instanceof ExecutesOn executesOn && executesOn.executesOn() == ExecuteLocation.COORDINATOR) {
-            return false;
-        }
-        if (command instanceof DocPreserving == false) {
-            return false;
-        }
-        return command instanceof PipelineBreaker == false
-            || (command instanceof Limit limit && limit.local())
-            || (command instanceof TopN topN && topN.local());
-    }
-
     /** The rule adds a column named {@code _doc}. A column of the query with the same name would clash with it. */
     private static boolean namesADocColumn(LogicalPlan plan) {
         String docName = EsQueryExec.DOC_ID_FIELD.getName();
         return plan.anyMatch(node -> node.output().stream().anyMatch(attribute -> attribute.name().equals(docName)));
-    }
-
-    private static boolean isLocal(EsRelation relation) {
-        if (relation.concreteIndices().isEmpty()) {
-            return Arrays.stream(relation.indexPattern().split(",")).map(String::trim).noneMatch(PlanFetch::isRemoteIndexExpression);
-        }
-        return relation.concreteIndices().size() == 1
-            && relation.concreteIndices().containsKey(LOCAL_CLUSTER_GROUP_KEY)
-            && relation.concreteIndices().get(LOCAL_CLUSTER_GROUP_KEY).isEmpty() == false;
-    }
-
-    private static boolean isRemoteIndexExpression(String indexExpression) {
-        return indexExpression.startsWith("-") ? isRemoteIndexName(indexExpression.substring(1)) : isRemoteIndexName(indexExpression);
     }
 
     private static LogicalPlan rewrite(LogicalPlan plan, Candidate candidate) {

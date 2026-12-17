@@ -30,6 +30,7 @@ import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * Runs {@link PlanFetch#demand} on real optimized logical plans, as {@code PlanFetch} sees them in the last batch of the
@@ -128,9 +129,11 @@ public class PlanFetchDemandTests extends ESTestCase {
 
     private static PlanFetch.Demand demand(String query) {
         LogicalPlan plan = plan(query);
-        List<EsRelation> relations = plan.collect(EsRelation.class);
-        assertThat(plan.toString(), relations, hasSize(1));
-        return PlanFetch.demand(plan, cutOf(plan), relations.getFirst());
+        assertThat(plan.toString(), plan.collect(EsRelation.class), hasSize(1));
+        UnaryPlan cut = cutOf(plan);
+        DocLineage.Lineage lineage = DocLineage.ofCut(cut);
+        assertThat(plan.toString(), lineage, instanceOf(DocLineage.Traced.class));
+        return PlanFetch.demand(plan, cut, (DocLineage.Traced) lineage);
     }
 
     /** The cut closest to the relation that isn't local. {@code collect} lists the commands from the root down. */

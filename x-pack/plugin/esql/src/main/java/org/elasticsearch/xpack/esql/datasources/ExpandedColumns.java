@@ -76,6 +76,24 @@ public final class ExpandedColumns {
         return List.copyOf(narrowed);
     }
 
+    /**
+     * Fails when a filter given to the reader reads an element field. This guards against a planner mistake: a rule that
+     * pushes such a filter into a scan that expands, or that moves an expansion into a scan that already has such a filter.
+     * For example, a scan that expands {@code items} cannot give the reader the filter {@code items.qty > 5}. The reader
+     * matches a filter against the file's own columns and statistics, and {@code items.qty} is not among them.
+     *
+     * @throws IllegalStateException when {@code pushed} has such a filter
+     */
+    public static void checkNoneBelow(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
+        for (Expression filter : pushed) {
+            if (referencesBelow(expandedColumns, filter, renames)) {
+                throw new IllegalStateException(
+                    "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
+                );
+            }
+        }
+    }
+
     /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
     public static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
         return expandedColumns.isEmpty() == false
@@ -128,5 +146,9 @@ public final class ExpandedColumns {
                     + columns.stream().map(Attribute::name).toList()
             );
         }
+    }
+
+    private static List<String> names(List<DatasetField> expandedColumns) {
+        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 }

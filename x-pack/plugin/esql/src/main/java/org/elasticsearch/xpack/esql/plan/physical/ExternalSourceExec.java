@@ -526,6 +526,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedColumns = List.copyOf(expandedColumns);
         ExpandedColumns.check(this.expandedColumns, attributes, this.declaredReadSpec.renames());
+        // Both checks guard against a planner mistake: a rule that moves an expansion into a scan it cannot apply to. See
+        // checkNoneBelow for the first. The second is a scan with matchInitialPage, whose page answers some splits from their
+        // footer statistics, such as a row count for COUNT(*). Those counts are file rows, not elements.
+        ExpandedColumns.checkNoneBelow(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
+        if (this.expandedColumns.isEmpty() == false && matchInitialPage != null) {
+            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
+        }
     }
 
     /**

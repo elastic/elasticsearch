@@ -330,8 +330,8 @@ public class PushFiltersToSourceTests extends ESTestCase {
     }
 
     /**
-     * A filter above a dataset's expansion is on element rows and stays there; one below it is on file rows and reaches the
-     * scan as for any other.
+     * A filter above a dataset's expansion works on element rows, so it stays there. A filter below the expansion works on
+     * file rows and reaches the scan as usual.
      */
     public void testFilterReachesTheScanOnlyBelowADatasetExpansion() {
         FieldAttribute id = fieldAttr("id");

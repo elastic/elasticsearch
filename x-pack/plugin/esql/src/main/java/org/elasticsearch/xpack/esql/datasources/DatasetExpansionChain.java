@@ -45,20 +45,21 @@ import java.util.function.Function;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
- * What may sit between a dataset's {@code NESTED_EXPAND} and the dataset for the expansion to be moved into the dataset's
- * scan, so that the scan reads one row per element. The commands between then run on the element rows, so only those that
- * give the same answer there are allowed.
+ * Decides which commands may sit between a dataset's {@code NESTED_EXPAND} and the dataset, so that the expansion can move
+ * into the dataset's scan. After the move the scan reads one row per element, and the commands in between run on element
+ * rows. So only commands that give the same answer on element rows are allowed.
  * <p>
- * The coordinator ({@link DatasetNestedExpand#checkCanMoveIntoScan}) and the local physical rule that does the move
- * ({@code PushNestedExpandToExternalSource}) walk their own tree with {@link #check}, so the commands accepted are one list.
- * The rule then declines a few plans for reasons only known where the scan is built, and the query fails loudly when that
- * node is turned into operators:
+ * Two places walk their plan with {@link #check}: the coordinator, in {@link DatasetNestedExpand#checkCanMoveIntoScan}, and
+ * the local physical rule that does the move, {@code PushNestedExpandToExternalSource}. So both accept the same commands.
+ * The rule can still decline a plan for a reason it only sees where the scan is built. The query then fails when that plan
+ * is turned into operators. The rule declines when:
  * <ul>
- *     <li>a filter given to the reader reads the column to expand, or a column below it: the coordinator refuses every
- *     query that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
- *     <li>the scan's schema leaves out partition columns, which the coordinator's check sees, so a name only a partition
- *     column takes is refused on the coordinator alone.</li>
+ *     <li>a filter given to the reader reads the column to expand or a column below it. The coordinator refuses every query
+ *     that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
+ *     <li>the scan already expands a column.</li>
  * </ul>
+ * The two walks also see different schemas: the coordinator's has the partition columns and the scan's does not. So a name
+ * that only a partition column takes is refused on the coordinator alone.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. */
@@ -76,9 +77,9 @@ public final class DatasetExpansionChain {
         record DropsRows() implements Step {}
 
         /**
-         * Keeps the first {@code rows} rows. It is allowed when it keeps no fewer than the rows needed above it: without a
-         * sort it may keep any rows, so the expanded rows of those it keeps are as good an answer as any. Under
-         * {@code skip_row} a file row can give no element row, so this is not "every file row gives at least one".
+         * Keeps the first {@code rows} rows. It is allowed when it keeps at least the rows needed above it. Without a sort it
+         * may keep any rows, so expanding the rows it keeps is as good an answer as any. This does not rely on each file row
+         * giving an element row, which is false under {@code skip_row}.
          */
         record KeepsFirst(int rows) implements Step {}
 
@@ -94,6 +95,7 @@ public final class DatasetExpansionChain {
 
     private DatasetExpansionChain() {}
 
+    /** Classifies a logical command between the expansion and the dataset. */
     public static Step step(LogicalPlan plan) {
         if (plan instanceof Project project) {
             return new Step.PassesColumn(project.projections());
@@ -144,15 +146,15 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * Walks down from an expansion of {@code column} to the dataset and returns why it cannot be moved into the dataset's
-     * scan, or {@code null}. A reason the dataset's names give comes first, when the walk reaches the dataset; then the
-     * first reason a command gives.
+     * Walks down from an expansion of {@code column} to the dataset. Returns why the expansion cannot move into the dataset's
+     * scan, or {@code null} when it can. When the walk reaches the dataset, a clash with the dataset's column names wins.
+     * Otherwise the first command that blocks the move gives the reason.
      *
      * @param expansion the expansion, where the failure points
      * @param below     the expansion's child
      * @param expanded  the columns the expansion adds
      * @param paths     their paths in the element
-     * @param needed    how many of the expansion's rows are enough for the query, whichever they are
+     * @param needed    how many of the expansion's rows the query needs; any rows will do
      * @param stepOf    {@link #step(LogicalPlan)} or {@link #step(PhysicalPlan)}
      */
     @Nullable
@@ -194,7 +196,7 @@ public final class DatasetExpansionChain {
         }
     }
 
-    /** The column a projection outputs as {@code column}, by the name and id its child has for it. */
+    /** Returns the child's attribute that the projection outputs as {@code column}. Below the projection it can have another name. */
     public static Attribute columnBelow(List<? extends NamedExpression> projections, Attribute column) {
         for (NamedExpression projection : projections) {
             if (projection.id().equals(column.id())) {
@@ -205,10 +207,10 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * The column to expand under its name in the file, with only the fields the reader is asked for: the values below the
-     * element, reached through structs, each the only field of its path. A list or a map inside the element, or a path two
-     * fields share, keeps its column on the scan without being in the description. The reader takes such a column for one
-     * the file lacks and returns it null in every element row, without failing or warning, as agreed with the reader.
+     * Returns the column to expand, under its name in the file, with only the element fields the reader is asked for. Those
+     * are values reached through structs, such as {@code meta.code}, whose path no other field shares. A list or a map inside
+     * the element, or a path two fields share, is left out of this description but keeps its column on the scan. The reader
+     * treats such a column as missing from the file and returns null for it in every element row, without failing or warning.
      */
     public static DatasetField readableFields(DatasetField columnInFile) {
         DatasetField element = columnInFile.element();
@@ -237,7 +239,7 @@ public final class DatasetExpansionChain {
 
     @Nullable
     private static Failure checkCommand(Node<?> expansion, QueryPlan<?> command, Step step, Attribute column, List<Attribute> expanded) {
-        // Below the expansion a column of that name would be the element's field
+        // Below the expansion, a column with an element column's name, such as items.qty, would clash with it
         for (Attribute attribute : command.output()) {
             if (expanded.stream().anyMatch(e -> e.name().equals(attribute.name()))) {
                 return fail(
@@ -255,8 +257,8 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * A projection only passes the column on. It cannot also give the column a second name: that takes an {@code EVAL}, which
-     * the analyzer refuses for the column's type.
+     * A projection only passes the column on. It cannot give the column a second name: that takes an {@code EVAL}, and the
+     * analyzer refuses {@code EVAL} for the column's type.
      */
     private static boolean usesColumn(QueryPlan<?> command, Step step, Attribute column) {
         return step instanceof Step.PassesColumn == false && command.references().contains(column);
@@ -270,9 +272,9 @@ public final class DatasetExpansionChain {
     }
 
     /**
-     * The refusal for expanding {@code column} in this dataset, or {@code null}. The scan finds columns by their names in the
-     * file and treats every column named {@code <column>.<path>} there as a field of the element, so no other column may
-     * take one of those names, or the column's own.
+     * Returns why this dataset prevents expanding {@code column}, or {@code null}. The scan finds columns by their names in
+     * the file. It treats every column named like {@code items.qty} under {@code items} as an element field. So no other
+     * column may take one of those names, or the name of the column to expand itself.
      */
     @Nullable
     private static Failure checkSource(
@@ -310,7 +312,7 @@ public final class DatasetExpansionChain {
                 taken
             );
         }
-        // The reader would take such a column for a field of the element
+        // The reader would take such a column, such as items.qty, for an element field
         DatasetField columnInFile = field.withName(inFile);
         for (Attribute attribute : dataset.read()) {
             if (attribute.name().equals(field.name()) == false
@@ -329,7 +331,7 @@ public final class DatasetExpansionChain {
         return null;
     }
 
-    /** A column other than {@code except} whose name, as it is or in the file, is {@code name}; {@code null} if there is none. */
+    /** Returns a column other than {@code except} whose name, as given or in the file, is {@code name}, or {@code null}. */
     @Nullable
     private static String columnNamed(String name, Iterable<String> schema, Map<String, String> renames, @Nullable String except) {
         for (String column : schema) {

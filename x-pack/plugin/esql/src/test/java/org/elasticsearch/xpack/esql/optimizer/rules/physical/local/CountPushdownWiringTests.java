@@ -426,7 +426,7 @@ public class CountPushdownWiringTests extends ESTestCase {
         );
     }
 
-    /** While a dataset's expansion is a step of its own the aggregate is not directly over the relation, so files are discovered. */
+    /** While a dataset's expansion is a separate step, the aggregate is not directly over the relation. So files are discovered. */
     public void testCannotSkipSplitDiscoveryOverADatasetExpansion() {
         Aggregate agg = countStarAggregate();
         ExternalRelation relation = (ExternalRelation) agg.child();

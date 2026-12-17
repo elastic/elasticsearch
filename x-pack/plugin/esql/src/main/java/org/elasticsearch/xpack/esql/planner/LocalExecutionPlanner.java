@@ -729,7 +729,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof NestedExpandExec nestedExpand) {
             return planNestedExpand(nestedExpand, context);
         } else if (node instanceof DatasetNestedExpandExec datasetExpand) {
-            // Only the dataset's scan reads the elements, so the expansion has to have been moved into it
+            // Only the dataset's scan reads the elements. Reaching here means the expansion never moved into the scan.
             throw new IllegalStateException(
                 "[" + datasetExpand.sourceText() + "] was not moved into the dataset's scan, and nothing else can expand a column"
             );

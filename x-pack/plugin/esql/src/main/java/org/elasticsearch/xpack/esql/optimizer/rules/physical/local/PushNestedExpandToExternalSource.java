@@ -32,7 +32,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Moves a dataset's {@code NESTED_EXPAND} into the dataset's scan, which then reads one row per element:
+ * Moves a dataset's {@code NESTED_EXPAND} into the dataset's scan. The scan then reads one row per element:
  * <pre>
  * LimitExec[5]                              LimitExec[5]
  * \_DatasetNestedExpandExec[items, [sku]]   \_LimitExec[5]
@@ -40,16 +40,16 @@ import java.util.Map;
  *     \_FilterExec[id == 1]                       \_ExternalSourceExec[id, items.sku][expand=items]
  *       \_ExternalSourceExec[id, items]
  * </pre>
- * It is a pushdown, like a filter or a limit, and runs after every other rule of the local physical optimizer, so that each
- * of them sees an ordinary scan below the expansion. Which commands may be between the two is
- * {@link DatasetExpansionChain}'s, which the coordinator asks too; the plans this declines beyond those are listed there.
- * A plan this leaves unchanged fails where it is turned into operators.
+ * This is a pushdown, like a filter or a limit. It runs after every other rule of the local physical optimizer, so each of
+ * those rules sees an ordinary scan below the expansion. {@link DatasetExpansionChain} decides which commands may sit
+ * between the two, and the coordinator uses it too. It also lists the plans this rule declines beyond those. A plan this
+ * rule leaves unchanged fails when it is turned into operators.
  * <p>
- * Until this runs the expansion is a step of its own, so a rule that matches a fixed shape over the scan, such as a filter,
- * a limit or an aggregate directly above it, cannot see the scan through it and needs no guard. Code that walks down through
- * any unary node to the scan does see it, and has to stop at the expansion: {@code InsertExternalFieldExtraction}'s
- * {@code findExternalSource} and {@code ExternalStatsRequirementExtractor}'s {@code blocksEagerHarvest} do. A new walk of
- * that kind needs the same stop.
+ * Until this rule runs, the expansion is a separate step. A rule that matches a fixed shape over the scan, such as a filter,
+ * a limit or an aggregate directly above it, cannot see the scan through the expansion, so it needs no guard. Code that
+ * walks down through any unary node to the scan does see it, so it must stop at the expansion. Both
+ * {@code InsertExternalFieldExtraction}'s {@code findExternalSource} and {@code ExternalStatsRequirementExtractor}'s
+ * {@code blocksEagerHarvest} stop there. A new walk of that kind needs the same stop.
  */
 public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     PhysicalPlan,
@@ -64,7 +64,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.ALL_ROWS) : plan;
     }
 
-    /** The plan with the expansion in the scan, or {@code expand} itself when it cannot be moved. */
+    /** Returns the plan with the expansion in the scan, or {@code expand} itself when it cannot move. */
     private static PhysicalPlan move(DatasetNestedExpandExec expand, int needed) {
         if (DatasetExpansionChain.check(
             expand,
@@ -85,9 +85,9 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     }
 
     /**
-     * Rebuilds the chain {@link DatasetExpansionChain#check} accepted over the expanding scan, or returns {@code null} when the
-     * scan cannot be built. The decisions are the shared walk's; this second pass only rebuilds, which needs the physical
-     * nodes' own constructors.
+     * Rebuilds the chain that {@link DatasetExpansionChain#check} accepted, over the expanding scan. Returns {@code null} when
+     * the scan cannot be built. The shared walk makes the decisions. This second pass only rebuilds, because that needs each
+     * physical node's own constructor.
      *
      * @param column the attribute of {@code plan}'s output that is the column to expand
      */
@@ -97,7 +97,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
             return expandScan(expand, scan, column);
         }
         if (plan instanceof ProjectExec project) {
-            // A projection passes the column on, once; below it the column has the name the projection's child gives it
+            // The projection passes the column on. Below it, the column has the name that the projection's child gives it
             Attribute below = DatasetExpansionChain.columnBelow(project.projections(), column);
             PhysicalPlan child = expandBelow(expand, project.child(), below);
             if (child == null) {
@@ -118,20 +118,20 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     }
 
     /**
-     * The scan, reading the element fields the expansion asks for in place of the column to expand. The scan finds columns
-     * by their names in the file, so an element column the query names otherwise is read under that name and given the
-     * query's name by a projection right above the scan.
+     * Returns the scan, reading the element fields the expansion asks for in place of the column to expand. The scan finds
+     * columns by their names in the file. So an element column that the query names differently, as after a declared rename,
+     * is read under its name in the file. A projection right above the scan gives it the query's name.
      */
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
-        // Adding this column would replace the columns the scan already expands
+        // withExpandedColumns would replace the columns this scan already expands, so leave it alone
         if (scan.expandedColumns().isEmpty() == false) {
             return null;
         }
         Map<String, String> renames = scan.declaredReadSpec().renames();
         DatasetField field = expand.column().field();
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));
-        // The reader filters file rows, on the other columns only
+        // The reader applies pushed filters to file rows, so they cannot read the column to expand or its element fields
         for (Expression pushed : scan.pushedExpressions()) {
             if (pushed.references().contains(column) || ExpandedColumns.referencesBelow(List.of(inFile), pushed, renames)) {
                 return null;

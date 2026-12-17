@@ -31,9 +31,9 @@ import java.util.TreeSet;
 import static org.hamcrest.Matchers.empty;
 
 /**
- * The coordinator classifies the logical commands between a dataset's expansion and the dataset, and the rule that moves the
- * expansion classifies their physical forms. The two lists are written apart, so this maps every command of the samples
- * with the production mapper and checks that both give the same kind of step.
+ * The coordinator classifies the logical commands between a dataset's expansion and the dataset. The rule that moves the
+ * expansion classifies their physical forms. The two classifiers are written separately, so this test maps each sample
+ * command with the production mapper and checks that both give the same kind of step.
  */
 public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -82,7 +82,7 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
                 }
             });
         }
-        // A new command of an accepted kind needs a sample here, which then checks its physical form
+        // Each concrete command of an accepted kind needs a sample above, so that its physical form is checked too
         Set<String> missing = new TreeSet<>();
         for (Class<?> base : List.of(RegexExtract.class, CompoundOutputEval.class)) {
             for (Class<?> subclass : EsqlNodeSubclassTests.subclassesOf(base)) {

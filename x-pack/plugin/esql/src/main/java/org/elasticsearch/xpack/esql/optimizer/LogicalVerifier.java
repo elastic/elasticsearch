@@ -60,7 +60,7 @@ public final class LogicalVerifier extends PostOptimizationPhasePlanVerifier<Log
         );
         checkKnnRuntimeSearchSupported(optimizedPlan, failures, minimumVersion);
         checkRuntimeMatchOptionsSupported(optimizedPlan, failures, minimumVersion);
-        // Needs the limit above each expansion, which a check of the node alone cannot see
+        // Checks the whole plan: it needs the limit above each expansion, which the expansion node alone cannot see
         DatasetNestedExpand.checkCanMoveIntoScan(optimizedPlan, failures);
         return failures;
     }

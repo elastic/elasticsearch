@@ -49,8 +49,8 @@ public abstract class AbstractNestedExpand extends UnaryPlan implements SortAgno
     protected abstract boolean replaces(Attribute attribute);
 
     /**
-     * Where the command has to run, as the refusal of a plan that puts it after a command run on the coordinator says it:
-     * {@code NESTED_EXPAND must run <this>, so it cannot follow [...]}.
+     * Where the command must run. It fills the error for a plan that puts the command after one that runs on the
+     * coordinator, such as {@code NESTED_EXPAND must run on the data nodes, so it cannot follow [LIMIT 2]}.
      */
     public abstract String mustRunWhere();
 

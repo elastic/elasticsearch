@@ -1908,8 +1908,8 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * While a dataset's expansion is a step of its own, the aggregate is over element rows and the scan below it reads file
-     * rows, so neither the statistics fold nor the partition fold sees a scan it can answer for.
+     * While a dataset's expansion is a separate step, the aggregate is over element rows and the scan reads file rows. So
+     * neither the statistics fold nor the partition fold finds a scan it can answer for.
      */
     public void testNothingIsFoldedOverADatasetExpansion() {
         ExternalSourceExec scan = externalSource(statsMetadata(1000L, "age", 50L, null)).withAttributes(

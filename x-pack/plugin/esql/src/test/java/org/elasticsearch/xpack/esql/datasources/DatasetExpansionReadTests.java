@@ -80,9 +80,10 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * A dataset's {@code NESTED_EXPAND} from the query to the reader: the coordinator's optimized plan for {@code ds} of
- * {@link AnalyzerNestedExpandDatasetTests}, the whole local optimizer as a node runs it, whose last rule moves the expansion
- * into the scan, then {@link LocalExecutionPlanner} and the file source factory, over a reader that expands rows held in memory.
+ * Follows a dataset's {@code NESTED_EXPAND} from the query to the reader. The query runs over {@code ds} of
+ * {@link AnalyzerNestedExpandDatasetTests}. The coordinator optimizes it, then a node runs the whole local optimizer, whose
+ * last rule moves the expansion into the scan. {@link LocalExecutionPlanner} and the file source factory then build the read,
+ * over a reader that expands rows held in memory.
  */
 public class DatasetExpansionReadTests extends ESTestCase {
 
@@ -101,8 +102,9 @@ public class DatasetExpansionReadTests extends ESTestCase {
     }
 
     /**
-     * The reader is given the column with exactly the fields the query reads, the operator's context carries it beside the
-     * scan's columns in the scan's order, and the read gives one row per element.
+     * The reader gets the column to expand with exactly the fields the query reads. The operator's context carries it beside
+     * the scan's columns, in the scan's order. The read gives one row per element, and one row of nulls for the file row whose
+     * list is missing.
      */
     public void testTheScanThatExpandsReachesTheReader() throws IOException {
         List<List<DatasetField>> expansions = new ArrayList<>();
@@ -150,8 +152,8 @@ public class DatasetExpansionReadTests extends ESTestCase {
     }
 
     /**
-     * EXPLAIN runs the plan with each source replaced by an empty one of the same columns, so the scan and the column it
-     * expands are gone and nothing asks for a reader.
+     * EXPLAIN replaces each source with an empty one that has the same columns. So the scan and its column to expand are
+     * gone, and nothing asks for a reader.
      */
     public void testExplainReadsNothing() throws IOException {
         List<List<DatasetField>> expansions = new ArrayList<>();
@@ -172,7 +174,7 @@ public class DatasetExpansionReadTests extends ESTestCase {
         assertThat(expansions, empty());
     }
 
-    /** The in-memory reader that expands, as the dataset's format, recording each call to expand into {@code expansions}. */
+    /** Registers the in-memory reader as the dataset's format. Each call to expand is recorded in {@code expansions}. */
     private static FormatReaderRegistry formats(List<List<DatasetField>> expansions) {
         FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
         formats.registerLazy(
@@ -185,12 +187,12 @@ public class DatasetExpansionReadTests extends ESTestCase {
         return formats;
     }
 
-    /** What a node makes of the coordinator's optimized plan, given as one fragment: {@link PlannerUtils#localPlan}. */
+    /** What a node makes of the coordinator's optimized plan, given as one fragment, with {@link PlannerUtils#localPlan}. */
     private static PhysicalPlan nodePlan(String query, FormatReaderRegistry formats) {
         TransportVersion version = TransportVersion.current();
         assertTrue(version.supports(NestedExpand.VERSION));
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version);
-        // The coordinator refuses every expansion for now, after optimizing; this is the optimization without that check
+        // The coordinator optimizes and then refuses every expansion for now. This runs the optimization without that check
         LogicalPlan optimized = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), version)) {
             LogicalPlan withoutVerification() {
                 return execute(analyzed);
@@ -305,7 +307,7 @@ public class DatasetExpansionReadTests extends ESTestCase {
         return attributes.stream().map(Attribute::name).toList();
     }
 
-    /** The in-memory reader under the dataset's format name, recording each column list it is asked to expand. */
+    /** Wraps the in-memory reader under the dataset's format name, and records each list of columns it is asked to expand. */
     private static final class RecordingReader implements NoConfigFormatReader {
         private final FormatReader delegate;
         private final List<List<DatasetField>> expansions;

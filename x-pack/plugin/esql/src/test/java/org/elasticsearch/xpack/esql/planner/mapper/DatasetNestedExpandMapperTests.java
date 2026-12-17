@@ -28,7 +28,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
-/** How a dataset's {@code NESTED_EXPAND} is mapped: it stays with the dataset's read, as the index's expansion does. */
+/** A dataset's {@code NESTED_EXPAND} stays in the fragment that reads the dataset, as {@code NESTED_EXPAND} over an index does. */
 public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizerTests {
 
     public DatasetNestedExpandMapperTests(VersionMode versionMode) {
@@ -49,7 +49,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         assertThat(mapped.collect(FragmentExec.class).getFirst().fragment().collect(DatasetNestedExpand.class), hasSize(1));
     }
 
-    /** The node that reads the dataset turns it into its physical step, over the scan. */
+    /** On the node that reads the dataset, it becomes a physical step above the scan. */
     public void testLocalMapperMakesThePhysicalStep() {
         LogicalPlan plan = optimize("FROM ds | NESTED_EXPAND items | KEEP id, items.sku");
         DatasetNestedExpand expand = plan.collect(DatasetNestedExpand.class).getFirst();
@@ -64,7 +64,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         assertThat(exec.collect(ExternalSourceExec.class), not(empty()));
     }
 
-    /** A limit before the expansion that is smaller than the one after runs on the coordinator, where nothing reads elements. */
+    /** A smaller limit before the expansion runs on the coordinator, where nothing reads elements, so the plan is refused. */
     public void testRefusedAboveACoordinatorLimit() {
         LogicalPlan plan = optimize("FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5");
         VerificationException e = expectThrows(VerificationException.class, () -> new Mapper().map(new Versioned<>(plan, version())));

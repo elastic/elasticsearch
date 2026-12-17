@@ -26,8 +26,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it. It stays a step of the plan until the last rule of the local physical optimizer moves
- * it into the dataset's scan; {@link #checkCanMoveIntoScan} refuses on the coordinator the plans where that rule could not.
+ * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
+ * into the dataset's scan. On the coordinator, {@link #checkCanMoveIntoScan} refuses a plan where that rule could not move it.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     private final DatasetFieldAttribute column;
@@ -78,17 +78,18 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         return attribute.semanticEquals(column);
     }
 
-    /** The dataset's scan reads the elements, wherever the dataset is read. */
+    /** Only the dataset's scan reads the elements, so the expansion stays with the scan. */
     @Override
     public String mustRunWhere() {
         return "where the dataset is read";
     }
 
     /**
-     * Refuses each expansion of a dataset's column in {@code plan} that could not be moved into the dataset's scan, with the
-     * reason, and every other one because no reader expands a column yet. The rows the query needs come from a limit just
-     * above the expansion, so this checks the whole plan, and only on the coordinator: a data node's plan is the
-     * coordinator's, optimized again.
+     * Refuses every expansion of a dataset's column in {@code plan}. When an expansion could not move into the dataset's scan,
+     * the failure says why. Otherwise it says that dataset expansion is not supported yet.
+     * <p>
+     * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
+     * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
      */
     public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
         if (plan instanceof DatasetNestedExpand expand) {
@@ -112,7 +113,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
 
     @Nullable
     private static Failure whyNot(DatasetNestedExpand expand, int needed) {
-        // Nothing is read, as after LIMIT 0, which the optimizer leaves below the expansion
+        // No dataset is left below, as after LIMIT 0, so there is no move to check
         if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
             return null;
         }

@@ -141,7 +141,7 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new InjectRowPositionForRecordRef()
         );
 
-        // A dataset's NESTED_EXPAND goes into the scan last of all, so that every rule above sees a scan that reads file rows
+        // A dataset's NESTED_EXPAND moves into its scan last. Every earlier rule sees a scan that reads file rows.
         var datasetExpansion = new Batch<>("Expand in the dataset scan", Limiter.ONCE, new PushNestedExpandToExternalSource());
 
         return List.of(pushdown, substitutionRules, fieldExtraction, datasetExpansion);

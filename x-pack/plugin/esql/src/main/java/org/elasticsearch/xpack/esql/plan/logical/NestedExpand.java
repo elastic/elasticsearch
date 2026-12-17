@@ -157,7 +157,7 @@ public final class NestedExpand extends AbstractNestedExpand {
             && (bound() == false || scope.path().equals(path) || scope.path().startsWith(path + "."));
     }
 
-    /** Child documents are read from the parent row. */
+    /** It reads child documents from the parent row, so it stays in the data-node fragment. */
     @Override
     public String mustRunWhere() {
         return "on the data nodes";

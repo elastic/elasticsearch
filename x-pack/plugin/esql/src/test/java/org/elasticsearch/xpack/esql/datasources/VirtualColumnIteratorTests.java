@@ -214,13 +214,9 @@ public class VirtualColumnIteratorTests extends ESTestCase {
     }
 
     /**
-     * {@code _file.record_ref} is composed from the reader-emitted {@code _rowPosition} channel, which the
-     * optimizer injects whenever it is requested. When the slot is present but the channel is missing, the
-     * iterator fails loud rather than emitting wrong tokens.
-     */
-    /**
-     * A scan that expands a column, in the order {@code PushNestedExpandToExternalSource} builds it: the element columns
-     * come before the row position, which every reader emits last, so the record reference is built from the positions.
+     * A scan that expands a column, with its columns in the order {@code PushNestedExpandToExternalSource} builds them. The
+     * element columns come before the row position, which every reader emits last. The record reference is built from the
+     * positions.
      */
     public void testRecordRefOfAScanThatExpandsAColumn() {
         List<Attribute> fullOutput = List.of(
@@ -231,7 +227,7 @@ public class VirtualColumnIteratorTests extends ESTestCase {
         );
         Set<String> partitionCols = new LinkedHashSet<>(List.of(FileMetadataColumns.RECORD_REF));
         VirtualColumnIterator it = new VirtualColumnIterator(emptyDelegate(), fullOutput, partitionCols, Map.of(), blockFactory);
-        // The producer's layout: data columns in projection order, the position channel last
+        // The reader's page: data columns in projection order, then the position channel
         Page data = new Page(
             2,
             blockFactory.newLongArrayVector(new long[] { 1, 2 }, 2).asBlock(),
@@ -250,6 +246,11 @@ public class VirtualColumnIteratorTests extends ESTestCase {
         }
     }
 
+    /**
+     * {@code _file.record_ref} is composed from the reader-emitted {@code _rowPosition} channel, which the
+     * optimizer injects whenever it is requested. When the slot is present but the channel is missing, the
+     * iterator fails loud rather than emitting wrong tokens.
+     */
     public void testRecordRefRequiresRowPositionChannel() {
         List<Attribute> fullOutput = List.of(attr("data", DataType.INTEGER), partAttr(FileMetadataColumns.RECORD_REF, DataType.LONG));
         Set<String> partitionCols = new LinkedHashSet<>(List.of(FileMetadataColumns.RECORD_REF));

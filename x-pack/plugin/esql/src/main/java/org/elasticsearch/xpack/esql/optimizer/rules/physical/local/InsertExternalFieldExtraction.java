@@ -260,7 +260,7 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
             if (p instanceof ExternalSourceExec es) {
                 return es;
             }
-            // The expansion goes into the scan later, and nothing reads a column late from a scan that expands one
+            // The expansion moves into this scan later, and a scan that expands a column cannot read a column late
             if (p instanceof DatasetNestedExpandExec) {
                 return null;
             }

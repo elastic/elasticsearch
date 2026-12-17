@@ -92,7 +92,7 @@ public class PartitionFilterHintExtractorTests extends ESTestCase {
         assertEquals(List.of(2024), pathHints.get(0).values());
     }
 
-    /** A filter above NESTED_EXPAND is on element rows, so it does not narrow which folders are listed. */
+    /** A filter above NESTED_EXPAND works on element rows, so it does not narrow which folders are listed. */
     public void testNoHintPastNestedExpand() {
         String path = "s3://bucket/data/*.parquet";
         UnresolvedExternalRelation rel = new UnresolvedExternalRelation(SRC, Literal.keyword(SRC, path), Map.of());

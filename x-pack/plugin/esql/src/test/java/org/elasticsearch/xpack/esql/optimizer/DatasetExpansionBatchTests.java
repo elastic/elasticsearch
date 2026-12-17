@@ -21,10 +21,10 @@ import java.util.List;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * The rule that moves a dataset's expansion into the scan is the only rule of the local physical optimizer's last batch, so
- * no rule ever sees a scan that expands a column. The rules that read a scan's statistics, filters or columns, such as
- * {@code PushStatsToExternalSource}, {@code PushFiltersToSource} and {@code InsertExternalFieldExtraction}, do not check
- * for one because of this. A rule added after the push has to decide what it does with such a scan first.
+ * The rule that moves a dataset's expansion into the scan is alone in the last batch of the local physical optimizer. So no
+ * other rule ever sees a scan that expands a column. That is why rules that read a scan's statistics, filters or columns,
+ * such as {@code PushStatsToExternalSource}, {@code PushFiltersToSource} and {@code InsertExternalFieldExtraction}, do not
+ * check for one. A rule added after the push must first decide what to do with such a scan.
  */
 public class DatasetExpansionBatchTests extends ESTestCase {
 

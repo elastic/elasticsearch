@@ -631,7 +631,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat("with nothing to expand it reads as before", captured.get(), notNullValue());
     }
 
-    /** A dataset's expansion the last local rule did not move into the scan has nothing to run it, so the plan fails. */
+    /** Nothing runs a dataset's expansion that the last local rule did not move into the scan, so planning fails. */
     public void testDatasetExpansionLeftInThePlanIsNotRun() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(

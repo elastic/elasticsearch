@@ -135,7 +135,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         return withDefaultLimitWarning(super.filteredWarnings());
     }
 
-    /** The column to expand cannot get a second name, so nothing below the expansion can read it under another one. */
+    /** The column to expand cannot get a second name. So nothing below the expansion reads it under another name. */
     public void testColumnToExpandHasNoSecondName() {
         assertError(
             "FROM ds | EVAL j = items | NESTED_EXPAND items",

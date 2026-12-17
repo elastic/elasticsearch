@@ -86,7 +86,7 @@ public class ExternalStatsRequirementExtractorTests extends ESTestCase {
     }
 
     public void testNestedExpandBetweenStatsAndRelationDoesNotRequireEagerStats() {
-        // ... | NESTED_EXPAND items | STATS COUNT(*) counts elements, which no footer holds
+        // ... | NESTED_EXPAND items | STATS COUNT(*) counts elements, and no file footer holds that count
         LogicalPlan expand = new NestedExpand(SRC, externalRelation(PATH), unresolved("items"));
         LogicalPlan plan = ungroupedAggregate(expand);
 

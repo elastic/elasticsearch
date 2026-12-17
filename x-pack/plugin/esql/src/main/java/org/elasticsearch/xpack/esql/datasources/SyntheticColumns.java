@@ -108,8 +108,8 @@ public final class SyntheticColumns {
     }
 
     /**
-     * Whether {@code attribute} is the synthetic row-position column the optimizer adds to a scan. Every reader emits its
-     * channel after the scan's other file columns, so it stays the last of them.
+     * True when {@code attribute} is the synthetic row-position column that the optimizer adds to a scan. Every reader emits
+     * this column after the scan's other file columns.
      */
     public static boolean isRowPosition(Attribute attribute) {
         return attribute instanceof MetadataAttribute m && m.synthetic() && ColumnExtractor.ROW_POSITION_COLUMN.equals(attribute.name());

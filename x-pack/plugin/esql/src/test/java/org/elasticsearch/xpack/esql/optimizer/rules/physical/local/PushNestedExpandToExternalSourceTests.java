@@ -89,9 +89,11 @@ import static org.hamcrest.Matchers.not;
 
 /**
  * The datasets are those of {@link AnalyzerNestedExpandDatasetTests}. A plan here is what a node that reads the dataset makes
- * of the coordinator's optimized plan: mapped by {@link LocalMapper} and run through the whole local physical optimizer, whose
- * last rule is the one tested. Each plan the coordinator refuses is shown refused there and left unchanged by the rule, so
- * that the two stay one list.
+ * of the coordinator's optimized plan. It is mapped by {@link LocalMapper} and runs through the whole local physical
+ * optimizer, whose last rule is the one under test.
+ * <p>
+ * Each plan the coordinator refuses is also checked on a node: the rule leaves the expansion in it. That keeps the two lists
+ * of refused plans the same.
  */
 public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -106,8 +108,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The scan holds the column with exactly the field the query reads, the limit's copy below the expansion reaches the
-     * scan, and the limit above stays and counts element rows.
+     * The scan expands {@code items} with only the field the query reads, {@code sku}. The copy of the limit below the
+     * expansion reaches the scan. The limit above stays and counts element rows.
      * {@snippet lang="text" :
      * ProjectExec[[id{r}#1, items.sku{r}#2]]
      * \_LimitExec[5[INTEGER]]
@@ -127,7 +129,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
-    /** Without any element column the scan still holds the column to expand, with no field, and nothing is folded. */
+    /** With no element column, the scan still expands {@code items}, with no field. A count still reads the scan. */
     public void testNoElementColumns() {
         for (String tail : List.of("KEEP id", "STATS c = COUNT(*) BY id")) {
             ExternalSourceExec scan = scan(localPlan(analyze("FROM ds | NESTED_EXPAND items | " + tail)));
@@ -143,9 +145,9 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A count over the expansion counts elements, which the file statistics do not hold. On the coordinator the aggregate is
-     * over the expansion and not over the relation, so the files are discovered; on the node the statistics fold sees the
-     * expansion and not the scan. The same count without the expansion is answered from the statistics in both places.
+     * A count over the expansion counts elements, and the file statistics hold no element counts. On the coordinator the
+     * aggregate is over the expansion, not the relation, so the files are discovered. On the node the statistics fold sees
+     * the expansion, not the scan. The same count without the expansion is answered from the statistics in both places.
      */
     public void testCountOverTheExpansionIsNotAnsweredFromStatistics() {
         FormatReaderRegistry counting = registry(new CountingReader());
@@ -165,9 +167,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A list, a map and a name two fields share inside the element stay columns, but the scan does not ask the reader for
-     * them, so the request is one the reader takes. The reader, as agreed with it, returns such a column null in every
-     * element row.
+     * A list, a map, or a path that two fields share inside the element stays a scan column. The scan does not ask the
+     * reader for it, so the reader accepts the request. By the reader contract, such a column is null in every element row.
      */
     public void testElementColumnsWithoutValuesAreNotRequested() {
         ExternalSourceExec ds = scan(localPlan(analyze("FROM ds | NESTED_EXPAND items")));
@@ -184,8 +185,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The built scan for a list child, a map child and a path two fields share: each is a scan column below the expanded
-     * column that the description does not hold, which the scan's own check allows.
+     * A list or a map inside the element, or a path two fields share, can be a scan column below {@code items} that the
+     * column to expand does not describe. The scan's own check allows that.
      */
     public void testScanKeepsColumnsTheDescriptionDoesNotHold() {
         for (String query : List.of(
@@ -201,7 +202,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }
     }
 
-    /** Commands that work on one row at a time run on the element rows instead. */
+    /** Commands between FROM and NESTED_EXPAND that work one row at a time stay. After the move they run on element rows. */
     public void testCommandsBetweenStay() {
         Map<String, Class<? extends PhysicalPlan>> commands = Map.of(
             "EVAL x = CONCAT(id, \"a\")",
@@ -230,8 +231,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A filter on an element column stays above the scan; one on the row's own column was below the expansion and reached
-     * the scan before the expansion did.
+     * The filter on {@code id}, a file column, moves below the expansion and reaches the scan. The filter on
+     * {@code items.qty}, an element field, stays above the scan.
      */
     public void testFiltersOnBothSides() {
         PhysicalPlan plan = localPlan(analyze("FROM ds | NESTED_EXPAND items | WHERE id == \"1\" AND items.qty > 1 | KEEP id, items.sku"));
@@ -245,8 +246,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The scan finds columns by their names in the file, so it reads the column under the name it has there, and the
-     * query's name comes from a projection right above the scan.
+     * The scan finds columns by their names in the file. So it reads {@code items.sku}, and a projection right above the
+     * scan gives it the query's name, {@code i.sku}.
      * {@snippet lang="text" :
      * AggregateExec[[i.sku{r}#1],[COUNT(*) AS c, i.sku{r}#1]]
      * \_ProjectExec[[items.sku{r}#2 AS i.sku#1]]
@@ -267,7 +268,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(alias.name(), equalTo("i.sku"));
     }
 
-    /** A declared column can have another name in the file, and the scan uses that one. */
+    /** A declared rename gives {@code items} the name {@code stuff} in the file. The scan uses the file's name. */
     public void testColumnWithAnotherNameInTheFile() {
         LogicalPlan analyzed = withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"), Map.of("items", "stuff"));
         PhysicalPlan plan = localPlan(analyzed);
@@ -277,7 +278,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
-    /** A limit that is no smaller than the one on the element rows does not decide which they are. */
+    /** A limit before the expansion that is at least the limit after it does not stop the move. Every limit ends up 5. */
     public void testLimitBeforeThatIsLargeEnough() {
         for (String query : List.of(
             "FROM ds | LIMIT 5 | NESTED_EXPAND items | LIMIT 5",
@@ -289,7 +290,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }
     }
 
-    /** The optimizer merges such limits, so this plan is only mapped, and the rule alone runs. */
+    /** The logical optimizer would merge these limits, so the test only maps the plan and runs the rule alone. */
     public void testLargerLimitBefore() {
         PhysicalPlan plan = applyRule(LocalMapper.INSTANCE.map(analyze("FROM ds | LIMIT 10 | NESTED_EXPAND items | LIMIT 5")));
         assertMoved(plan);
@@ -297,8 +298,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * Today's answer to a query that reads nothing before the expansion: the optimizer leaves the expansion above the empty
-     * input, and the coordinator refuses it as every other dataset expansion for now, with no reason of its own.
+     * With {@code LIMIT 0} before the expansion, the optimizer leaves the expansion above an empty input. The coordinator
+     * then refuses it like every other dataset expansion for now, without a reason of its own.
      */
     public void testNoRowsBefore() {
         for (String query : List.of(
@@ -312,7 +313,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }
     }
 
-    /** Each element row of a file row carries that row's reference, so the scan keeps both the reference and its position. */
+    /** Every element row carries its file row's record reference. So the scan keeps the reference and the row position. */
     public void testRecordRefIsKept() {
         Attribute recordRef = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.RECORD_REF, DataType.LONG);
         Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
@@ -337,7 +338,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(expand.output()));
     }
 
-    /** Once moved there is nothing left to move, and a plan it cannot move it leaves as it is. */
+    /** Running the rule again on a moved plan changes nothing. A plan the rule cannot move stays as it is. */
     public void testIdempotent() {
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
@@ -383,8 +384,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * Each of (a) to (d) in one plan: a filter on a file column reaches the scan, the limit's copy does too, the scan reads
-     * only the element field the query uses, and the count over the element rows is not answered from file statistics.
+     * Several moves in one plan. The filter on a file column reaches the scan, and so does the copy of the limit. The scan
+     * reads only the element field the query uses. The count runs over the element rows.
      */
     public void testWholeLocalOptimization() {
         LogicalPlan analyzed = analyze(
@@ -432,8 +433,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The analyzer's view compaction collapses a view over one dataset to the dataset when view boundaries are not kept, so
-     * the expansion is moved as without the view.
+     * When view boundaries are not kept, the analyzer collapses a view over one dataset to the dataset. So the expansion
+     * moves as it would without the view.
      */
     public void testViewOverOneDataset() {
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(
@@ -447,9 +448,9 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
-    /** The reason is the first command the expansion cannot move below, not a name of the dataset behind it. */
+    /** The error names the first command the expansion cannot move below, before any column name of the dataset. */
     public void testReasonIsTheFirstCommandTheExpansionCannotMoveBelow() {
-        // The dataset's column items.sku would refuse the expansion too, if the walk got that far
+        // ds_dots has a column named items.sku, which would also refuse the expansion if the walk got that far
         assertCoordinatorRefuses(
             analyze("FROM ds_dots | SAMPLE 0.5 | NESTED_EXPAND items | KEEP items.sku"),
             "[SAMPLE 0.5] cannot run before [NESTED_EXPAND items] on a dataset"
@@ -467,7 +468,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** Expansions in separate chains are each checked on their own, and none is refused for the other. */
+    /** Expansions in separate chains are checked separately. Neither is refused because of the other. */
     public void testExpansionsInSeparateChainsAreNotRefusedForEachOther() {
         List<String> queries = new ArrayList<>(
             List.of(
@@ -495,14 +496,17 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** The scan finds columns by name, so it is refused whether or not the query reads the dataset's column. */
+    /**
+     * The scan finds columns by their names in the file. So a dataset column named {@code items.sku} is refused even when the
+     * query does not read it.
+     */
     public void testDatasetColumnNamedLikeAnElementFieldIsRefused() {
         String message = "[NESTED_EXPAND items] cannot add the column [items.sku]: its name in the dataset is [items.sku], "
             + "which the column [items.sku] also uses";
         for (String tail : List.of("", " | KEEP items.sku", " | STATS c = COUNT(*) BY items.sku")) {
             String expand = " | NESTED_EXPAND items" + tail;
             assertRefused(analyze("FROM ds_dots" + expand), message);
-            // The second arm: the column's own name is another in the file, and only its name in the query is in the way
+            // Here the column's name in the file is code, and only its name in the query, items.sku, clashes
             assertRefused(withRenames(analyze("FROM ds_dots" + expand), Map.of("items.sku", "code")), message);
         }
         assertRefused(analyze("FROM ds_dots | WHERE items.sku > 1 | NESTED_EXPAND items | KEEP items.sku"), message);
@@ -511,7 +515,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "[NESTED_EXPAND i] cannot add the column [i.sku]: its name in the dataset is [items.sku], "
                 + "which the column [items.sku] also uses"
         );
-        // The first arm: the column's name in the file is in the way
+        // Here the name in the file of id, items.sku, clashes
         assertRefused(
             withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.sku")),
             "[NESTED_EXPAND items] cannot add the column [items.sku]: its name in the dataset is [items.sku], "
@@ -519,15 +523,18 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** The reader would take a column the query reads under such a name for a field of the element, or refuse it. */
+    /**
+     * The query cannot read a column whose name in the file is below the column to expand, such as {@code items.sku} under
+     * {@code items}. The reader would take it for an element field, or refuse it.
+     */
     public void testColumnReadBelowTheExpandedColumnIsRefused() {
-        // Element sku is not read, and the scan would have read it for the dataset's column of that name
+        // The query does not read the element field sku, yet the scan would read it in place of the column items.sku
         assertRefused(
             analyze("FROM ds_dots | EVAL x = items.sku + 1 | NESTED_EXPAND items | KEEP x"),
             "[NESTED_EXPAND items] cannot expand [items] while the query reads the column [items.sku]: its name in the dataset is "
                 + "[items.sku], which is below that of the expanded column"
         );
-        // A filter that would be given to the reader on such a column
+        // The same for a filter on id, whose name in the file is items.total: the filter would go to the reader
         assertRefused(
             withRenames(analyze("FROM ds | WHERE id == \"1\" | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.total")),
             "[NESTED_EXPAND items] cannot expand [items] while the query reads the column [id]: its name in the dataset is "
@@ -542,7 +549,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** A row between the commands has one column of each name. */
+    /** Between the commands a row holds one column of each name, so the query cannot make its own {@code items.sku}. */
     public void testQueryColumnNamedLikeAnElementFieldIsRefused() {
         assertRefused(
             analyze("FROM ds | DISSECT id \"%{items.sku} %{b}\" | WHERE items.sku > b | NESTED_EXPAND items | KEEP items.sku"),
@@ -550,7 +557,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /** Every other expansion is refused because no reader expands a column yet. */
+    /** The coordinator refuses every other dataset expansion for now, because no format reader expands a column yet. */
     public void testEveryOtherExpansionIsRefusedForNow() {
         assertCoordinatorRefuses(
             analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"),
@@ -558,9 +565,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         );
     }
 
-    /**
-     * The coordinator refuses the plan with {@code message}, and the rule leaves it unchanged on a node that gets it anyway.
-     */
+    /** The coordinator refuses the plan with {@code message}. On a node that gets the plan anyway, the expansion stays. */
     private void assertRefused(LogicalPlan analyzed, String message) {
         assertCoordinatorRefuses(analyzed, message);
         PhysicalPlan plan = fragmentPlan(analyzed);
@@ -579,7 +584,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(scans, not(empty()));
         for (ExternalSourceExec scan : scans) {
             assertThat(names(scan.output()), not(hasItem(expanded(scan).name())));
-            // The scan's column is one a reader can be asked to expand
+            // The column to expand has a shape a reader can be asked to expand
             ExpansionRequest.of(expanded(scan));
         }
     }
@@ -602,14 +607,14 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The coordinator's optimization of the plan without the verification that refuses it, the coordinator's mapping, then
-     * what a node that reads the dataset runs on each fragment, {@link PlannerUtils#localPlan}.
+     * Optimizes and maps the plan as the coordinator does, without the check that refuses it. Then plans each fragment as a
+     * node that reads the dataset does, with {@link PlannerUtils#localPlan}.
      */
     private PhysicalPlan localPlan(LogicalPlan analyzed) {
         return nodePlan(new Mapper().map(new Versioned<>(optimizeUnverified(analyzed), version())));
     }
 
-    /** As {@link #localPlan}, for a plan the coordinator refuses before mapping: a node given the whole plan as its fragment. */
+    /** Like {@link #localPlan}, for a plan the coordinator refuses before mapping. The node gets the whole plan as one fragment. */
     private PhysicalPlan fragmentPlan(LogicalPlan analyzed) {
         return nodePlan(new FragmentExec(optimizeUnverified(analyzed)));
     }
@@ -623,8 +628,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The coordinator's optimization, without the verification that refuses every expansion for now, and its mapping, of a
-     * plan over {@code ds} whose relation is given file statistics that count its rows.
+     * Optimizes and maps a plan over {@code ds} as the coordinator does, without the check that refuses every expansion for
+     * now. The relation gets file statistics that hold its row count.
      */
     private PhysicalPlan coordinatorPlan(LogicalPlan analyzed) {
         LogicalPlan withStatistics = optimizeUnverified(analyzed).transformUp(
@@ -745,8 +750,8 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A stand-in for the dataset's reader in the local optimizer: it takes every filter it is offered, which is all the
-     * rules ask of it here. Reading is not part of these tests.
+     * Stands in for the dataset's reader in the local optimizer. It accepts every filter it is offered, which is all the
+     * rules ask of it here. These tests never read.
      */
     private static class FilteringReader implements NoConfigFormatReader {
         @Override
@@ -783,7 +788,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         public void close() {}
     }
 
-    /** As {@link FilteringReader}, and answers an ungrouped count from the file statistics. */
+    /** Like {@link FilteringReader}, but also answers an ungrouped count from the file statistics. */
     private static class CountingReader extends FilteringReader {
         @Override
         public AggregatePushdownSupport aggregatePushdownSupport() {
@@ -793,7 +798,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }
     }
 
-    /** The scan's one column to expand: the rule moves one expansion into a scan. */
+    /** The scan's only column to expand. The rule moves one expansion into a scan. */
     private static DatasetField expanded(ExternalSourceExec scan) {
         assertThat(scan.expandedColumns(), hasSize(1));
         return scan.expandedColumns().getFirst();

@@ -27,7 +27,7 @@ import static org.hamcrest.Matchers.not;
 
 public class DatasetNestedExpandExecTests extends ESTestCase {
 
-    /** The column to expand gives way to its element columns, which follow the child's other columns. */
+    /** The element columns replace the column to expand and come after the child's other columns. */
     public void testOutputReplacesTheColumn() {
         Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
         DatasetFieldAttribute items = DatasetExpansionFixtures.itemsColumn();
@@ -39,8 +39,8 @@ public class DatasetNestedExpandExecTests extends ESTestCase {
     }
 
     /**
-     * It reads element rows, so filters above it are no pruning hints for the files; it is gone before row sizes are
-     * estimated; and it breaks no pipeline.
+     * Filters above it see element rows, so they are no pruning hints for the files. It is gone before row sizes are
+     * estimated. It breaks no pipeline.
      */
     public void testIsNoneOfTheMarkersOfAScanOrABreaker() {
         PhysicalPlan expand = DatasetExpansionFixtures.expandItems(scan(List.of(DatasetExpansionFixtures.itemsColumn())));
@@ -49,7 +49,7 @@ public class DatasetNestedExpandExecTests extends ESTestCase {
         assertFalse(PipelineBreaker.class.isInstance(expand));
     }
 
-    /** It is made on the node that reads the dataset. */
+    /** It is never sent: the node that reads the dataset makes it. */
     public void testIsNotSerialized() {
         DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(scan(List.of(DatasetExpansionFixtures.itemsColumn())));
         expectThrows(UnsupportedOperationException.class, () -> expand.writeTo(new BytesStreamOutput()));

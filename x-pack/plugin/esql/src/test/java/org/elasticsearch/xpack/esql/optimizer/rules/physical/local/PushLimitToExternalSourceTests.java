@@ -46,8 +46,8 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * The limit above a dataset's expansion counts element rows and stays; the copy the logical optimizer puts below it
-     * counts file rows and reaches the scan.
+     * The limit above a dataset's expansion counts element rows, so it stays. The logical optimizer puts a copy of the limit
+     * below the expansion. That copy counts file rows, so it reaches the scan.
      */
     public void testOnlyTheLimitBelowADatasetExpansionReachesTheScan() {
         ExternalSourceExec ext = new ExternalSourceExec(

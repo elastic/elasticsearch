@@ -77,7 +77,7 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
         assertEquals(10, def.limit());
     }
 
-    /** With a dataset's expansion between the aggregate and the scan there is no scan below the aggregate to give the hint to. */
+    /** With a dataset's expansion between the aggregate and the scan, no scan is directly below the aggregate to take the hint. */
     public void testTopNNotPushedOverADatasetExpansion() {
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
@@ -287,7 +287,7 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
 
     // --- helpers ---
 
-    /** Analyzes {@code query} over the dataset {@code events}, as {@code AbstractLogicalPlanOptimizerTests#analyzedDatasetPlan}. */
+    /** Analyzes {@code query} over the dataset {@code events}, the way {@code AbstractLogicalPlanOptimizerTests} does. */
     private static LogicalPlan analyzeDataset(String query, List<Attribute> schema) {
         String path = "file:///test.parquet";
         ProjectMetadata metadata = ProjectMetadata.builder(ProjectId.DEFAULT)

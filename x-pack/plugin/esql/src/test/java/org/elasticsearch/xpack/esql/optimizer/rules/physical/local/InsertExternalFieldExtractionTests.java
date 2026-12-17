@@ -474,8 +474,8 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
     }
 
     /**
-     * The expansion goes into the scan after this rule, and nothing reads a column late from a scan that expands one, so a
-     * Top-N above a dataset's expansion leaves the scan as it is.
+     * A Top-N above a dataset's expansion leaves the scan as it is. The expansion moves into the scan only after this rule,
+     * and no column is read late from a scan that expands one.
      */
     public void testNothingIsDeferredOverADatasetExpansion() {
         Attribute id = field("id", DataType.LONG);

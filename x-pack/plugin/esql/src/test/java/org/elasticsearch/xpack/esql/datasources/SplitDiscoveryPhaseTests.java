@@ -434,10 +434,10 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertTrue("no Filter above the relation means no pruning seed", guarded.get(0).filters().isEmpty());
     }
 
-    /** An ExternalRelation with `year`/`month` output attributes, standing in for a Hive-partitioned dataset. */
     /**
-     * A dataset's expansion gives several rows per file row, so a filter or a limit above it says nothing about which file
-     * rows are needed; the copy of the limit the optimizer puts below it does.
+     * A filter or a limit above a dataset's expansion works on element rows. It says nothing about which file rows are needed,
+     * so discovery ignores it. The copy of the limit that the optimizer puts below the expansion works on file rows, and
+     * discovery uses it.
      */
     public void testGuardedRelationsStopAtADatasetExpansion() {
         ExternalRelation plain = externalRelation();
@@ -461,6 +461,7 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         return new DatasetNestedExpand(SRC, child, items, List.of(), List.of());
     }
 
+    /** An ExternalRelation with `year`/`month` output attributes, standing in for a Hive-partitioned dataset. */
     private static ExternalRelation externalRelation() {
         List<Attribute> output = List.of(fieldAttr("year", DataType.INTEGER), fieldAttr("month", DataType.INTEGER));
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(

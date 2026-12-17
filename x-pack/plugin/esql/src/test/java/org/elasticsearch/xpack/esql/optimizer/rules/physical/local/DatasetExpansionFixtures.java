@@ -21,8 +21,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * A dataset's column to expand, {@code items}, a list of structs with {@code qty}, and its expansion as a step of its own
- * above a scan. The rule tests use it to show what each rule does while the expansion is not yet in the scan.
+ * A dataset's column to expand, {@code items}: a list of structs with one field, {@code qty}. Also its expansion as a separate
+ * step above a scan. The rule tests use these to show what each rule does before the expansion moves into the scan.
  */
 public final class DatasetExpansionFixtures {
     public static final DatasetField ITEMS = DatasetField.list(
@@ -38,7 +38,7 @@ public final class DatasetExpansionFixtures {
         return new DatasetFieldAttribute(Source.EMPTY, null, "items", ITEMS, Nullability.TRUE, null, false);
     }
 
-    /** {@code NESTED_EXPAND items} above {@code child}, which outputs {@code items}, adding {@code items.qty}. */
+    /** {@code NESTED_EXPAND items} above {@code child}, which must output {@code items}. The expansion adds {@code items.qty}. */
     public static DatasetNestedExpandExec expandItems(PhysicalPlan child) {
         DatasetFieldAttribute items = (DatasetFieldAttribute) child.output()
             .stream()

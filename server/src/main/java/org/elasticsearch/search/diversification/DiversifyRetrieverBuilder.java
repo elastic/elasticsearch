@@ -33,6 +33,7 @@ import org.elasticsearch.search.rank.RankDoc;
 import org.elasticsearch.search.retriever.CompoundRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverParserContext;
+import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.vectors.QueryVectorBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.xcontent.ConstructingObjectParser;
@@ -334,14 +335,23 @@ public final class DiversifyRetrieverBuilder extends CompoundRetrieverBuilder<Di
             null
         );
 
+        // With _score in the sort, hits take their scores from the sort values. Tracking scores would only re-run the query in the
+        // fetch phase, which fails the shard if an approximate kNN no longer matches a collected hit.
+        if (sortsByScore(sourceBuilder) == false) {
+            sourceBuilder.trackScores(true);
+        }
+
         SearchSourceBuilder builder = sourceBuilder.from(0)
             .excludeVectors(false)
-            .trackScores(true)
             .storedFields(sfCtx)
             .fetchSource(fsCtx)
             .fetchField(InferenceMetadataFieldsMapper.NAME)
             .fetchField(diversificationField);
         return super.finalizeSourceBuilder(builder);
+    }
+
+    private static boolean sortsByScore(SearchSourceBuilder sourceBuilder) {
+        return sourceBuilder.sorts() != null && sourceBuilder.sorts().stream().anyMatch(sort -> sort instanceof ScoreSortBuilder);
     }
 
     @Override

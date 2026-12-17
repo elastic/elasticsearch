@@ -521,6 +521,14 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
                 drain(source.openRangedStream(fileOffset + skipped, length)),
                 equalTo(Arrays.copyOfRange(readFile(location.getKey()), start, start + length))
             );
+
+            // the bytes written to an output are not verified either, also when the range reaches the end of the file
+            final byte[] corruptFile = readFile(location.getKey());
+            for (long writtenLength : new long[] { length, fileLength - skipped }) {
+                final var output = new ByteArrayOutputStream();
+                source.getBytesByRange(fileOffset + skipped, writtenLength, output);
+                assertThat(output.toByteArray(), equalTo(Arrays.copyOfRange(corruptFile, start, start + Math.toIntExact(writtenLength))));
+            }
         }
     }
 }

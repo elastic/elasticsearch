@@ -1017,6 +1017,11 @@ final class PageColumnReader implements Releasable {
         return currentPageValueCount - currentPageConsumed;
     }
 
+    /** Whether the current page still has positions to decode, so that its bytes are still needed. */
+    boolean holdsPage() {
+        return availableInPage() > 0;
+    }
+
     private void advancePosition(int count) {
         currentPageConsumed += count;
         rowPositionInRowGroup += count;

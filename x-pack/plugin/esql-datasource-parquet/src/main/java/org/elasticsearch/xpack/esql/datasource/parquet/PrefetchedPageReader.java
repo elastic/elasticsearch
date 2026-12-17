@@ -108,6 +108,8 @@ final class PrefetchedPageReader implements PageReader, Releasable {
     /** Live capacity of {@link #reusableDecompBuf}, or the current allocating-decompress page. */
     private final AtomicLong dataPageCharge = new AtomicLong();
     private final AtomicLong dictCharge = new AtomicLong();
+    /** The buffers of the pages {@link #readPageKeepingEarlier} left as they were, until {@link #releaseEarlier}. */
+    private final AtomicLong keptCharge = new AtomicLong();
     private final AtomicLong dictionaryCopyCharge = new AtomicLong();
     // AtomicBoolean (rather than a plain volatile flag) so concurrent close() callers race
     // on a single compareAndSet and only one thread actually releases the breaker charge.
@@ -264,6 +266,27 @@ final class PrefetchedPageReader implements PageReader, Releasable {
         // Keep dataPageCharge live until the next readPage() or close(): an allocating
         // decompressor's preceding buffer may still back decoder views across a discard.
         compressedPages.poll();
+    }
+
+    /**
+     * As {@link #readPage}, for a caller that is not done with the pages read before: this page is not decompressed over
+     * them. Their buffers stay charged until {@link #releaseEarlier}.
+     */
+    DataPage readPageKeepingEarlier() {
+        if (closed.get()) {
+            throw new ParquetDecodingException("PrefetchedPageReader closed");
+        }
+        reusableDecompBuf = null;
+        keptCharge.addAndGet(dataPageCharge.getAndSet(0));
+        if (closed.get()) {
+            releaseCharge(keptCharge);
+        }
+        return readPage();
+    }
+
+    /** The caller is done with every page but the last one read. */
+    void releaseEarlier() {
+        releaseCharge(keptCharge);
     }
 
     @Override
@@ -597,6 +620,7 @@ final class PrefetchedPageReader implements PageReader, Releasable {
             compressedDictionaryPage = null;
             releaseCharge(dictionaryCopyCharge);
             dropReusableDest();
+            releaseCharge(keptCharge);
             releaseCharge(dictCharge);
         }
     }

@@ -22,14 +22,14 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase.Element;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase.ItemsShape;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase.Row;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Element;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.ItemsShape;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Row;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -53,7 +53,7 @@ import java.util.NoSuchElementException;
 /**
  * A reader that honours {@link FormatReader#withExpansion} over rows held in memory, so that the planning side has a reader
  * that expands before any real format does. It reads only the files {@link RowsObject} writes, with the columns of
- * {@link ListExpansionContractTestCase#FILE_SCHEMA}, and applies by itself a pushed filter of the one shape
+ * {@link ExpansionContractTestCase#FILE_SCHEMA}, and applies by itself a pushed filter of the one shape
  * {@code <long column> == <long>}.
  */
 final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
@@ -335,7 +335,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     @Nullable
     private static DatasetField fileColumn(String name) {
-        for (DatasetField column : ListExpansionContractTestCase.FILE_SCHEMA) {
+        for (DatasetField column : ExpansionContractTestCase.FILE_SCHEMA) {
             if (column.name().equals(name)) {
                 return column;
             }
@@ -423,7 +423,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     @Override
     public SourceMetadata metadata(StorageObject object) {
-        return new SimpleSourceMetadata(ListExpansionContractTestCase.FILE_SCHEMA, formatName(), object.path().toString());
+        return new SimpleSourceMetadata(ExpansionContractTestCase.FILE_SCHEMA, formatName(), object.path().toString());
     }
 
     @Override

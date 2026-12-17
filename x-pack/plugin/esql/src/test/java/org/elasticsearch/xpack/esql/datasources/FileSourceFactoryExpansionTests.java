@@ -30,14 +30,14 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase.Element;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase.Row;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Element;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase.Row;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -261,7 +261,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
             for (List<Attribute> output : outputs) {
                 Recording recording = new Recording();
                 SourceOperatorContext context = context(output).expandedColumns(List.of(ITEMS_QTY))
-                    .sliceQueue(new ExternalSliceQueue(List.of(split(mapping, ListExpansionContractTestCase.FILE_SCHEMA))))
+                    .sliceQueue(new ExternalSliceQueue(List.of(split(mapping, ExpansionContractTestCase.FILE_SCHEMA))))
                     .build();
                 String what = "mapping " + (mapping == null ? "null" : "set") + ", output " + output.stream().map(Attribute::name).toList();
                 assertEquals(what, expectedRows(output), drive(factory(recording, false), context));
@@ -329,7 +329,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
 
     /** What discovery lists for a file: its own columns, the list among them as a whole. */
     private static List<DatasetField> splitReadSchema() {
-        return List.of(ListExpansionContractTestCase.FILE_SCHEMA.get(0), ListExpansionContractTestCase.FILE_SCHEMA.get(2));
+        return List.of(ExpansionContractTestCase.FILE_SCHEMA.get(0), ExpansionContractTestCase.FILE_SCHEMA.get(2));
     }
 
     private static Object keepIdOne() {

@@ -667,15 +667,16 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
                 // Built once: the pruning conditions and every file's projection both ask it of the scan's columns.
                 Map<String, String> renames = context.declaredReadSpec().renames();
-                Predicate<String> belowExpandedColumn = context.expandedColumns().isEmpty()
-                    ? name -> false
-                    : name -> ExpandedListFields.isBelowAny(context.expandedColumns(), name, renames);
+                boolean expands = context.expandedColumns().isEmpty() == false;
+                Predicate<String> belowExpandedColumn = expands
+                    ? name -> ExpandedListFields.isBelowAny(context.expandedColumns(), name, renames)
+                    : name -> false;
                 List<Expression> pruningConditions = physicalPruningConditions(context, belowExpandedColumn);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
                 // On the base reader: every per-file reader the operator factory derives from it keeps the expansion.
-                if (context.expandedColumns().isEmpty() == false) {
+                if (expands) {
                     format = format.withExpansion(context.expandedColumns());
                 }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
@@ -745,11 +746,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 boolean deferredExtraction = format instanceof ColumnExtractorAware
                     && context.deferredExtraction()
                     && dropsRowsOnCoercionFailure == false
-                    && context.expandedColumns().isEmpty();
+                    && expands == false;
 
                 // Once per read, so the two stats arguments below cannot straddle a toggle. An expanding read harvests nothing:
                 // its rows are elements, and a count of them recorded as the file's would answer a later COUNT(*) wrongly.
-                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && context.expandedColumns().isEmpty();
+                boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean() && expands == false;
 
                 wirePagedRefill(context);
 

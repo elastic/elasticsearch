@@ -43,7 +43,7 @@ import java.util.function.Consumer;
  * elements have the children {@code qty}, {@code sku} and {@code tags}, a list of keywords, unless a test asks for a file
  * where {@code items} has another {@link ItemsShape}.
  */
-public abstract class ListExpansionContractTestCase extends ESTestCase {
+public abstract class ExpansionContractTestCase extends ESTestCase {
 
     /** The columns of every file the tests describe. */
     public static final List<DatasetField> FILE_SCHEMA = List.of(

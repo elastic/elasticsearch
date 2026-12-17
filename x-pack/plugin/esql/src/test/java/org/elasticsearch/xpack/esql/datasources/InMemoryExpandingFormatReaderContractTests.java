@@ -7,14 +7,14 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionContractTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.ListExpansionContractTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 
 import java.util.List;
 
 /** The shared expansion cases against the reader the planning side's tests read with. */
-public class InMemoryExpandingFormatReaderContractTests extends ListExpansionContractTestCase {
+public class InMemoryExpandingFormatReaderContractTests extends ExpansionContractTestCase {
 
     @Override
     protected FormatReader newReader() {

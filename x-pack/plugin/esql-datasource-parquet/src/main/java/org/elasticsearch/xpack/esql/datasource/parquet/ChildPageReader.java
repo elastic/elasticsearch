@@ -69,7 +69,6 @@ final class ChildPageReader implements PageReader, Releasable {
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
-        // A level above the list's depth continues a list inside its element, and is no entry of the list.
         boolean innerList = descriptor.getMaxRepetitionLevel() > listDepth;
         this.rows = new Levels("repetition", innerList ? new int[] { 1, listDepth + 1 } : new int[] { 1 }, breaker);
         this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;

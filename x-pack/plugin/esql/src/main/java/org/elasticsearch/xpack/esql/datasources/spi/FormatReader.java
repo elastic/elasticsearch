@@ -288,8 +288,9 @@ public interface FormatReader extends Closeable {
      * below an expanded column never binds to a top-level file column of the same dotted name.
      * <p>
      * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
-     * follows the error mode for its element's row. A bad value in another column is handled as without an expansion. A
-     * file whose list is damaged fails the read in every error mode. A pushed filter reads the other columns only.
+     * follows the error mode for its element's row. A bad value in another column is handled as without an expansion.
+     * Damage in the part of the list that is read fails the read in every error mode. A pushed filter reads the other
+     * columns only.
      * <p>
      * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
      * may not list the field. The reader converts it as it would a top-level column of the same types.

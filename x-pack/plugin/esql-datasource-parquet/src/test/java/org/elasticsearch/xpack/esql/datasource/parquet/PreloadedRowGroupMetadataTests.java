@@ -12,9 +12,12 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.DictionaryPageReadStore;
+import org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.format.PageLocation;
 import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
@@ -31,6 +34,7 @@ import org.apache.parquet.io.PositionOutputStream;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -44,6 +48,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasource.parquet.ParquetBloomProbe.ProbeResult;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -64,12 +69,15 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -79,6 +87,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Verifies that {@link PreloadedRowGroupMetadata#preload(ParquetFileReader, StorageObject, Set, CircuitBreaker)}
@@ -1029,7 +1038,8 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             null,
             null,
             null,
-            survivors
+            survivors,
+            null
         );
     }
 
@@ -1560,16 +1570,28 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
      * batches are in flight. Completing or failing a parked GET after abandon exercises the
      * late-result release.
      */
-    private static final class GatedAsyncStorage implements StorageObject {
+    static final class GatedAsyncStorage implements StorageObject {
         private final byte[] data;
-        private final ExecutorService pool;
+        private final Executor pool;
         private final long[][] indexRanges;
         private final boolean failIndex;
-        private final AtomicInteger indexGets = new AtomicInteger();
-        private final AtomicInteger preWarmGets = new AtomicInteger();
+        Queue<Runnable> queue;
+        long failStart, failEnd, throwCloseLen = -1L;
+        boolean shortRead, parkSelective;
+        CountDownLatch dispatched;
+        final AtomicReference<Runnable> onFirstClose = new AtomicReference<>();
         private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicInteger indexGets = new AtomicInteger(), preWarmGets = new AtomicInteger();
+        final AtomicInteger openedBuffers = new AtomicInteger(), closeCalls = new AtomicInteger();
+        final List<long[]> asyncRanges = Collections.synchronizedList(new ArrayList<>()), syncRanges = Collections.synchronizedList(
+            new ArrayList<>()
+        );
 
-        private GatedAsyncStorage(byte[] data, ExecutorService pool, long[][] indexRanges, boolean failIndex) {
+        GatedAsyncStorage(byte[] data, Executor pool) {
+            this(data, pool, null, false);
+        }
+
+        private GatedAsyncStorage(byte[] data, Executor pool, long[][] indexRanges, boolean failIndex) {
             this.data = data;
             this.pool = pool;
             this.indexRanges = indexRanges;
@@ -1581,12 +1603,12 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
 
         @Override
         public boolean supportsNativeAsync() {
-            return true;
+            return pool != null;
         }
 
         @Override
         public String version() {
-            return "v1";
+            return "v" + System.identityHashCode(data);
         }
 
         @Override
@@ -1601,9 +1623,8 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
 
         @Override
         public InputStream newStream(long position, long length) {
-            int pos = (int) position;
-            int len = (int) Math.min(length, data.length - position);
-            return new ByteArrayInputStream(data, pos, len);
+            syncRanges.add(new long[] { position, length });
+            return new ByteArrayInputStream(data, (int) position, (int) Math.min(length, data.length - position));
         }
 
         @Override
@@ -1611,26 +1632,44 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
             long position,
             long length,
             DirectBufferFactory factory,
-            Executor ignored,
+            Executor exec,
             ActionListener<DirectReadBuffer> listener
         ) {
-            boolean index = overlapBytes(position, length, indexRanges) > 0;
-            if (index) {
-                indexGets.incrementAndGet();
-            } else {
-                preWarmGets.incrementAndGet();
+            asyncRanges.add(new long[] { position, length });
+            if (indexRanges == null && queue == null && position >= failStart && position < failEnd) {
+                listener.onFailure(new IOException("injected"));
+                return;
             }
-            pool.execute(() -> {
+            boolean index = indexRanges != null && overlapBytes(position, length, indexRanges) > 0;
+            (index ? indexGets : preWarmGets).incrementAndGet();
+            int pos = (int) position, len = shortRead && length == 32 ? 16 : (int) Math.min(length, data.length - position);
+            final DirectReadBuffer inner;
+            try {
+                inner = factory.allocateWritableWindow(len);
+            } catch (Exception e) {
+                listener.onFailure(e);
+                return;
+            }
+            openedBuffers.incrementAndGet();
+            DirectReadBuffer dest = new DirectReadBuffer(inner.buffer(), () -> {
+                closeCalls.incrementAndGet();
+                inner.close();
+                Runnable cb = onFirstClose.getAndSet(null);
+                if (cb != null) {
+                    cb.run();
+                }
+                if (throwCloseLen == length) {
+                    throw new RuntimeException("injected buffer close failure");
+                }
+            });
+            Runnable task = () -> {
                 try {
-                    if (release.await(10, TimeUnit.SECONDS) == false) {
+                    if (indexRanges != null && release.await(10, TimeUnit.SECONDS) == false) {
+                        dest.close();
                         listener.onFailure(new IOException("gated GET not released"));
                         return;
                     }
-                    int pos = (int) position;
-                    int len = (int) Math.min(length, data.length - position);
-                    DirectReadBuffer dest = factory.allocateWritableWindow(len);
-                    boolean fail = failIndex ? index : index == false;
-                    if (fail) {
+                    if (indexRanges != null && (failIndex ? index : !index)) {
                         dest.close();
                         listener.onFailure(new IOException(index ? "index GET failed" : "pre-warm GET failed"));
                         return;
@@ -1639,9 +1678,18 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
                     dest.buffer().flip();
                     listener.onResponse(dest);
                 } catch (Exception e) {
+                    dest.close();
                     listener.onFailure(e);
                 }
-            });
+            };
+            if (queue != null && (!parkSelective || length <= 32L)) {
+                queue.add(task);
+                if (dispatched != null) {
+                    dispatched.countDown();
+                }
+            } else {
+                (pool != null ? pool : (exec != null ? exec : (Executor) Runnable::run)).execute(task);
+            }
         }
 
         @Override
@@ -1860,5 +1908,337 @@ public class PreloadedRowGroupMetadataTests extends ESTestCase {
                 return StoragePath.of("memory://preload-test.parquet");
             }
         };
+    }
+
+    private record SelectiveFixture(
+        ParquetBloomFilterTests.OneMibBloomFixture fixture,
+        CircuitBreaker breaker,
+        ParquetIoWatermark watermark,
+        ParquetBloomProbe.Candidate candidate,
+        FilterPredicate andPredicate,
+        ParquetBloomProbe.Request request
+    ) {}
+
+    private static SelectiveFixture selectiveFixture() throws IOException {
+        var f = ParquetBloomFilterTests.writeOneMibBloomFixture();
+        CircuitBreaker b = new LimitedBreaker("selective-req", ByteSizeValue.ofMb(64));
+        ParquetIoWatermark wm = new ParquetIoWatermark(64L << 20);
+        FilterPredicate andPred = FilterApi.and(
+            FilterApi.eq(FilterApi.longColumn("id"), f.queryId()),
+            FilterApi.eq(FilterApi.longColumn("ts"), 100L)
+        );
+        var cand = new ParquetBloomProbe.Candidate(ColumnPath.get("id"), f.queryId(), new BlockSplitBloomFilter(32).hash(f.queryId()));
+        var req = new ParquetBloomProbe.Request(List.of(cand), andPred, f.footerStart());
+        return new SelectiveFixture(f, b, wm, cand, andPred, req);
+    }
+
+    public void testSelectiveBloomTimeoutDrainFreesLeases() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        var track = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        track.queue = q;
+        expectThrows(
+            ElasticsearchTimeoutException.class,
+            () -> preload(track, sf.breaker(), sf.watermark(), null, Set.of(), Set.of("id"), 25L, sf.request(), false)
+        );
+        assertTrue(q.size() >= 2 && sf.breaker().getUsed() > 0L && sf.watermark().used() > 0L);
+        drainZero(q, track, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomSameLaneCompletionAndSuppressedClose() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Set<String> both = Set.of("id", "ts");
+        var compS = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        compS.queue = q;
+        compS.parkSelective = true;
+        compS.throwCloseLen = 32L;
+        compS.onFirstClose.set(() -> drain(q));
+        var timeoutEx = expectThrows(
+            ElasticsearchTimeoutException.class,
+            () -> preload(compS, sf.breaker(), sf.watermark(), null, both, both, 25L, sf.request(), false)
+        );
+        assertEquals(1, timeoutEx.getSuppressed().length);
+        assertTrue(q.isEmpty() && compS.openedBuffers.get() >= 4 && compS.closeCalls.get() == compS.openedBuffers.get());
+        drainZero(q, compS, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomCloseFailureDisposesSiblings() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Set<String> both = Set.of("id", "ts");
+        var throwS = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        throwS.throwCloseLen = 32L;
+        expectThrows(
+            RuntimeException.class,
+            () -> preload(throwS, sf.breaker(), sf.watermark(), null, both, both, 1000L, sf.request(), true)
+        );
+        assertEquals(throwS.openedBuffers.get(), throwS.closeCalls.get());
+        assertEquals(
+            sf.fixture().tsDicts().get(0)[1],
+            ParquetBloomFilterTests.ov(throwS.asyncRanges, sf.fixture().tsDicts().get(0)[0], sf.fixture().tsDicts().get(0)[1])
+        );
+        assertEquals(
+            sf.fixture().idxRanges().get(0)[1],
+            ParquetBloomFilterTests.ov(throwS.asyncRanges, sf.fixture().idxRanges().get(0)[0], sf.fixture().idxRanges().get(0)[1])
+        );
+        drainZero(q, throwS, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomFailureIsolationKeepsAsyncIndex() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Set<String> idOnly = Set.of("id");
+        long b0 = sf.fixture().spans().get(0)[0], b1End = sf.fixture().spans().get(1)[0] + sf.fixture().spans().get(1)[1];
+        var failS = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        failS.failStart = b0;
+        failS.failEnd = b1End;
+        try (var r = ParquetBloomFilterTests.openReader(failS, footerByteCache, NoopCircuitBreaker.INSTANCE)) {
+            var ci0 = r.getRowGroups().get(0).getColumns().get(0).getColumnIndexReference();
+            failS.syncRanges.clear();
+            failS.asyncRanges.clear();
+            try (var m = preloadReader(r, failS, sf.breaker(), sf.watermark(), null, idOnly, idOnly, 1000L, sf.request(), false)) {
+                assertTrue(m.hasColumnIndexes() && m.selectiveBloomResult(0) == ProbeResult.NOT_APPLICABLE);
+                assertTrue(ParquetBloomFilterTests.ov(failS.asyncRanges, ci0.getOffset(), ci0.getLength()) > 0L);
+                assertEquals(0L, ParquetBloomFilterTests.ov(failS.syncRanges, ci0.getOffset(), ci0.getLength()));
+            }
+        }
+        drainZero(q, failS, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomDeclinesShortSliceUnknownBoundAndCrossingFooter() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Set<String> no = Set.of(), idOnly = Set.of("id");
+        byte[] crossing = ParquetBloomFilterTests.crossFooter(sf.fixture().data());
+        int cFlen = ByteBuffer.wrap(crossing, crossing.length - 8, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt();
+        long cFooterStart = crossing.length - 8L - cFlen;
+        for (int mode = 0; mode < 3; mode++) {
+            byte[] d = mode == 2 ? crossing : sf.fixture().data();
+            var ds = new GatedAsyncStorage(d, Runnable::run);
+            ds.shortRead = mode == 0;
+            var dReq = mode == 0
+                ? sf.request()
+                : new ParquetBloomProbe.Request(List.of(sf.candidate()), sf.andPredicate(), mode == 1 ? -1L : cFooterStart);
+            try (var m = preload(ds, sf.breaker(), sf.watermark(), null, no, idOnly, 1000L, dReq, false)) {
+                assertEquals(ProbeResult.NOT_APPLICABLE, m.selectiveBloomResult(0));
+                if (mode > 0) {
+                    boolean unknown = mode == 1;
+                    assertEquals(unknown ? 0L : 1L, ds.asyncRanges.stream().filter(rg -> rg[1] == 32).count());
+                    assertEquals(unknown ? ProbeResult.NOT_APPLICABLE : ProbeResult.MIGHT_MATCH, m.selectiveBloomResult(1));
+                    assertEquals(ProbeResult.NOT_APPLICABLE, m.selectiveBloomResult(2));
+                }
+            }
+            drainZero(q, ds, sf.breaker(), sf.watermark());
+        }
+    }
+
+    public void testSelectiveBloomBreakerTripFallsBackToNotApplicable() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        var track = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        LimitedBreaker tiny = new LimitedBreaker("tiny", ByteSizeValue.ofBytes(16L));
+        try (var m = preload(track, tiny, sf.watermark(), null, Set.of(), Set.of("id"), 1000L, sf.request(), false)) {
+            assertEquals(ProbeResult.NOT_APPLICABLE, m.selectiveBloomResult(0));
+        }
+        drainZero(q, track, tiny, sf.watermark());
+        assertTrue(tiny.getTrippedCount() > 0L);
+    }
+
+    public void testSelectiveBloomSkipsWhenCoveredByFooterCache() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        var fc = FooterByteCache.fromSettings(
+            Settings.builder().put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "16mb").build()
+        );
+        byte[] cachedFile = ParquetBloomFilterTests.writeTestBloom(2, 10_000, 256 * 1024, 200_000L, 0.01d, 0);
+        var cachedS = new GatedAsyncStorage(cachedFile, Runnable::run);
+        fc.put(FooterByteCache.Key.keyFor(cachedS), cachedFile);
+        try (var m = preload(cachedS, sf.breaker(), sf.watermark(), fc, Set.of(), Set.of("id"), 1000L, sf.request(), false)) {
+            assertTrue(
+                m.selectiveBloomResult(0) == ProbeResult.NOT_APPLICABLE && cachedS.asyncRanges.isEmpty() && !m.preWarmedChunks().isEmpty()
+            );
+        }
+    }
+
+    public void testSelectiveBloomPreservesInterruptFlag() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Thread caller = Thread.currentThread();
+        CountDownLatch barrier = new CountDownLatch(1);
+        var intS = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        intS.queue = q;
+        intS.dispatched = barrier;
+        Thread interrupter = new Thread(() -> {
+            try {
+                barrier.await(5, TimeUnit.SECONDS);
+                caller.interrupt();
+            } catch (InterruptedException ignored) {}
+        });
+        interrupter.start();
+        try {
+            preload(intS, sf.breaker(), sf.watermark(), null, Set.of(), Set.of("id"), 5000L, sf.request(), false).close();
+            assertTrue(Thread.interrupted());
+        } finally {
+            Thread.interrupted();
+            interrupter.join(5000);
+        }
+        drainZero(q, intS, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomBracketedStaysOnSplitPathAndFreesOnSiblingFail() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        Set<String> both = Set.of("id", "ts");
+        var bf = ParquetBloomFilterTests.writeBracketedFixture(sf.fixture().queryId());
+        var brReq = new ParquetBloomProbe.Request(List.of(sf.candidate()), sf.andPredicate(), bf.footerStart());
+        var brSplit = new GatedAsyncStorage(bf.data(), Runnable::run);
+        try (var m = preload(brSplit, sf.breaker(), sf.watermark(), null, both, both, both, 1000L, brReq, true)) {
+            assertEquals(ProbeResult.DEFINITE_MISS, m.selectiveBloomResult(0));
+            assertTrue(brSplit.asyncRanges.stream().noneMatch(rg -> rg[0] <= bf.tsDict0()[0] && rg[0] + rg[1] >= bf.bounds()[3]));
+            assertTrue(brSplit.asyncRanges.stream().noneMatch(rg -> rg[1] == 32L));
+        }
+        drainZero(q, brSplit, sf.breaker(), sf.watermark());
+        var brFail = new GatedAsyncStorage(bf.data(), Runnable::run);
+        brFail.failStart = bf.tsDict0()[0];
+        brFail.failEnd = bf.tsDict0()[0] + bf.tsDict0()[1];
+        expectThrows(
+            ElasticsearchException.class,
+            () -> preload(brFail, sf.breaker(), sf.watermark(), null, both, both, both, 1000L, brReq, true)
+        );
+        assertTrue(brFail.openedBuffers.get() > 0 && brFail.openedBuffers.get() == brFail.closeCalls.get());
+        drainZero(q, brFail, sf.breaker(), sf.watermark());
+    }
+
+    public void testSelectiveBloomSmallMetadataUsesSingleBatchFloor() throws Exception {
+        SelectiveFixture sf = selectiveFixture();
+        Queue<Runnable> q = new ConcurrentLinkedQueue<>();
+        // RG2 is dropped by stats (matching ParquetFormatReader's survivor mask); span of id ColumnIndex + OffsetIndex
+        // across RG0..RG1 is well below 64 KiB, so floor single-batch runs in one metadata GET + selective probes.
+        var storage = new GatedAsyncStorage(sf.fixture().data(), Runnable::run);
+        try (var r = ParquetBloomFilterTests.openReader(storage, footerByteCache, NoopCircuitBreaker.INSTANCE)) {
+            storage.syncRanges.clear();
+            storage.asyncRanges.clear();
+            try (
+                var m = PreloadedRowGroupMetadata.preloadCoalesced(
+                    r,
+                    r.getRowGroups(),
+                    storage,
+                    Set.of("id"),
+                    Set.of("id"),
+                    Set.of("id"),
+                    Integer.MAX_VALUE,
+                    sf.breaker(),
+                    sf.watermark(),
+                    null,
+                    1000L,
+                    1,
+                    null,
+                    null,
+                    null,
+                    new boolean[] { true, true, false },
+                    sf.request()
+                )
+            ) {
+                assertEquals(ProbeResult.DEFINITE_MISS, m.selectiveBloomResult(0));
+                assertEquals(ProbeResult.MIGHT_MATCH, m.selectiveBloomResult(1));
+                assertEquals(ProbeResult.NOT_APPLICABLE, m.selectiveBloomResult(2));
+                assertEquals(1L, storage.asyncRanges.stream().filter(rg -> rg[1] > 32L).count());
+                assertEquals(2L, storage.asyncRanges.stream().filter(rg -> rg[1] == 32L).count());
+            }
+        }
+        drainZero(q, storage, sf.breaker(), sf.watermark());
+    }
+
+    private PreloadedRowGroupMetadata preload(
+        GatedAsyncStorage s,
+        CircuitBreaker b,
+        ParquetIoWatermark wm,
+        FooterByteCache fc,
+        Set<String> ci,
+        Set<String> predCols,
+        long ms,
+        ParquetBloomProbe.Request req,
+        boolean coalesced
+    ) throws IOException {
+        return preload(s, b, wm, fc, ci, Set.of(), predCols, ms, req, coalesced);
+    }
+
+    private PreloadedRowGroupMetadata preload(
+        GatedAsyncStorage s,
+        CircuitBreaker b,
+        ParquetIoWatermark wm,
+        FooterByteCache fc,
+        Set<String> ci,
+        Set<String> oi,
+        Set<String> predCols,
+        long ms,
+        ParquetBloomProbe.Request req,
+        boolean coalesced
+    ) throws IOException {
+        try (var r = ParquetBloomFilterTests.openReader(s, fc != null ? fc : footerByteCache, NoopCircuitBreaker.INSTANCE)) {
+            return preloadReader(r, s, b, wm, fc, ci, oi, predCols, ms, req, coalesced);
+        }
+    }
+
+    private static PreloadedRowGroupMetadata preloadReader(
+        ParquetFileReader r,
+        GatedAsyncStorage s,
+        CircuitBreaker b,
+        ParquetIoWatermark wm,
+        FooterByteCache fc,
+        Set<String> ci,
+        Set<String> predCols,
+        long ms,
+        ParquetBloomProbe.Request req,
+        boolean coalesced
+    ) {
+        return preloadReader(r, s, b, wm, fc, ci, Set.of(), predCols, ms, req, coalesced);
+    }
+
+    private static PreloadedRowGroupMetadata preloadReader(
+        ParquetFileReader r,
+        GatedAsyncStorage s,
+        CircuitBreaker b,
+        ParquetIoWatermark wm,
+        FooterByteCache fc,
+        Set<String> ci,
+        Set<String> oi,
+        Set<String> predCols,
+        long ms,
+        ParquetBloomProbe.Request req,
+        boolean coalesced
+    ) {
+        return coalesced
+            ? PreloadedRowGroupMetadata.preloadCoalesced(
+                r,
+                r.getRowGroups(),
+                s,
+                predCols,
+                ci,
+                oi,
+                Integer.MAX_VALUE,
+                b,
+                wm,
+                fc,
+                ms,
+                1,
+                null,
+                null,
+                null,
+                null,
+                req
+            )
+            : PreloadedRowGroupMetadata.preload(r, s, predCols, ci, oi, Integer.MAX_VALUE, b, wm, fc, ms, 1, null, null, null, null, req);
+    }
+
+    private static void drain(Queue<Runnable> q) {
+        for (Runnable r; (r = q.poll()) != null;) {
+            r.run();
+        }
+    }
+
+    private static void drainZero(Queue<Runnable> q, GatedAsyncStorage s, CircuitBreaker b, ParquetIoWatermark w) {
+        drain(q);
+        assertTrue(s.openedBuffers.get() == s.closeCalls.get() && b.getUsed() == 0L && w.used() == 0L);
     }
 }

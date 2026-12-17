@@ -68,7 +68,7 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` `or` between instant vectors, such as `rate(a[5m]) or rate(b[5m])`.
 An `or` chain takes at most 8 operands by default.
 
-{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` Change the limit with the `esql.query.max_branch_count_per_merge` cluster setting.
+{applies_to}`stack: ga 9.6+` Change the limit with the [`esql.query.max_branch_count_per_merge`](/reference/elasticsearch/configuration-reference/esql-settings.md#esql-query-max-branch-count-per-merge) cluster setting.
 
 **Not supported yet**
 

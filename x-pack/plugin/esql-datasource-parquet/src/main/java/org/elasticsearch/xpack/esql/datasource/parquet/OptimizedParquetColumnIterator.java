@@ -1900,7 +1900,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     static boolean[] classifyPredicateColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, ParquetPushedExpressions pushed) {
-        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.predicateColumnNames());
+        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.lateMaterializationColumnNames());
     }
 
     private static boolean[] markColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, Set<String> names) {
@@ -1920,7 +1920,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private static final int[] EMPTY_INT_ARRAY = new int[0];
 
     static boolean needsCastOrWarn(ColumnInfo info) {
-        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+        return ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
             || ParquetColumnDecoding.decodeCanFailOrWarn(info);
     }
 
@@ -2047,6 +2047,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             List<ExprCols> newNoNewCast = new ArrayList<>();
             List<ExprCols> newNonIpCast = new ArrayList<>();
             List<ExprCols> newIpCast = new ArrayList<>();
+            List<ExprCols> newCidrCast = new ArrayList<>();
             for (ExprCols entry : newExprs) {
                 boolean introducesCast = false;
                 boolean introducesIp = false;
@@ -2062,6 +2063,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     newNoNewCast.add(entry);
                 } else if (introducesIp == false) {
                     newNonIpCast.add(entry);
+                } else if (ParquetFilterPushdownSupport.isRootCidrStructure(entry.expr())) {
+                    newCidrCast.add(entry);
                 } else {
                     newIpCast.add(entry);
                 }
@@ -2070,6 +2073,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             newOrdered.addAll(newNoNewCast);
             newOrdered.addAll(newNonIpCast);
             newOrdered.addAll(newIpCast);
+            newOrdered.addAll(newCidrCast);
             appendCastStages(newOrdered, decoded, eagerCols, stages);
         }
         return stages;

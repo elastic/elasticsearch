@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169963
+summary: Describe a Parquet file's lists, maps and structs in a dataset's schema
+type: enhancement

@@ -159,13 +159,7 @@ final class ListExpander implements Releasable {
         @Nullable
         private Block readValues(KeptEntries kept, BlockFactory blockFactory) {
             try {
-                if (kept.count == 0) {
-                    values.skipRows(entries);
-                    return null;
-                }
-                return kept.all()
-                    ? values.readBatch(entries, blockFactory)
-                    : values.readSurvivors(entries, blockFactory, kept.some, kept.count);
+                return kept.read(values, entries, blockFactory);
             } catch (RuntimeException e) {
                 throw readFailure(e);
             }
@@ -224,28 +218,49 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /**
-     * The entries of a batch that are in rows that are kept, in ascending order: all of them, some or none.
-     */
-    private static final class KeptEntries {
-        static final KeptEntries NONE = new KeptEntries(new int[0], 0);
+    /** The entries of a batch that are in rows that are kept, and how the values of a child are read for them. */
+    private sealed interface KeptEntries {
+        /**
+         * @param entries ascending, the first {@code count} of them; not read when all or none of the batch are kept
+         * @param inBatch how many entries the batch has
+         */
+        static KeptEntries of(@Nullable int[] entries, int count, int inBatch) {
+            return count == inBatch ? new All(count) : count == 0 ? None.NONE : new Some(entries, count);
+        }
 
-        /** {@code null} when every entry of the batch is kept. */
+        int count();
+
+        /** The values of these entries among the next {@code positions} of {@code values}; {@code null} for none. */
         @Nullable
-        private final int[] some;
-        private final int count;
+        Block read(PageColumnReader values, int positions, BlockFactory blockFactory);
 
-        private KeptEntries(@Nullable int[] some, int count) {
-            this.some = some;
-            this.count = count;
+        record All(int count) implements KeptEntries {
+            @Override
+            public Block read(PageColumnReader values, int positions, BlockFactory blockFactory) {
+                return values.readBatch(positions, blockFactory);
+            }
         }
 
-        static KeptEntries all(int entries) {
-            return new KeptEntries(null, entries);
+        record Some(int[] entries, int count) implements KeptEntries {
+            @Override
+            public Block read(PageColumnReader values, int positions, BlockFactory blockFactory) {
+                return values.readSurvivors(positions, blockFactory, entries, count);
+            }
         }
 
-        boolean all() {
-            return some == null;
+        enum None implements KeptEntries {
+            NONE;
+
+            @Override
+            public int count() {
+                return 0;
+            }
+
+            @Override
+            public Block read(PageColumnReader values, int positions, BlockFactory blockFactory) {
+                values.skipRows(positions);
+                return null;
+            }
         }
     }
 
@@ -387,7 +402,7 @@ final class ListExpander implements Releasable {
             throw startsInsideRow(reference.name);
         }
         if (left == 0) {
-            checkAllRowsRead();
+            checkEnd();
             return false;
         }
         continuesRow = startsRow == false;
@@ -425,15 +440,13 @@ final class ListExpander implements Releasable {
         if (reference.entriesKnown(1) > 0) {
             return true;
         }
-        // With only the first pages, the rows after them are not here to count.
-        if (allPages) {
-            checkAllRowsRead();
-        }
+        checkEnd();
         return false;
     }
 
-    private void checkAllRowsRead() {
-        if (rowsRead != rowsInGroup) {
+    /** After the last entry. With only the first pages, the rows after them are not here to count. */
+    private void checkEnd() {
+        if (allPages && rowsRead != rowsInGroup) {
             throw malformed(
                 "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
                 reference.name,
@@ -464,7 +477,7 @@ final class ListExpander implements Releasable {
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         int[] rowOf = new int[entries];
-        KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.NONE : entriesOf(keptRows, keptCount, rowOf);
+        KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.None.NONE : entriesOf(keptRows, keptCount, rowOf);
         failed.clear();
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
@@ -483,7 +496,7 @@ final class ListExpander implements Releasable {
             if (continuesRow == false) {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
             }
-            int length = dropFailedElements(blocks, kept.count, rowOf, blockFactory);
+            int length = dropFailedElements(blocks, kept.count(), rowOf, blockFactory);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
                     blocks[slot] = blockFactory.newConstantNullBlock(length);
@@ -495,7 +508,13 @@ final class ListExpander implements Releasable {
             }
             // Before the blocks are the caller's: an allocation that fails here still releases them.
             int[] outputRows = length == rowOf.length ? rowOf : Arrays.copyOf(rowOf, length);
-            Expanded expanded = new Expanded(blocks, outputRows, rowMayContinue && lastRowKept, entries - kept.count, failed.cardinality());
+            Expanded expanded = new Expanded(
+                blocks,
+                outputRows,
+                rowMayContinue && lastRowKept,
+                entries - kept.count(),
+                failed.cardinality()
+            );
             success = true;
             return expanded;
         } finally {
@@ -510,7 +529,7 @@ final class ListExpander implements Releasable {
         if (continuesRow == false) {
             reference.pages.rowStarts().rowOfEach(rowOf, entries);
         }
-        return KeptEntries.all(entries);
+        return KeptEntries.of(null, entries, entries);
     }
 
     /** The entries of the rows in {@code keptRows}, and in {@code rowOf} for each of them its row's place among those. */
@@ -532,7 +551,7 @@ final class ListExpander implements Releasable {
                 rowOf[count++] = next;
             }
         }
-        return new KeptEntries(kept, count);
+        return KeptEntries.of(kept, count, entries);
     }
 
     private void checkRowStarts(Child child) {

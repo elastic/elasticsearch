@@ -177,8 +177,8 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         }
     }
 
-<<<<<<< HEAD
-=======
+    <<<<<<<HEAD=======
+
     /**
      * Attempt to get one page to perform a write directly into the page. The page will only be returned if the requested bytes can fit.
      * If requested bytes cannot fit, null will be returned. This will advance the current position in the stream.
@@ -335,7 +335,8 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         assert position() - startPosition == byteLength : position() - startPosition + " bytes written but expected " + byteLength;
     }
 
->>>>>>> 6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
+    >>>>>>>6357c7e099f0 (Protect massive `StreamOutput` writes from overflow (#168726))
+
     @Override
     public void flush() {
         // nothing to do

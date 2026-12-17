@@ -774,7 +774,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();
-        mappingAsAttributes(list, source, null, mapping);
+        FieldAttribute.forEachMappedField(source, null, mapping, list::add);
         list.sort(Comparator.comparing(Attribute::name));
         return list;
     }
@@ -796,32 +796,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
         return DatasetFieldAttribute.column(source, field);
-    }
-
-    private static void mappingAsAttributes(List<Attribute> list, Source source, String parentName, Map<String, EsField> mapping) {
-        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
-            String name = entry.getKey();
-            EsField t = entry.getValue();
-
-            if (t != null) {
-                name = parentName == null ? name : parentName + "." + name;
-                var fieldProperties = t.getProperties();
-                t = t.withWidenedSmallNumeric();
-                var type = t.getDataType();
-
-                // Nested-scope fields exist only for NESTED_EXPAND. Marking them synthetic keeps them out of name
-                // resolution and out of the query output.
-                FieldAttribute attribute = FieldAttribute.ofMappedField(source, parentName, name, t, t instanceof NestedScopeField);
-                // primitive branch
-                if (DataType.isPrimitive(type)) {
-                    list.add(attribute);
-                }
-                // allow compound object even if they are unknown
-                if (fieldProperties.isEmpty() == false) {
-                    mappingAsAttributes(list, source, attribute.name(), fieldProperties);
-                }
-            }
-        }
     }
 
     /**

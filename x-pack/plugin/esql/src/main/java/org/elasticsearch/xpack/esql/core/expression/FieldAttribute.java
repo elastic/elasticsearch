@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * Treat this as final - avoid creating new subclasses. This is used extensively throughout the codebase, making new subclasses risky.
@@ -280,6 +282,33 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
 
     public String parentName() {
         return parentName;
+    }
+
+    /**
+     * Gives the attribute of each field of a mapping that is a column, in the mapping's order: an object is no column, and its
+     * fields are, as are the other forms of a field indexed in more than one way. A field is named by the keys that lead to
+     * it, below {@code parentName} when there is one, and a small number is widened. A field of the private nested schema is
+     * synthetic, which keeps it out of name resolution and out of the query output.
+     */
+    public static void forEachMappedField(
+        Source source,
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Consumer<FieldAttribute> columns
+    ) {
+        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
+            EsField field = entry.getValue();
+            if (field == null) {
+                continue;
+            }
+            String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
+            Map<String, EsField> below = field.children();
+            field = field.withWidenedSmallNumeric();
+            if (DataType.isPrimitive(field.getDataType())) {
+                columns.accept(ofMappedField(source, parentName, name, field, field instanceof NestedScopeField));
+            }
+            forEachMappedField(source, name, below, columns);
+        }
     }
 
     /**

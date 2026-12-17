@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 
 import java.util.List;
-import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -55,27 +54,14 @@ public final class IndexNestedAttribute extends NestedAttribute {
     @Override
     public SortedMap<String, List<Attribute>> children(Source source) {
         SortedMap<String, List<Attribute>> children = new TreeMap<>();
-        collect(source, "", field().children(), children);
+        int relative = sourcePath().length() + 1;
+        FieldAttribute.forEachMappedField(
+            source,
+            sourcePath(),
+            field().children(),
+            child -> children.put(child.name().substring(relative), List.of(child))
+        );
         return children;
-    }
-
-    private void collect(Source source, String prefix, Map<String, EsField> fields, SortedMap<String, List<Attribute>> children) {
-        for (Map.Entry<String, EsField> entry : fields.entrySet()) {
-            EsField child = entry.getValue();
-            if (child == null) {
-                continue;
-            }
-            // The key and not the field's own name, which is the full path for some unsupported fields
-            String path = prefix + entry.getKey();
-            Map<String, EsField> below = child.children();
-            child = child.withWidenedSmallNumeric();
-            if (DataType.isPrimitive(child.getDataType())) {
-                String childName = sourcePath() + "." + path;
-                String parentName = childName.substring(0, childName.lastIndexOf('.'));
-                children.put(path, List.of(FieldAttribute.ofMappedField(source, parentName, childName, child, false)));
-            }
-            collect(source, path + ".", below, children);
-        }
     }
 
     @Override

@@ -139,6 +139,7 @@ final class ListExpander implements Releasable {
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
+    private final int rowGroup;
 
     /** Every leaf that is read. */
     private final List<Leaf> leaves = new ArrayList<>();
@@ -159,12 +160,14 @@ final class ListExpander implements Releasable {
      * @param pages           the pages of a leaf in this row group
      * @param rowsInGroup     how many rows the file says the row group has
      * @param rowsBeforeGroup how many rows the file has before it, to name a row in a failure
+     * @param rowGroup        which row group of the file this is, from 0, to name it in a failure
      */
     ListExpander(
         ExpansionPlan plan,
         Function<ColumnDescriptor, PageReader> pages,
         long rowsInGroup,
         long rowsBeforeGroup,
+        int rowGroup,
         String fileLocation,
         CircuitBreaker breaker,
         @Nullable SkipWarnings coercionWarnings,
@@ -174,6 +177,7 @@ final class ListExpander implements Releasable {
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
+        this.rowGroup = rowGroup;
         Leaf reference = null;
         for (int slot = 0; slot < plan.fields().size(); slot++) {
             Field field = plan.fields().get(slot);
@@ -283,7 +287,6 @@ final class ListExpander implements Releasable {
                 blocks[child.slot] = child.read(blockFactory);
                 checkRowStarts(child);
             }
-            checkNoValues(blocks);
             children.forEach(this::checkMissingElements);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
@@ -324,26 +327,7 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** A child has no value where the reference has no element: in a null or empty list, or in a null element. */
-    private void checkNoValues(Block[] blocks) {
-        MissingElements missingElements = reference.missing;
-        int entry = missingElements.nextMissing(0, entries);
-        while (entry < entries) {
-            for (Child child : children) {
-                if (blocks[child.slot].isNull(entry) == false) {
-                    throw malformed(
-                        "[%s] has a value in row [%d] where [%s] has no element",
-                        child.name,
-                        rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1),
-                        reference.name
-                    );
-                }
-            }
-            entry = missingElements.nextMissing(entry + 1, entries);
-        }
-    }
-
-    /** A child that says an entry has no element where the reference has one, or the other way round, with a null in both. */
+    /** A child that says an entry has no element where the reference has one, or the other way round. */
     private void checkMissingElements(Child child) {
         int entry = child.missing.firstDifference(reference.missing, entries);
         if (entry < entries) {
@@ -363,7 +347,8 @@ final class ListExpander implements Releasable {
 
     private IllegalArgumentException malformed(String what, Object... args) {
         return new IllegalArgumentException(
-            Strings.format("Malformed Parquet LIST column [%s] in file [%s]: ", plan.column(), fileLocation) + Strings.format(what, args)
+            Strings.format("Malformed Parquet LIST column [%s] in file [%s] row group [%d]: ", plan.column(), fileLocation, rowGroup + 1)
+                + Strings.format(what, args)
         );
     }
 

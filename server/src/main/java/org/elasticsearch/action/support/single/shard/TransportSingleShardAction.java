@@ -131,6 +131,10 @@ public abstract class TransportSingleShardAction<Request extends SingleShardRequ
         getExecutor(shardId).execute(ActionRunnable.supplyAndDecRef(listener, () -> shardOperation(request, shardId)));
     }
 
+    protected void asyncShardOperation(Task task, Request request, ShardId shardId, ActionListener<Response> listener) throws IOException {
+        asyncShardOperation(request, shardId, listener);
+    }
+
     protected abstract Writeable.Reader<Response> getResponseReader();
 
     protected abstract boolean resolveIndex(Request request);
@@ -378,7 +382,7 @@ public abstract class TransportSingleShardAction<Request extends SingleShardRequ
             if (logger.isTraceEnabled()) {
                 logger.trace("executing [{}] on shard [{}]", request, request.internalShardId);
             }
-            asyncShardOperation(request, request.internalShardId, new ChannelActionListener<>(channel));
+            asyncShardOperation(task, request, request.internalShardId, new ChannelActionListener<>(channel));
         }
     }
 

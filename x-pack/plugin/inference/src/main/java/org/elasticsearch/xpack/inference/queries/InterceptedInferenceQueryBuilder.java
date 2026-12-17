@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.inference.InferenceException;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -121,6 +122,14 @@ public abstract class InterceptedInferenceQueryBuilder<T extends AbstractQueryBu
         this.inferenceResultsMap = inferenceResultsMap;
         this.inferenceInfoFuture = inferenceInfoFuture;
         this.interceptedCcsRequest = interceptedCcsRequest;
+    }
+
+    /**
+     * Returns inference results.
+     * The returned map is an unmodifiable view, and the results must be treated as read-only.
+     */
+    public Map<FullyQualifiedInferenceId, InferenceResults> getInferenceResults() {
+        return inferenceResultsMap == null ? Map.of() : Collections.unmodifiableMap(inferenceResultsMap);
     }
 
     /**

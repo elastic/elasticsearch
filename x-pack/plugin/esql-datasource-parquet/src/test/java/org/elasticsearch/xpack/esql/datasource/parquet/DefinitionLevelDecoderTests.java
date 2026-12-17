@@ -531,7 +531,9 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
      * mimicking what a parquet-mr writer would emit for a page with this set of def levels.
      */
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, boolean withLengthPrefix) throws IOException {
-        return newDecoder(defs, maxDefLevel, maxDefLevel, withLengthPrefix);
+        DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
+        decoder.init(encode(defs, maxDefLevel, withLengthPrefix), maxDefLevel, withLengthPrefix);
+        return decoder;
     }
 
     private static DefinitionLevelDecoder newDecoder(int[] defs, int maxDefLevel, int threshold, boolean withLengthPrefix)

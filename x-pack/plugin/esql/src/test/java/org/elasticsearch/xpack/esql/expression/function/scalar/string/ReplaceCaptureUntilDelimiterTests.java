@@ -859,6 +859,85 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
     }
 
     /**
+     * The ways of making {@code .*} cross line terminators that the byte scan models: the {@link Pattern#DOTALL}
+     * flag, a leading or post-anchor inline {@code (?s)}, and a {@code [\s\S]*} tail. They must all hit the fast
+     * path (with the per-row line-terminator scan skipped) rather than silently falling back to the regex engine.
+     */
+    private static List<String> dotAllRegexVariants() {
+        return List.of(
+            "(?s)^https?://(?:www\\.)?([^/]+)/.*$",
+            "^(?s)https?://(?:www\\.)?([^/]+)/.*$",
+            "(?s)\\Ahttps?://(?:www\\.)?([^/]+)/.*$",
+            "(?s)^https?://(?:www\\.)?([^/]+)/.*",
+            "^https?://(?:www\\.)?([^/]+)/[\\s\\S]*$",
+            "^https?://(?:www\\.)?([^/]+)/[\\S\\s]*$",
+            "^https?://(?:www\\.)?([^/]+)/[\\s\\S]*"
+        );
+    }
+
+    public void testExtractAcceptsDotAllVariants() {
+        for (String regex : dotAllRegexVariants()) {
+            var idiom = ReplaceCaptureUntilDelimiter.extract(Pattern.compile(regex), new BytesRef("$1"));
+            assertNotNull(regex, idiom);
+            assertTrue(regex, idiom.tailDotAll());
+            assertThat(regex, idiom.delimiter(), equalTo((byte) '/'));
+            assertThat(regex, idiom.prefix(), arrayWithSize(4));
+        }
+        var flagged = ReplaceCaptureUntilDelimiter.extract(Pattern.compile(URL_REGEX, Pattern.DOTALL), new BytesRef("$1"));
+        assertNotNull(flagged);
+        assertTrue(flagged.tailDotAll());
+        // Control: without any DOTALL equivalent the line-terminator check stays on.
+        var plain = ReplaceCaptureUntilDelimiter.extract(Pattern.compile(URL_REGEX), new BytesRef("$1"));
+        assertNotNull(plain);
+        assertFalse(plain.tailDotAll());
+    }
+
+    public void testDotAllVariantsAgreeWithRealRegexEngine() {
+        for (String regex : dotAllRegexVariants()) {
+            // Embedded line terminators in the tail must be consumed by the wildcard, not trigger a mismatch.
+            for (String terminator : LINE_TERMINATORS) {
+                assertThat(
+                    regex,
+                    processConstantRegexAndNewStr("https://www.example.com/pa" + terminator + "th", regex, "$1"),
+                    equalTo("example.com")
+                );
+                assertThat(regex, processConstantRegexAndNewStr("http://example.com/" + terminator, regex, "$1"), equalTo("example.com"));
+            }
+            assertThat(processConstantRegexAndNewStr("ftp://example.com/a", regex, "$1"), equalTo("ftp://example.com/a"));
+            assertThat(processConstantRegexAndNewStr("http://example.com", regex, "$1"), equalTo("http://example.com"));
+            // A terminator inside the captured segment is matched by [^/] regardless of DOTALL.
+            assertThat(processConstantRegexAndNewStr("http://ex\nample.com/x", regex, "$1"), equalTo("ex\nample.com"));
+
+            Pattern pattern = Pattern.compile(regex);
+            BytesRef newStr = new BytesRef("$1");
+            var idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStr);
+            assertNotNull(regex, idiom);
+            for (int i = 0; i < atLeast(200); i++) {
+                BytesRef input = new BytesRef(randomUrlInput());
+                assertThat(
+                    regex + " / " + input.utf8ToString(),
+                    ReplaceCaptureUntilDelimiter.process(input, idiom),
+                    equalTo(Replace.safeReplace(input, pattern, newStr))
+                );
+            }
+        }
+    }
+
+    public void testExtractBailsOnUnmodeledDotAllSpellings() {
+        for (String regex : List.of(
+            "^([^/]+)/(?s).*$", // inline flag after the capture group
+            "^([^/]+)/(?s:.*)$", // scoped flag group
+            "(?si)^([^/]+)/.*$", // combined flags
+            "(?is)^([^/]+)/.*$",
+            "(?s)(?s)^([^/]+)/.*$",
+            "^([^/]+)/[\\s\\S]+$", // wrong quantifier
+            "^([^/]+)/[\\s]*$" // not the full complement pair
+        )) {
+            assertNull(regex, ReplaceCaptureUntilDelimiter.extract(Pattern.compile(regex), new BytesRef("$1")));
+        }
+    }
+
+    /**
      * A trailing '?' right after a \Q...\E section must split the prefix at the \Q boundary, not pull in
      * whatever character preceded \Q too -- even in the pathological case of a lone UTF-16 surrogate
      * immediately before \Q that would otherwise combine with the first (also lone) surrogate inside the

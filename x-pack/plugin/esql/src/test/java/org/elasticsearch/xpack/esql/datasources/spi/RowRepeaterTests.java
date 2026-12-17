@@ -255,6 +255,33 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    public void testDensityIsCountedPastTheFirstChunk() {
+        BlockFactory factory = blockFactory();
+        String[] entries = IntStream.range(0, 140).mapToObj(i -> "v" + i).toArray(String[]::new);
+        try (BytesRefBlock dictionary = strings(factory, entries); IntBlock.Builder ordinals = factory.newIntBlockBuilder(301)) {
+            // A null first position, so that the values are counted and not taken from the number of rows.
+            ordinals.appendNull();
+            for (int position = 1; position <= 300; position++) {
+                ordinals.appendInt(position % 140);
+            }
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector())) {
+                // 299 values over 140 entries, 255 of them in the first chunk: dense only once the second is counted.
+                int[] dense = IntStream.range(0, 300).toArray();
+                try (RowRepeater repeater = new RowRepeater(factory, dense, 301); Block repeated = repeater.repeat(block)) {
+                    assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
+                    assertMatchesFilter(repeater, block, dense);
+                }
+                // 269 values over the same entries: never dense, whichever chunk is asked.
+                int[] sparse = IntStream.range(0, 270).toArray();
+                try (RowRepeater repeater = new RowRepeater(factory, sparse, 301); Block repeated = repeater.repeat(block)) {
+                    assertThat(repeated, not(instanceOf(OrdinalBytesRefBlock.class)));
+                    assertMatchesFilter(repeater, block, sparse);
+                }
+            }
+        }
+    }
+
     public void testOneEntryPerRowReturnsTheSameBlock() {
         BlockFactory factory = blockFactory();
         int rowCount = between(1, 50);

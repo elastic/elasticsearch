@@ -23,9 +23,13 @@ import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -55,6 +59,12 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         }
         """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
 
+    /** {@link #MAPPING} where the {@code _source} leaves out {@code nst.secret}. */
+    private static final String MAPPING_WITH_EXCLUDES = MAPPING.replace(
+        "\"_doc\": {",
+        "\"_doc\": { \"_source\": { \"excludes\": [\"nst.secret\"] },"
+    ).replace("\"name\": { \"type\": \"keyword\" }", "\"name\": { \"type\": \"keyword\" }, \"secret\": { \"type\": \"keyword\" }");
+
     /** A dotted key into a nested field is a nested document that has nothing left in {@code _source} once the vector is removed. */
     public void testDottedPathIntoNested() throws IOException {
         assertVectorsRestored("""
@@ -81,57 +91,63 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertVectorsRestored(source, source, 0);
     }
 
-    /** The vector is in the first nested document, which is the one written through the dotted key. */
-    public void testVectorOfDottedKeyBeforeArray() throws IOException {
-        assertVectorsRestored("""
-            {"nst.vector7":[1.5,2.5,3.5],"nst":[{"name":"a"}]}""", """
-            {"nst":[{"name":"a"},{"vector7":[1.5,2.5,3.5]}]}""", 2);
-    }
-
-    /** The object under the nested field's own key is a single object, not an array, when the missing document is added. */
-    public void testMissingDocumentAddedNextToSingleObject() throws IOException {
-        assertVectorsRestored("""
-            {"nst":{"name":"a"},"nst.vector7":[1.5,2.5,3.5]}""", """
-            {"nst":[{"name":"a"},{"vector7":[1.5,2.5,3.5]}]}""", 2);
-    }
-
-    /** One dotted key is one nested document, so two dotted keys are two. */
-    public void testDottedKeysAreSeparateNestedDocuments() throws IOException {
-        assertVectorsRestored("""
-            {"nst.name":"x","nst.vector7":[1.5,2.5,3.5]}""", """
-            {"nst.name":"x","nst":{"vector7":[1.5,2.5,3.5]}}""", 2);
-    }
-
-    public void testNestedDocumentsAcrossDottedKeysAndArrays() throws IOException {
+    /** The parser reads {@code "nst."} as {@code "nst"}: with a {@code null} value it is not a nested document. */
+    public void testTrailingDotKeyWithNullValueIsNotANestedDocument() throws IOException {
         String source = """
-            {"nst":[{"name":"a"},{"name":"c"}],"nst.name":"b","nst.vector7":[4.5,5.5,6.5]}""";
-        // the document written through "nst.vector7" has nothing left in _source, so the other three are found and it is added
-        assertVectorsRestored(source, """
-            {"nst":[{"name":"a"},{"name":"c"},{"vector7":[4.5,5.5,6.5]}],"nst.name":"b"}""", 4);
+            {"nst.":null,"nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]}""";
+        assertVectorsRestored(source, source, 1);
+    }
+
+    /** ... and with an object value it is one, the same as any other object under {@code "nst"}. */
+    public void testTrailingDotKeyWithObjectValueIsANestedDocument() throws IOException {
+        String source = """
+            {"nst.":{"name":"b"},"nst":[{"vector7":[1.5,2.5,3.5]}]}""";
+        assertVectorsRestored(source, source, 2);
+    }
+
+    /** When nothing of the nested field is left in the filtered {@code _source}, every document with a vector is a missing one. */
+    public void testFilteredSourceWithNothingLeftOfNestedField() throws IOException {
+        assertVectorsRestored(MAPPING_WITH_EXCLUDES, """
+            {"nst.vector7":[1.5,2.5,3.5]}""", """
+            {"nst":{"vector7":[1.5,2.5,3.5]}}""", 1);
+    }
+
+    /** A key that is only a dot away from the field is not one of its nested documents, and does not change which one is which. */
+    public void testTrailingDotKeyDoesNotCountAmongNestedDocuments() throws IOException {
+        String source = """
+            {"nst.":null,"nst.name":"x","nst":[{"vector7":[1.5,2.5,3.5]}]}""";
+        assertVectorsRestored(source, source, 2);
+    }
+
+    /** Every document with vectors is a missing one when there is nothing left of the nested field, and each is restored on its own. */
+    public void testSeveralDocumentsWithNothingLeftOfNestedField() throws IOException {
+        assertVectorsRestored("""
+            {"nst.vector7":[1.5,2.5,3.5],"nst.vector8":[4.5,5.5,6.5]}""", """
+            {"nst":[{"vector7":[1.5,2.5,3.5]},{"vector8":[4.5,5.5,6.5]}]}""", 2);
     }
 
     /**
-     * Several documents are written back into the array of a nested field that has a lot of objects. They all go in at once, the array
-     * is not rebuilt for each of them.
+     * A document that is only vectors and was written through a dotted key leaves nothing in {@code _source}. When there are other
+     * objects it cannot be told which of the nested documents it is, so the vectors are not guessed into one of them.
      */
-    public void testManyNestedObjectsWithSeveralMissingDocuments() throws IOException {
-        int objects = between(100, 300);
-        StringBuilder array = new StringBuilder();
-        for (int i = 0; i < objects; i++) {
-            array.append(i == 0 ? "" : ",").append("{\"name\":\"n").append(i).append("\"}");
+    public void testMissingDocumentNextToOtherObjectsFails() {
+        for (String source : List.of("""
+            {"nst.vector7":[1.5,2.5,3.5],"nst":[{"name":"a"}]}""", """
+            {"nst.name":"x","nst.vector7":[1.5,2.5,3.5]}""", """
+            {"nst.vector7":[1.5,2.5,3.5],"nst":[{"vector7":[4.5,5.5,6.5]}]}""")) {
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored(source, "{}", 2));
+            assertTrue(e.getMessage(), e.getMessage().contains("not possible to tell which objects are missing"));
         }
-        String source = "{\"nst\":[" + array + "],\"nst.vector7\":[1.5,2.5,3.5],\"nst.vector8\":[4.5,5.5,6.5]}";
-        String expected = "{\"nst\":[" + array + ",{\"vector7\":[1.5,2.5,3.5]},{\"vector8\":[4.5,5.5,6.5]}]}";
-        assertVectorsRestored(source, expected, objects + 2);
     }
 
     /**
-     * Two vector only documents, one of them written through a dotted key: nothing in {@code _source} says which of the three nested
-     * documents is the one that is gone, so it cannot be restored and must not be guessed.
+     * With {@code _source.excludes} a nested document can disappear from the stored {@code _source} without having any vector: here the
+     * one written through {@code "nst.secret"}. That looks the same as when it is the document with the vector that is gone, so the
+     * vector must not be put into the object that is left.
      */
-    public void testAmbiguousMissingNestedDocumentFails() throws IOException {
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored("""
-            {"nst.vector7":[1.5,2.5,3.5],"nst":[{"vector7":[4.5,5.5,6.5]}]}""", "{}", 2));
+    public void testExcludedNestedDocumentIsNotGuessed() {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored(MAPPING_WITH_EXCLUDES, """
+            {"nst.secret":"x","nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]}""", "{}", 2));
         assertTrue(e.getMessage(), e.getMessage().contains("not possible to tell which objects are missing"));
     }
 
@@ -147,8 +163,17 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
      * indexing it again makes {@code nestedDocs} nested documents, as the original did.
      */
     private void assertVectorsRestored(String source, String expected, int nestedDocs) throws IOException {
+        assertVectorsRestored(MAPPING, source, expected, nestedDocs);
+    }
+
+    private void assertVectorsRestored(String mapping, String source, String expected, int nestedDocs) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING.getKey(), true).build();
-        MapperService mapperService = createMapperService(settings, MAPPING);
+        // from a builder, not from a string: a string is merged into an empty mapping, which cannot add the excludes of _source
+        MapperService mapperService;
+        try (XContentParser parser = createParser(JsonXContent.jsonXContent, mapping)) {
+            parser.nextToken();
+            mapperService = createMapperService(settings, XContentFactory.jsonBuilder().copyCurrentStructure(parser));
+        }
         ParsedDocument parsedDoc = mapperService.documentMapper().parse(new SourceToParse("0", new BytesArray(source), XContentType.JSON));
         assertEquals(nestedDocs + 1, parsedDoc.docs().size());
         Map<String, Object> actual;

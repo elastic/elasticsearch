@@ -28,7 +28,6 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -613,11 +612,28 @@ public interface SourceLoader {
      */
     private static void applyPatches(String rootPath, Map<String, Object> map, List<SyntheticVectorPatch> patches) {
         for (SyntheticVectorPatch patch : patches) {
-            if (patch instanceof LeafSyntheticVectorPath(String fullPath, Object value)) {
-                String key = extractRelativePath(rootPath, fullPath);
-                XContentMapValues.insertValue(key, map, value, false);
+            if (patch instanceof LeafSyntheticVectorPath leaf) {
+                String key = extractRelativePath(rootPath, leaf.fullPath());
+                XContentMapValues.insertValue(key, map, leaf.value(), false);
             } else if (patch instanceof NestedSyntheticVectorPath nested) {
-                applyNestedPatches(rootPath, map, nested);
+                String nestedPath = extractRelativePath(rootPath, nested.fullPath());
+                List<Map<?, ?>> nestedMaps = XContentMapValues.extractNestedSources(nestedPath, map);
+                if (nestedMaps == null || nestedMaps.size() < nested.children().size()) {
+                    // There are nested documents that are not an object under the key of the nested field, so their offsets cannot be
+                    // looked up there. The lookup below used to fail for them.
+                    applyNestedPatchesInParserOrder(nestedPath, map, nested);
+                    continue;
+                }
+                for (SyntheticVectorPatch childPatch : nested.children()) {
+                    if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
+                        Map<String, Object> nestedMap = XContentMapValues.nodeMapValue(nestedMaps.get(offsetPatch.offset()), nestedPath);
+                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children());
+                    } else {
+                        throw new IllegalStateException(
+                            "Unexpected child patch type of " + patch.getClass().getSimpleName() + " in nested structure."
+                        );
+                    }
+                }
             } else {
                 throw new IllegalStateException("Unknown patch type: " + patch.getClass().getSimpleName());
             }
@@ -625,18 +641,19 @@ public interface SourceLoader {
     }
 
     /**
-     * Applies the patches of every nested document of one {@code nested} field. The patches are addressed by offset: the position of
-     * the nested document among the nested documents of that field, which is the order {@code DocumentParser} created them in. That
-     * is the order of the keys in {@code _source}, and it is <em>not</em> the position in the array under the nested field's own key
-     * because the same field can also be reached through dotted keys ({@code "nst.name": "x"}) and each of those makes a nested
-     * document of its own. See {@link #collectNestedSlots}.
+     * Applies the patches of a nested field when there are fewer objects under its key than nested documents. A nested document that
+     * is made from a dotted key ({@code "nst.name": "x"}) is not one of them, and one whose content is all vectors is not in
+     * {@code _source} at all once they are removed.
+     * <p>
+     * The offset of a patch is the position of its nested document among the ones of the field, which is the order of the keys in
+     * {@code _source} as that is the order {@code DocumentParser} makes them in. That identifies the object when there is one for each
+     * nested document. When there are fewer it is not known which ones are gone, and putting vectors into the wrong object would
+     * go unnoticed, so it only goes on if none is left, where all of them are gone, and fails otherwise.
      */
-    private static void applyNestedPatches(String rootPath, Map<String, Object> map, NestedSyntheticVectorPath nested) {
-        String nestedPath = extractRelativePath(rootPath, nested.fullPath());
+    private static void applyNestedPatchesInParserOrder(String nestedPath, Map<String, Object> map, NestedSyntheticVectorPath nested) {
         List<NestedOffsetSyntheticVectorPath> offsetPatches = new ArrayList<>(nested.children().size());
         for (SyntheticVectorPatch childPatch : nested.children()) {
             if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
-                assert offsetPatch.offset() == offsetPatches.size() : "nested offsets are expected to be consecutive";
                 offsetPatches.add(offsetPatch);
             } else {
                 throw new IllegalStateException(
@@ -644,105 +661,60 @@ public interface SourceLoader {
                 );
             }
         }
-
-        List<NestedSlot> slots = new ArrayList<>();
-        collectNestedSlots(nestedPath.split("\\."), 0, map, slots);
-        List<NestedSlot> slotsByOffset = assignSlotsToOffsets(nestedPath, map, slots, offsetPatches);
-        List<NestedSlot> patchedSlots = new ArrayList<>();
-        for (int offset = 0; offset < offsetPatches.size(); offset++) {
-            NestedSlot slot = slotsByOffset.get(offset);
-            List<SyntheticVectorPatch> childPatches = offsetPatches.get(offset).children();
-            applyPatches(nested.fullPath(), slot.target(), childPatches);
-            if (childPatches.isEmpty() == false) {
-                patchedSlots.add(slot);
-            }
+        if (offsetPatches.isEmpty()) {
+            return;
         }
-        commitNestedSlots(patchedSlots);
-    }
 
-    /**
-     * Writes the patched objects that had no map of their own back into {@code _source} as regular objects of the nested field. All the
-     * objects of one container are written in a single pass, so that the cost is linear in the size of the nested field's array
-     * and does not grow with the number of objects that are written back. The field order of a container can differ from the
-     * original document, the content does not.
-     */
-    private static void commitNestedSlots(List<NestedSlot> patchedSlots) {
-        Map<Map<String, Object>, List<NestedSlot>> slotsByContainer = new IdentityHashMap<>();
-        for (NestedSlot slot : patchedSlots) {
-            if (slot.container() != null) {
-                slotsByContainer.computeIfAbsent(slot.container(), c -> new ArrayList<>()).add(slot);
-            }
+        List<Map<String, Object>> objects = new ArrayList<>();
+        collectNestedObjects(nestedPath.split("\\."), 0, map, objects);
+        boolean noneLeft = objects.isEmpty();
+        if (noneLeft == false && objects.size() < offsetPatches.size()) {
+            throw new IllegalStateException(
+                "Cannot add the vectors back to the nested field ["
+                    + nestedPath
+                    + "] of _source: it has ["
+                    + offsetPatches.size()
+                    + "] nested documents but only ["
+                    + objects.size()
+                    + "] nested objects were found, so it is not possible to tell which objects are missing"
+            );
         }
-        for (Map.Entry<Map<String, Object>, List<NestedSlot>> entry : slotsByContainer.entrySet()) {
-            Map<String, Object> container = entry.getKey();
-            List<NestedSlot> slots = entry.getValue();
-            String nestedKey = slots.get(0).nestedKey();
-            for (NestedSlot slot : slots) {
-                if (slot.key() != null) {
-                    container.remove(slot.key());
-                }
-            }
-            Object existing = container.get(nestedKey);
-            if (existing == null && slots.size() == 1) {
-                container.put(nestedKey, slots.get(0).target());
+        List<Map<String, Object>> added = new ArrayList<>();
+        for (NestedOffsetSyntheticVectorPath offsetPatch : offsetPatches) {
+            if (offsetPatch.children().isEmpty()) {
                 continue;
             }
-            List<Object> objects = new ArrayList<>();
-            if (existing instanceof List<?> list) {
-                objects.addAll(list);
-            } else if (existing != null) {
-                objects.add(existing);
+            Map<String, Object> nestedMap;
+            if (noneLeft) {
+                nestedMap = new LinkedHashMap<>();
+                added.add(nestedMap);
+            } else {
+                nestedMap = objects.get(offsetPatch.offset());
+                if (nestedMap == null) {
+                    throw new IllegalStateException(
+                        "Cannot add the vectors back to the nested field ["
+                            + nestedPath
+                            + "] of _source: its nested document is a dotted key"
+                    );
+                }
             }
-            for (NestedSlot slot : slots) {
-                objects.add(slot.target());
-            }
-            container.put(nestedKey, objects);
+            applyPatches(nested.fullPath(), nestedMap, offsetPatch.children());
+        }
+        if (added.isEmpty() == false) {
+            map.put(nestedPath, added.size() == 1 ? added.get(0) : added);
         }
     }
 
     /**
-     * A nested object, as {@code DocumentParser} saw it, located in a {@code _source} map.
-     *
-     * @param target    the map the patches of the nested document are applied to
-     * @param container for an object that has no map of its own in {@code _source}, the map {@code target} is written to once it has
-     *                  been patched, see {@link #commitNestedSlots}. {@code null} when {@code target} is already part of {@code _source}.
-     * @param key       the dotted key the object was written under in {@code container}, removed when it is written back.
-     *                  {@code null} when there is none.
-     * @param nestedKey the key under which {@code container} holds the objects of the nested field
+     * Collects the nested objects of a nested field in a {@code _source} map, in the order of the keys. These are the objects under
+     * the key of the field, and the keys that go into it ({@code "nst.a": 1}), which are the ones of its nested documents that make
+     * one each. Those have no object to put vectors into and are {@code null} in the result. Keys can also spell out only a part of
+     * the path, as for {@link XContentMapValues#insertValue}.
      */
-    record NestedSlot(Map<String, Object> target, Map<String, Object> container, String key, String nestedKey) {
-
-        static NestedSlot existing(Map<String, Object> target) {
-            return new NestedSlot(target, null, null, null);
-        }
-
-        /** An object written as {@code "<nestedKey>.<rest>": value}: it only exists as a key of its container. */
-        static NestedSlot fromDottedKey(Map<String, Object> container, String key, String nestedKey, Object value) {
-            Map<String, Object> target = new LinkedHashMap<>();
-            target.put(key.substring(nestedKey.length() + 1), value);
-            return new NestedSlot(target, container, key, nestedKey);
-        }
-
-        /** An object whose content was all removed from {@code _source}, so nothing of it is left to find. */
-        static NestedSlot missing(Map<String, Object> container, String nestedKey) {
-            return new NestedSlot(new LinkedHashMap<>(), container, null, nestedKey);
-        }
-    }
-
-    /**
-     * Finds the nested objects of a nested field in a {@code _source} map in the order {@code DocumentParser} indexes them in,
-     * which is the order of the keys. Each of these is one nested Lucene document:
-     * <ul>
-     *     <li>an object, or each object of an array, under the key of the nested field (the common case)</li>
-     *     <li>each dotted key that goes into the nested field: {@code "nst.a": 1, "nst.b": 2} are two nested documents</li>
-     * </ul>
-     * Keys can also spell out only a part of the path, so this follows every prefix of the path that is a key, as
-     * {@link XContentMapValues#insertValue} does. {@code null} and scalar values are not objects and are skipped.
-     */
-    private static void collectNestedSlots(String[] pathElements, int index, Object current, List<NestedSlot> slots) {
+    private static void collectNestedObjects(String[] pathElements, int index, Object current, List<Map<String, Object>> objects) {
         if (current instanceof List<?> list) {
             for (Object element : list) {
-                collectNestedSlots(pathElements, index, element, slots);
+                collectNestedObjects(pathElements, index, element, objects);
             }
         } else if (current instanceof Map<?, ?> rawMap) {
             @SuppressWarnings("unchecked")
@@ -753,20 +725,19 @@ public interface SourceLoader {
             for (int i = 1; i < prefixes.length; i++) {
                 prefixes[i] = prefixes[i - 1] + "." + pathElements[index + i];
             }
-            String nestedKey = prefixes[prefixes.length - 1];
-            String dottedKeyPrefix = nestedKey + ".";
+            String dottedKeyPrefix = prefixes[prefixes.length - 1] + ".";
             for (Map.Entry<String, Object> entry : container.entrySet()) {
-                String key = entry.getKey();
+                String key = withoutTrailingDots(entry.getKey());
                 if (key.startsWith(dottedKeyPrefix)) {
-                    slots.add(NestedSlot.fromDottedKey(container, key, nestedKey, entry.getValue()));
+                    objects.add(null);
                     continue;
                 }
                 for (int i = index; i < pathElements.length; i++) {
                     if (key.equals(prefixes[i - index])) {
                         if (i + 1 == pathElements.length) {
-                            collectNestedObjects(entry.getValue(), slots);
+                            addNestedObjects(entry.getValue(), objects);
                         } else {
-                            collectNestedSlots(pathElements, i + 1, entry.getValue(), slots);
+                            collectNestedObjects(pathElements, i + 1, entry.getValue(), objects);
                         }
                         break;
                     }
@@ -775,63 +746,26 @@ public interface SourceLoader {
         }
     }
 
-    private static void collectNestedObjects(Object value, List<NestedSlot> slots) {
+    private static void addNestedObjects(Object value, List<Map<String, Object>> objects) {
         if (value instanceof Map<?, ?> rawMap) {
             @SuppressWarnings("unchecked")
             Map<String, Object> object = (Map<String, Object>) rawMap;
-            slots.add(NestedSlot.existing(object));
+            objects.add(object);
         } else if (value instanceof List<?> list) {
             // arrays of arrays of nested objects are flattened, as in XContentMapValues#extractNestedSources
             for (Object element : list) {
-                collectNestedObjects(element, slots);
+                addNestedObjects(element, objects);
             }
         }
     }
 
-    /**
-     * Pairs every nested document, by offset, with the object it came from in {@code _source}.
-     * <p>
-     * Normally there is exactly one object for each nested document. A nested document that holds nothing but vectors and was written
-     * through a dotted key ({@code {"nst.vector": [...]}}) leaves nothing behind in {@code _source} once its vectors are removed, so
-     * there can be fewer objects than documents. Only documents with patches can be such a document, so this can be resolved when
-     * all the documents with patches are the missing ones. Otherwise there is no way to tell which documents are, and guessing would
-     * put vectors into the wrong object, so it fails.
-     */
-    private static List<NestedSlot> assignSlotsToOffsets(
-        String nestedPath,
-        Map<String, Object> map,
-        List<NestedSlot> slots,
-        List<NestedOffsetSyntheticVectorPath> offsetPatches
-    ) {
-        int missing = offsetPatches.size() - slots.size();
-        if (missing <= 0) {
-            return slots;
+    /** {@code DocumentParser} reads {@code "nst."} as {@code "nst"}, as it splits the name at its dots and drops the empty end. */
+    private static String withoutTrailingDots(String key) {
+        int end = key.length();
+        while (end > 0 && key.charAt(end - 1) == '.') {
+            end--;
         }
-        int patched = 0;
-        for (NestedOffsetSyntheticVectorPath offsetPatch : offsetPatches) {
-            if (offsetPatch.children().isEmpty() == false) {
-                patched++;
-            }
-        }
-        if (patched != missing) {
-            throw new IllegalStateException(
-                "Cannot add the vectors back to the nested field ["
-                    + nestedPath
-                    + "] of _source: it has ["
-                    + offsetPatches.size()
-                    + "] nested documents but only ["
-                    + slots.size()
-                    + "] nested objects were found, and ["
-                    + patched
-                    + "] of the documents have vectors, so it is not possible to tell which objects are missing"
-            );
-        }
-        List<NestedSlot> assigned = new ArrayList<>(offsetPatches.size());
-        Iterator<NestedSlot> remaining = slots.iterator();
-        for (NestedOffsetSyntheticVectorPath offsetPatch : offsetPatches) {
-            assigned.add(offsetPatch.children().isEmpty() ? remaining.next() : NestedSlot.missing(map, nestedPath));
-        }
-        return assigned;
+        return end == key.length() ? key : key.substring(0, end);
     }
 
     private static String extractRelativePath(String rootPath, String fullPath) {

@@ -89,6 +89,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleShare", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredProvenanceBinding", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withHeaderBindingByProvenance", WitherLifecycle.IDENTITY_NO_COPY)
@@ -254,6 +255,7 @@ public class NdJsonFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleShare" -> new Object[] { 8 };
             case "withSchemaSampleBytes" -> new Object[] { 4096L };
             case "withPushedFilter" -> new Object[] { new Object() };
+            case "withPruningConditions" -> new Object[] { List.of() };
             case "withDeclaredTypeColumns" -> new Object[] { Set.of("a") };
             case "withDeclaredProvenanceBinding" -> new Object[] { true };
             case "withHeaderBindingByProvenance" -> new Object[] { true };

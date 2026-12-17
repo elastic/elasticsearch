@@ -72,9 +72,7 @@ import org.elasticsearch.plugins.internal.DocumentSizeReporter;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.Blob;
-import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.CommitBlobsDependenciesResolver;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
@@ -1277,18 +1275,14 @@ public class IndexEngine extends InternalEngine {
         @Override
         protected void beforeMerge(OnGoingMerge merge) {
             if (prewarm) {
-                cacheWarmingService.warmCacheForMerge(merge.getId(), shardId, store, merge.getMerge(), fileName -> {
-                    BatchedCompoundCommit latestUploadedBcc = statelessCommitService.getLatestUploadedBcc(shardId);
-                    BlobLocation blobLocation = statelessCommitService.getBlobLocation(shardId, fileName);
-                    if (blobLocation != null && latestUploadedBcc != null) {
-                        // Only return the location if the file is uploaded as we don't want to try warming an un-uploaded file
-                        if (blobLocation.getBatchedCompoundCommitTermAndGeneration()
-                            .compareTo(latestUploadedBcc.primaryTermAndGeneration()) <= 0) {
-                            return blobLocation;
-                        }
-                    }
-                    return null;
-                });
+                cacheWarmingService.warmCacheForMerge(
+                    merge.getId(),
+                    shardId,
+                    store,
+                    merge.getMerge(),
+                    // Only warm files that are uploaded, as we don't want to try warming an un-uploaded file
+                    fileName -> statelessCommitService.getUploadedBlobLocationOrNull(shardId, fileName)
+                );
             }
         }
 

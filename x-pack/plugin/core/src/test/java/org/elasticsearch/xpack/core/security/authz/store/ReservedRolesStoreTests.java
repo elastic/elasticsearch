@@ -844,6 +844,10 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/delete", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/stats", request, authentication), is(true));
 
+        // On-prem usage store
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/write", request, authentication));
+        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/totals", request, authentication));
+
         // Project Routing
         assertTrue(kibanaRole.cluster().check("cluster:admin/project_routing/delete", request, authentication));
         assertTrue(kibanaRole.cluster().check("cluster:monitor/project_routing/get", request, authentication));

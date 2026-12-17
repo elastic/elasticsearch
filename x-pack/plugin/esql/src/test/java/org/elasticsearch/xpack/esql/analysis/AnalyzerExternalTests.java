@@ -18,6 +18,8 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -26,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
@@ -47,6 +50,7 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.MatchPhrase;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -73,12 +77,14 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
+import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -635,6 +641,37 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A dataset answers {@code METADATA} names exactly: a pattern that would match a name on an index matches nothing here.
+     */
+    public void testMetadataPatternOnDatasetFiresVerifier() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        datasetError(
+            external(),
+            S3_PATH,
+            "FROM " + DATASET_NAME + " METADATA _ind*",
+            equalTo("Found 1 problem\nline 1:" + (DATASET_NAME.length() + 16) + ": Unresolved metadata pattern [_ind*]")
+        );
+    }
+
+    /**
+     * A {@code _doc} the user writes is not a name a dataset answers, and it is still reported under an info command, which
+     * requests {@code _doc} itself only when the user did not.
+     */
+    public void testUserDocMetadataOnDatasetUnderInfoCommandFiresVerifier() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            datasetError(
+                external(),
+                S3_PATH,
+                "FROM " + DATASET_NAME + " METADATA _doc | " + command,
+                containsString("Unresolved metadata pattern [_doc]")
+            );
+        }
+    }
+
+    /**
      * The relation's columns are the dataset's schema, untouched and in order, followed by the {@code METADATA} columns in
      * the order the clause names them, as an index relation's are.
      */
@@ -995,7 +1032,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      */
     public void testDescribeDataColumnAndMetadataOfOneName() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        List<NamedExpression> metadata = List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX));
         for (boolean metadataFirst : List.of(false, true)) {
             Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
             LogicalPlan data = datasetRead(sources, "sales", List.of(datasetColumn(MetadataAttribute.INDEX, KEYWORD, false)), List.of());
@@ -1024,7 +1061,7 @@ public class AnalyzerExternalTests extends ESTestCase {
      */
     public void testDescribeMetadataColumnShadowingADatasetColumn() {
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
-        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        List<NamedExpression> metadata = List.of(new UnresolvedMetadataAttributeExpression(Source.EMPTY, MetadataAttribute.INDEX));
         Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
         LogicalPlan read = datasetRead(
             sources,
@@ -1043,6 +1080,21 @@ public class AnalyzerExternalTests extends ESTestCase {
         assertThat(columns.get(MetadataAttribute.INDEX).origin(), not(equalTo("dataset")));
         assertThat(columns.get(MetadataAttribute.INDEX).role(), equalTo(FieldSemantics.Role.METADATA));
         assertWarnings(Analyzer.shadowedExternalColumnsWarning("sales", List.of(MetadataAttribute.INDEX)));
+    }
+
+    /**
+     * A {@code METADATA} name that reaches a dataset already resolved, though the dataset answers it, fails analysis rather than
+     * being dropped from the relation's columns without a word.
+     */
+    public void testResolvedMetadataNameTheDatasetAnswersFails() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        List<NamedExpression> metadata = List.of(MetadataAttribute.create(Source.EMPTY, MetadataAttribute.INDEX));
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        LogicalPlan read = datasetRead(sources, "sales", List.of(datasetColumn("id", LONG, false)), metadata);
+        TestAnalyzer testAnalyzer = analyzer().externalSourceResolution(new ExternalSourceResolution(sources));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> analyzeUnion(testAnalyzer, List.of(read)));
+        assertThat(e.getMessage(), equalTo("Unexpected resolved metadata [_index] on a dataset: " + MetadataAttribute.class.getName()));
     }
 
     /**
@@ -1341,6 +1393,166 @@ public class AnalyzerExternalTests extends ESTestCase {
             assertFalse(first.get(i).synthetic());
             assertNotEquals("each call makes attributes with ids of their own", first.get(i).id(), second.get(i).id());
         }
+    }
+
+    /**
+     * A value column is the plain reference, whatever its type: the kind decides, not the type.
+     */
+    public void testDatasetValueColumnIsAPlainReferenceAttribute() {
+        Source source = new Source(1, 5, "id");
+        for (DatasetField field : List.of(
+            DatasetField.value("id", LONG, false),
+            DatasetField.value("name", KEYWORD, true),
+            DatasetField.value("odd", UNSUPPORTED, true)
+        )) {
+            ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(source, field);
+            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            assertThat(
+                attribute,
+                equalTo(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false))
+            );
+        }
+    }
+
+    /**
+     * A list column and a map column carry their fields, and are otherwise the column a value of their type is.
+     */
+    public void testDatasetListAndMapColumnsCarryTheirFields() {
+        DatasetField required = DatasetField.list("required", false, DatasetField.value("e", LONG, true));
+        for (DatasetField field : List.of(ANSWERS, TAGS, required)) {
+            ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(Source.EMPTY, field);
+            assertThat(attribute, instanceOf(DatasetFieldAttribute.class));
+            assertSame(field, ((DatasetFieldAttribute) attribute).field());
+            ReferenceAttribute asValue = Analyzer.datasetFieldAsAttribute(
+                Source.EMPTY,
+                DatasetField.value(field.name(), UNSUPPORTED, field.nullable())
+            );
+            assertThat(attribute.name(), equalTo(asValue.name()));
+            assertThat(attribute.dataType(), equalTo(asValue.dataType()));
+            assertThat(attribute.nullable(), equalTo(asValue.nullable()));
+            assertThat(attribute.qualifier(), equalTo(asValue.qualifier()));
+            assertThat(attribute.synthetic(), equalTo(asValue.synthetic()));
+            assertThat(attribute.toString(), equalTo(asValue.withId(attribute.id()).toString()));
+        }
+    }
+
+    /**
+     * The field is still on the column after the commands that pass a column through, before and after the logical optimizer.
+     */
+    public void testListColumnKeepsItsFieldThroughPlanning() {
+        List<DatasetField> schema = List.of(DatasetField.value("id", LONG, false), ANSWERS, TAGS);
+        for (String commands : List.of(
+            "",
+            " | WHERE id > 1",
+            " | SORT id",
+            " | LIMIT 5",
+            " | KEEP answers",
+            " | WHERE id > 1 | SORT id | LIMIT 5 | KEEP answers"
+        )) {
+            LogicalPlan analyzed = analyzeOverDataset(schema, "FROM sales" + commands);
+            assertSame(commands, ANSWERS, fieldOf(analyzed, "answers"));
+            assertSame(
+                commands,
+                ANSWERS,
+                fieldOf(new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(analyzed), "answers")
+            );
+        }
+    }
+
+    /**
+     * A renamed column carries its field, which keeps its own name.
+     */
+    public void testRenamedListColumnKeepsItsField() {
+        List<DatasetField> schema = List.of(DatasetField.value("id", LONG, false), ANSWERS);
+        LogicalPlan analyzed = analyzeOverDataset(schema, "FROM sales | RENAME answers AS a");
+        assertThat(Expressions.names(analyzed.output()), equalTo(List.of("id", "a")));
+        assertThat(analyzed.output().get(1).dataType(), equalTo(UNSUPPORTED));
+        assertSame(ANSWERS, fieldOf(analyzed, "a"));
+        assertSame(ANSWERS, fieldOf(new LogicalPlanOptimizer(unboundLogicalOptimizerContext()).optimize(analyzed), "a"));
+    }
+
+    /**
+     * {@code EVAL} does not copy a column of type {@code unsupported}, so {@code RENAME} is the only way to name a list anew.
+     */
+    public void testListColumnIsNotCopiedByEval() {
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> analyzeOverDataset(List.of(ANSWERS), "FROM sales | EVAL a = answers")
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("EVAL does not support type [unsupported] as the return data type of expression [answers]")
+        );
+    }
+
+    /**
+     * What {@code MV_EXPAND} outputs is a single element, which is not the list the field describes.
+     */
+    public void testMvExpandedListColumnDoesNotCarryAField() {
+        LogicalPlan plan = analyzeOverDataset(List.of(ANSWERS), "FROM sales | MV_EXPAND answers");
+        assertThat(Expressions.names(plan.output()), equalTo(List.of("answers")));
+        assertThat(plan.output().get(0).getClass(), equalTo(ReferenceAttribute.class));
+    }
+
+    /**
+     * A merge does not compare its branches' fields, so its column carries none even when they all read one dataset.
+     */
+    public void testForkOverOneDatasetDoesNotCarryAField() {
+        LogicalPlan plan = analyzeOverDataset(
+            List.of(DatasetField.value("id", LONG, false), ANSWERS),
+            "FROM sales | FORK (WHERE id > 1) (WHERE id < 1) | KEEP answers"
+        );
+        assertThat(Expressions.names(plan.output()), equalTo(List.of("answers")));
+        assertThat(plan.output().get(0).dataType(), equalTo(UNSUPPORTED));
+        assertThat(plan.output().get(0).getClass(), equalTo(ReferenceAttribute.class));
+    }
+
+    /**
+     * The column a union makes from two datasets carries no field: the two may hold different fields under one name.
+     */
+    public void testUnionOfDatasetsDoesNotCarryAField() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<ExternalSourceSpec, ExternalSourceResolution.ResolvedSource> sources = new HashMap<>();
+        DatasetField otherAnswers = DatasetField.list("answers", true, DatasetField.value("e", LONG, true));
+        List<LogicalPlan> reads = List.of(
+            datasetRead(sources, "sales", List.of(ANSWERS), List.of()),
+            datasetRead(sources, "returns", List.of(otherAnswers), List.of())
+        );
+        LogicalPlan plan = analyzeUnion(analyzer().externalSourceResolution(new ExternalSourceResolution(sources)), reads);
+
+        var leaves = new ArrayList<ExternalRelation>();
+        plan.forEachDown(ExternalRelation.class, leaves::add);
+        assertThat(leaves, hasSize(2));
+        assertSame(ANSWERS, ((DatasetFieldAttribute) leaves.get(0).output().get(0)).field());
+        assertSame(otherAnswers, ((DatasetFieldAttribute) leaves.get(1).output().get(0)).field());
+
+        Attribute merged = plan.output().get(0);
+        assertThat(merged.name(), equalTo("answers"));
+        assertThat(merged.dataType(), equalTo(UNSUPPORTED));
+        assertThat(merged.getClass(), equalTo(ReferenceAttribute.class));
+    }
+
+    private static final DatasetField ANSWERS = DatasetField.list(
+        "answers",
+        true,
+        DatasetField.struct("e", true, Map.of("type", DatasetField.value("type", KEYWORD, true)))
+    );
+    private static final DatasetField TAGS = DatasetField.map(
+        "tags",
+        true,
+        DatasetField.value("k", KEYWORD, false),
+        DatasetField.value("v", LONG, true)
+    );
+
+    /** The field carried by the column {@code name} of {@code plan}. */
+    private static DatasetField fieldOf(LogicalPlan plan, String name) {
+        for (Attribute attribute : plan.output()) {
+            if (attribute.name().equals(name)) {
+                assertThat(attribute, instanceOf(DatasetFieldAttribute.class));
+                return ((DatasetFieldAttribute) attribute).field();
+            }
+        }
+        throw new AssertionError("no column [" + name + "] in " + plan.output());
     }
 
     /**

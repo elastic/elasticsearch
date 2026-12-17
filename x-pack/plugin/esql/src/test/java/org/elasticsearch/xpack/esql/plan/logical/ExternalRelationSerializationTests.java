@@ -29,6 +29,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.PruningConditionsTests;
 
 import java.io.IOException;
 import java.util.HashMap;
@@ -93,18 +96,37 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         Map<String, Object> config = instance.metadata().config();
         Map<String, Object> sourceMetadata = instance.metadata().sourceMetadata();
         List<DatasetField> schema = instance.metadata().schema();
+        PruningConditions pruning = instance.pruningConditionsHolder();
 
-        switch (between(0, 2)) {
+        switch (between(0, 3)) {
             case 0 -> sourcePath = randomValueOtherThan(sourcePath, () -> "s3://bucket/" + randomAlphaOfLength(8) + ".parquet");
             case 1 -> {
                 output = randomValueOtherThan(output, () -> randomFieldAttributes(1, 5, false));
                 schema = ExternalSchema.fieldsOf(output);
             }
             case 2 -> sourceType = randomValueOtherThan(sourceType, () -> randomFrom("parquet", "csv", "file", "iceberg"));
+            case 3 -> {
+                Attribute firstAttr = output.getFirst();
+                pruning = randomValueOtherThan(
+                    pruning,
+                    () -> PruningConditions.of(List.of(PruningConditionsTests.eqCond(firstAttr, randomAlphaOfLength(5))))
+                );
+            }
             default -> throw new IllegalStateException();
         }
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, sourceType, sourcePath, null, null, sourceMetadata, config);
-        return new ExternalRelation(instance.source(), sourcePath, metadata, output, FileList.UNRESOLVED, Map.of());
+        return new ExternalRelation(instance.source(), sourcePath, metadata, output, FileList.UNRESOLVED, Map.of()).withPruningConditions(
+            pruning.conditions()
+        );
+    }
+
+    public void testPruningConditionsRoundTripAndDroppedOnOlderVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(PrunableSource.ESQL_SOURCE_PRUNING_CONDITIONS);
+        List<Attribute> output = randomFieldAttributes(1, 3, false, before);
+        ExternalRelation expectedOld = PruningConditionsTests.extRel(output);
+        ExternalRelation original = expectedOld.withPruningConditions(List.of(PruningConditionsTests.eqCond(output.getFirst(), "v1")));
+        assertThat(copyInstance(original, TransportVersion.current()), equalTo(original));
+        assertThat(copyInstance(original, before), equalTo(expectedOld));
     }
 
     @Override
@@ -238,6 +260,54 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         assertThat(roundTripped.output(), equalTo(output));
         assertThat(roundTripped.metadata().schema(), equalTo(schema));
         assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
+    }
+
+    /**
+     * A list column, in {@code output} or only in the schema, reads back as a plain reference of the same name, type and
+     * nullability: its field is not sent.
+     */
+    public void testListColumnReadsBackWithoutItsField() throws IOException {
+        List<DatasetField> schema = List.of(
+            datasetColumn("id", DataType.LONG, false),
+            DatasetField.list("answers", true, datasetColumn("e", DataType.KEYWORD, true)),
+            DatasetField.list("tags", true, datasetColumn("e", DataType.KEYWORD, true))
+        );
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema.subList(0, 2));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://b/x.parquet", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            Source.EMPTY,
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        TransportVersion v96 = TransportVersion.fromId(9610007); // initial_9.6.1
+        for (TransportVersion version : List.of(TransportVersion.current(), v96)) {
+            ExternalRelation roundTripped = copyInstance(original, version);
+
+            Attribute answers = output.get(1);
+            assertThat(
+                roundTripped.output(),
+                equalTo(
+                    List.of(
+                        output.get(0),
+                        new ReferenceAttribute(Source.EMPTY, null, "answers", DataType.UNSUPPORTED, Nullability.TRUE, answers.id(), false)
+                    )
+                )
+            );
+            assertThat(
+                roundTripped.metadata().schema(),
+                equalTo(
+                    List.of(
+                        datasetColumn("id", DataType.LONG, false),
+                        datasetColumn("answers", DataType.UNSUPPORTED, true),
+                        datasetColumn("tags", DataType.UNSUPPORTED, true)
+                    )
+                )
+            );
+        }
     }
 
     /**

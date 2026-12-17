@@ -42,6 +42,41 @@ public class AssignmentPlannerTests extends ESTestCase {
         return ByteSizeValue.ofMb(240 + 2 * nodeMemory).getBytes();
     }
 
+    public void testOverAllocatedDeploymentWithInsufficientCapacityShouldReleaseSurplusAllocations() {
+        Node node = new Node("n_1", ByteSizeValue.ofGb(4).getBytes(), 4);
+        Deployment overAllocated = new Deployment("m_1", "m_1", ByteSizeValue.ofMb(100).getBytes(), 2, 1, Map.of("n_1", 3), 3, null, 0, 0);
+        Deployment underAllocated = new Deployment("m_2", "m_2", ByteSizeValue.ofMb(100).getBytes(), 4, 1, Map.of("n_1", 1), 4, null, 0, 0);
+
+        AssignmentPlan assignmentPlan = new AssignmentPlanner(List.of(node), List.of(overAllocated, underAllocated)).computePlan();
+
+        assertThat(assignmentPlan.totalAllocations(overAllocated), equalTo(2));
+        assertThat(assignmentPlan.totalAllocations(underAllocated), equalTo(2));
+    }
+
+    public void testOverAllocatedDeploymentOnMultipleNodesShouldKeepAnAllocationOnEachNode() {
+        Node firstNode = new Node("n_1", ByteSizeValue.ofGb(4).getBytes(), 2);
+        Node secondNode = new Node("n_2", ByteSizeValue.ofGb(4).getBytes(), 2);
+        Deployment overAllocated = new Deployment(
+            "m_1",
+            "m_1",
+            ByteSizeValue.ofMb(100).getBytes(),
+            2,
+            1,
+            Map.of("n_1", 2, "n_2", 1),
+            3,
+            null,
+            0,
+            0
+        );
+        Deployment underAllocated = new Deployment("m_2", "m_2", ByteSizeValue.ofMb(100).getBytes(), 4, 1, Map.of("n_2", 1), 4, null, 0, 0);
+
+        AssignmentPlan assignmentPlan = new AssignmentPlanner(List.of(firstNode, secondNode), List.of(overAllocated, underAllocated))
+            .computePlan();
+
+        assertThat(assignmentPlan.assignments(overAllocated).orElseThrow(), equalTo(Map.of(firstNode, 1, secondNode, 1)));
+        assertThat(assignmentPlan.totalAllocations(underAllocated), equalTo(2));
+    }
+
     public void testModelThatDoesNotFitInMemory() {
         { // Without perDeploymentMemory and perAllocationMemory specified
             List<Node> nodes = List.of(new Node("n_1", scaleNodeSize(50), 4));

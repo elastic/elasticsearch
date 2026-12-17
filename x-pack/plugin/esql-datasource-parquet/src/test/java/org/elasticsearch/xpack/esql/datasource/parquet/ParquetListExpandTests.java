@@ -107,6 +107,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.oneOf;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -1554,8 +1555,10 @@ public class ParquetListExpandTests extends ESTestCase {
         try (CloseableIterator<Page> pages = reader(X).readRange(storage(file), ctx)) {
             while (pages.hasNext()) {
                 Page page = pages.next();
-                assertEquals(ElementType.LONG, page.getBlock(1).elementType());
+                ElementType type = page.getBlock(1).elementType();
                 values.addAll(rowsOf(page));
+                // A Page whose elements are all null has a block of nulls.
+                assertThat(type, oneOf(ElementType.LONG, ElementType.NULL));
             }
         }
         assertEquals(expected(rows, columns, i -> true), values);

@@ -436,6 +436,15 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     }
 
     /**
+     * Whether the data node reads every shard from the reader of the query's snapshot. The snapshot keeps those readers
+     * open until the query ends, so the fetch phase can read them again without contexts of its own. The coordinator
+     * names a reader for every shard of a request or for none.
+     */
+    boolean readsSnapshot() {
+        return shards.isEmpty() == false && shards.stream().allMatch(shard -> shard.readerId() != null);
+    }
+
+    /**
      * The keep-alive of each fetch context once the data node responded. Set only when the data node keeps them.
      */
     @Nullable

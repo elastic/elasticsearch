@@ -27,7 +27,8 @@ import java.util.function.Supplier;
 
 /**
  * Sends the fetch requests of one {@link org.elasticsearch.xpack.esql.plan.physical.FetchExec} from the coordinator of its
- * query to the nodes of its cluster, and tells the tracker of the execution which reader contexts can go.
+ * query to the nodes of its cluster, and tells the tracker of the execution which reader contexts can go. A query that
+ * reads a snapshot has no tracker: its documents name the snapshot's readers, which the snapshot frees.
  * <p>
  * Each request is a child of the query's task, so cancelling the query cancels it. It carries the index expressions of the
  * query with the indices options of its data node requests. Security resolves them to what the user may read now, and the
@@ -124,7 +125,9 @@ public final class QueryFetchClient {
                     FailedComputeUsageHeader.take(threadContext);
                     drivers.onResponse(response.completionInfo());
                 } finally {
-                    scope.fetchContexts().freedByTheirNode(freedByTheNode(shards));
+                    if (scope.fetchContexts() != null) {
+                        scope.fetchContexts().freedByTheirNode(freedByTheNode(shards));
+                    }
                     listener.onResponse(response);
                 }
             }
@@ -162,16 +165,28 @@ public final class QueryFetchClient {
     }
 
     /**
+     * Whether each request asks its node to free the contexts it reads for the last time. The readers of the query's
+     * snapshot stay open until the query ends, whatever the fetch read.
+     */
+    boolean freeAfterFetch() {
+        return scope.fetchContexts() != null;
+    }
+
+    /**
      * The input of the fetch ended, and its rows read only the reader contexts in {@code read}. The others can go.
      */
     void inputEnded(Set<ShardSearchContextId> read) {
-        scope.fetchContexts().cutEnded(read);
+        if (scope.fetchContexts() != null) {
+            scope.fetchContexts().cutEnded(read);
+        }
     }
 
     /**
      * Nothing fetches anymore, so the reader contexts of the rows can go too.
      */
     void fetchEnded() {
-        scope.fetchContexts().close();
+        if (scope.fetchContexts() != null) {
+            scope.fetchContexts().close();
+        }
     }
 }

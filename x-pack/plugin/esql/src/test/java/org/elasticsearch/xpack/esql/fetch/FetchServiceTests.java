@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.fetch;
 
 import org.apache.lucene.index.DocValues;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
@@ -16,6 +17,12 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
+import org.elasticsearch.action.search.ClosePointInTimeRequest;
+import org.elasticsearch.action.search.OpenPointInTimeRequest;
+import org.elasticsearch.action.search.SearchContextId;
+import org.elasticsearch.action.search.SearchContextIdForNode;
+import org.elasticsearch.action.search.TransportClosePointInTimeAction;
+import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
@@ -23,10 +30,15 @@ import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -42,11 +54,18 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineFactory;
+import org.elasticsearch.index.engine.ReadOnlyEngine;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.EnginePlugin;
+import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchContextMissingException;
+import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -79,12 +98,14 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -122,12 +143,29 @@ public class FetchServiceTests extends FetchContextsTestCase {
         }
     }
 
+    /**
+     * A point in time, like the one of a query's snapshot, and where each document is in its readers.
+     */
+    private record PointInTime(BytesReference id, List<OpenShard> shards) {}
+
+    @Override
+    protected Collection<Class<? extends Plugin>> getPlugins() {
+        return CollectionUtils.appendToCopy(super.getPlugins(), ReadOnlyEnginePlugin.class);
+    }
+
     @Before
     public void createIndexAndBlockFactory() {
         CircuitBreaker breaker = getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST);
         blockFactory = BlockFactory.builder(getInstanceFromNode(BigArrays.class)).breaker(breaker).build();
+        createFilledIndex(FETCHED);
+    }
+
+    /**
+     * Creates {@code index} with {@link #DOCS} documents.
+     */
+    private void createFilledIndex(String index) {
         assertAcked(
-            indicesAdmin().prepareCreate(FETCHED)
+            indicesAdmin().prepareCreate(index)
                 .setSettings(Settings.builder().put("index.number_of_shards", SHARDS).put("index.number_of_replicas", 0))
                 .setMapping("id", "type=keyword", "n", "type=long")
         );
@@ -136,10 +174,25 @@ public class FetchServiceTests extends FetchContextsTestCase {
         for (int r = 0; r < refreshes; r++) {
             BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
             for (int i = r * DOCS / refreshes; i < (r + 1) * DOCS / refreshes; i++) {
-                bulk.add(prepareIndex(FETCHED).setSource("id", "doc-" + i, "n", i));
+                bulk.add(prepareIndex(index).setSource("id", "doc-" + i, "n", i));
             }
             assertFalse(bulk.get().hasFailures());
         }
+    }
+
+    /**
+     * Creates {@code index} with {@link #DOCS} documents on the {@link ReadOnlyEngine}, whose readers have the ids of their
+     * segments.
+     */
+    private void createReadOnlyIndex(String index) {
+        createFilledIndex(index);
+        assertAcked(indicesAdmin().prepareClose(index));
+        assertAcked(
+            indicesAdmin().prepareUpdateSettings(index)
+                .setSettings(Settings.builder().put(ReadOnlyEnginePlugin.READ_ONLY_ENGINE.getKey(), true))
+        );
+        assertAcked(indicesAdmin().prepareOpen(index));
+        ensureGreen(index);
     }
 
     @After
@@ -227,8 +280,9 @@ public class FetchServiceTests extends FetchContextsTestCase {
 
     /**
      * A context that is gone, for example because its keep-alive passed, fails the whole request, like a fetch request of
-     * {@code _search}. The request frees only the contexts of the shards it opened before, so a request frees only
-     * contexts it was allowed to read.
+     * {@code _search}. So does a gone reader the node can't reopen on the segments its id names, which may hold other
+     * documents under the same doc ids. The request frees only the contexts of the shards it opened before, so a request
+     * frees only contexts it was allowed to read.
      */
     public void testAMissingContextFailsTheRequest() throws Exception {
         List<OpenShard> shards = openEveryShard();
@@ -236,7 +290,10 @@ public class FetchServiceTests extends FetchContextsTestCase {
         int missing = between(0, request.shards().size() - 1);
         List<FetchRequest.ShardDocs> withMissing = new ArrayList<>(request.shards());
         FetchRequest.ShardDocs shard = withMissing.get(missing);
-        ShardSearchContextId gone = new ShardSearchContextId(shard.contextId().getSessionId(), Long.MAX_VALUE);
+        String sessionId = shard.contextId().getSessionId();
+        ShardSearchContextId gone = randomBoolean()
+            ? new ShardSearchContextId(sessionId, Long.MAX_VALUE)
+            : new ShardSearchContextId(sessionId, Long.MAX_VALUE, randomAlphaOfLength(8));
         withMissing.set(missing, new FetchRequest.ShardDocs(shard.shardId(), gone, true, shard.segments(), shard.docs()));
 
         Exception e = expectThrows(Exception.class, () -> fetch(withShards(request, withMissing)));
@@ -251,6 +308,62 @@ public class FetchServiceTests extends FetchContextsTestCase {
             }
         }
         freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * A query that reads a snapshot keeps no contexts of its own: its documents name the readers of the snapshot's point in
+     * time. The node reads them and keeps them, since the snapshot frees them when the query ends.
+     */
+    public void testReadsTheReadersOfTheQuerySnapshotAndKeepsThem() throws Exception {
+        PointInTime snapshot = openPointInTime(FETCHED);
+        FetchRequest request = request(snapshot.shards(), randomSubsetOf(between(1, DOCS), allNs()));
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(snapshot.shards(), request)));
+        }
+
+        awaitTheRelease();
+        assertThat(searchService().getActiveContexts(), equalTo(SHARDS));
+        for (OpenShard shard : snapshot.shards()) {
+            assertTrue("the snapshot holds " + shard.contextId(), isOpen(shard.contextId()));
+        }
+        closeAndAssertAllFreed(snapshot);
+    }
+
+    /**
+     * A node that no longer holds a reader of the snapshot, like the node a shard relocated to, reopens it on the segments its
+     * id names, as the query phase does. It frees what it reopened once it answered, and leaves the snapshot's own readers
+     * to the snapshot.
+     */
+    public void testReopensAReaderOfTheQuerySnapshotThatIsGone() throws Exception {
+        String readOnly = "read-only";
+        createReadOnlyIndex(readOnly);
+        PointInTime snapshot = openPointInTime(readOnly);
+        Set<ShardSearchContextId> gone = Set.copyOf(randomSubsetOf(between(1, SHARDS), contextIds(snapshot.shards())));
+        for (ShardSearchContextId readerId : gone) {
+            assertTrue(searchService().freeReaderContext(readerId));
+        }
+        Set<ShardSearchContextId> reopened = ConcurrentCollections.newConcurrentSet();
+        ((MockSearchService) searchService()).setOnPutContext(context -> reopened.add(context.id()));
+        FetchRequest request = withIndices(request(snapshot.shards(), allNs()), readOnly);
+
+        try (Fetched fetched = fetch(request)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(snapshot.shards(), request)));
+        }
+
+        assertThat(reopened, hasSize(gone.size()));
+        awaitActiveContexts(SHARDS - gone.size());
+        for (ShardSearchContextId readerId : reopened) {
+            assertFalse("freed after the response " + readerId, isOpen(readerId));
+        }
+        for (OpenShard shard : snapshot.shards()) {
+            assertThat(
+                "the snapshot holds " + shard.contextId(),
+                isOpen(shard.contextId()),
+                equalTo(gone.contains(shard.contextId()) == false)
+            );
+        }
+        closeAndAssertAllFreed(snapshot);
     }
 
     /**
@@ -529,9 +642,37 @@ public class FetchServiceTests extends FetchContextsTestCase {
         return shards;
     }
 
+    /**
+     * Opens a point in time on {@code index}, the way a query's snapshot does, and finds where each document is in its readers.
+     */
+    private PointInTime openPointInTime(String index) throws IOException {
+        OpenPointInTimeRequest openRequest = new OpenPointInTimeRequest(index).keepAlive(TimeValue.timeValueMinutes(1));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, openRequest).actionGet().getPointInTimeId();
+        SearchContextId decoded = SearchContextId.decode(getInstanceFromNode(NamedWriteableRegistry.class), pointInTimeId);
+        List<OpenShard> shards = new ArrayList<>();
+        for (Map.Entry<ShardId, SearchContextIdForNode> shard : decoded.shards().entrySet()) {
+            ShardSearchContextId readerId = shard.getValue().getSearchContextId();
+            ReaderContext reader = searchService().findReaderContext(readerId, new LookupRequest(), shard.getKey());
+            try (Engine.Searcher searcher = reader.acquireSearcher("locate")) {
+                shards.add(new OpenShard(shard.getKey(), readerId, locate(searcher.getIndexReader())));
+            }
+        }
+        assertThat(shards, hasSize(SHARDS));
+        return new PointInTime(pointInTimeId, shards);
+    }
+
+    private void closeAndAssertAllFreed(PointInTime pointInTime) throws Exception {
+        client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTime.id())).actionGet();
+        assertAllFreed();
+    }
+
     private static Map<Long, int[]> locate(SearchContext searchContext) throws IOException {
+        return locate(searchContext.searcher().getIndexReader());
+    }
+
+    private static Map<Long, int[]> locate(IndexReader indexReader) throws IOException {
         Map<Long, int[]> locations = new HashMap<>();
-        List<LeafReaderContext> leaves = searchContext.searcher().getIndexReader().leaves();
+        List<LeafReaderContext> leaves = indexReader.leaves();
         for (int segment = 0; segment < leaves.size(); segment++) {
             LeafReader reader = leaves.get(segment).reader();
             SortedNumericDocValues values = DocValues.getSortedNumeric(reader, "n");
@@ -866,5 +1007,31 @@ public class FetchServiceTests extends FetchContextsTestCase {
 
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+    }
+
+    /**
+     * Opens an index with {@link #READ_ONLY_ENGINE} on the {@link ReadOnlyEngine}, the engine of frozen and searchable
+     * snapshot indices. Only such an engine names the segments of its readers in their ids, so only on such an engine a
+     * node reopens a reader it no longer holds. An index is written first and switched after, by closing and opening it.
+     */
+    public static class ReadOnlyEnginePlugin extends Plugin implements EnginePlugin {
+        static final Setting<Boolean> READ_ONLY_ENGINE = Setting.boolSetting(
+            "index.fetch_service_tests.read_only_engine",
+            false,
+            Setting.Property.IndexScope
+        );
+
+        @Override
+        public List<Setting<?>> getSettings() {
+            return List.of(READ_ONLY_ENGINE);
+        }
+
+        @Override
+        public Optional<EngineFactory> getEngineFactory(IndexSettings indexSettings) {
+            if (READ_ONLY_ENGINE.get(indexSettings.getSettings()) == false) {
+                return Optional.empty();
+            }
+            return Optional.of(config -> new ReadOnlyEngine(config, null, null, true, Function.identity(), true, true));
+        }
     }
 }

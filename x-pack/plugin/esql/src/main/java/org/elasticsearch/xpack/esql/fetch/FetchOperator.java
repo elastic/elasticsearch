@@ -204,7 +204,7 @@ public final class FetchOperator implements Operator {
         inputEnded = true;
         client.inputEnded(contextsRead);
         long planStart = System.nanoTime();
-        batch = FetchBatchPlanner.plan(cut, docChannel);
+        batch = FetchBatchPlanner.plan(cut, docChannel, client.freeAfterFetch());
         planNanos = System.nanoTime() - planStart;
         for (FetchBatchPlanner.NodeBatch node : batch.nodes()) {
             documents += node.docCount();

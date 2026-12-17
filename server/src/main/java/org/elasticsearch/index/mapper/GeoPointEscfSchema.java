@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.mapper;
 
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -31,4 +32,10 @@ public record GeoPointEscfSchema(int latColIdx, int lonColIdx) {
         int lon = schema.appendLeaf(LON_FIELD, point);
         return new GeoPointEscfSchema(lat, lon);
     };
+
+    /** Writes the fields of a {@code geo_point} value to {@code sink}. */
+    public static void write(ObjectFieldSink sink, double lat, double lon) {
+        sink.doubleField(LAT_FIELD, lat);
+        sink.doubleField(LON_FIELD, lon);
+    }
 }

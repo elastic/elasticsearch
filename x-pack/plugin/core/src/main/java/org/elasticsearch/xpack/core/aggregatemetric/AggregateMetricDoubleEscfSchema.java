@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.core.aggregatemetric;
 
+import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceSchema;
 
 /**
@@ -33,4 +34,26 @@ public record AggregateMetricDoubleEscfSchema(int minColIdx, int maxColIdx, int 
         int valueCount = schema.appendLeaf(VALUE_COUNT_FIELD, aggregate);
         return new AggregateMetricDoubleEscfSchema(min, max, sum, valueCount);
     };
+
+    // A value only has the metrics its field is mapped with, so each metric is written on its own
+
+    /** Writes the minimum of an {@code aggregate_metric_double} value to {@code sink}. */
+    public static void writeMin(ObjectFieldSink sink, double min) {
+        sink.doubleField(MIN_FIELD, min);
+    }
+
+    /** Writes the maximum of an {@code aggregate_metric_double} value to {@code sink}. */
+    public static void writeMax(ObjectFieldSink sink, double max) {
+        sink.doubleField(MAX_FIELD, max);
+    }
+
+    /** Writes the sum of an {@code aggregate_metric_double} value to {@code sink}. */
+    public static void writeSum(ObjectFieldSink sink, double sum) {
+        sink.doubleField(SUM_FIELD, sum);
+    }
+
+    /** Writes the value count of an {@code aggregate_metric_double} value to {@code sink}. */
+    public static void writeValueCount(ObjectFieldSink sink, long valueCount) {
+        sink.longField(VALUE_COUNT_FIELD, valueCount);
+    }
 }

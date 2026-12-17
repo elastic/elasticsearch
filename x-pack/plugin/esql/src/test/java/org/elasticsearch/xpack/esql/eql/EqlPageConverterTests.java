@@ -403,6 +403,51 @@ public class EqlPageConverterTests extends ESTestCase {
         }
     }
 
+    public void testSequenceModeFirstValuesAfterNullRowsKeepTheirPositions() {
+        List<Attribute> schema = concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD), metadata("_id"));
+        Event missing = new Event("", "", null, null, true);
+        Sequence s0 = new Sequence(List.of(), List.of(missing, envelopeEvent("logs", "id0", new BytesArray("{}"), Map.of())));
+        Sequence s1 = new Sequence(
+            List.of("host-b"),
+            List.of(missing, envelopeEvent("logs", "id1", new BytesArray("{}"), Map.of("process.name", List.of("p1"))))
+        );
+
+        Page page = convert(sequenceResponse(List.of(s0, s1)), EqlRelation.Mode.SEQUENCE, schema);
+        try {
+            assertEquals(4, page.getPositionCount());
+            LongBlock seq = page.getBlock(0);
+            IntBlock stage = page.getBlock(1);
+            assertEquals(0L, seq.getLong(0));
+            assertEquals(0, stage.getInt(0));
+            assertEquals(0L, seq.getLong(1));
+            assertEquals(1, stage.getInt(1));
+            assertEquals(1L, seq.getLong(2));
+            assertEquals(0, stage.getInt(2));
+            assertEquals(1L, seq.getLong(3));
+            assertEquals(1, stage.getInt(3));
+
+            BytesRefBlock joinKeys = page.getBlock(2);
+            assertTrue(joinKeys.isNull(0));
+            assertTrue(joinKeys.isNull(1));
+            assertBytesRefValue(joinKeys, 2, "host-b");
+            assertBytesRefValue(joinKeys, 3, "host-b");
+
+            BytesRefBlock name = page.getBlock(3);
+            assertTrue(name.isNull(0));
+            assertTrue(name.isNull(1));
+            assertTrue(name.isNull(2));
+            assertBytesRefValue(name, 3, "p1");
+
+            BytesRefBlock id = page.getBlock(4);
+            assertTrue(id.isNull(0));
+            assertBytesRefValue(id, 1, "id0");
+            assertTrue(id.isNull(2));
+            assertBytesRefValue(id, 3, "id1");
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
     public void testMappedFieldNamedLikeMetadataDispatchesByClass() {
         // A mapped field named _index (a FieldAttribute) and the _index metadata column coexist; class dispatch keeps
         // them distinct — the field takes the fields-API value, the metadata takes the envelope value.
@@ -710,7 +755,7 @@ public class EqlPageConverterTests extends ESTestCase {
         return event(Map.of("process.name", List.of(name)));
     }
 
-    private static List<Attribute> concat(List<Attribute> head, Attribute tail) {
+    private static List<Attribute> concat(List<Attribute> head, Attribute... tail) {
         return Stream.concat(head.stream(), Stream.of(tail)).toList();
     }
 
@@ -734,5 +779,10 @@ public class EqlPageConverterTests extends ESTestCase {
         for (int i = 0; i < expected.length; i++) {
             assertEquals("row " + i + " of block " + blockIndex, new BytesRef(expected[i]), block.getBytesRef(i, scratch));
         }
+    }
+
+    private static void assertBytesRefValue(BytesRefBlock block, int row, String expected) {
+        assertEquals("row " + row, 1, block.getValueCount(row));
+        assertEquals("row " + row, new BytesRef(expected), block.getBytesRef(block.getFirstValueIndex(row), new BytesRef()));
     }
 }

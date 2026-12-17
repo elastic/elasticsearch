@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170807
+summary: Push raw binary IP filters in Parquet
+type: enhancement

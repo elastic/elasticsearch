@@ -440,6 +440,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * evaluation and survivor compaction are skipped, and the standard read path is used.
      */
     private boolean currentRowGroupTriviallyPasses;
+    /**
+     * {@link #triviallyPasses} verdict per row-group ordinal. Each check builds a per-column map and the LIMIT look-ahead
+     * re-reads the whole queue on every admission; footer statistics are fixed, so each group is checked once.
+     */
+    private Boolean[] triviallyPassesVerdicts;
     /** Diagnostic counter: number of row groups for which the filter was proven to trivially pass. */
     private long rowGroupsWithTrivialFilter;
 
@@ -742,7 +747,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             // Trivially-passes groups fetch every projected column on one ticket so peak is
             // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
-            boolean trivialFull = triviallyPasses(nextBlock);
+            boolean trivialFull = triviallyPasses(nextOrdinal);
             Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
             boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
@@ -1402,23 +1407,33 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private long allMatchCoveredRows() {
         long rows = rowGroup != null && currentRowGroupTriviallyPasses ? rowsRemainingInGroup : 0;
         for (PendingPrefetch pending : pendingPrefetches) {
-            BlockMetaData block = reader.getRowGroups().get(pending.ordinal());
-            if (triviallyPasses(block)) {
-                rows += block.getRowCount();
+            int ordinal = pending.ordinal();
+            if (triviallyPasses(ordinal)) {
+                rows += reader.getRowGroups().get(ordinal).getRowCount();
             }
         }
         return rows;
     }
 
-    /** True when statistics prove every row of {@code block} matches the pushed filter. */
-    private boolean triviallyPasses(BlockMetaData block) {
-        return triviallyPassesPredicate != null
-            && TriviallyPassesChecker.check(
+    /** True when statistics prove every row of the row group at {@code ordinal} matches the pushed filter. */
+    private boolean triviallyPasses(int ordinal) {
+        if (triviallyPassesPredicate == null) {
+            return false;
+        }
+        if (triviallyPassesVerdicts == null) {
+            triviallyPassesVerdicts = new Boolean[reader.getRowGroups().size()];
+        }
+        Boolean verdict = triviallyPassesVerdicts[ordinal];
+        if (verdict == null) {
+            verdict = TriviallyPassesChecker.check(
                 triviallyPassesPredicate,
-                block,
+                reader.getRowGroups().get(ordinal),
                 triviallyPassesTemporalBoundsColumns,
                 triviallyPassesNonNegativeLongColumns
             );
+            triviallyPassesVerdicts[ordinal] = verdict;
+        }
+        return verdict;
     }
 
     /**
@@ -2371,7 +2386,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // eliminates filter evaluation. Note: when the trivially-passes case applies we
             // also force the single-phase code path even if useTwoPhase is enabled, since
             // there are no survivors-only pages to skip in Phase 2.
-            currentRowGroupTriviallyPasses = triviallyPasses(block);
+            currentRowGroupTriviallyPasses = triviallyPasses(rowGroupOrdinal);
             if (currentRowGroupTriviallyPasses) {
                 rowGroupsWithTrivialFilter++;
             }

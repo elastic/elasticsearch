@@ -411,7 +411,8 @@ The [`LOOKUP JOIN`](commands/lookup-join.md) command also adds columns from anot
 It matches each row against a lookup index at query time, so changes to the lookup data show up in the next query.
 
 A lookup index is an index created with the `lookup` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting).
-The following requests create a lookup index called `clientips_lookup` that links an IP address to an environment:
+The following requests create a lookup index called `clientips_lookup` that links an IP address to an environment.
+Run them on your own deployment:
 
 ```console
 PUT clientips_lookup
@@ -452,7 +453,7 @@ FROM sample_data
 | LOOKUP JOIN clientips_lookup ON client_ip
 ```
 
-Like the column added by `ENRICH`, you can use the `env` column in subsequent commands.
+As with the column that `ENRICH` adds, you can use the `env` column in subsequent commands.
 For example, to calculate the median duration per environment:
 
 ```esql
@@ -515,6 +516,8 @@ FROM sample_data
 | KEEP @timestamp, local_time
 ```
 
+The `local_time` column shows each timestamp in New York time.
+
 Other settings change how a query handles its data.
 For example, the `unmapped_fields` setting lets you [query fields that are not in the index mapping](esql-unmapped-fields.md).
 Refer to [`SET`](directives/set.md) for all settings.
@@ -532,8 +535,9 @@ Follow a hands-on tutorial:
 Go further with the language:
 
 - [Join data with `LOOKUP JOIN`](esql-lookup-join.md): Combine your results with data from lookup indices.
-- [Combine and reuse queries](esql-combine-reuse-queries.md): Nest queries with subqueries, save them as views, or branch them with `FORK`.
-- [Query multiple sources](esql-multi.md): Query across indices, clusters, and {{serverless-short}} projects.
+- [Combine and reuse queries](esql-combine-reuse-queries.md): Nest queries with subqueries, or branch them with `FORK`.
+- [Query multiple sources](esql-multi.md): Query across indices and clusters.
+- [{{esql}} Data Federation](esql-data-federation.md) {applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview`: Query data in external storage, like Amazon S3, without ingesting it.
 - [Unmapped fields](esql-unmapped-fields.md): Query fields that are not in the index mapping, without reindexing.
 - [Types and fields](esql-types-and-fields.md): Work with multivalued fields, `null` values, metadata fields, and type conversion.
 - [Optimize query performance](esql-query-performance.md): Write faster queries, and get approximate results for `STATS` queries on large data sets.
@@ -545,5 +549,3 @@ Use {{esql}} across Elastic:
 - [{{esql}} for search](docs-content://solutions/search/esql-for-search.md): Build keyword, semantic, and hybrid search with {{esql}}.
 - [{{esql}} for security](docs-content://solutions/security/esql-for-security.md): Investigate threats and write detection rules with {{esql}}.
 - [{{esql}} query API](esql-rest.md): Run queries from your application and choose a response format.
-- [{{esql}} Data Federation](esql-data-federation.md): Query data in external storage, like Amazon S3, without ingesting it.
-  {applies_to}`stack: preview 9.6+, experimental =9.5` {applies_to}`serverless: preview`

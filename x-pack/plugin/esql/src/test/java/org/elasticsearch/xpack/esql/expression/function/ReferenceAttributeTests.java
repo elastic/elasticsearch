@@ -11,8 +11,8 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.IndexNestedReference;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -117,10 +117,19 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
      * A dataset column that carries its field is written as the reference it extends, so a peer reads that reference,
      * without the field.
      */
-    public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
+    public void testDatasetNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
         DatasetField field = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
         NameId id = new NameId();
-        ReferenceAttribute column = new DatasetFieldAttribute(Source.EMPTY, null, "answers", field, "answers", Nullability.TRUE, id, false);
+        ReferenceAttribute column = new DatasetNestedAttribute(
+            Source.EMPTY,
+            null,
+            "answers",
+            field,
+            "answers",
+            Nullability.TRUE,
+            id,
+            false
+        );
         ReferenceAttribute reference = new ReferenceAttribute(Source.EMPTY, null, "answers", field.dataType(), Nullability.TRUE, id, false);
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(ToText.ESQL_TO_TEXT_VALUES_ANALYZER);
         for (TransportVersion version : List.of(TransportVersion.current(), oldVersion)) {
@@ -130,13 +139,13 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     }
 
     /** The column of an index's nested parent is written the same way, so a peer reads a reference without the field. */
-    public void testIndexNestedReferenceIsWrittenAsReferenceAttribute() throws IOException {
+    public void testIndexNestedAttributeIsWrittenAsReferenceAttribute() throws IOException {
         NestedEsField field = new NestedEsField(
             new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
             Map.of("qty", new EsField("qty", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );
         NameId id = new NameId();
-        ReferenceAttribute column = new IndexNestedReference(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);
+        ReferenceAttribute column = new IndexNestedAttribute(Source.EMPTY, null, "items", field, "items", Nullability.TRUE, id, false);
         ReferenceAttribute reference = new ReferenceAttribute(
             Source.EMPTY,
             null,

@@ -57,6 +57,11 @@ interface RowEmitter extends Releasable {
         }
 
         @Override
+        public boolean needsKeptRows() {
+            return false;
+        }
+
+        @Override
         public void close() {}
     };
 
@@ -91,7 +96,8 @@ interface RowEmitter extends Releasable {
      * The rows read for a batch, of which {@code blocks} hold the kept ones.
      *
      * @param read             how many rows were read
-     * @param kept             positions of the kept rows among those, ascending; may be {@code null} when all or none were kept
+     * @param kept             positions of the kept rows among those, ascending; may be {@code null} when all or none were kept,
+     *                         or when the emitter does not need them
      * @param droppedForErrors whether the rows that were not kept held a value that could not be converted. Otherwise a filter
      *                         rejected them, which is no error.
      */
@@ -107,4 +113,7 @@ interface RowEmitter extends Releasable {
 
     /** Whether pages cannot be skipped by the rows that are wanted, so that a row group is read whole or not at all. */
     boolean needsEveryPage();
+
+    /** Whether {@link #emit} looks at {@link ReadRows#kept}; when it does not, the positions need not be listed for it. */
+    boolean needsKeptRows();
 }

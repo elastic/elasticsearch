@@ -402,7 +402,7 @@ public class ListExpanderTests extends ListReadTestCase {
         assertThat(e.getMessage(), containsString("definition levels: level [5] is outside [0, 4]"));
     }
 
-    /** The same when the value cannot be converted, whether the read drops such elements or nulls them: the file is malformed. */
+    /** The same when the value cannot be converted, in a read that fails on such a value: the file is malformed first. */
     public void testUnconvertibleValueWhereTheReferenceHasNoElementFails() {
         // A strict read with nothing to drop: converting first would fail on the value, not on the damage.
         dropsFailed = false;

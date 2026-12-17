@@ -41,6 +41,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.regex.Regex;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.CountDown;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
@@ -666,6 +667,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                 final CountDown completionCounter = new CountDown(remoteRequests);
                 final SortedMap<String, Response> remoteResponses = Collections.synchronizedSortedMap(new TreeMap<>());
                 final Map<String, Exception> remoteExceptions = Collections.synchronizedMap(new HashMap<>());
+                final Set<String> clustersWithoutModeFilter = ConcurrentCollections.newConcurrentSet();
                 final Runnable terminalHandler = () -> {
                     if (completionCounter.countDown()) {
                         if (resolveCrossProject) {
@@ -681,7 +683,15 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                                 return;
                             }
                         }
-                        mergeResults(remoteResponses, indices, aliases, dataStreams, request.indexModes);
+                        mergeResults(
+                            remoteResponses,
+                            indices,
+                            aliases,
+                            dataStreams,
+                            request.indexModes,
+                            clustersWithoutModeFilter,
+                            originalIndicesOptions.expandWildcardsHidden()
+                        );
                         listener.onResponse(new Response(indices, aliases, dataStreams));
                     }
                 };
@@ -695,15 +705,47 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                         searchCoordinationExecutor,
                         RemoteClusterService.DisconnectedStrategy.RECONNECT_UNLESS_SKIP_UNAVAILABLE
                     );
-                    Request remoteRequest = new Request(originalIndices.indices(), originalIndices.indicesOptions());
-                    remoteClusterClient.execute(ResolveIndexAction.REMOTE_TYPE, remoteRequest, ActionListener.wrap(response -> {
+                    final ActionListener<Response> remoteListener = ActionListener.wrap(response -> {
                         remoteResponses.put(clusterAlias, response);
                         terminalHandler.run();
                     }, failure -> {
                         logger.info("failed to resolve indices on remote cluster [" + clusterAlias + "]", failure);
                         remoteExceptions.put(clusterAlias, failure);
                         terminalHandler.run();
-                    }));
+                    });
+                    if (request.indexModes.isEmpty()) {
+                        remoteClusterClient.execute(
+                            ResolveIndexAction.REMOTE_TYPE,
+                            new Request(originalIndices.indices(), originalIndices.indicesOptions()),
+                            remoteListener
+                        );
+                        continue;
+                    }
+                    remoteClusterService.maybeEnsureConnectedAndGetConnection(
+                        clusterAlias,
+                        true,
+                        remoteListener.delegateFailureAndWrap((l, connection) -> {
+                            final boolean remoteFilters = connection.getTransportVersion().supports(RESOLVE_INDEX_MODE_FILTER);
+                            final IndicesOptions remoteOptions;
+                            if (remoteFilters) {
+                                remoteOptions = originalIndices.indicesOptions();
+                            } else {
+                                // an old remote cannot filter by mode, and its backing indices are hidden, so we need to see them
+                                clustersWithoutModeFilter.add(clusterAlias);
+                                remoteOptions = IndicesOptions.builder(originalIndices.indicesOptions())
+                                    .wildcardOptions(
+                                        IndicesOptions.WildcardOptions.builder(originalIndices.indicesOptions().wildcardOptions())
+                                            .includeHidden(true)
+                                    )
+                                    .build();
+                            }
+                            remoteClusterClient.execute(
+                                ResolveIndexAction.REMOTE_TYPE,
+                                new Request(originalIndices.indices(), remoteOptions, remoteFilters ? request.indexModes : null),
+                                l
+                            );
+                        })
+                    );
                 }
             } else {
                 if (resolveCrossProject) {
@@ -823,30 +865,40 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
 
         /**
          * Merge the results from remote clusters into the local results lists.
-         * This will also do index mode filtering (if requested), as the remote cluster might be too old to do it itself.
+         * Remote clusters that support index mode filtering have already filtered their aliases and
+         * data streams. For the others (listed in clustersWithoutModeFilter) we filter here, using
+         * the hidden backing indices we asked them to return, and then remove the hidden indices
+         * again unless the caller asked for them.
          */
-        private static void mergeResults(
+        static void mergeResults(
             Map<String, Response> remoteResponses,
             List<ResolvedIndex> indices,
             List<ResolvedAlias> aliases,
             List<ResolvedDataStream> dataStreams,
-            Set<IndexMode> indexModes
+            Set<IndexMode> indexModes,
+            Set<String> clustersWithoutModeFilter,
+            boolean includeHidden
         ) {
             assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
             for (Map.Entry<String, Response> responseEntry : remoteResponses.entrySet()) {
                 Set<String> localIndexNames = new HashSet<>();
                 String clusterAlias = responseEntry.getKey();
                 Response response = responseEntry.getValue();
+                final boolean remoteFiltered = indexModes.isEmpty() || clustersWithoutModeFilter.contains(clusterAlias) == false;
+                final boolean dropHidden = remoteFiltered == false && includeHidden == false;
                 for (ResolvedIndex index : response.indices) {
                     // We want to filter by mode here because the linked cluster might be too old to be able to filter
                     if (indexModes.isEmpty() == false && indexModes.contains(index.getMode()) == false) {
                         continue;
                     }
-                    indices.add(index.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, index.getName())));
                     localIndexNames.add(index.getName());
+                    if (dropHidden && Arrays.asList(index.getAttributes()).contains(Attribute.HIDDEN.name().toLowerCase(Locale.ROOT))) {
+                        continue;
+                    }
+                    indices.add(index.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, index.getName())));
                 }
                 for (ResolvedAlias alias : response.aliases) {
-                    if (indexModes.isEmpty() == false) {
+                    if (remoteFiltered == false) {
                         // We filter out indices that are not included in the main index list after index mode filtering
                         String[] filteredIndices = Arrays.stream(alias.getIndices())
                             .filter(localIndexNames::contains)
@@ -862,7 +914,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                     aliases.add(alias);
                 }
                 for (ResolvedDataStream dataStream : response.dataStreams) {
-                    if (indexModes.isEmpty() == false) {
+                    if (remoteFiltered == false) {
                         // We filter out indices that are not included in the main index list after index mode filtering
                         String[] filteredBackingIndices = Arrays.stream(dataStream.getBackingIndices())
                             .filter(localIndexNames::contains)

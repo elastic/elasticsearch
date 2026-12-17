@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
@@ -38,7 +39,11 @@ import org.elasticsearch.transport.TransportService;
 import org.junit.After;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
@@ -150,5 +155,74 @@ public class TransportResolveIndexActionTests extends ESTestCase {
         } finally {
             assertTrue(ESTestCase.terminate(threadPool));
         }
+    }
+
+    private record Merged(
+        List<ResolveIndexAction.ResolvedIndex> indices,
+        List<ResolveIndexAction.ResolvedAlias> aliases,
+        List<ResolveIndexAction.ResolvedDataStream> dataStreams
+    ) {}
+
+    private Merged merge(ResolveIndexAction.Response remote, Set<String> clustersWithoutModeFilter, boolean includeHidden)
+        throws Exception {
+        var merged = new Merged(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION).execute(() -> {
+            try {
+                ResolveIndexAction.TransportAction.mergeResults(
+                    Map.of("remote", remote),
+                    merged.indices(),
+                    merged.aliases(),
+                    merged.dataStreams(),
+                    EnumSet.of(IndexMode.TIME_SERIES),
+                    clustersWithoutModeFilter,
+                    includeHidden
+                );
+                done.onResponse(null);
+            } catch (Exception e) {
+                done.onFailure(e);
+            }
+        });
+        done.get(10, TimeUnit.SECONDS);
+        return merged;
+    }
+
+    private static ResolveIndexAction.ResolvedIndex hiddenBackingIndex(String name, String dataStream, IndexMode mode) {
+        return new ResolveIndexAction.ResolvedIndex(name, new String[0], new String[] { "hidden", "open" }, dataStream, mode);
+    }
+
+    public void testRemoteDataStreamKeptWhenRemoteFiltered() throws Exception {
+        // a remote that filters by mode returns the data stream without its hidden backing indices
+        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { ".ds-metrics-1-000001" }, "@timestamp");
+        var merged = merge(new ResolveIndexAction.Response(List.of(), List.of(), List.of(dataStream)), Set.of(), false);
+        assertEquals(1, merged.dataStreams().size());
+        assertEquals("remote:metrics-1", merged.dataStreams().get(0).getName());
+    }
+
+    public void testLegacyRemoteHiddenBackingIndicesDropped() throws Exception {
+        var backingIndex = hiddenBackingIndex(".ds-metrics-1-000001", "metrics-1", IndexMode.TIME_SERIES);
+        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { backingIndex.getName() }, "@timestamp");
+        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
+        var merged = merge(response, Set.of("remote"), false);
+        assertEquals(1, merged.dataStreams().size());
+        assertEquals("remote:metrics-1", merged.dataStreams().get(0).getName());
+        assertEquals(0, merged.indices().size());
+    }
+
+    public void testLegacyRemoteHiddenBackingIndicesKeptWhenRequested() throws Exception {
+        var backingIndex = hiddenBackingIndex(".ds-metrics-1-000001", "metrics-1", IndexMode.TIME_SERIES);
+        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { backingIndex.getName() }, "@timestamp");
+        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
+        var merged = merge(response, Set.of("remote"), true);
+        assertEquals(1, merged.dataStreams().size());
+        assertEquals(1, merged.indices().size());
+    }
+
+    public void testLegacyRemoteDataStreamWithOtherModeDropped() throws Exception {
+        var backingIndex = hiddenBackingIndex(".ds-logs-1-000001", "logs-1", IndexMode.STANDARD);
+        var dataStream = new ResolveIndexAction.ResolvedDataStream("logs-1", new String[] { backingIndex.getName() }, "@timestamp");
+        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
+        var merged = merge(response, Set.of("remote"), false);
+        assertEquals(0, merged.dataStreams().size());
     }
 }

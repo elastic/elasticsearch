@@ -2413,8 +2413,23 @@ final class ParquetPushedExpressions {
                     names.add(ne.name());
                 }
             } else {
-                collectPredicateColumnNames(expr, names, false, false);
+                collectPredicateColumnNames(expr, names, false);
             }
+        }
+        return names;
+    }
+
+    /**
+     * Returns the subset of {@link #predicateColumnNames()} evaluated row-by-row during late
+     * materialization (the union of {@link #columnNamesOf(Expression)} across all pushed
+     * expressions). Unlike {@link #predicateColumnNames()}, this excludes columns referenced only
+     * by nested {@link CIDRMatch} arms evaluated solely at row-group / dictionary level, keeping
+     * them out of Phase 1 eager decoding under {@code ErrorPolicy.STRICT}.
+     */
+    Set<String> lateMaterializationColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
+            collectRootColumnNames(expr, names);
         }
         return names;
     }
@@ -2449,17 +2464,17 @@ final class ParquetPushedExpressions {
         collectColumnNames(expr, names);
     }
 
-    private static void collectPredicateColumnNames(Expression expr, Set<String> names, boolean underNot, boolean underOr) {
+    private static void collectPredicateColumnNames(Expression expr, Set<String> names, boolean underNot) {
         if (expr instanceof And and) {
-            collectPredicateColumnNames(and.left(), names, underNot, underOr);
-            collectPredicateColumnNames(and.right(), names, underNot, underOr);
+            collectPredicateColumnNames(and.left(), names, underNot);
+            collectPredicateColumnNames(and.right(), names, underNot);
         } else if (expr instanceof Or or) {
-            collectPredicateColumnNames(or.left(), names, underNot, true);
-            collectPredicateColumnNames(or.right(), names, underNot, true);
+            collectPredicateColumnNames(or.left(), names, underNot);
+            collectPredicateColumnNames(or.right(), names, underNot);
         } else if (expr instanceof Not not) {
-            collectPredicateColumnNames(not.field(), names, true, underOr);
+            collectPredicateColumnNames(not.field(), names, true);
         } else if (expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
-            if (underNot == false && underOr == false && parseCidrIntervals(cm) != null) {
+            if (underNot == false && parseCidrIntervals(cm) != null) {
                 names.add(ne.name());
             }
         } else {

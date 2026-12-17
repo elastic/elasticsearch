@@ -205,6 +205,9 @@ final class ChildPageReader implements PageReader, Releasable {
                 "the page has [" + count + "] entries after [" + rowStarts.size() + "] that are not read yet"
             );
         }
+        if (levelsRead + count > totalLevels) {
+            throw new IllegalArgumentException("the pages hold more than the [" + totalLevels + "] entries of the column");
+        }
         rows.init(repetitionLevels, descriptor.getMaxRepetitionLevel(), lengthPrefixed);
         missing.startPage(definitions, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
         for (int left = count; left > 0; left -= CHUNK) {

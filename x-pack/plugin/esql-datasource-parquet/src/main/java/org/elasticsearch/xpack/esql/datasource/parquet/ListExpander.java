@@ -71,7 +71,7 @@ final class ListExpander implements Releasable {
         /**
          * How many entries are known and not read yet, after reading on over the pages until there are {@code enough} of them
          * or the column has no more by its own count. With none known it reads on whatever the count says, so that a page
-         * after the last one by the count is still seen.
+         * after the last one by the count is refused.
          */
         int entriesKnown(int enough) {
             EntryBits starts = pages.rowStarts();
@@ -304,6 +304,16 @@ final class ListExpander implements Releasable {
     }
 
     private void checkAllRowsRead() {
+        // The reference read on to find no page left. A page that another leaf still has is past that leaf's count.
+        for (Leaf leaf : leaves) {
+            if (leaf != reference) {
+                try {
+                    leaf.readOn();
+                } catch (RuntimeException e) {
+                    throw leaf.readFailure(e);
+                }
+            }
+        }
         if (rowsRead != rowsInGroup) {
             throw malformed(
                 "[%s] has [%d] rows in the row group after row [%d], which has [%d]",

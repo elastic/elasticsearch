@@ -361,6 +361,41 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A column whose pages hold more entries than it says it has: the page after its last one by the count is not data. */
+    public void testPagesThatGoOnAfterTheEntriesOfTheColumnFail() {
+        String tooMany = "Failed to read the levels of [items.x] in [" + FILE + "]: the pages hold more than the [2] entries of the column";
+        for (boolean v2 : new boolean[] { false, true }) {
+            for (int maxEntries : new int[] { 1, 64 }) {
+                // Both children go on with the last row in a page after their count, and then only the reference does.
+                for (boolean both : new boolean[] { true, false }) {
+                    Map<String, PageReader> pages = Map.of("x", pastTheCount(v2, true), "y", pastTheCount(v2, both));
+                    IllegalArgumentException e = expectThrows(
+                        IllegalArgumentException.class,
+                        () -> expand(plan(), pages::get, 1, 100, maxEntries, blockFactory)
+                    );
+                    assertThat(e.getMessage(), containsString(tooMany));
+                }
+            }
+        }
+        // A child that is not the reference, with a page of its own after its count.
+        Map<String, PageReader> child = Map.of("x", pastTheCount(false, false), "y", pastTheCount(false, true));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan(), child::get, 1, 100, 64, blockFactory)
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("levels of [items.y] in [" + FILE + "]: the pages hold more than the [2] entries of the column")
+        );
+    }
+
+    /** Two entries of one row, by the count and in the first page; {@code more} adds a page that goes on with the row. */
+    private static PageReader pastTheCount(boolean v2, boolean more) {
+        DataPage first = v2 ? v2(reps(0, 1), defs(4, 4), 1) : v1(reps(0, 1), defs(4, 4), 1);
+        DataPage extra = v2 ? v2(reps(1), defs(4), 1) : v1(reps(1), defs(4), 1);
+        return more ? pagesSaying(2, first, extra) : pages(first);
+    }
+
     public void testValueWhereTheReferenceHasNoElementFails() {
         for (int def : new int[] { NULL_LIST, EMPTY_LIST, NULL_ELEMENT }) {
             Map<String, PageReader> pages = Map.of(

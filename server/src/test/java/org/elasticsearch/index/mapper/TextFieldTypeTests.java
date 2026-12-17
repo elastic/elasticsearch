@@ -30,6 +30,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CharacterRunAutomaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchException;
@@ -297,6 +298,35 @@ public class TextFieldTypeTests extends FieldTypeTestCase {
         ft.setIndexPrefixes(1, 4);
         IntervalsSource prefixIntervals = ft.prefixIntervals(new BytesRef("foo"), MOCK_CONTEXT);
         assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(new BytesRef("foo"))), prefixIntervals);
+        // max_chars counts code points (3), not UTF-16 chars (6) or UTF-8 bytes (12)
+        BytesRef emoji = new BytesRef("😀😀😀");
+        assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(emoji)), ft.prefixIntervals(emoji, MOCK_CONTEXT));
+        // longer than max_chars: expanded on the parent field, with the same limit as a field without index_prefixes
+        BytesRef longPrefix = new BytesRef("foobar");
+        assertEquals(Intervals.prefix(longPrefix, IndexSearcher.getMaxClauseCount()), ft.prefixIntervals(longPrefix, MOCK_CONTEXT));
+
+        ft.setIndexPrefixes(19, 19);
+        // One clause per field, even when many token lengths are shorter than min_chars.
+        int maxExpansions = IndexSearcher.getMaxClauseCount();
+        Automaton shortTokens = Operations.concatenate(List.of(Automata.makeString("a"), Operations.repeat(Automata.makeAnyChar(), 0, 17)));
+        assertEquals(
+            Intervals.or(
+                Intervals.fixField("field._index_prefix", Intervals.wildcard(new BytesRef("a" + "?".repeat(18)), maxExpansions)),
+                Intervals.multiterm(new CompiledAutomaton(shortTokens, true, false), maxExpansions, "a*")
+            ),
+            ft.prefixIntervals(new BytesRef("a"), MOCK_CONTEXT)
+        );
+        // Only the prefix itself is shorter than min_chars: an exact lookup, with wildcard characters escaped.
+        assertEquals(
+            Intervals.or(
+                Intervals.fixField(
+                    "field._index_prefix",
+                    Intervals.wildcard(new BytesRef("\\*\\?\\\\" + "a".repeat(15) + "?"), maxExpansions)
+                ),
+                Intervals.term(new BytesRef("*?\\" + "a".repeat(15)))
+            ),
+            ft.prefixIntervals(new BytesRef("*?\\" + "a".repeat(15)), MOCK_CONTEXT)
+        );
     }
 
     public void testWildcardIntervalsWithIndexedPrefixes() {

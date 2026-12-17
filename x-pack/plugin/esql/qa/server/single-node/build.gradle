@@ -1,4 +1,3 @@
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'java'
 apply plugin: 'elasticsearch.internal-java-rest-test'
@@ -56,7 +55,7 @@ tasks.named('javaRestTest') {
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
 }
 
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   usesDefaultDistribution("to be triaged")
   // AbstractEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
   maxParallelForks = 1
@@ -71,7 +70,7 @@ tasks.named('check').configure { dependsOn csvSpecTests }
 // the REST client authenticated as a superuser. The cluster reads the tests.cluster.security.enabled
 // system property (see Clusters.java); ESRestTestCase.restClientSettings() reads the two auth
 // system properties. No test classes are modified.
-tasks.register('javaRestTestSecure', StandaloneRestIntegTestTask) {
+restTests.register('javaRestTestSecure') {
   usesDefaultDistribution("to be triaged")
   // Runs the csvSpecTest source set, whose cluster is shared(true)
   maxParallelForks = 1

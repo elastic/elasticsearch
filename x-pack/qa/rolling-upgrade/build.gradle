@@ -6,7 +6,6 @@
  */
 
 import org.elasticsearch.gradle.internal.BwcVersions
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.internal-yaml-rest-test'
@@ -35,7 +34,7 @@ dependencies {
 }
 
 buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
-  def yamlBwcTest = tasks.register("v${bwcVersion}#yamlBwcTest", StandaloneRestIntegTestTask) {
+  def yamlBwcTest = restTests.register("v${bwcVersion}#yamlBwcTest") {
     testClassesDirs = sourceSets.yamlRestTest.output.classesDirs
     classpath = sourceSets.yamlRestTest.runtimeClasspath
 
@@ -58,7 +57,7 @@ buildParams.bwcVersions.withWireCompatible { bwcVersion, baseName ->
     }
   }
 
-  tasks.register(bwcTaskName(bwcVersion), StandaloneRestIntegTestTask) {
+  restTests.register(bwcTaskName(bwcVersion)) {
     usesBwcDistribution(bwcVersion)
     systemProperty("tests.old_cluster_version", bwcVersion)
     // Disable ML tests for incompatible systems

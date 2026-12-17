@@ -11,10 +11,12 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.HashSet;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.mockito.Mockito.mock;
@@ -56,5 +58,13 @@ public class PlannerSettingsTests extends ESTestCase {
         PlannerSettings updated = holder.get();
         assertThat(updated.partialEmitKeysThreshold(), equalTo(12_345));
         assertThat("the time-series chunk rows updates independently", updated.timeSeriesTargetChunkRows(), equalTo(999));
+    }
+
+    public void testValuesLoadingJumboSizeRejectsNonPositive() {
+        Setting<ByteSizeValue> setting = PlannerSettings.VALUES_LOADING_JUMBO_SIZE;
+        Settings settings = Settings.builder().put(setting.getKey(), randomFrom("0b", "0%", "-1")).build();
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> setting.get(settings));
+        assertThat(e.getMessage(), containsString("must be greater than zero"));
+        assertThat(setting.get(Settings.builder().put(setting.getKey(), "1b").build()), equalTo(ByteSizeValue.ofBytes(1)));
     }
 }

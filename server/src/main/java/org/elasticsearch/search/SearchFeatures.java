@@ -112,6 +112,10 @@ public final class SearchFeatures implements FeatureSpecification {
     public static final NodeFeature KNN_NESTED_ALIAS_FILTER_ROOT_SCOPE = new NodeFeature(
         "search.vectors.knn_nested_alias_filter_root_scope"
     );
+    /**
+     * Test-only gate for REST tests asserting that kNN filters are evaluated at the nested level of the fields they read.
+     */
+    public static final NodeFeature KNN_FILTER_NESTED_LEVELS = new NodeFeature("search.vectors.knn_filter_nested_levels");
 
     @Override
     public Set<NodeFeature> getTestFeatures() {
@@ -148,7 +152,8 @@ public final class SearchFeatures implements FeatureSpecification {
             FETCH_FIELDS_EXCLUDES_NON_METADATA_TYPE,
             NESTED_KNN_INNER_HITS_MATCH_QUERY_PHASE_SCORING,
             COMPOSITE_AGG_DOC_VALUES_SKIPPER_FIX,
-            KNN_NESTED_ALIAS_FILTER_ROOT_SCOPE
+            KNN_NESTED_ALIAS_FILTER_ROOT_SCOPE,
+            KNN_FILTER_NESTED_LEVELS
         );
     }
 }

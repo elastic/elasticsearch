@@ -5,7 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
 
 apply plugin: 'java'
 apply plugin: 'elasticsearch.internal-java-rest-test'
@@ -120,7 +119,7 @@ tasks.named('processCsvSpecTestResources').configure {
 }
 
 // Runs ParquetRsFormatSpecIT in its own JVM, separate from javaRestTest.
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn parquetQaProject.tasks.named('generateParquetFixtures')
   dependsOn generateEsqlSpecTests
   enabled = buildParams.snapshotBuild && parent.testsEnabled

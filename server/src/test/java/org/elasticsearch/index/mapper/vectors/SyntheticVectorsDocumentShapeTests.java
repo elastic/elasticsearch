@@ -49,27 +49,34 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
     private static final String VECTOR = "{\"type\":\"dense_vector\",\"element_type\":\"float\",\"dims\":3,\"index\":true,"
         + "\"similarity\":\"l2_norm\"}";
 
-    private static final String MAPPING = Strings.format(
-        """
-            {
-              "_doc": {
+    private static final String MAPPING = Strings.format("""
+        {
+          "_doc": {
+            "properties": {
+              "vector7": %s,
+              "obj": {
                 "properties": {
                   "vector7": %s,
-                  "obj": { "properties": { "vector7": %s, "nst": { "type": "nested", "properties": { "name": { "type": "keyword" }, "vector7": %s } } } },
-                  "nst": { "type": "nested", "properties": { "name": { "type": "keyword" }, "vector7": %s, "vector8": %s, "obj": { "properties": { "label": { "type": "keyword" }, "vector7": %s } } } },
-                  "flat": { "subobjects": false, "properties": { "v": { "type": "keyword" }, "v.vector7": %s } }
+                  "nst": {
+                    "type": "nested",
+                    "properties": { "name": { "type": "keyword" }, "vector7": %s }
+                  }
                 }
-              }
+              },
+              "nst": {
+                "type": "nested",
+                "properties": {
+                  "name": { "type": "keyword" },
+                  "vector7": %s,
+                  "vector8": %s,
+                  "obj": { "properties": { "label": { "type": "keyword" }, "vector7": %s } }
+                }
+              },
+              "flat": { "subobjects": false, "properties": { "v": { "type": "keyword" }, "v.vector7": %s } }
             }
-            """,
-        VECTOR,
-        VECTOR,
-        VECTOR,
-        VECTOR,
-        VECTOR,
-        VECTOR,
-        VECTOR
-    );
+          }
+        }
+        """, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR, VECTOR);
 
     /** {@link #MAPPING} where the {@code _source} leaves out {@code nst.secret}. */
     private static final String MAPPING_WITH_EXCLUDES = MAPPING.replace(

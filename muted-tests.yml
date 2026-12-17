@@ -427,3 +427,8 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testCloseDoesNotWaitForBatchPendingAtStop
   issue: https://github.com/elastic/elasticsearch/issues/170733
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testFlushesDeprecationsOnceTemplateAndPolicyExist
+  issue: https://github.com/elastic/elasticsearch/issues/170735

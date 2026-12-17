@@ -6,6 +6,8 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
@@ -15,7 +17,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 
+import java.lang.ref.WeakReference;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -27,7 +31,18 @@ import java.util.function.Supplier;
  */
 final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEncryption {
 
+    private static final Logger logger = LogManager.getLogger(PasswordPekEncryption.class);
+
     private final Supplier<Settings> settingsSupplier;
+    private final AtomicReference<WrapFailure> persistFailure = new AtomicReference<>();
+
+    /** Weakly references the settings, since only their identity matters and they may hold passwords. */
+    private record WrapFailure(WeakReference<Settings> settings, String reason) {
+        boolean isFor(Settings current) {
+            return settings.get() == current;
+        }
+    }
+
     private Settings checkedSettings;
     private String wrapFailure;
 
@@ -76,6 +91,41 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
     }
 
     @Override
+    public void onWrapForGatewayFailed(Exception e) {
+        Settings settings = settingsSupplier.get();
+        WrapFailure previous = persistFailure.get();
+        if (previous != null && previous.isFor(settings)) {
+            return;
+        }
+        // the settings may have been reloaded since the wrap failed, so record them only if they can't wrap either
+        String reason;
+        try {
+            wrap(settings, new byte[32]);
+            return;
+        } catch (RuntimeException failure) {
+            reason = failure.getMessage();
+        }
+        persistFailure.set(new WrapFailure(new WeakReference<>(settings), reason));
+        logger.warn(
+            "this node cannot persist the cluster state encryption key ({}). {}",
+            reason,
+            ProjectEncryptionKeyPasswordSettings.CHECK_PASSWORD
+        );
+    }
+
+    /**
+     * Returns why this node failed to persist the key, if it did with its current secure settings, or {@code null}.
+     */
+    @Nullable
+    String keyPersistFailure() {
+        WrapFailure failure = persistFailure.get();
+        if (failure == null || failure.isFor(settingsSupplier.get()) == false) {
+            return null;
+        }
+        return failure.reason();
+    }
+
+    @Override
     public String activePasswordId() {
         String id = ProjectEncryptionKeyPasswordSettings.getActivePasswordId(settingsSupplier.get());
         if (id == null) {
@@ -88,7 +138,10 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
 
     @Override
     public WrappedKey wrap(byte[] plaintextPek) {
-        Settings s = settingsSupplier.get();
+        return wrap(settingsSupplier.get(), plaintextPek);
+    }
+
+    private static WrappedKey wrap(Settings s, byte[] plaintextPek) {
         String passwordId = ProjectEncryptionKeyPasswordSettings.getActivePasswordId(s);
         if (passwordId == null) {
             throw new ElasticsearchException(

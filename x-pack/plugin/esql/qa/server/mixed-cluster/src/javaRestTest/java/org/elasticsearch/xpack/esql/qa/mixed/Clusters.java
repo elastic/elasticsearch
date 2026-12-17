@@ -30,7 +30,9 @@ public class Clusters {
     /**
      * A mixed cluster that can store data source secrets: they are encrypted with a project key, which needs cluster state
      * encryption configured in the keystore. Only for suites that run against 9.5.0 or later; an older node does not know
-     * these keystore settings and would not start.
+     * these keystore settings and would not start. A current master creates the key only once every node supports the
+     * {@code encryption.can_persist_key_check} feature, so against an older version without it, secrets can be stored only
+     * while a node on that version is the elected master.
      */
     public static ElasticsearchCluster mixedVersionClusterWithStateEncryption() {
         return mixedVersionClusterSpec(CsvTestUtils.createCsvDataDirectory(), false).keystore(

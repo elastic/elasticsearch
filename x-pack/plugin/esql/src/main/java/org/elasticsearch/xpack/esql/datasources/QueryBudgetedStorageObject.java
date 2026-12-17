@@ -7,13 +7,10 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.core.Releasable;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -46,8 +43,6 @@ import java.util.function.BooleanSupplier;
  * two-level concurrency control: per-query fairness (this layer) + global hard cap (inner layer).
  */
 class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorageObject {
-
-    private static final Logger logger = LogManager.getLogger(QueryBudgetedStorageObject.class);
 
     private final StorageObject delegate;
     private final QueryConcurrencyBudget budget;
@@ -211,12 +206,17 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         boolean countGets = scope != null && scope.countGets;
         BooleanSupplier cancel = StorageRetryCancellation.current() == null ? () -> false : StorageRetryCancellation.current();
         AtomicBoolean cancelled = new AtomicBoolean();
-        QueryPermitGuard guard = new QueryPermitGuard(() -> budget.releaseAsync(lease, countGets));
         AtomicReference<Releasable> getHandle = new AtomicReference<>();
-        SubscribableListener<Void> ticket = budget.acquireAsync(lease, countGets, () -> cancelled.get() || cancel.getAsBoolean(), executor);
+        SubscribableListener<Runnable> ticket = budget.acquireAsync(
+            lease,
+            countGets,
+            () -> cancelled.get() || cancel.getAsBoolean(),
+            executor
+        );
         ticket.addListener(new ActionListener<>() {
             @Override
-            public void onResponse(Void unused) {
+            public void onResponse(Runnable releaser) {
+                PermitGuard guard = new PermitGuard(releaser);
                 if (cancelled.get()) {
                     guard.fail(listener, new TaskCancelledException("Cancelled while waiting for query concurrency budget permit"));
                     return;
@@ -238,7 +238,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
 
             @Override
             public void onFailure(Exception e) {
-                guard.failWithoutPermit(listener, e);
+                listener.onFailure(e);
             }
         });
         return () -> {
@@ -265,7 +265,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             listener.onFailure(e);
             return () -> {};
         }
-        QueryPermitGuard guard = new QueryPermitGuard(() -> releasePermit(token));
+        PermitGuard guard = new PermitGuard(() -> releasePermit(token));
         try {
             return delegate.startReadBytesAsync(position, length, factory, executor, new ActionListener<>() {
                 @Override
@@ -293,7 +293,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
             listener.onFailure(e);
             return;
         }
-        QueryPermitGuard guard = new QueryPermitGuard(() -> releasePermit(token));
+        PermitGuard guard = new PermitGuard(() -> releasePermit(token));
         try {
             // Raw ActionListener (see overload above) so a throw from listener.onResponse does
             // not get auto-routed and double-release the budget / double-fire the listener.
@@ -368,7 +368,7 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
         DirectBufferFactory factory,
         Executor executor,
         ActionListener<DirectReadBuffer> listener,
-        QueryPermitGuard guard,
+        PermitGuard guard,
         AtomicReference<Releasable> getHandle,
         AtomicBoolean cancelled
     ) {
@@ -395,76 +395,6 @@ class QueryBudgetedStorageObject implements StorageObject, ResumeBypassingStorag
 
     private void releasePermit(PermitToken token) {
         budget.release(token.lease, token.countGets);
-    }
-
-    /**
-     * Enforces once-only permit release and once-only terminal listener delivery per async read,
-     * releasing the permit first so callback throws or inline retries cannot leak or double-release,
-     * and closing any late {@link Releasable} arriving after a terminal signal.
-     */
-    static final class QueryPermitGuard {
-        private final Runnable releaser;
-        private final AtomicBoolean permitReleased = new AtomicBoolean();
-        private final AtomicBoolean terminal = new AtomicBoolean();
-
-        QueryPermitGuard(Runnable releaser) {
-            this.releaser = releaser;
-        }
-
-        void releaseOnce() {
-            if (permitReleased.compareAndSet(false, true)) {
-                releaser.run();
-            }
-        }
-
-        <T> void complete(ActionListener<T> listener, T result) {
-            releaseOnce();
-            if (terminal.compareAndSet(false, true) == false) {
-                if (result instanceof Releasable releasable) {
-                    try {
-                        releasable.close();
-                    } catch (Exception e) {
-                        logger.warn("failed to close late async read buffer after terminal completion", e);
-                    }
-                }
-                return;
-            }
-            // Do not catch/close result here: the leaf owns closing on a failed handoff.
-            listener.onResponse(result);
-        }
-
-        void fail(ActionListener<?> listener, Exception e) {
-            releaseOnce();
-            if (terminal.compareAndSet(false, true)) {
-                listener.onFailure(e);
-                return;
-            }
-            logger.warn("async read failed after terminal completion", e);
-        }
-
-        void failWithoutPermit(ActionListener<?> listener, Exception e) {
-            if (terminal.compareAndSet(false, true)) {
-                listener.onFailure(e);
-            }
-        }
-
-        void finishSyncStartFailure(ActionListener<?> listener, Exception e) {
-            releaseOnce();
-            if (terminal.compareAndSet(false, true)) {
-                listener.onFailure(e);
-                return;
-            }
-            throw ExceptionsHelper.convertToRuntime(e);
-        }
-
-        void finishSubscriberStartFailure(ActionListener<?> listener, Exception e) {
-            releaseOnce();
-            if (terminal.compareAndSet(false, true)) {
-                listener.onFailure(e);
-                return;
-            }
-            logger.warn("async read callback threw after terminal completion", e);
-        }
     }
 
     private record PermitToken(RowGroupIo lease, boolean countGets) {}

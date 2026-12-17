@@ -301,20 +301,17 @@ public interface StorageObject {
                     // invoke listener.onFailure after listener.onResponse.
                     listener.onResponse(drb);
                     handedOff = true;
-                } catch (Throwable t) {
+                } catch (Exception e) {
                     if (handedOff == false) {
                         try {
                             drb.close();
-                        } catch (Throwable closeEx) {
-                            if (closeEx instanceof Error err && (t instanceof Error) == false) {
-                                err.addSuppressed(t);
-                                throw err;
-                            } else if (closeEx != t) {
-                                t.addSuppressed(closeEx);
+                        } catch (Exception closeEx) {
+                            if (closeEx != e) {
+                                e.addSuppressed(closeEx);
                             }
                         }
                     }
-                    throw t;
+                    throw e;
                 }
             });
             submitted = true;

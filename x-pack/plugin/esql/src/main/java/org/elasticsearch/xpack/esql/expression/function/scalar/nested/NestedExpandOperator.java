@@ -22,7 +22,9 @@ import org.elasticsearch.core.Releasables;
  * of at most {@code pageSize} rows, so a parent with many objects does not need all of them in one page.
  */
 public final class NestedExpandOperator extends AbstractPageMappingToIteratorOperator {
-    public record Factory(int docChannel, NestedChildren.Factory children, String path, int pageSize) implements Operator.OperatorFactory {
+    public record Factory(int docChannel, NestedChildren.Factory children, String path, int pageSize, boolean appendChildDocs)
+        implements
+            Operator.OperatorFactory {
         public Factory {
             if (pageSize < 1) {
                 throw new IllegalArgumentException("pageSize must be positive but was [" + pageSize + "]");
@@ -51,7 +53,7 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
     @Override
     protected ReleasableIterator<Page> receive(Page page) {
         DocVector docs = ((DocBlock) page.getBlock(factory.docChannel())).asVector();
-        return new Expanded(page, children.expand(docs, factory.pageSize()));
+        return new Expanded(page, children.expand(docs, factory.pageSize(), factory.appendChildDocs()));
     }
 
     /** Pages of the rows of {@code page} with its objects. Owns {@code page} until the last rows are given or it is closed. */
@@ -80,9 +82,13 @@ public final class NestedExpandOperator extends AbstractPageMappingToIteratorOpe
                 parents = page.filter(true, rows.positions(), rows.offset(), rows.count());
                 result = parents.appendBlocks(rows.fields());
                 parents = null;
+                if (rows.childDocs() != null) {
+                    result = result.appendBlock(rows.childDocs());
+                }
             } finally {
                 if (result == null) {
                     Releasables.closeExpectNoException(rows.fields());
+                    Releasables.closeExpectNoException(rows.childDocs());
                     if (parents != null) {
                         parents.releaseBlocks();
                     }

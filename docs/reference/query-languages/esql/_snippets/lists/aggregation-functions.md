@@ -1,4 +1,4 @@
-* [`ABSENT`](../../functions-operators/aggregation-functions/absent.md) {applies_to}`stack: ga 9.2`
+* [`ABSENT`](../../functions-operators/aggregation-functions/absent.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/absent.md
   :::
 * [`AVG`](../../functions-operators/aggregation-functions/avg.md)
@@ -10,16 +10,16 @@
 * [`COUNT_DISTINCT`](../../functions-operators/aggregation-functions/count_distinct.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/count_distinct.md
   :::
-* [`EARLIEST`](../../functions-operators/aggregation-functions/earliest.md) {applies_to}`stack: ga 9.4`
+* [`EARLIEST`](../../functions-operators/aggregation-functions/earliest.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/earliest.md
   :::
-* [`FIRST`](../../functions-operators/aggregation-functions/first.md) {applies_to}`stack: ga 9.4`
+* [`FIRST`](../../functions-operators/aggregation-functions/first.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/first.md
   :::
-* [`LAST`](../../functions-operators/aggregation-functions/last.md) {applies_to}`stack: ga 9.4`
+* [`LAST`](../../functions-operators/aggregation-functions/last.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/last.md
   :::
-* [`LATEST`](../../functions-operators/aggregation-functions/latest.md) {applies_to}`stack: ga 9.4`
+* [`LATEST`](../../functions-operators/aggregation-functions/latest.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/latest.md
   :::
 * [`MAX`](../../functions-operators/aggregation-functions/max.md)
@@ -37,10 +37,10 @@
 * [`PERCENTILE`](../../functions-operators/aggregation-functions/percentile.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/percentile.md
   :::
-* [`PRESENT`](../../functions-operators/aggregation-functions/present.md) {applies_to}`stack: ga 9.2`
+* [`PRESENT`](../../functions-operators/aggregation-functions/present.md) {applies_to}`stack: ga 9.2` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/present.md
   :::
-* [`SAMPLE`](../../functions-operators/aggregation-functions/sample.md) {applies_to}`stack: ga 9.1`
+* [`SAMPLE`](../../functions-operators/aggregation-functions/sample.md) {applies_to}`stack: ga 9.1` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/sample.md
   :::
 * [`SPARKLINE`](../../functions-operators/aggregation-functions/sparkline.md) {applies_to}`stack: preview 9.5` {applies_to}`serverless: preview`
@@ -61,7 +61,7 @@
 * [`TOP`](../../functions-operators/aggregation-functions/top.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/top.md
   :::
-* [`VALUES`](../../functions-operators/aggregation-functions/values.md) {applies_to}`stack: preview` {applies_to}`serverless: preview`
+* [`VALUES`](../../functions-operators/aggregation-functions/values.md) {applies_to}`stack: preview 9.0-9.3, ga 9.4+` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/values.md
   :::
 * [`VARIANCE`](../../functions-operators/aggregation-functions/variance.md)

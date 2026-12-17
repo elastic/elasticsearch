@@ -186,6 +186,18 @@ public class SecurityNetty4Transport extends Netty4Transport {
                 // only accessed on the channel's event loop
                 private boolean awaitingOversizedHeaderAuthorization;
 
+                /**
+                 * Runs inline when already on the channel's event loop, so an authentication that completes before returning, as it
+                 * does for a cached API key, resumes reads without a further task.
+                 */
+                private void runOnEventLoop(Runnable runnable) {
+                    if (channel.eventLoop().inEventLoop()) {
+                        runnable.run();
+                    } else {
+                        channel.eventLoop().execute(runnable);
+                    }
+                }
+
                 @Override
                 protected void headerReceived(Header header) {
                     if (header.isHandshake() == false) {
@@ -211,8 +223,9 @@ public class SecurityNetty4Transport extends Netty4Transport {
                                     );
                                     channel.eventLoop()
                                         .submit(() -> channel.pipeline().fireExceptionCaught(new HeaderValidationException(header, e)));
-                                }), () -> channel.eventLoop().execute(() -> {
-                                    // a later oversized header may have paused reads too, and only its own authentication resumes them
+                                }), () -> runOnEventLoop(() -> {
+                                    // while an oversized header awaits authorization the decoder consumes nothing, so only that
+                                    // authentication may resume reads
                                     if (awaitingOversizedHeaderAuthorization == false) {
                                         channel.config().setAutoRead(true);
                                     }
@@ -252,6 +265,7 @@ public class SecurityNetty4Transport extends Netty4Transport {
                                         + RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.get(settings)
                                         + "] and its cross cluster credentials failed to authenticate"
                                 );
+                                // reads stay paused, because the channel is being closed
                                 channel.eventLoop().execute(() -> channel.pipeline().fireExceptionCaught(rejection));
                             })
                         );

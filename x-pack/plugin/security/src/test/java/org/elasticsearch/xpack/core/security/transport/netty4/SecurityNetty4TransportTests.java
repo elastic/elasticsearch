@@ -12,6 +12,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -31,6 +32,7 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.EmptyRequest;
 import org.elasticsearch.transport.FakeTcpChannel;
+import org.elasticsearch.transport.InboundPipeline;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RequestHandlerRegistry;
 import org.elasticsearch.transport.TcpHeader;
@@ -48,7 +50,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
@@ -179,13 +183,100 @@ public class SecurityNetty4TransportTests extends ESTestCase {
      * header authentications are held open. Completing A's must not resume reads while B's credentials are still being authenticated.
      */
     public void testOversizedHeaderAwaitingAuthorizationKeepsReadsPausedWhenEarlierHeaderAuthenticates() throws Exception {
+        final List<Tuple<Map<String, String>, ActionListener<Void>>> authentications = new ArrayList<>();
+        withRemoteClusterPipeline((headers, listener) -> authentications.add(new Tuple<>(headers, listener)), (channel, pipeline) -> {
+            final String credentials = "c";
+            final ThreadContext threadContextB = new ThreadContext(Settings.EMPTY);
+            threadContextB.putHeader(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials);
+            threadContextB.putHeader("padding", randomAlphaOfLength(randomIntBetween(128, 1024)));
+            handleBytes(
+                pipeline,
+                CompositeBytesReference.of(
+                    serializeRequest(randomNonNegativeLong(), new ThreadContext(Settings.EMPTY)),
+                    serializeRequest(randomNonNegativeLong(), threadContextB)
+                )
+            );
+            assertThat(authentications, hasSize(2));
+            assertThat(authentications.get(0).v1(), anEmptyMap());
+            assertThat(
+                authentications.get(1).v1(),
+                equalTo(Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials))
+            );
+            assertThat(channel.config().isAutoRead(), is(false));
+
+            authentications.get(0).v2().onResponse(null);
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead(), is(false));
+
+            authentications.get(1).v2().onResponse(null);
+            channel.runPendingTasks();
+            assertThat(authentications, hasSize(3));
+            assertThat(authentications.get(2).v1(), equalTo(threadContextB.getHeaders()));
+
+            authentications.get(2).v2().onResponse(null);
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead(), is(true));
+        });
+    }
+
+    /**
+     * A header authentication that completes before {@code authenticateHeaders} returns, as it does for a cached API key, resumes reads
+     * before the pipeline returns, rather than in a later task on the event loop. No pending tasks are run here, so a deferred resume
+     * would leave reads paused.
+     */
+    public void testHeaderAuthenticationCompletedInlineResumesReadsInline() throws Exception {
+        withRemoteClusterPipeline((headers, listener) -> listener.onResponse(null), (channel, pipeline) -> {
+            handleBytes(pipeline, serializeRequest(randomNonNegativeLong(), new ThreadContext(Settings.EMPTY)));
+            assertThat(channel.config().isAutoRead(), is(true));
+        });
+    }
+
+    /**
+     * Requests A and B, both with headers within the limit, arrive together. A's header authentication completes inline and B's is held
+     * open. A's completion must not resume reads after B has paused them, so reads stay paused until B's completes.
+     */
+    public void testHeaderAuthenticationCompletedInlineDoesNotResumeReadsForLaterHeader() throws Exception {
+        final AtomicBoolean completeInline = new AtomicBoolean(true);
+        final List<ActionListener<Void>> heldAuthentications = new ArrayList<>();
+        withRemoteClusterPipeline((headers, listener) -> {
+            if (completeInline.getAndSet(false)) {
+                listener.onResponse(null);
+            } else {
+                heldAuthentications.add(listener);
+            }
+        }, (channel, pipeline) -> {
+            handleBytes(
+                pipeline,
+                CompositeBytesReference.of(
+                    serializeRequest(randomNonNegativeLong(), new ThreadContext(Settings.EMPTY)),
+                    serializeRequest(randomNonNegativeLong(), new ThreadContext(Settings.EMPTY))
+                )
+            );
+            assertThat(heldAuthentications, hasSize(1));
+            // a resume deferred by A's completion would run here, after B's pause
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead(), is(false));
+
+            heldAuthentications.get(0).onResponse(null);
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead(), is(true));
+        });
+    }
+
+    /**
+     * Runs {@code test} against the inbound pipeline of a remote cluster server channel, with an authentication service that passes each
+     * header authentication to {@code headerAuthenticator}, which completes the listener inline or leaves it to the test to complete.
+     */
+    private void withRemoteClusterPipeline(
+        BiConsumer<Map<String, String>, ActionListener<Void>> headerAuthenticator,
+        CheckedBiConsumer<EmbeddedChannel, InboundPipeline, Exception> test
+    ) throws Exception {
         final Settings settings = Settings.builder()
             .put(RemoteClusterPortSettings.MAX_REQUEST_HEADER_SIZE.getKey(), "128b")
             .put(XPackSettings.TRANSPORT_SSL_ENABLED.getKey(), false)
             .put(XPackSettings.REMOTE_CLUSTER_SERVER_SSL_ENABLED.getKey(), false)
             .put(XPackSettings.REMOTE_CLUSTER_CLIENT_SSL_ENABLED.getKey(), false)
             .build();
-        final List<Tuple<Map<String, String>, ActionListener<Void>>> authentications = new ArrayList<>();
         final RemoteClusterAuthenticationService authenticationService = new RemoteClusterAuthenticationService() {
             @Override
             public void authenticate(String action, TransportRequest request, ActionListener<Authentication> listener) {
@@ -194,7 +285,7 @@ public class SecurityNetty4TransportTests extends ESTestCase {
 
             @Override
             public void authenticateHeaders(Map<String, String> headers, ActionListener<Void> listener) {
-                authentications.add(new Tuple<>(headers, listener));
+                headerAuthenticator.accept(headers, listener);
             }
         };
         final ThreadPool threadPool = new TestThreadPool(getTestName());
@@ -225,43 +316,19 @@ public class SecurityNetty4TransportTests extends ESTestCase {
                     true
                 )
             );
-            final String credentials = "c";
-            final ThreadContext threadContextB = new ThreadContext(Settings.EMPTY);
-            threadContextB.putHeader(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials);
-            threadContextB.putHeader("padding", randomAlphaOfLength(randomIntBetween(128, 1024)));
-            final BytesReference bytes = CompositeBytesReference.of(
-                serializeRequest(randomNonNegativeLong(), new ThreadContext(Settings.EMPTY)),
-                serializeRequest(randomNonNegativeLong(), threadContextB)
-            );
-            pipeline.handleBytes(
-                new FakeTcpChannel(true, RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE, new AtomicReference<>()),
-                ReleasableBytesReference.wrap(bytes)
-            );
-            assertThat(authentications, hasSize(2));
-            assertThat(authentications.get(0).v1(), anEmptyMap());
-            assertThat(
-                authentications.get(1).v1(),
-                equalTo(Map.of(RemoteClusterPortSettings.CROSS_CLUSTER_ACCESS_CREDENTIALS_HEADER, credentials))
-            );
-            assertThat(channel.config().isAutoRead(), is(false));
-
-            authentications.get(0).v2().onResponse(null);
-            channel.runPendingTasks();
-            assertThat(channel.config().isAutoRead(), is(false));
-
-            authentications.get(1).v2().onResponse(null);
-            channel.runPendingTasks();
-            assertThat(authentications, hasSize(3));
-            assertThat(authentications.get(2).v1(), equalTo(threadContextB.getHeaders()));
-
-            authentications.get(2).v2().onResponse(null);
-            channel.runPendingTasks();
-            assertThat(channel.config().isAutoRead(), is(true));
+            test.accept(channel, pipeline);
             channel.checkException();
         } finally {
             channel.finishAndReleaseAll();
             terminate(threadPool);
         }
+    }
+
+    private static void handleBytes(InboundPipeline pipeline, BytesReference bytes) throws IOException {
+        pipeline.handleBytes(
+            new FakeTcpChannel(true, RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE, new AtomicReference<>()),
+            ReleasableBytesReference.wrap(bytes)
+        );
     }
 
     private static BytesReference serializeRequest(long requestId, ThreadContext threadContext) throws IOException {

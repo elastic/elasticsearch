@@ -49,6 +49,7 @@ GradleUtils.extendSourceSet(project, "javaRestTest", "yamlRestTest")
 
 esqlCsvSpecTests {
     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+    specDataYml = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
     packageName = 'org.elasticsearch.xpack.esql.qa.mixed'
     // AbstractMixedClusterEsqlSpecIT is the shared base and supplies no addresses, so each variant names the
     // leaf that pins its coordinator version.

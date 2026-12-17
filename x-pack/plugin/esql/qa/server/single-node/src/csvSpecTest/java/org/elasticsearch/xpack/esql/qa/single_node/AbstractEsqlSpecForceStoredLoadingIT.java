@@ -15,15 +15,15 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Abstract base for per-csv-spec-file test classes that run with
+ * Abstract base for per-category csv-spec test classes that run with
  * {@link MappedFieldType.FieldExtractPreference#STORED} forced on every query.
  * <p>
- * The static {@link #readScriptSpec(String)} method hides
- * {@link EsqlSpecTestCase#readScriptSpec(String)} and applies the stored-loading
+ * The static {@link #readCategory(String)} method hides
+ * {@link EsqlSpecTestCase#readCategory(String)} and applies the stored-loading
  * filter: cases tagged {@code requestStored=SKIP} are dropped, and cases tagged
  * {@code requestStored=IGNORE_ORDER} have {@code ignoreOrder} set to {@code true}.
- * Generated subclasses call this method from their {@code @ParametersFactory}
- * factory via the unqualified name, so Java's static-method hiding ensures the
+ * Generated subclasses call {@code readCategory(...)} from their {@code @ParametersFactory}
+ * via the unqualified name, so Java's static-method hiding ensures the
  * filtering version is always used.
  */
 public abstract class AbstractEsqlSpecForceStoredLoadingIT extends AbstractEsqlSpecIT {
@@ -55,11 +55,15 @@ public abstract class AbstractEsqlSpecForceStoredLoadingIT extends AbstractEsqlS
     }
 
     /**
-     * Loads the single spec file and filters out cases that cannot run with forced
-     * stored-field loading. Hides {@link EsqlSpecTestCase#readScriptSpec(String)}.
+     * Reads the category's spec files and applies the stored-loading filter. Hides
+     * {@link EsqlSpecTestCase#readCategory(String)} so that generated classes, which call
+     * {@code readCategory(...)} without qualification, pick up this filtered version.
      */
-    protected static List<Object[]> readScriptSpec(String specFile) throws Exception {
-        List<Object[]> orig = EsqlSpecTestCase.readScriptSpec(specFile);
+    protected static List<Object[]> readCategory(String category) throws Exception {
+        return applyStoredFilter(EsqlSpecTestCase.readCategory(category));
+    }
+
+    private static List<Object[]> applyStoredFilter(List<Object[]> orig) {
         List<Object[]> specs = new ArrayList<>(orig.size());
         for (Object[] s : orig) {
             CsvTestCase testCase = (CsvTestCase) s[4];

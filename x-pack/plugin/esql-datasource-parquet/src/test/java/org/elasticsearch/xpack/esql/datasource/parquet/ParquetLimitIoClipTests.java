@@ -130,6 +130,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         MessageType schema = threeColumnSchema();
         ParquetFormatReader.IndexColumnPaths unlimited = ParquetFormatReader.computeIndexColumnPaths(
             false,
+            Set.of(),
             false,
             null,
             null,
@@ -139,7 +140,15 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         assertTrue(unlimited.columnIndexPaths().isEmpty());
         assertTrue(unlimited.offsetIndexPaths().isEmpty());
 
-        ParquetFormatReader.IndexColumnPaths limited = ParquetFormatReader.computeIndexColumnPaths(false, false, null, null, schema, 1);
+        ParquetFormatReader.IndexColumnPaths limited = ParquetFormatReader.computeIndexColumnPaths(
+            false,
+            Set.of(),
+            false,
+            null,
+            null,
+            schema,
+            1
+        );
         assertTrue("LIMIT must not fetch ColumnIndex", limited.columnIndexPaths().isEmpty());
         assertEquals(Set.of("a", "b", "c"), limited.offsetIndexPaths());
     }
@@ -1839,7 +1848,7 @@ public class ParquetLimitIoClipTests extends ESTestCase {
         }
     }
 
-    private static final class RecordingStorageObject extends AbstractTestStorageObject {
+    static final class RecordingStorageObject extends AbstractTestStorageObject {
         private final byte[] data;
         final List<long[]> gets = new CopyOnWriteArrayList<>();
         final AtomicInteger liveAsyncBytes = new AtomicInteger();

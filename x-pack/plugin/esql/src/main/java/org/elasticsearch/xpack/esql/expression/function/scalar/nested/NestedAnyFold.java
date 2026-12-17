@@ -81,7 +81,7 @@ public final class NestedAnyFold {
     }
 
     private void add(ExpressionEvaluator body, Page elements, int[] elementsPerRow) {
-        int total = 0;
+        long total = 0;
         for (int row = 0; row < elementsPerRow.length; row++) {
             if (elementsPerRow[row] < 0) {
                 throw new IllegalArgumentException("NESTED_ANY got [" + elementsPerRow[row] + "] elements for row [" + row + "]");

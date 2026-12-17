@@ -136,6 +136,18 @@ public class NestedAnyFoldTests extends ComputeTestCase {
         }
     }
 
+    public void testElementCountsThatOverflowAnIntAreRefused() {
+        BlockFactory blockFactory = blockFactory();
+        try (BooleanBlock results = results(blockFactory, List.of(TRUE)); ExpressionEvaluator body = new HandBack()) {
+            Page elements = new Page(results);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> NestedAnyFold.fold(blockFactory, body, elements, new int[] { Integer.MAX_VALUE, Integer.MAX_VALUE, 3 })
+            );
+            assertThat(e.getMessage(), equalTo("NESTED_ANY got [1] elements for rows holding [4294967297]"));
+        }
+    }
+
     public void testARowOfFewerThanNoElementsIsRefused() {
         BlockFactory blockFactory = blockFactory();
         try (BooleanBlock results = results(blockFactory, List.of(TRUE)); ExpressionEvaluator body = new HandBack()) {

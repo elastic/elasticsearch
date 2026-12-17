@@ -1173,6 +1173,31 @@ public class ParquetListExpandTests extends ESTestCase {
             .orElseThrow();
     }
 
+    /**
+     * The pages of the file do not end a page of rows: one has fewer rows than the batch size only to end where a file row
+     * does, or with the row group. The row before the end of a page of the file is not kept to be repeated either.
+     */
+    public void testPagesOfTheFileDoNotEndAPageOfRows() throws IOException {
+        List<List<Elem>> rows = randomRows(between(400, 600), true);
+        // One row group, and pages of a few rows in every leaf.
+        byte[] file = write("standard", rows, between(2, 6), rows.size(), i -> "c" + i);
+        List<String> columns = List.of("id", "items.x", "items.s");
+        int batchSize = 100;
+        List<Integer> sizes = new ArrayList<>();
+        try (CloseableIterator<Page> pages = reader(X, S).read(storage(file), context(columns, batchSize))) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                sizes.add(page.getPositionCount());
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(expected(rows, columns, i -> true).size(), sizes.stream().mapToInt(Integer::intValue).sum());
+        for (int size : sizes.subList(0, sizes.size() - 1)) {
+            // A row has five elements at most, so a row starts that close to the end of a full page.
+            assertThat(size, greaterThan(batchSize - 5));
+        }
+    }
+
     private ParquetFormatReader reader(DatasetField... children) {
         return new ParquetFormatReader(blockFactory).withExpansion(List.of(elements("items", List.of(children))));
     }

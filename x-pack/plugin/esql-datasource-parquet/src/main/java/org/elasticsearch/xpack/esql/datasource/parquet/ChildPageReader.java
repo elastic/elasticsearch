@@ -16,12 +16,14 @@ import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayDeque;
 
 /**
  * The pages of one leaf below a list, as pages of a flat column with one position per list entry, so that
@@ -48,6 +50,9 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows;
     private final Entries entries;
+    /** The pages {@link #readAhead} took the levels out of, for {@link #readPage} to give. */
+    private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
+    private boolean keptEarlier;
 
     /**
      * @param listDepth how many lists the list whose entries are the positions is in, itself included
@@ -105,9 +110,48 @@ final class ChildPageReader implements PageReader, Releasable {
         return totalLevels;
     }
 
+    /**
+     * Takes the levels out of the next page while the values of the pages before it are still to be decoded, so that a
+     * batch can go on over the end of a page. Such a page keeps bytes of its own: reading it must not overwrite theirs.
+     *
+     * @return {@code false} after the last page
+     */
+    boolean readAhead() {
+        DataPage page;
+        if (pages instanceof PrefetchedPageReader prefetched) {
+            keptEarlier = true;
+            page = flattened(prefetched.readPageKeepingEarlier());
+        } else {
+            page = flattened(pages.readPage());
+        }
+        if (page == null) {
+            return false;
+        }
+        ahead.add(page);
+        return true;
+    }
+
+    /** How many pages {@link #readAhead} read that {@link #readPage} has not given yet. */
+    int pagesAhead() {
+        return ahead.size();
+    }
+
     @Override
     public DataPage readPage() {
-        DataPage page = pages.readPage();
+        DataPage next = ahead.poll();
+        if (next != null) {
+            return next;
+        }
+        // Whoever decodes the values asks for a page when it is done with the one before, the last of those read ahead.
+        if (keptEarlier && pages instanceof PrefetchedPageReader prefetched) {
+            prefetched.releaseEarlier();
+            keptEarlier = false;
+        }
+        return flattened(pages.readPage());
+    }
+
+    @Nullable
+    private DataPage flattened(@Nullable DataPage page) {
         if (page == null) {
             assert allPagesRead() : "[" + name + "] has [" + levelsRead + "] of [" + totalLevels + "] entries";
             return null;

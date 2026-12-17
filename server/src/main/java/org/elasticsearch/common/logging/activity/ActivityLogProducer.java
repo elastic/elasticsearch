@@ -69,8 +69,7 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     default ESLogMessage produceCommon(Context context, String prefix, ActionLoggingFields additionalFields) {
         var fields = new ESLogMessage();
         fields.withFields(additionalFields.logFields());
-        String opaqueId = context.getOpaqueId();
-        fields.field(X_OPAQUE_ID_FIELD, opaqueId);
+        fields.field(X_OPAQUE_ID_FIELD, context.getOpaqueId());
         context.getKibanaContext().ifPresent(kibana -> QueryLogging.addKibanaContext(fields, kibana));
         fields.field(TRACE_ID_FIELD, context.getTraceId());
         long tookInNanos = context.getTookInNanos();

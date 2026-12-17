@@ -121,6 +121,6 @@ teardown:
   - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.id: { type: keyword } }
   - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.type: { type: keyword } }
   - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.name: { type: keyword } }
-  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.id: { type: keyword } }
+  - match: { $body.$idx.mappings.properties.kibana.properties.execution_context.properties.leaf.properties.id: { type: keyword, index: false } }
   - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.type: { type: keyword } }
   - match: { $body.$idx.mappings.properties.kibana.properties.object.properties.id: { type: keyword } }

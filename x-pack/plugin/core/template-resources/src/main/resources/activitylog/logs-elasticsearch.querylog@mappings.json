@@ -96,7 +96,8 @@
                       "type": "keyword"
                     },
                     "id": {
-                      "type": "keyword"
+                      "type": "keyword",
+                      "index": false
                     }
                   }
                 }

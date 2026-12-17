@@ -19,8 +19,8 @@ import java.util.Map;
  * Which dataset, read through which data source, a cached fact belongs to - the part of every address in
  * these stores that is a property of the dataset rather than of a file or of a read.
  * <p>
- * Six {@code long}s behind one reference. It is NOT shared one instance across the keys of a dataset: the
- * resolver derives it per mint site, because the participant fold includes
+ * Eight {@code long}s behind one reference: three compared pairs, and the derived producer pair. It is NOT shared
+ * one instance across the keys of a dataset: the resolver derives it per mint site, because the participant fold includes
  * {@code formatConfigIdentity(objectName, config)} and that resolves a reader per object name. Hoisting it
  * to one instance per resolve is a separate change.
  *
@@ -45,6 +45,9 @@ import java.util.Map;
  * for no caller. Flat primitives rather than nested value types because a probe then dereferences one
  * shared object instead of walking a chain, and opaque rather than public because nothing needs the
  * value - the two goals do not conflict here.
+ * <p>
+ * The exception is the producer pair: not compared, because it folds a subset of the participants' inputs, and
+ * read only by the reconcile, which matches it against the token a scan statistics contribution carries.
  * <p>
  * 128 bits per pair, for the reason {@link FileSetFingerprint}
  * gives: a collision serves one dataset's record to another, which is a wrong answer and not a slow path.
@@ -81,15 +84,29 @@ public final class DatasetIdentity {
     private final long sourceLo;
     private final long participantsHi;
     private final long participantsLo;
+    /** See {@link #producer()}. Derived from inputs the participant lanes already fold, so not compared. */
+    private final long producerHi;
+    private final long producerLo;
     private final int hash;
 
-    private DatasetIdentity(long datasetHi, long datasetLo, long sourceHi, long sourceLo, long participantsHi, long participantsLo) {
+    private DatasetIdentity(
+        long datasetHi,
+        long datasetLo,
+        long sourceHi,
+        long sourceLo,
+        long participantsHi,
+        long participantsLo,
+        long producerHi,
+        long producerLo
+    ) {
         this.datasetHi = datasetHi;
         this.datasetLo = datasetLo;
         this.sourceHi = sourceHi;
         this.sourceLo = sourceLo;
         this.participantsHi = participantsHi;
         this.participantsLo = participantsLo;
+        this.producerHi = producerHi;
+        this.producerLo = producerLo;
         this.hash = computeHash();
     }
 
@@ -113,7 +130,34 @@ public final class DatasetIdentity {
         MurmurHash3.Hash128 dataset = fold(definitionVersion);
         MurmurHash3.Hash128 source = fold(secretIdentity);
         MurmurHash3.Hash128 participants = fold(storageIdentity, formatIdentity, coordinatorIdentity);
-        return new DatasetIdentity(dataset.h1, dataset.h2, source.h1, source.h2, participants.h1, participants.h2);
+        MurmurHash3.Hash128 producer = fold(storageIdentity, coordinatorIdentity);
+        return new DatasetIdentity(
+            dataset.h1,
+            dataset.h2,
+            source.h1,
+            source.h2,
+            participants.h1,
+            participants.h2,
+            producer.h1,
+            producer.h2
+        );
+    }
+
+    /**
+     * The token a scan statistics contribution carries to say which source produced it (see
+     * {@link ExternalStats#SOURCE_IDENTITY_KEY}): the storage and coordinator participants, without the format reader's,
+     * which the config fingerprint already separates. The coordinator's own identity does name the format, so both sides
+     * must reach it from the same config, implied format included. The data node derives it from the same two inputs the resolver folds
+     * here, so a contribution matches only the records of the store that measured it.
+     */
+    public static String producerOf(@Nullable String storageIdentity, @Nullable String coordinatorIdentity) {
+        MurmurHash3.Hash128 producer = fold(storageIdentity, coordinatorIdentity);
+        return ReadConfigFingerprint.render(producer.h1, producer.h2);
+    }
+
+    /** {@link #producerOf} for the inputs this identity was folded from; rendered per call, as only the reconcile asks. */
+    String producer() {
+        return ReadConfigFingerprint.render(producerHi, producerLo);
     }
 
     /**

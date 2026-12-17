@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -18,11 +19,12 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Information about a field in an ES index.
  */
-public class EsField implements Writeable {
+public class EsField implements Writeable, SchemaField<EsField> {
 
     private static final TransportVersion ESQL_SERIALIZE_TIMESERIES_FIELD_TYPE = TransportVersion.fromName(
         "esql_serialize_timeseries_field_type"
@@ -264,6 +266,30 @@ public class EsField implements Writeable {
         return name;
     }
 
+    /** As {@link #getName()}, for a reader that takes the field of any source. */
+    @Override
+    public String name() {
+        return name;
+    }
+
+    /** As {@link #getDataType()}, for a reader that takes the field of any source. */
+    @Override
+    public DataType dataType() {
+        return esDataType;
+    }
+
+    /** A document can lack any field of an index. */
+    @Override
+    public boolean nullable() {
+        return true;
+    }
+
+    /** As {@link #getProperties()}, and empty where that is {@code null}. */
+    @Override
+    public Map<String, EsField> children() {
+        return properties == null ? Map.of() : properties;
+    }
+
     /**
      * The field type
      */
@@ -304,6 +330,40 @@ public class EsField implements Writeable {
     @Nullable
     public Map<String, EsField> getProperties() {
         return properties;
+    }
+
+    /**
+     * Gives each field of a mapping that is a column, in the mapping's order: an object is no column and its fields are, as are
+     * the other forms of a field indexed in more than one way. A field is named by the keys that lead to it, below
+     * {@code parentName} when there is one, and a small number is widened. What is below a field is only walked into where
+     * {@code descend} says so, and a field that is not walked into is given as it is.
+     *
+     * @param columns takes the name of what holds the field, which is {@code null} at the top, the field's full name, and the field
+     */
+    public static void forEachMappedField(
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Predicate<EsField> descend,
+        TriConsumer<String, String, EsField> columns
+    ) {
+        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
+            EsField field = entry.getValue();
+            if (field == null) {
+                continue;
+            }
+            String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
+            // The properties and not the children, which for the parent of nested objects are the fields of those objects
+            Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
+            field = field.withWidenedSmallNumeric();
+            boolean walkInto = descend.test(field);
+            // A field that is not walked into is given whole, whatever its type
+            if (walkInto == false || DataType.isPrimitive(field.getDataType())) {
+                columns.apply(parentName, name, field);
+            }
+            if (walkInto) {
+                forEachMappedField(name, below, descend, columns);
+            }
+        }
     }
 
     /**

@@ -238,29 +238,29 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
     /** {@link RangeEscfSchema} writes ranges without this mapper, so its field names must be the ones this mapper parses. */
     public final void testParseEscfSchemaFieldNames() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // Both bounds are included, as the random bounds may be equal, which an excluded bound would make an empty range
         Tuple<Object, Object> bounds = randomInclusiveBounds();
-        for (boolean includeLower : new boolean[] { true, false }) {
-            for (boolean includeUpper : new boolean[] { true, false }) {
-                ParsedDocument doc = mapper.parse(
-                    source(
-                        b -> b.startObject("field")
-                            .field(RangeEscfSchema.lowerField(includeLower), bounds.v1())
-                            .field(RangeEscfSchema.upperField(includeUpper), bounds.v2())
-                            .endObject()
-                    )
-                );
-                assertNotNull(doc.rootDoc().getField("field"));
-            }
-        }
+        ParsedDocument doc = mapper.parse(
+            source(
+                b -> b.startObject("field")
+                    .field(RangeEscfSchema.lowerField(true), bounds.v1())
+                    .field(RangeEscfSchema.upperField(true), bounds.v2())
+                    .endObject()
+            )
+        );
+        assertNotNull(doc.rootDoc().getField("field"));
     }
 
-    /** A range without one of its bounds leaves the field of that bound absent, which is read as unbounded. */
+    /**
+     * A range without one of its bounds leaves the field of that bound absent, which is read as unbounded. This also parses the
+     * fields of the excluded bounds, one at a time, so that the range is never empty.
+     */
     public final void testParseEscfSchemaFieldNamesWithoutABound() throws IOException {
         Tuple<Object, Object> bounds = randomInclusiveBounds();
-        String lower = RangeEscfSchema.lowerField(randomBoolean());
-        String upper = RangeEscfSchema.upperField(randomBoolean());
-        assertNullBounds(b -> b.startObject("field").field(upper, bounds.v2()).endObject(), true, false);
-        assertNullBounds(b -> b.startObject("field").field(lower, bounds.v1()).endObject(), false, true);
+        for (boolean include : new boolean[] { true, false }) {
+            assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.upperField(include), bounds.v2()).endObject(), true, false);
+            assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.lowerField(include), bounds.v1()).endObject(), false, true);
+        }
     }
 
     public final void testNullField() throws IOException {

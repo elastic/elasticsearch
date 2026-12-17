@@ -131,11 +131,12 @@ final class ChildPageReader implements PageReader, Releasable {
 
     @Override
     public DataPage readPage() {
+        // Whoever decodes the values asks for a page when it is done with the one before.
         DataPage next = ahead.poll();
         if (next != null) {
+            pages.releaseEarliest();
             return next;
         }
-        // Whoever decodes the values asks for a page when it is done with the one before, the last of those read ahead.
         pages.releaseEarlier();
         return flattened(pages.readPage());
     }
@@ -143,7 +144,6 @@ final class ChildPageReader implements PageReader, Releasable {
     @Nullable
     private DataPage flattened(@Nullable DataPage page) {
         if (page == null) {
-            assert allPagesRead() : "[" + name + "] has [" + levelsRead + "] of [" + totalLevels + "] entries";
             return null;
         }
         try {

@@ -16,6 +16,8 @@ import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.values.plain.PlainValuesWriter;
+import org.apache.parquet.compression.CompressionCodecFactory.BytesInputCompressor;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -49,7 +51,10 @@ import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class ListExpanderTests extends ListReadTestCase {
 
@@ -336,8 +341,65 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(page(reps(0, 1), defs(4, 4), 1))
         );
         assertMalformed("[items.y] has [2] entries in the row group after row [100] where [items.x] has [3]", pages, 1);
-        // The constructor fails, so nothing closes the expander: it has to release what it made itself.
-        assertEquals(0, breaker.getUsed());
+    }
+
+    /**
+     * With only the first pages of each column, as a limit fetches them, a column's count says nothing of its pages. A child
+     * that then has fewer entries than a batch of the reference still fails.
+     */
+    public void testChildWithFewerEntriesAmongTheFirstPagesFails() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pagesSaying(400, page(reps(0, 1, 1, 1), defs(4, 4, 4, 4), 1)),
+            "y",
+            pagesSaying(400, page(reps(0, 1), defs(4, 4), 1))
+        );
+        Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
+        try (ListExpander expander = expander(plan(), byName, false, 100, 100, blockFactory)) {
+            assertTrue(expander.nextBatch(64));
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> expander.read(null, expander.rows(), blockFactory)
+            );
+            assertThat(e.getMessage(), containsString("[items.y] has [2] entries where [items.x] has more, after row [100]"));
+        }
+    }
+
+    /** A column whose pages hold fewer entries than it says it has: the count agrees with the other child, the pages do not. */
+    public void testPagesThatEndBeforeTheEntriesOfTheColumnFail() {
+        for (int maxEntries : new int[] { 1, 2, 3, 64 }) {
+            Map<String, PageReader> shortChild = Map.of(
+                "x",
+                pages(page(reps(0, 1, 1, 1), defs(4, 4, 4, 4), 1)),
+                "y",
+                pagesSaying(4, page(reps(0, 1), defs(4, 4), 1))
+            );
+            assertMalformed(
+                "the pages of [items.y] end before the [4] entries it has in the row group after row [100]",
+                shortChild,
+                1,
+                maxEntries
+            );
+            Map<String, PageReader> shortReference = Map.of(
+                "x",
+                pagesSaying(4, page(reps(0, 1), defs(4, 4), 1)),
+                "y",
+                pages(page(reps(0, 1, 1, 1), defs(4, 4, 4, 4), 1))
+            );
+            assertMalformed(
+                "the pages of [items.x] end before the [4] entries it has in the row group after row [100]",
+                shortReference,
+                1,
+                maxEntries
+            );
+        }
+        // Also when the reference has no pages at all, and when the caller only asks whether there is more.
+        Map<String, PageReader> none = Map.of("x", pagesSaying(2), "y", pagesSaying(2));
+        assertMalformed("the pages of [items.x] end before the [2] entries it has in the row group after row [100]", none, 1);
+        try (ListExpander expander = expander(plan(), leaf -> pagesSaying(2), true, 1, 100, blockFactory)) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, expander::hasMore);
+            assertThat(e.getMessage(), containsString("the pages of [items.x] end before the [2] entries"));
+        }
     }
 
     public void testValueWhereTheReferenceHasNoElementFails() {
@@ -457,7 +519,6 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
-    /** A null or empty list is the one entry of its row. An entry that goes on in that row is no list any writer makes. */
     /**
      * Two children that have no element at an entry, each for another reason: no list, an empty list or a null element. The
      * rows would be the same, but the file says two things of one list.
@@ -661,6 +722,7 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A null or empty list is the one entry of its row. An entry that goes on in that row is no list any writer makes. */
     public void testListWithoutElementsThatGoesOnFails() {
         for (int def : new int[] { NULL_LIST, EMPTY_LIST }) {
             String expected = "[items.x] has no list in row [102] and goes on in it";
@@ -973,6 +1035,135 @@ public class ListExpanderTests extends ListReadTestCase {
             }
             assertEquals(reps.size(), read);
         }
+    }
+
+    /**
+     * Pages from the reader of a real file, which decompresses each page into the buffer of the one before. A batch covers
+     * several pages, so their levels are read ahead of the values: the values must still be those of each page, and the
+     * buffers kept for that must be released as the values are decoded, not when the row group ends.
+     */
+    public void testReadsAheadInPagesThatShareABuffer() throws IOException {
+        int pageCount = between(30, 40);
+        int perPage = 512;
+        List<DataPageV1> x = new ArrayList<>();
+        List<DataPageV1> y = new ArrayList<>();
+        int[] reps = new int[perPage];
+        int[] defs = new int[perPage];
+        for (int e = 0; e < perPage; e++) {
+            reps[e] = e % 4 == 0 ? 0 : 1;
+            defs[e] = VALUE;
+        }
+        for (int p = 0; p < pageCount; p++) {
+            x.add(v1(reps, defs, (long) p * perPage));
+            y.add(v1(reps, defs, 1_000_000L + (long) p * perPage));
+        }
+        int rows = pageCount * perPage / 4;
+        int maxEntries = between(2, 4) * perPage + between(0, 100);
+        List<String> expected = expandFake(
+            Map.of("x", new FakePages(List.copyOf(x)), "y", new FakePages(List.copyOf(y))),
+            rows,
+            maxEntries
+        );
+        assertEquals(pageCount * perPage, expected.size());
+        long pageBytes = x.get(0).getBytes().size();
+
+        PlainCompressionCodecFactory codecs = new PlainCompressionCodecFactory();
+        try {
+            // To the end: the values, and what stays charged while the pages go by.
+            try (PrefetchedPageReader px = gzipped(codecs, x); PrefetchedPageReader py = gzipped(codecs, y)) {
+                Map<String, PageReader> pages = Map.of("x", px, "y", py);
+                Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
+                List<String> out = new ArrayList<>();
+                try (ListExpander expander = expander(plan(), byName, true, rows, 0, blockFactory)) {
+                    int row = 0;
+                    while (expander.nextBatch(maxEntries)) {
+                        try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
+                            for (int i = 0; i < expanded.rows().length; i++) {
+                                out.add(
+                                    (row + expanded.rows()[i])
+                                        + ": "
+                                        + List.of(value(expanded.children()[0], i), value(expanded.children()[1], i))
+                                );
+                            }
+                        }
+                        row += expander.rows();
+                        // Each child holds the page it decodes and the ones a batch reads ahead of it.
+                        assertThat(breaker.getUsed(), lessThan(2 * 8 * pageBytes));
+                    }
+                }
+                assertEquals(expected, out);
+            }
+            assertEquals(0, breaker.getUsed());
+            // Closed in the middle, with pages read ahead: they are released then.
+            try (PrefetchedPageReader px = gzipped(codecs, x); PrefetchedPageReader py = gzipped(codecs, y)) {
+                Map<String, PageReader> pages = Map.of("x", px, "y", py);
+                Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
+                try (ListExpander expander = expander(plan(), byName, true, rows, 0, blockFactory)) {
+                    assertTrue(expander.nextBatch(maxEntries));
+                    expander.read(null, expander.rows(), blockFactory).close();
+                    assertTrue(expander.nextBatch(maxEntries));
+                    assertThat(breaker.getUsed(), greaterThan(3 * pageBytes));
+                }
+            }
+            assertEquals(0, breaker.getUsed());
+        } finally {
+            codecs.release();
+        }
+    }
+
+    private PrefetchedPageReader gzipped(PlainCompressionCodecFactory codecs, List<DataPageV1> pages) throws IOException {
+        BytesInputCompressor compressor = codecs.getCompressor(CompressionCodecName.GZIP);
+        List<PrefetchedPageReader.CompressedPage> compressed = new ArrayList<>();
+        long total = 0;
+        for (DataPageV1 page : pages) {
+            total += page.getValueCount();
+            compressed.add(
+                new PrefetchedPageReader.CompressedPage(
+                    new DataPageV1(
+                        BytesInput.copy(compressor.compress(page.getBytes())),
+                        page.getValueCount(),
+                        page.getUncompressedSize(),
+                        page.getStatistics(),
+                        page.getRlEncoding(),
+                        page.getDlEncoding(),
+                        page.getValueEncoding()
+                    ),
+                    -1L
+                )
+            );
+        }
+        return new PrefetchedPageReader(codecs.getDecompressor(CompressionCodecName.GZIP), breaker, compressed, null, total);
+    }
+
+    /** The file row of each output row is an array as long as the batch, and charged like the blocks beside it. */
+    public void testRowsOfABatchAreCharged() {
+        int count = 20_000;
+        int[] reps = new int[count];
+        int[] defs = new int[count];
+        Arrays.fill(defs, VALUE);
+        Arrays.fill(reps, 1);
+        reps[0] = 0;
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(items("optional int64 x;")), request(), FILE).plan();
+        long before;
+        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), true, 1, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(count));
+            before = breaker.getUsed();
+            try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
+                assertEquals(count, expanded.rows().length);
+                assertThat(breaker.getUsed() - before, greaterThanOrEqualTo((long) count * Integer.BYTES));
+            }
+            assertThat(breaker.getUsed(), lessThanOrEqualTo(before));
+        }
+        // A breaker with room for the levels and not for the rows trips, and keeps nothing.
+        CircuitBreaker limited = new LimitedBreaker("limited", ByteSizeValue.ofBytes(before + (long) count * Integer.BYTES - 1));
+        BlockFactory factory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(limited).build();
+        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), true, 1, 0, factory)) {
+            assertTrue(expander.nextBatch(count));
+            long held = limited.getUsed();
+            expectThrows(CircuitBreakingException.class, () -> expander.read(null, expander.rows(), factory));
+            assertEquals(held, limited.getUsed());
+        }
+        assertEquals(0, limited.getUsed());
     }
 
     /** Damage in a later page of a batch is found as in its first: one child has no element where the other has one. */

@@ -161,7 +161,7 @@ public final class ExpansionRequest {
 
     /** The list to expand inside each element of this one, named {@code <column>.<path>}, or {@code null}. */
     @Nullable
-    public ExpansionRequest inner() {
+    ExpansionRequest inner() {
         return inner;
     }
 

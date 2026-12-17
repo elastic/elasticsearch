@@ -772,6 +772,17 @@ public class ExpansionPlanTests extends ESTestCase {
         assertNull(top.plan());
     }
 
+    /** Beside a value whose name has the same dots, the repeated group is the list: the value is no list to expand. */
+    public void testRepeatedGroupIsTakenOverAValueOfTheSameName() {
+        String fields = "optional int64 x; optional int64 a.parts; optional group a { repeated group parts { optional int64 n; } }";
+        DatasetField a = DatasetField.struct("a", true, Map.of("parts", parts(value("n", DataType.LONG))));
+        Resolved resolved = resolveItems(collection("standard", fields, false), value("x", DataType.LONG), a);
+        ExpansionPlan plan = resolved.plan();
+        assertEquals(List.of("items", "items.a.parts"), plan.steps().stream().map(ExpansionPlan.Step::column).toList());
+        assertEquals(List.of("x", "a.parts.n"), readChildren(plan));
+        assertNullReasons(resolved);
+    }
+
     public void testListInsideARepeatedFieldOfTheElementEndsTheChain() {
         String inner = "repeated group r { " + list("optional", "parts", "standard", "optional int64 n;") + " }";
         DatasetField r = DatasetField.struct("r", true, Map.of("parts", parts(value("n", DataType.LONG))));

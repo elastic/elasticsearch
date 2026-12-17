@@ -51,11 +51,14 @@ final class ListExpander implements Releasable {
      * @param lastRowGoesOn whether the last kept row may go on in the next batch, so that its other columns are needed again
      * @param removedEntries how many entries were in rows that were not kept
      * @param failedElements how many elements of the kept rows were dropped for a value that could not be converted
+     * @param rowsCharge    what {@code rows} is charged to the breaker, released with the batch
      */
-    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn, int removedEntries, int failedElements) implements Releasable {
+    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn, int removedEntries, int failedElements, Releasable rowsCharge)
+        implements
+            Releasable {
         @Override
         public void close() {
-            Releasables.close(children);
+            Releasables.close(Releasables.wrap(children), rowsCharge);
         }
     }
 
@@ -66,7 +69,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, LIST_DEPTH, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, plan.innermost().depth(), breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -86,6 +89,9 @@ final class ListExpander implements Releasable {
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);
+            }
+            if (allPages && starts.size() < enough && pages.allPagesRead() == false) {
+                throw endsEarly(this);
             }
             return starts.size();
         }
@@ -160,6 +166,7 @@ final class ListExpander implements Releasable {
      */
     private final class ConvertedChild extends Child {
         private final ColumnInfo info;
+        @Nullable
         private final SkipWarnings coercion;
         /** Told the position of each value that could not be converted, when the read drops their elements. */
         @Nullable
@@ -171,7 +178,7 @@ final class ListExpander implements Releasable {
             PageReader pages,
             ColumnInfo info,
             CircuitBreaker breaker,
-            SkipWarnings coercion,
+            @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink,
             @Nullable IntConsumer failedPositions
         ) {
@@ -246,10 +253,10 @@ final class ListExpander implements Releasable {
         }
     }
 
-    /** The one list this expands is in no other. */
-    private static final int LIST_DEPTH = 1;
+    private static final String ROWS_LABEL = "parquet list rows";
 
     private final ExpansionPlan plan;
+    private final CircuitBreaker breaker;
     private final String fileLocation;
     private final long rowsInGroup;
     private final long rowsBeforeGroup;
@@ -304,6 +311,7 @@ final class ListExpander implements Releasable {
         @Nullable Consumer<String> informationalWarningSink
     ) {
         this.plan = plan;
+        this.breaker = breaker;
         this.fileLocation = fileLocation;
         this.rowsInGroup = rowsInGroup;
         this.rowsBeforeGroup = rowsBeforeGroup;
@@ -487,12 +495,15 @@ final class ListExpander implements Releasable {
      */
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
-        int[] rowOf = new int[entries];
-        KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.None.NONE : entriesOf(keptRows, keptCount, rowOf);
+        long rowBytes = (long) entries * Integer.BYTES;
+        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
+        Releasable rowsCharge = () -> breaker.addWithoutBreaking(-rowBytes);
         failed.clear();
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
+            int[] rowOf = new int[entries];
+            KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.None.NONE : entriesOf(keptRows, keptCount, rowOf);
             // The levels of the batch first, of every child, and every check of them: no value of a damaged file is decoded or
             // converted, so none fails the read in another way or warns.
             children.forEach(this::checkLevels);
@@ -526,13 +537,14 @@ final class ListExpander implements Releasable {
                 outputRows,
                 rowMayContinue && lastRowKept,
                 entries - kept.count(),
-                failed.cardinality()
+                failed.cardinality(),
+                rowsCharge
             );
             success = true;
             return expanded;
         } finally {
             if (success == false) {
-                Releasables.close(blocks);
+                Releasables.close(Releasables.wrap(blocks), rowsCharge);
             }
         }
     }
@@ -692,6 +704,16 @@ final class ListExpander implements Releasable {
 
     private IllegalArgumentException goesOnWithoutList(long row) {
         return malformed("[%s] has no list in row [%d] and goes on in it", reference.name, row);
+    }
+
+    /** A leaf whose pages hold fewer entries than its column says it has in the row group. */
+    private IllegalArgumentException endsEarly(Leaf leaf) {
+        return malformed(
+            "the pages of [%s] end before the [%d] entries it has in the row group after row [%d]",
+            leaf.name,
+            leaf.pages.getTotalValueCount(),
+            rowsBeforeGroup
+        );
     }
 
     private IllegalArgumentException startsInsideRow(String name) {

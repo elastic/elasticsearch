@@ -65,31 +65,47 @@ public final class RowRepeater implements Releasable {
         // An Arrow block's vector is a view that does not keep the block's buffers, so its strings are copied.
         if (block instanceof BytesRefBlock strings && block instanceof BytesRefArrowBufBlock == false) {
             OrdinalBytesRefBlock encoded = strings.asOrdinals();
-            if (encoded != null && usesDensely(encoded.getOrdinalsBlock(), encoded.getDictionaryVector())) {
-                return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
-            }
-            BytesRefVector vector = strings.asVector();
-            if (encoded == null && vector != null && vector.isConstant() == false && OrdinalBytesRefBlock.isDense(rows.length, rowCount)) {
-                return withDictionary(rowOrdinals(), vector);
+            if (encoded != null) {
+                if (usesDensely(encoded.getOrdinalsBlock(), encoded.getDictionaryVector())) {
+                    return withDictionary(repeat(encoded.getOrdinalsBlock()), encoded.getDictionaryVector());
+                }
+            } else {
+                BytesRefVector vector = strings.asVector();
+                if (vector != null
+                    && vector.isConstant() == false
+                    && OrdinalBytesRefBlock.isDense(rows.length, vector.getPositionCount())) {
+                    return withDictionary(rowOrdinals(), vector);
+                }
             }
         }
         return block.filter(true, rows);
     }
 
+    /** Rows counted between density checks in {@link #usesDensely}. */
+    private static final int DENSITY_CHUNK = 256;
+
     /**
      * Whether the output has enough values for the dictionary's size, as {@link OrdinalBytesRefBlock#isDense} counts a block's.
-     * What groups or evaluates by dictionary entry does work for every entry, so a dictionary that the output barely uses
-     * costs more than copying the few strings.
+     * What groups by dictionary entry does work for every entry, so a dictionary that the output barely uses costs more than
+     * copying the few strings. It is the rule the Parquet reader applies to a filtered dictionary column, counted the same
+     * way: between chunks, so that it stops once the output is dense.
      */
     private boolean usesDensely(IntBlock ordinals, BytesRefVector dictionary) {
+        int dictionarySize = dictionary.getPositionCount();
         if (ordinals.asVector() != null) {
-            return OrdinalBytesRefBlock.isDense(rows.length, dictionary.getPositionCount());
+            return OrdinalBytesRefBlock.isDense(rows.length, dictionarySize);
         }
         long values = 0;
-        for (int row : rows) {
-            values += ordinals.getValueCount(row);
+        for (int start = 0; start < rows.length; start += DENSITY_CHUNK) {
+            int end = Math.min(start + DENSITY_CHUNK, rows.length);
+            for (int i = start; i < end; i++) {
+                values += ordinals.getValueCount(rows[i]);
+            }
+            if (OrdinalBytesRefBlock.isDense(values, dictionarySize)) {
+                return true;
+            }
         }
-        return OrdinalBytesRefBlock.isDense(values, dictionary.getPositionCount());
+        return false;
     }
 
     private static Block withDictionary(Block ordinals, BytesRefVector dictionary) {

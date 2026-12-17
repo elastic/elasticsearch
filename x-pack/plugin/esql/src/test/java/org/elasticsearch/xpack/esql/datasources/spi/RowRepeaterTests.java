@@ -36,6 +36,8 @@ import java.util.List;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class RowRepeaterTests extends ComputeTestCase {
@@ -81,7 +83,8 @@ public class RowRepeaterTests extends ComputeTestCase {
             arrow.setSafe(0, "a".getBytes(StandardCharsets.UTF_8));
             arrow.setSafe(1, "bb".getBytes(StandardCharsets.UTF_8));
             arrow.setValueCount(2);
-            int[] rows = { 0, 0, 1 };
+            // Enough rows for the two strings to be kept as a dictionary, were the vector one that keeps them.
+            int[] rows = { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1 };
             BytesRefBlock repeated;
             try (BytesRefBlock block = BytesRefArrowBufBlock.of(arrow, factory); RowRepeater repeater = new RowRepeater(factory, rows, 2)) {
                 repeated = (BytesRefBlock) repeater.repeat(block);
@@ -89,9 +92,9 @@ public class RowRepeaterTests extends ComputeTestCase {
             arrow.clear();
             try (repeated) {
                 BytesRef scratch = new BytesRef();
-                assertThat(repeated.getBytesRef(0, scratch).utf8ToString(), equalTo("a"));
-                assertThat(repeated.getBytesRef(1, scratch).utf8ToString(), equalTo("a"));
-                assertThat(repeated.getBytesRef(2, scratch).utf8ToString(), equalTo("bb"));
+                for (int i = 0; i < rows.length; i++) {
+                    assertThat(repeated.getBytesRef(i, scratch).utf8ToString(), equalTo(rows[i] == 0 ? "a" : "bb"));
+                }
             }
         }
     }
@@ -198,14 +201,57 @@ public class RowRepeaterTests extends ComputeTestCase {
         }
     }
 
+    /** The source's vector is the result's dictionary, and stays after the source is closed. */
     public void testRepeatedBlockOutlivesItsSource() {
         BlockFactory factory = blockFactory();
+        int[] rows = { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1 };
         Block repeated;
-        try (BytesRefBlock source = strings(factory, "a", "b"); RowRepeater repeater = new RowRepeater(factory, new int[] { 0, 1, 1 }, 2)) {
+        try (BytesRefBlock source = strings(factory, "a", "b"); RowRepeater repeater = new RowRepeater(factory, rows, 2)) {
             repeated = repeater.repeat(source);
         }
         try (repeated) {
-            assertThat(BlockTestUtils.valuesAtPositions(repeated, 0, 3), equalTo(List.of(ref("a"), ref("b"), ref("b"))));
+            assertThat(repeated, instanceOf(OrdinalBytesRefBlock.class));
+            for (int i = 0; i < rows.length; i++) {
+                assertThat(BlockTestUtils.valuesAtPositions(repeated, i, i + 1), equalTo(List.of(ref(rows[i] == 0 ? "a" : "b"))));
+            }
+        }
+    }
+
+    /** Density counts values, not rows: nulls give a dictionary nothing to do, and a row can hold several values. */
+    public void testDensityCountsValues() {
+        BlockFactory factory = blockFactory();
+        // Twenty output rows over five entries, but two values: copied.
+        int[] nullRows = IntStream.range(0, 20).map(i -> i / 2).toArray();
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "b", "c", "d", "e");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(10);
+            RowRepeater repeater = new RowRepeater(factory, nullRows, 10)
+        ) {
+            for (int row = 0; row < 9; row++) {
+                ordinals.appendNull();
+            }
+            ordinals.appendInt(0);
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertThat(repeated, not(instanceOf(OrdinalBytesRefBlock.class)));
+                assertMatchesFilter(repeater, block, nullRows);
+            }
+        }
+        // Eight output rows over six entries, but twenty-four values: the dictionary is kept.
+        int[] manyValued = IntStream.range(0, 8).map(i -> i / 2).toArray();
+        try (
+            BytesRefBlock dictionary = strings(factory, "a", "b", "c", "d", "e", "f");
+            IntBlock.Builder ordinals = factory.newIntBlockBuilder(4);
+            RowRepeater repeater = new RowRepeater(factory, manyValued, 4)
+        ) {
+            for (int row = 0; row < 4; row++) {
+                ordinals.beginPositionEntry().appendInt(row).appendInt(row + 1).appendInt(row + 2).endPositionEntry();
+            }
+            dictionary.asVector().incRef();
+            try (Block block = new OrdinalBytesRefBlock(ordinals.build(), dictionary.asVector()); Block repeated = repeater.repeat(block)) {
+                assertThat(((OrdinalBytesRefBlock) repeated).getDictionaryVector(), sameInstance(dictionary.asVector()));
+                assertMatchesFilter(repeater, block, manyValued);
+            }
         }
     }
 

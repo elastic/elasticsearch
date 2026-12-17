@@ -497,7 +497,13 @@ public class ParquetListExpandTests extends ESTestCase {
 
     /** The strings of the other columns are not copied for each element. */
     public void testRepeatedStringsAreShared() throws IOException {
-        byte[] file = write("standard", Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"))), 20_000, 50, i -> "c" + i);
+        byte[] file = write(
+            "standard",
+            Collections.nCopies(20, List.of(new Elem(1L, "s"), new Elem(2L, "t"), new Elem(3L, "u"))),
+            20_000,
+            50,
+            i -> "c" + i
+        );
         try (CloseableIterator<Page> pages = reader(X).read(storage(file), context(List.of("code", "items.x"), 100))) {
             Page page = pages.next();
             try {
@@ -732,8 +738,8 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /**
-     * Where the element holds only lists, the footer counts their values, which is at least one for each element. Here it
-     * counts 200 for 100 elements, and a budget between the two is exceeded.
+     * Where the element holds only lists, the footer counts their values, which is at least one for each element: a budget
+     * below the 100 elements is exceeded.
      */
     public void testDroppedFileWhoseElementsHoldOnlyListsExceedsTheBudget() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional group element { "
@@ -749,7 +755,7 @@ public class ParquetListExpandTests extends ESTestCase {
         });
         ParquetFormatReader reader = (ParquetFormatReader) reader().withDeclaredTypeColumns(Set.of("id"));
         List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true));
-        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(150, false), warnings::add);
+        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(99, false), warnings::add);
         Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows"));
     }
@@ -1011,6 +1017,41 @@ public class ParquetListExpandTests extends ESTestCase {
             Exception e = expectThrows(Exception.class, () -> read(reader(X, S), storage(file), ctx));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.s] has no element in row [1] where [items.x] has one"));
         }
+    }
+
+    /** Two children in one struct of the element, one saying the struct is null where the other has it: every error mode fails. */
+    public void testChildrenDisagreeingOnAStructTheyShareFail() throws IOException {
+        String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional group element { "
+            + "optional group a { optional int64 x; optional int64 y; } } } } }";
+        byte[] structs = writeSchema(schema, 4, 100, (g, i) -> {
+            g.add("id", i);
+            Group a = g.addGroup("items").addGroup("list").addGroup("element").addGroup("a");
+            a.add("x", (long) i);
+            a.add("y", (long) i);
+        });
+        byte[] nullStruct = writeSchema(schema, 4, 100, (g, i) -> {
+            g.add("id", i);
+            Group element = g.addGroup("items").addGroup("list").addGroup("element");
+            if (i != 2) {
+                Group a = element.addGroup("a");
+                a.add("x", (long) i);
+                a.add("y", (long) i);
+            }
+        });
+        byte[] file = spliceLeaf(structs, nullStruct, "y");
+        DatasetField a = DatasetField.struct(
+            "a",
+            true,
+            Map.of("x", DatasetField.value("x", DataType.LONG, true), "y", DatasetField.value("y", DataType.LONG, true))
+        );
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.LENIENT, ErrorPolicy.PERMISSIVE)) {
+            FormatReadContext ctx = contextBuilder(List.of("id", "items.a.x", "items.a.y"), 16).errorPolicy(policy).build();
+            Exception e = expectThrows(ListExpansionException.class, () -> read(reader(a), storage(file), ctx));
+            assertThat(e.getMessage(), containsString("[items.a.x] and [items.a.y] say different things of the struct ["));
+            assertThat(e.getMessage(), containsString("they are both in, in row [3]"));
+        }
+        // Read alone, either child is a file of its own that nothing contradicts.
+        assertEquals(4, read(reader(a), storage(file), context(List.of("items.a.y"), 16)).size());
     }
 
     /**

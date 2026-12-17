@@ -57,7 +57,6 @@ public class OpenAiUnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

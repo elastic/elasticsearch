@@ -57,7 +57,6 @@ public class HuggingFaceUnifiedChatCompletionRequestEntityTests extends ESTestCa
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true

@@ -15,6 +15,7 @@ import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
+import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.parquet.hadoop.ParquetWriter;
@@ -171,6 +172,29 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /** One file of a dataset can hold the column as something else; its rows stay, as they do when a column's type differs. */
+    /**
+     * A file where the column is a struct has no list to expand. A filter in Parquet's own form on a field of that struct is
+     * taken, as the same condition is when it is an expression. One on a child the read asks for is refused in every file.
+     */
+    public void testRawFilterWhereTheFileHasNoListOfStructs() throws IOException {
+        String schema = "message m { optional int32 id; optional group items { optional int64 x; optional int64 y; } }";
+        byte[] file = writeSchema(schema, 20, 20, (g, i) -> {
+            g.add("id", i);
+            g.addGroup("items").append("x", (long) i).append("y", 3L);
+        });
+        FilterCompat.Filter onAnotherField = FilterCompat.get(FilterApi.eq(FilterApi.longColumn("items.y"), 3L));
+        List<String> expected = IntStream.range(0, 20).mapToObj(i -> i + ",null").toList();
+        FormatReader reader = reader(X).withPushedFilter(onAnotherField);
+        assertEquals(expected, read(reader, storage(file), context(List.of("id", "items.x"), 7)));
+
+        FilterCompat.Filter onTheChild = FilterCompat.get(FilterApi.eq(FilterApi.longColumn("items.x"), 3L));
+        IllegalStateException refused = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).withPushedFilter(onTheChild).read(storage(file), context(List.of("id", "items.x"), 7))
+        );
+        assertEquals("a filter on [items.x] cannot be pushed to a read that expands it", refused.getMessage());
+    }
+
     public void testFileWithAnotherShapeGivesOneRowPerFileRow() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional int64 element; } } }";
         byte[] file = writeSchema(schema, 20, 20, (g, i) -> {
@@ -974,6 +998,32 @@ public class ParquetListExpandTests extends ESTestCase {
             () -> reader(X).withPushedFilter(raw).read(storage(file), context(List.of("id", "items.x"), 4))
         );
         assertEquals("a filter on [items.list.element.x] cannot be pushed to a read that expands it", onChild.getMessage());
+
+        // Wherever the child stands in the filter, and by the name a query uses for it too.
+        var child = FilterApi.longColumn("items.list.element.x");
+        var id = FilterApi.intColumn("id");
+        Map<FilterPredicate, String> onTheChild = Map.of(
+            FilterApi.and(FilterApi.eq(child, 3L), FilterApi.eq(id, 1)),
+            "items.list.element.x",
+            FilterApi.and(FilterApi.eq(id, 1), FilterApi.eq(child, 3L)),
+            "items.list.element.x",
+            FilterApi.or(FilterApi.eq(id, 1), FilterApi.lt(child, 3L)),
+            "items.list.element.x",
+            FilterApi.not(FilterApi.gtEq(child, 3L)),
+            "items.list.element.x",
+            FilterApi.in(child, Set.of(1L, 2L)),
+            "items.list.element.x",
+            FilterApi.eq(FilterApi.longColumn("items.x"), 3L),
+            "items.x"
+        );
+        for (Map.Entry<FilterPredicate, String> filter : onTheChild.entrySet()) {
+            FormatReader filtered = reader(X).withPushedFilter(FilterCompat.get(filter.getKey()));
+            IllegalStateException refused = expectThrows(
+                IllegalStateException.class,
+                () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
+            );
+            assertEquals("a filter on [" + filter.getValue() + "] cannot be pushed to a read that expands it", refused.getMessage());
+        }
 
         // The second child is not asked for.
         for (String name : List.of("items", "items.x", "items.s")) {

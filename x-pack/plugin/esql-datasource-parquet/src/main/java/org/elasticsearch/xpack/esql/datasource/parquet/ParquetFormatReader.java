@@ -4530,16 +4530,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (pushedExpressions != null) {
             for (String name : pushedExpressions.predicateColumnNames()) {
-                if (isExpanded(name) || ExpansionPlan.isChildInFile(fileSchema, list, name)) {
+                if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, name)) {
                     throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands it");
                 }
             }
         }
-        String[] listInFile = ExpansionPlan.find(fileSchema, list, ExpansionPlan::isListOfStructs);
-        if (listInFile != null && pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
+        if (pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
             for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
-                String[] path = column.toArray();
-                if (path.length > listInFile.length && Arrays.equals(path, 0, listInFile.length, listInFile, 0, listInFile.length)) {
+                if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, column)) {
                     throw new IllegalStateException(
                         "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands it"
                     );
@@ -4548,7 +4546,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (dynamicThreshold != null) {
             String name = dynamicThreshold.columnName();
-            if (isExpanded(name) || ExpansionPlan.isChildInFile(fileSchema, list, name)) {
+            if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, name)) {
                 throw new IllegalStateException("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it");
             }
         }

@@ -1406,7 +1406,7 @@ public class AnalyzerExternalTests extends ESTestCase {
             DatasetField.value("odd", UNSUPPORTED, true)
         )) {
             ReferenceAttribute attribute = Analyzer.datasetFieldAsAttribute(source, field);
-            Nullability nullability = field.nullable() ? Nullability.TRUE : Nullability.FALSE;
+            Nullability nullability = DatasetFieldAttribute.nullability(field);
             assertThat(
                 attribute,
                 equalTo(new ReferenceAttribute(source, null, field.name(), field.dataType(), nullability, attribute.id(), false))

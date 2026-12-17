@@ -314,7 +314,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         assertThat(types(plan.output()), contains(UNSUPPORTED, KEYWORD));
         assertError(
             "FROM ds_dots | NESTED_EXPAND items | WHERE items.a.b == \"x\"",
-            equalTo("1:44: NESTED_EXPAND cannot read [items.a.b]: [items] has more than one field of that name")
+            equalTo("1:44: Cannot use field [items.a.b]: [items] has more than one field of that name")
         );
     }
 

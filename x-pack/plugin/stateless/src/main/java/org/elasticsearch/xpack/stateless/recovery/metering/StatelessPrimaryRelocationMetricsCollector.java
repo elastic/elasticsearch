@@ -34,7 +34,7 @@ public class StatelessPrimaryRelocationMetricsCollector {
     public static final String RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS =
         "es.recovery.shard.primary.relocation.final_flush.local_file_close.time";
     public static final String RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC =
-        "es.recovery.shard.primary.relocation.final_flush.local_file_close.count";
+        "es.recovery.shard.primary.relocation.final_flush.local_file_close_count.histogram";
     public static final String RELOCATION_FINAL_FLUSH_INDEX_BUFFER_SIZE_METRIC_IN_BYTES =
         "es.recovery.shard.primary.relocation.final_flush.index_buffer.size";
     public static final String RELOCATION_UPLOAD_WAIT_TIME_METRIC_IN_SECONDS = "es.recovery.shard.primary.relocation.upload_wait.time";

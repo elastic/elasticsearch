@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
@@ -65,8 +66,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
 
@@ -999,5 +1002,48 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         releaseCallback.countDown();
         stopper.join(10_000);
         assertFalse(stopper.isAlive());
+    }
+
+    /** Empty external splits are accepted only when a paged listing or {@link DynamicSplitSourceRef} is attached. */
+    public void testEmptyExternalSplitsAcceptedWithDynamicSplitSourceRefOnly() {
+        ExternalSourceExec source = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/data/*.parquet",
+            "parquet",
+            List.of(),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        ExchangeSinkExec plan = new ExchangeSinkExec(Source.EMPTY, List.of(), false, source);
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+
+        DataNodeRequest plainEmpty = request(plan, null);
+        assertFalse(DataNodeComputeHandler.isPagedEmptyExternal(plainEmpty));
+        assertThat(
+            DataNodeComputeHandler.externalRequestRefusal(plainEmpty, TransportSettings.DEFAULT_PROFILE, threadContext),
+            instanceOf(ElasticsearchStatusException.class)
+        );
+
+        DataNodeRequest dynamicEmpty = new DataNodeRequest(
+            "session",
+            TaskId.EMPTY_TASK_ID,
+            EsqlTestUtils.TEST_CFG,
+            "",
+            List.of(),
+            Map.of(),
+            plan,
+            new String[0],
+            IndicesOptions.STRICT_EXPAND_OPEN,
+            true,
+            true,
+            false,
+            List.of(),
+            0L,
+            null,
+            new DynamicSplitSourceRef("session", "coord-0", 2)
+        );
+        assertTrue(DataNodeComputeHandler.isPagedEmptyExternal(dynamicEmpty));
+        assertNull(DataNodeComputeHandler.externalRequestRefusal(dynamicEmpty, TransportSettings.DEFAULT_PROFILE, threadContext));
     }
 }

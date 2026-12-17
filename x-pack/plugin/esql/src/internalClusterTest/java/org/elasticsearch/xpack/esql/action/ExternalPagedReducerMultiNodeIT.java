@@ -1,0 +1,867 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.action;
+
+import org.elasticsearch.Build;
+import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListenerResponseHandler;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.node.DiscoveryNode;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.NodeNotConnectedException;
+import org.elasticsearch.transport.TransportChannel;
+import org.elasticsearch.transport.TransportRequestOptions;
+import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
+import org.elasticsearch.xpack.esql.plugin.NextExternalSplitsRequest;
+import org.elasticsearch.xpack.esql.plugin.NextExternalSplitsResponse;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.junit.After;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
+
+/**
+ * Multi-node work-stealing pull reducers: coordinator owns the paged
+ * {@code ExternalSliceQueue} inside an {@code ExternalSplitBroker}, workers keep a single
+ * reduction pipeline across pulled batches, parked pull RPCs cancel cleanly, and post-send
+ * worker loss fails the query cleanly without silent data loss.
+ */
+@ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 3, numClientNodes = 1, supportsDedicatedMasters = false)
+public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceIT {
+
+    private static final int FILES = 9;
+    private static final int ROWS_PER_FILE = 4;
+    private static final int PAGE_SIZE = 3;
+
+    @Override
+    protected Collection<Class<? extends Plugin>> formatPlugins() {
+        return List.of(CsvDataSourcePlugin.class);
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
+        plugins.add(MockTransportService.TestPlugin.class);
+        return plugins;
+    }
+
+    @After
+    public void cleanup() {
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node).clearAllRules();
+        }
+        if (CountingStorageProvider.resumeRelease() != null) {
+            CountingStorageProvider.resumeRelease().countDown();
+        }
+        CountingStorageProvider.reset();
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().putNull(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey()))
+            .get();
+    }
+
+    public void testThreeNodePullWhilePageTwoParked() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("pull_parked", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+
+        String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
+
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        request.profile(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        try {
+            assertTrue("Page 2 LIST must be requested", CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertBusy(
+                () -> assertThat(
+                    "workers must read Page 1 splits while Page 2 LIST is parked",
+                    CountingStorageProvider.pathsRead().size(),
+                    greaterThanOrEqualTo(PAGE_SIZE)
+                )
+            );
+            assertFalse("query cannot complete while Page 2 LIST is parked", future.isDone());
+        } catch (Throwable t) {
+            settleCancelled(future, CountingStorageProvider.resumeRelease());
+            throw t;
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+
+        List<List<Object>> pagedRows;
+        EsqlQueryProfile profile;
+        try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+            pagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
+            profile = response.getExecutionInfo().queryProfile();
+            Set<String> workerNodes = externalScanNodeNames(response);
+            assertThat("all 3 data nodes should participate in multi-node paged STATS", workerNodes.size(), equalTo(3));
+        }
+
+        try (EsqlQueryResponse eager = queryWithProfile(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+            EsqlQueryProfile eagerProfile = eager.getExecutionInfo().queryProfile();
+            assertThat(profile.filesScanned(), equalTo(eagerProfile.filesScanned()));
+            assertThat(profile.splitsScanned(), equalTo(eagerProfile.splitsScanned()));
+            assertThat(profile.bytesPlanned(), equalTo(eagerProfile.bytesPlanned()));
+        }
+    }
+
+    public void testHighCardinalityStatsBySinglePartialFlushPerWorker() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("high_card_stats_by", FILES, 10, 50);
+        String coordinator = coordinatorNode();
+
+        String q = "FROM " + dataset + " | STATS c = COUNT(*), s = SUM(id) BY grp | SORT grp";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(2))) {
+            pagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), equalTo((long) FILES / PAGE_SIZE));
+            Set<String> workerNodes = externalScanNodeNames(response);
+            assertThat(workerNodes.size(), equalTo(3));
+            assertThat(externalScanStatuses(response).size(), equalTo(3 * 2));
+        }
+
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    public void testLimitByMultiNodeEqualsEager() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("limit_by_multi", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+
+        String q = "FROM " + dataset + " | LIMIT 2 BY grp | STATS c = COUNT(*) BY grp | SORT grp";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+            pagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
+            assertThat(externalScanNodeNames(response).size(), equalTo(3));
+        }
+
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    /**
+     * With 12 files (2 per page) across 3 workers ({@code lowWater=3}) and
+     * {@code esql.external.max_discovered_files=4}, eager discovery trips the cap while multi-node
+     * paged STATS keeps active pages bounded to &lt;= 2 (and resident pages &lt;= 3) across all
+     * 3 data nodes and matches eager results with zero leaked breaker bytes.
+     */
+    public void testExceedingMaxDiscoveredFilesFailsEagerAndSucceedsMultiNodePaged() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        int totalFiles = 12;
+        String dataset = registerCsvDataset("max_discovered_multi", totalFiles, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        String q = "FROM " + dataset + " | STATS c = COUNT(*), s = SUM(id) BY grp | SORT grp";
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().put(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey(), 4))
+            .get();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        Exception eagerFailure = expectThrows(Exception.class, () -> {
+            try (var ignored = query(coordinator, q, eagerPragmas())) {
+                fail("eager discovery of 12 files must exceed max_discovered_files=4");
+            }
+        });
+        assertThat(ExceptionsHelper.unwrapCause(eagerFailure).getMessage(), containsString("esql.external.max_discovered_files"));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+            pagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), equalTo(6L));
+            assertThat("all 3 data nodes should execute multi-node paged STATS", externalScanNodeNames(response).size(), equalTo(3));
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().putNull(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey()))
+            .get();
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    /**
+     * Recursive multi-folder {@code logs/}{@code **}{@code /*.csv} with 4 folders x 3 files (12
+     * files, {@code listPageSize=2}) and {@code esql.external.max_discovered_files=4}: strict
+     * residency disables {@code SlotListingCoordinator} speculative look-ahead so all 3 data nodes
+     * finish with exact parity against eager discovery and zero leaked breaker bytes.
+     */
+    public void testRecursiveGlobMultiNodePagedRespectsMaxDiscoveredFiles() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerRecursiveCsvDataset("recursive_max_discovered_multi", 4, 3, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        String q = "FROM " + dataset + " | STATS c = COUNT(*), s = SUM(id) BY grp | SORT grp";
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().put(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey(), 4))
+            .get();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        Exception eagerFailure = expectThrows(Exception.class, () -> {
+            try (var ignored = query(coordinator, q, eagerPragmas())) {
+                fail("eager discovery of 12 recursive files must exceed max_discovered_files=4");
+            }
+        });
+        assertThat(ExceptionsHelper.unwrapCause(eagerFailure).getMessage(), containsString("esql.external.max_discovered_files"));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<List<Object>> pagedRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+            pagedRows = getValuesList(response);
+            assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
+            assertThat(
+                "all 3 data nodes should execute recursive multi-node paged STATS",
+                externalScanNodeNames(response).size(),
+                equalTo(3)
+            );
+        }
+        awaitRequestBreakerZero(coordinator);
+
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().putNull(ExternalSourceSettings.MAX_DISCOVERED_FILES.getKey()))
+            .get();
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    /**
+     * Cancelling while Page 2 LIST is parked settles genuinely parked {@code NextExternalSplitsRequest}
+     * RPCs immediately with {@link TaskCancelledException}, closes the broker, and leaks zero tasks or breaker bytes.
+     */
+    public void testCancelMidPullDoesNotLeak() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("cancel_mid_pull", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
+
+        CountDownLatch parkedPullArrived = new CountDownLatch(1);
+        CountDownLatch parkedPullCancelled = new CountDownLatch(1);
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        coordinatorTransport.addRequestHandlingBehavior(
+            ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                if (CountingStorageProvider.resumeArrived().getCount() == 0) {
+                    AtomicBoolean responded = new AtomicBoolean();
+                    handler.messageReceived(request, new TransportChannel() {
+                        @Override
+                        public String getProfileName() {
+                            return channel.getProfileName();
+                        }
+
+                        @Override
+                        public TransportVersion getVersion() {
+                            return channel.getVersion();
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response) {
+                            responded.set(true);
+                            channel.sendResponse(response);
+                        }
+
+                        @Override
+                        public void sendResponse(TransportResponse response, CircuitBreaker breaker) {
+                            responded.set(true);
+                            channel.sendResponse(response, breaker);
+                        }
+
+                        @Override
+                        public void sendResponse(Exception exception) {
+                            responded.set(true);
+                            if (ExceptionsHelper.unwrap(exception, TaskCancelledException.class) != null) {
+                                parkedPullCancelled.countDown();
+                            }
+                            channel.sendResponse(exception);
+                        }
+                    }, task);
+                    if (responded.get() == false) {
+                        parkedPullArrived.countDown();
+                    }
+                    return;
+                }
+                handler.messageReceived(request, channel, task);
+            }
+        );
+
+        String marker = "multi_node_paged_cancel_" + System.nanoTime();
+        String q = "// " + marker + "\nFROM " + dataset + " | STATS c = COUNT(*) BY grp";
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertTrue("a pull RPC must park on the broker while Page 2 LIST is held", parkedPullArrived.await(30, TimeUnit.SECONDS));
+            cancelQuery(coordinator, marker);
+            assertTrue(
+                "parked NextExternalSplitsRequest must cancel before Page 2 LIST is released",
+                parkedPullCancelled.await(30, TimeUnit.SECONDS)
+            );
+            CountingStorageProvider.resumeRelease().countDown();
+            Exception thrown = expectThrows(Exception.class, () -> {
+                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                    fail("cancel must fail the multi-node STATS query parked on refill");
+                }
+            });
+            assertThat(ExceptionsHelper.unwrap(thrown, TaskCancelledException.class), notNullValue());
+            assertBusy(() -> {
+                long leftover = internalCluster().getInstance(TransportService.class, coordinator)
+                    .getTaskManager()
+                    .getCancellableTasks()
+                    .values()
+                    .stream()
+                    .filter(EsqlQueryTask.class::isInstance)
+                    .count();
+                assertThat("cancelled multi-node STATS refill must not leak query task", leftover, equalTo(0L));
+            });
+            awaitRequestBreakerZero(coordinator);
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+    }
+
+    /**
+     * Cancelling a single parked {@code NextExternalSplitsRequest} task via {@link TransportCancelTasksAction}
+     * fails only that pull RPC immediately while Page 2 LIST and the real query complete cleanly.
+     */
+    public void testCancelSingleParkedPullTaskLeavesSharedRefillAlive() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("cancel_single_pull", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        String worker = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
+
+        AtomicReference<String> sessionIdRef = new AtomicReference<>();
+        CountDownLatch workerPullParked = new CountDownLatch(1);
+        CountDownLatch probeParked = new CountDownLatch(1);
+        AtomicReference<CancellableTask> probeTaskRef = new AtomicReference<>();
+        String probeHop = "probe-cancel-hop";
+
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        coordinatorTransport.addRequestHandlingBehavior(
+            ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                NextExternalSplitsRequest pullReq = (NextExternalSplitsRequest) request;
+                if (probeHop.equals(pullReq.hopSessionId())) {
+                    probeTaskRef.set((CancellableTask) task);
+                    AtomicBoolean responded = new AtomicBoolean();
+                    handler.messageReceived(request, trackingChannel(channel, responded), task);
+                    if (responded.get() == false) {
+                        probeParked.countDown();
+                    }
+                    return;
+                }
+                if (CountingStorageProvider.resumeArrived().getCount() == 0) {
+                    sessionIdRef.compareAndSet(null, pullReq.sessionId());
+                    AtomicBoolean responded = new AtomicBoolean();
+                    handler.messageReceived(request, trackingChannel(channel, responded), task);
+                    if (responded.get() == false) {
+                        workerPullParked.countDown();
+                    }
+                    return;
+                }
+                handler.messageReceived(request, channel, task);
+            }
+        );
+
+        String q = "FROM " + dataset + " | STATS c = COUNT(*), s = SUM(id) BY grp | SORT grp";
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        List<List<Object>> pagedRows;
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            assertTrue("worker pull must park on Page 2 LIST", workerPullParked.await(30, TimeUnit.SECONDS));
+
+            TransportService workerTransport = internalCluster().getInstance(TransportService.class, worker);
+            PlainActionFuture<NextExternalSplitsResponse> probeFuture = new PlainActionFuture<>();
+            workerTransport.sendRequest(
+                coordinatorTransport.getLocalNode(),
+                ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+                new NextExternalSplitsRequest(sessionIdRef.get(), probeHop, 1),
+                TransportRequestOptions.EMPTY,
+                new ActionListenerResponseHandler<>(
+                    probeFuture,
+                    NextExternalSplitsResponse::new,
+                    workerTransport.getThreadPool().executor(ThreadPool.Names.GENERIC)
+                )
+            );
+            assertTrue("probe pull must park on broker", probeParked.await(30, TimeUnit.SECONDS));
+
+            CancellableTask probeTask = probeTaskRef.get();
+            assertThat(probeTask, notNullValue());
+            CancelTasksRequest cancelProbe = new CancelTasksRequest().setTargetTaskId(
+                new TaskId(coordinatorTransport.getLocalNode().getId(), probeTask.getId())
+            ).setReason("cancel single probe pull");
+            cancelProbe.setWaitForCompletion(false);
+            client(coordinator).admin().cluster().execute(TransportCancelTasksAction.TYPE, cancelProbe).actionGet(30, TimeUnit.SECONDS);
+
+            Exception probeError = expectThrows(Exception.class, () -> probeFuture.actionGet(30, TimeUnit.SECONDS));
+            assertThat(ExceptionsHelper.unwrap(probeError, TaskCancelledException.class), notNullValue());
+            assertFalse("query must still await Page 2 LIST after probe cancellation", future.isDone());
+
+            CountingStorageProvider.resumeRelease().countDown();
+            try (EsqlQueryResponse response = future.actionGet(60, TimeUnit.SECONDS)) {
+                pagedRows = getValuesList(response);
+            }
+        } catch (Throwable t) {
+            settleCancelled(future, CountingStorageProvider.resumeRelease(), workerPullParked, probeParked);
+            throw t;
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+
+        awaitRequestBreakerZero(coordinator);
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(pagedRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    public void testTopNStaysEagerOnMultiNode() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("topn_eager_multi", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+
+        String q = "FROM " + dataset + " | SORT id | LIMIT 5";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+        List<List<Object>> topNRows;
+        try (EsqlQueryResponse response = queryWithProfile(coordinator, q, pagedReducers(1))) {
+            topNRows = getValuesList(response);
+            assertThat("multi-node TopN must stay eager (0 listObjectsPage calls)", CountingStorageProvider.listingPages(), equalTo(0L));
+            assertThat("cold eager TopN must still list via listObjects", CountingStorageProvider.listingPasses(), greaterThan(0L));
+        }
+
+        try (EsqlQueryResponse eager = query(coordinator, q, eagerPragmas())) {
+            assertThat(topNRows, equalTo(getValuesList(eager)));
+        }
+    }
+
+    /**
+     * Stopping a worker after it pulled splits from the broker fails the query cleanly (no silent
+     * split loss and no leak) rather than rerouting without a replay ledger.
+     */
+    public void testWorkerStopMidScanFailsCleanlyWithoutSilentLoss() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("worker_stop_fail", FILES, ROWS_PER_FILE, 3);
+        String coordinator = coordinatorNode();
+        String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
+        awaitRequestBreakerZero(coordinator);
+
+        String q = "FROM " + dataset + " | WHERE id >= 0 | STATS c = COUNT(*), s = SUM(id)";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(PAGE_SIZE);
+
+        PullGate gate = gateVictimPullAndWatchOtherHops(coordinator, victim, null);
+        MockTransportService victimTransport = MockTransportService.getInstance(victim);
+        victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {});
+
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        try {
+            assertTrue("victim must have pulled splits from broker", gate.victimPullSeen().await(30, TimeUnit.SECONDS));
+            assertTrue("victim node must stop cleanly", internalCluster().stopNode(victim));
+            Exception failure = expectThrows(Exception.class, () -> {
+                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                    fail("stopping worker after pulling splits must fail the query cleanly");
+                }
+            });
+            assertFalse("expected immediate worker failure, got timeout: " + failure, failure instanceof ElasticsearchTimeoutException);
+            awaitRequestBreakerZero(coordinator);
+        } catch (Throwable t) {
+            settleCancelled(future, gate.victimPullSeen());
+            throw t;
+        }
+    }
+
+    public void testFailureAfterPageFetchedFailsQueryWithoutReroute() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String dataset = registerCsvDataset("fail_after_page", 12, 20, 40);
+        String coordinator = coordinatorNode();
+        String victim = pickNonCoordinatorNonMaster(internalCluster().getNodeNames(), coordinator);
+        awaitRequestBreakerZero(coordinator);
+
+        String q = "FROM " + dataset + " | LIMIT 10 BY grp";
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(4);
+
+        PullGate gate = gateVictimPullAndWatchOtherHops(coordinator, victim, null);
+        AtomicInteger victimPagesRequested = new AtomicInteger();
+        AtomicBoolean victimDisconnected = new AtomicBoolean();
+        CountDownLatch secondPageRequested = new CountDownLatch(1);
+        CountDownLatch releaseSecondPage = new CountDownLatch(1);
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        MockTransportService victimTransport = MockTransportService.getInstance(victim);
+
+        coordinatorTransport.addSendBehavior(victimTransport, (connection, requestId, action, request, options) -> {
+            if (victimDisconnected.get()) {
+                throw new NodeNotConnectedException(connection.getNode(), "simulated disconnect after page fetched");
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // With exchange_concurrent_clients=1, the 2nd exchange fetch arrives only after page 1 was processed (pagesFetched >= 1).
+        victimTransport.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+            if (victimPagesRequested.incrementAndGet() == 2) {
+                secondPageRequested.countDown();
+                try {
+                    releaseSecondPage.await(30, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            handler.messageReceived(request, channel, task);
+        });
+
+        EsqlQueryRequest request = syncEsqlQueryRequest(q);
+        request.pragmas(
+            new QueryPragmas(
+                Settings.builder()
+                    .put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true)
+                    .put("task_concurrency", 1)
+                    .put(QueryPragmas.PAGE_SIZE.getKey(), 5)
+                    .put("exchange_concurrent_clients", 1)
+                    .build()
+            )
+        ).acceptedPragmaRisks(true);
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
+        try {
+            assertTrue("victim must request at least a 2nd exchange page", secondPageRequested.await(30, TimeUnit.SECONDS));
+            assertTrue("victim must have pulled splits from broker", gate.victimPulled().get());
+            victimDisconnected.set(true);
+            coordinatorTransport.disconnectFromNode(victimTransport.getLocalNode());
+            Exception failure = expectThrows(Exception.class, () -> {
+                try (var ignored = future.actionGet(30, TimeUnit.SECONDS)) {
+                    fail("worker failure after pagesFetched > 0 must fail the query rather than rerouting");
+                }
+            });
+            assertFalse("expected immediate disconnect failure, got timeout: " + failure, failure instanceof ElasticsearchTimeoutException);
+            awaitRequestBreakerZero(coordinator);
+        } catch (Throwable t) {
+            settleCancelled(future, gate.victimPullSeen(), secondPageRequested, releaseSecondPage);
+            throw t;
+        } finally {
+            gate.victimPullSeen().countDown();
+            releaseSecondPage.countDown();
+        }
+    }
+
+    private record PullGate(AtomicBoolean victimPulled, CountDownLatch victimPullSeen) {}
+
+    private PullGate gateVictimPullAndWatchOtherHops(String coordinator, String victim, CountDownLatch eofLatch) {
+        AtomicBoolean victimPulled = new AtomicBoolean();
+        AtomicReference<String> victimHopSessionId = new AtomicReference<>();
+        CountDownLatch victimPullSeen = new CountDownLatch(1);
+        MockTransportService coordinatorTransport = MockTransportService.getInstance(coordinator);
+        MockTransportService victimTransport = MockTransportService.getInstance(victim);
+
+        victimTransport.addSendBehavior(coordinatorTransport, (connection, requestId, action, request, options) -> {
+            if (request instanceof NextExternalSplitsRequest pull) {
+                victimHopSessionId.compareAndSet(null, pull.hopSessionId());
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        coordinatorTransport.addRequestHandlingBehavior(
+            ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                NextExternalSplitsRequest pullReq = (NextExternalSplitsRequest) request;
+                if (pullReq.hopSessionId().equals(victimHopSessionId.get())) {
+                    handler.messageReceived(request, notifyChannel(channel, resp -> {
+                        if (resp.splits().isEmpty() == false) {
+                            victimPulled.set(true);
+                            victimPullSeen.countDown();
+                        }
+                    }), task);
+                    return;
+                }
+                if (victimPulled.get() == false) {
+                    try {
+                        victimPullSeen.await(30, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                TransportChannel delegate = eofLatch == null ? channel : notifyChannel(channel, resp -> {
+                    if (resp.eof()) {
+                        eofLatch.countDown();
+                    }
+                });
+                handler.messageReceived(request, delegate, task);
+            }
+        );
+        return new PullGate(victimPulled, victimPullSeen);
+    }
+
+    private static TransportChannel trackingChannel(TransportChannel channel, AtomicBoolean responded) {
+        return new TransportChannel() {
+            @Override
+            public String getProfileName() {
+                return channel.getProfileName();
+            }
+
+            @Override
+            public TransportVersion getVersion() {
+                return channel.getVersion();
+            }
+
+            @Override
+            public void sendResponse(TransportResponse response) {
+                responded.set(true);
+                channel.sendResponse(response);
+            }
+
+            @Override
+            public void sendResponse(TransportResponse response, CircuitBreaker breaker) {
+                responded.set(true);
+                channel.sendResponse(response, breaker);
+            }
+
+            @Override
+            public void sendResponse(Exception exception) {
+                responded.set(true);
+                channel.sendResponse(exception);
+            }
+        };
+    }
+
+    private static TransportChannel notifyChannel(
+        TransportChannel channel,
+        java.util.function.Consumer<NextExternalSplitsResponse> onResp
+    ) {
+        return new TransportChannel() {
+            @Override
+            public String getProfileName() {
+                return channel.getProfileName();
+            }
+
+            @Override
+            public TransportVersion getVersion() {
+                return channel.getVersion();
+            }
+
+            @Override
+            public void sendResponse(TransportResponse response) {
+                channel.sendResponse(response);
+                if (response instanceof NextExternalSplitsResponse resp) {
+                    onResp.accept(resp);
+                }
+            }
+
+            @Override
+            public void sendResponse(TransportResponse response, CircuitBreaker breaker) {
+                channel.sendResponse(response, breaker);
+                if (response instanceof NextExternalSplitsResponse resp) {
+                    onResp.accept(resp);
+                }
+            }
+
+            @Override
+            public void sendResponse(Exception exception) {
+                channel.sendResponse(exception);
+            }
+        };
+    }
+
+    private static void settleCancelled(ActionFuture<?> future, CountDownLatch... latches) {
+        future.cancel(true);
+        for (CountDownLatch latch : latches) {
+            if (latch != null) {
+                latch.countDown();
+            }
+        }
+        try {
+            future.actionGet(10, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            // Ensure query task and breaker settle before test finishes.
+        }
+    }
+
+    private String coordinatorNode() {
+        String coordinator = internalCluster().getNodeNameThat(
+            settings -> DiscoveryNode.canContainData(settings) == false && DiscoveryNode.isMasterNode(settings) == false
+        );
+        assertNotNull("expected coordinating-only node", coordinator);
+        return coordinator;
+    }
+
+    private static String pickNonCoordinatorNonMaster(String[] nodes, String coordinator) {
+        String master = internalCluster().getMasterName();
+        for (String node : nodes) {
+            if (node.equals(coordinator) == false && node.equals(master) == false) {
+                return node;
+            }
+        }
+        for (String node : nodes) {
+            if (node.equals(coordinator) == false) {
+                return node;
+            }
+        }
+        throw new AssertionError("expected at least 2 nodes");
+    }
+
+    private EsqlQueryResponse query(String coordinator, String query, QueryPragmas pragmas) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        request.pragmas(pragmas).acceptedPragmaRisks(true);
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet();
+    }
+
+    private static QueryPragmas pagedReducers(int taskConcurrency) {
+        return new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).put("task_concurrency", taskConcurrency).build()
+        );
+    }
+
+    private static QueryPragmas eagerPragmas() {
+        return new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build());
+    }
+
+    private void awaitRequestBreakerZero(String coordinator) throws Exception {
+        assertBusy(() -> assertThat(requestBreakerUsed(coordinator), equalTo(0L)));
+    }
+
+    private long requestBreakerUsed(String node) {
+        return internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST).getUsed();
+    }
+
+    private void cancelQuery(String coordinator, String marker) throws Exception {
+        CancellableTask task = internalCluster().getInstance(TransportService.class, coordinator)
+            .getTaskManager()
+            .getCancellableTasks()
+            .values()
+            .stream()
+            .filter(t -> t.getDescription() != null && t.getDescription().contains(marker))
+            .findFirst()
+            .orElse(null);
+        assertThat(task, notNullValue());
+        TaskId taskId = new TaskId(internalCluster().getInstance(TransportService.class, coordinator).getLocalNode().getId(), task.getId());
+        CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(taskId).setReason("test cancel");
+        cancel.setWaitForCompletion(false);
+        client(coordinator).admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel).actionGet(30, TimeUnit.SECONDS);
+        assertBusy(() -> assertTrue(task.isCancelled()));
+    }
+
+    private String registerCsvDataset(String name, int fileCount, int rowsPerFile, int groups) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,grp\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(",g").append(id % groups).append('\n');
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1));
+    }
+
+    private String registerRecursiveCsvDataset(String name, int folders, int filesPerFolder, int rowsPerFile, int groups)
+        throws IOException {
+        Path root = createTempDir();
+        Path logs = Files.createDirectories(root.resolve("logs"));
+        int fileIndex = 0;
+        for (int d = 0; d < folders; d++) {
+            Path folder = Files.createDirectories(logs.resolve(String.format(Locale.ROOT, "d%02d", d)));
+            for (int f = 0; f < filesPerFolder; f++) {
+                StringBuilder sb = new StringBuilder("id,grp\n");
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = fileIndex * rowsPerFile + r;
+                    sb.append(id).append(",g").append(id % groups).append('\n');
+                }
+                Files.writeString(folder.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+                fileIndex++;
+            }
+        }
+        String glob = CountingStorageProvider.location(logs) + "/" + "**/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins", "partition_sample_size", 1));
+    }
+}

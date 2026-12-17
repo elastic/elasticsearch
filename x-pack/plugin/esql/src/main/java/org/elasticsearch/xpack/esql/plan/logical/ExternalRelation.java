@@ -647,6 +647,27 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         );
     }
 
+    /** Returns a copy with both {@code listingContinuation} and {@code pagedListing} cleared. */
+    public ExternalRelation withoutPagedListing() {
+        if (listingContinuation == null && pagedListing == false) {
+            return this;
+        }
+        return new ExternalRelation(
+            source(),
+            sourcePath,
+            metadata,
+            output,
+            fileList,
+            schemaMap,
+            datasetName,
+            metadataFields,
+            declaredReadSpec,
+            null,
+            false,
+            pruningConditions
+        );
+    }
+
     public ExternalRelation withAttributes(List<Attribute> newAttributes) {
         return new ExternalRelation(
             source(),

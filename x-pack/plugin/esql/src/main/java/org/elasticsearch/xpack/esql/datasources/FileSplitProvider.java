@@ -452,6 +452,15 @@ public class FileSplitProvider implements SplitProvider {
 
     static final int SYNTHETIC_PAGE_SIZE = 1_000;
 
+    /**
+     * Returns true when {@code fanOut} is a {@link SlotListingCoordinator} created with
+     * speculative look-ahead enabled. Multi-node broker dispatch declines such continuations so
+     * speculative slot reservations stay bounded to coordinator-local execution.
+     */
+    public static boolean hasSpeculativeLookAhead(@Nullable Releasable fanOut) {
+        return fanOut instanceof SlotListingCoordinator coord && coord.allowSpeculative();
+    }
+
     private final long targetSplitSizeBytes;
     private final DecompressionCodecRegistry codecRegistry;
     private final StorageProviderRegistry storageRegistry;
@@ -2084,6 +2093,7 @@ public class FileSplitProvider implements SplitProvider {
         private final Releasable slotTableReservation;
         private final AtomicInteger sharedListedCount;
         private final int concurrency;
+        private final boolean allowSpeculative;
         private final int firstFolderSlot;
         private final Object lock = new Object();
 
@@ -2124,7 +2134,8 @@ public class FileSplitProvider implements SplitProvider {
             List<GlobExpander.Slot> slots,
             Releasable slotTableReservation,
             AtomicInteger sharedListedCount,
-            int concurrency
+            int concurrency,
+            boolean allowSpeculative
         ) {
             this.owner = owner;
             this.pattern = pattern;
@@ -2149,6 +2160,7 @@ public class FileSplitProvider implements SplitProvider {
             this.firstFolderSlot = foundFirstFolder;
             this.sharedListedCount = sharedListedCount;
             this.concurrency = Math.max(1, concurrency);
+            this.allowSpeculative = allowSpeculative;
         }
 
         void nextPage(
@@ -2340,7 +2352,7 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         private void collectDispatchesLocked(List<DispatchTask> dispatches) {
-            if (closed || fatalFailure != null || sheddingForDemand) {
+            if (closed || fatalFailure != null || sheddingForDemand || allowSpeculative == false) {
                 return;
             }
             if (nextEmitSlot < slots.length && slots[nextEmitSlot] instanceof GlobExpander.Slot.Folder) {
@@ -2449,6 +2461,16 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 return count;
             }
+        }
+
+        int inFlightFolderCount() {
+            synchronized (lock) {
+                return inFlightCount;
+            }
+        }
+
+        boolean allowSpeculative() {
+            return allowSpeculative;
         }
 
         private static void closeAll(List<Releasable> toClose) {
@@ -3807,7 +3829,8 @@ public class FileSplitProvider implements SplitProvider {
                 slots,
                 slotTableReservation,
                 sharedListedCount,
-                splitDiscoveryConcurrency()
+                splitDiscoveryConcurrency(),
+                handedContext.allowSpeculativeLookAhead()
             );
         } catch (Exception e) {
             Releasables.close(slotTableReservation);

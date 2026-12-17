@@ -141,6 +141,21 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertSame(agg, result);
     }
 
+    public void testNotPushedWithDynamicSplitSource() {
+        var agg = aggregateExec(AggregatorMode.INITIAL, externalSource(statsMetadata(1000L, null, null, null)), countStarAlias());
+        var dynamicCtx = new LocalPhysicalOptimizerContext(
+            null,
+            null,
+            null,
+            null,
+            null,
+            new ExternalOptimizerContext(buildParquetRegistry(), true)
+        );
+        PhysicalPlan result = new PushStatsToExternalSource().apply(agg, dynamicCtx);
+        as(result, AggregateExec.class);
+        assertSame(agg, result);
+    }
+
     public void testCountFieldPushedDown() {
         var agg = aggregateExec(externalSource(statsMetadata(1000L, "age", 50L, null)), countFieldAlias(AGE));
 
@@ -2256,7 +2271,7 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     }
 
     private static LocalPhysicalOptimizerContext buildContext(FormatReaderRegistry registry) {
-        return new LocalPhysicalOptimizerContext(null, null, null, null, null, new ExternalOptimizerContext(registry));
+        return new LocalPhysicalOptimizerContext(null, null, null, null, null, new ExternalOptimizerContext(registry, false));
     }
 
     private static LocalPhysicalOptimizerContext nullRegistryContext() {

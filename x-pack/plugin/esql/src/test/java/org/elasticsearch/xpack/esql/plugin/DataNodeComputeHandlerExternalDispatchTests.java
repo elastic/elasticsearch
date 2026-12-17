@@ -177,16 +177,21 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
             id -> node0,
             node -> connection0
         );
-        ExternalDispatchResolution after = DataNodeComputeHandler.reassignUnreachableSplits(before);
+        ExternalDispatchResolution after = DataNodeComputeHandler.reassignUnreachableSplits(before, false, false);
         assertThat("without a continuation the empty target is not sent", after.resolved(), empty());
-        ExternalDispatchResolution kept = DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, true);
+        ExternalDispatchResolution kept = DataNodeComputeHandler.reassignUnreachableSplits(before, true, false);
         assertThat(kept.resolved(), hasSize(1));
         assertThat(kept.resolved().get(0).node(), equalTo(node0));
         assertThat(kept.resolved().get(0).splits(), empty());
         assertThat(
             "a non-paged empty target stays dropped",
-            DataNodeComputeHandler.keepEmptyAssignmentsForPagedListing(before, after, false).resolved(),
+            DataNodeComputeHandler.reassignUnreachableSplits(before, false, false).resolved(),
             empty()
+        );
+        assertThat(
+            "dynamic split source retains empty resolved workers so every node pulls",
+            DataNodeComputeHandler.reassignUnreachableSplits(before, false, true).resolved(),
+            hasSize(1)
         );
     }
 
@@ -392,7 +397,9 @@ public class DataNodeComputeHandlerExternalDispatchTests extends ESTestCase {
         ExternalNodeConnectionLookup connections
     ) {
         return DataNodeComputeHandler.reassignUnreachableSplits(
-            DataNodeComputeHandler.resolveExternalAssignments(assignments, nodes, connections)
+            DataNodeComputeHandler.resolveExternalAssignments(assignments, nodes, connections),
+            false,
+            false
         );
     }
 

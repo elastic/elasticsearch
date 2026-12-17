@@ -91,6 +91,8 @@ import org.elasticsearch.xpack.core.security.SecurityContext;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
+import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.ReceivedExternalPlans;
@@ -106,6 +108,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.ExternalReadEstimate;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
+import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
 import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -129,6 +132,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Handles computes within a single cluster by dispatching {@link DataNodeRequest} to data nodes
@@ -456,7 +460,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         TransportVersion plannedFor,
         ExchangeSourceHandler exchangeSource,
         Runnable runOnTaskFailure,
-        ComputeListener parentComputeListener
+        ComputeListener parentComputeListener,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
     ) {
         final var keepAlive = new ExchangeSourceLinkKeepAlive(exchangeSource);
         try {
@@ -465,11 +470,31 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 nodeId -> clusterService.state().nodes().get(nodeId),
                 transportService::getConnection
             );
-            ExternalDispatchResolution resolution = keepEmptyAssignmentsForPagedListing(
+            boolean dynamicSplitSource = dynamicSplitSourceRef != null;
+            ExternalDispatchResolution initialResolution = reassignUnreachableSplits(
                 beforeReassign,
-                reassignUnreachableSplits(beforeReassign),
-                ComputeService.hasListingContinuation(dataNodePlan)
+                ComputeService.hasListingContinuation(dataNodePlan),
+                dynamicSplitSource
             );
+            if (dynamicSplitSource
+                && initialResolution.resolved().isEmpty()
+                && initialResolution.unresolved().isEmpty()
+                && distributionPlan.nodeAssignments().isEmpty() == false) {
+                String missingNodeId = distributionPlan.nodeAssignments().keySet().iterator().next();
+                initialResolution = new ExternalDispatchResolution(
+                    List.of(),
+                    List.of(
+                        new ExternalDispatchResolution.UnresolvedExternalNode(
+                            missingNodeId,
+                            List.of(),
+                            new IllegalStateException(
+                                "node [" + missingNodeId + "] assigned dynamic external split pull unavailable at dispatch"
+                            )
+                        )
+                    )
+                );
+            }
+            final ExternalDispatchResolution resolution = initialResolution;
             if (resolution.resolved().isEmpty() && resolution.unresolved().isEmpty()) {
                 parentComputeListener.acquireCompute().onResponse(DriverCompletionInfo.EMPTY);
                 return;
@@ -506,7 +531,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 plannedFor,
                 exchangeSource,
                 ConcurrentCollections.newConcurrentSet(),
-                assignedToLocalNodeAlone(distributionPlan.nodeAssignments(), transportService.getLocalNode().getId())
+                dynamicSplitSource == false
+                    && assignedToLocalNodeAlone(distributionPlan.nodeAssignments(), transportService.getLocalNode().getId()),
+                dynamicSplitSourceRef
             );
             final List<ExternalWalkSeed> seeds = externalWalkSeeds(resolution);
             for (int i = 0; i < seeds.size(); i++) {
@@ -649,53 +676,55 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Moves splits from unresolved workers onto resolved workers, appending round-robin
-     * in resolved-node order. Resolved workers that still have no splits after that are
-     * dropped so the dispatcher only sends work. When no worker resolved, the input is
-     * returned unchanged: the dispatcher starts one walk per unresolved node, which waits for a worker.
+     * Reassigns splits of unresolved workers round-robin onto resolved workers. Empty resolved
+     * entries are dropped unless {@code dynamicSplitSource} is true (each live worker still
+     * pulls from the coordinator broker) or {@code pagedListing} is true and dropping would
+     * leave no resolved workers for a 0-split page-1 continuation.
      */
-    static ExternalDispatchResolution reassignUnreachableSplits(ExternalDispatchResolution resolution) {
+    static ExternalDispatchResolution reassignUnreachableSplits(
+        ExternalDispatchResolution resolution,
+        boolean pagedListing,
+        boolean dynamicSplitSource
+    ) {
         if (resolution.resolved().isEmpty()) {
             return resolution;
         }
+        final ExternalDispatchResolution reassigned;
         if (resolution.unresolved().isEmpty()) {
-            return withoutEmptyResolved(resolution);
-        }
-        List<List<ExternalSplit>> expanded = new ArrayList<>(resolution.resolved().size());
-        for (ExternalDispatchResolution.ResolvedExternalNode resolved : resolution.resolved()) {
-            expanded.add(new ArrayList<>(resolved.splits()));
-        }
-        int next = 0;
-        for (ExternalDispatchResolution.UnresolvedExternalNode unresolved : resolution.unresolved()) {
-            for (ExternalSplit split : unresolved.splits()) {
-                expanded.get(next % expanded.size()).add(split);
-                next++;
+            reassigned = resolution;
+        } else {
+            List<List<ExternalSplit>> expanded = new ArrayList<>(resolution.resolved().size());
+            for (ExternalDispatchResolution.ResolvedExternalNode resolved : resolution.resolved()) {
+                expanded.add(new ArrayList<>(resolved.splits()));
             }
+            int next = 0;
+            for (ExternalDispatchResolution.UnresolvedExternalNode unresolved : resolution.unresolved()) {
+                for (ExternalSplit split : unresolved.splits()) {
+                    expanded.get(next % expanded.size()).add(split);
+                    next++;
+                }
+            }
+            List<ExternalDispatchResolution.ResolvedExternalNode> updated = new ArrayList<>(resolution.resolved().size());
+            for (int i = 0; i < resolution.resolved().size(); i++) {
+                ExternalDispatchResolution.ResolvedExternalNode original = resolution.resolved().get(i);
+                updated.add(
+                    new ExternalDispatchResolution.ResolvedExternalNode(
+                        original.node(),
+                        original.connection(),
+                        List.copyOf(expanded.get(i))
+                    )
+                );
+            }
+            reassigned = new ExternalDispatchResolution(List.copyOf(updated), List.of());
         }
-        List<ExternalDispatchResolution.ResolvedExternalNode> reassigned = new ArrayList<>(resolution.resolved().size());
-        for (int i = 0; i < resolution.resolved().size(); i++) {
-            ExternalDispatchResolution.ResolvedExternalNode original = resolution.resolved().get(i);
-            reassigned.add(
-                new ExternalDispatchResolution.ResolvedExternalNode(original.node(), original.connection(), List.copyOf(expanded.get(i)))
-            );
+        if (dynamicSplitSource) {
+            return reassigned;
         }
-        return withoutEmptyResolved(new ExternalDispatchResolution(List.copyOf(reassigned), List.of()));
-    }
-
-    /**
-     * {@link #reassignUnreachableSplits} drops resolved workers that still have no splits so
-     * the dispatcher does not send empty work. A 0-split first page with a listing continuation
-     * is still work: the operator must refill. Restore those empty targets.
-     */
-    static ExternalDispatchResolution keepEmptyAssignmentsForPagedListing(
-        ExternalDispatchResolution before,
-        ExternalDispatchResolution after,
-        boolean pagedListing
-    ) {
-        if (pagedListing && after.resolved().isEmpty() && before.resolved().isEmpty() == false) {
-            return before;
+        ExternalDispatchResolution pruned = withoutEmptyResolved(reassigned);
+        if (pagedListing && pruned.resolved().isEmpty() && resolution.resolved().isEmpty() == false) {
+            return resolution;
         }
-        return after;
+        return pruned;
     }
 
     private static ExternalDispatchResolution withoutEmptyResolved(ExternalDispatchResolution resolution) {
@@ -1093,7 +1122,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         Configuration configuration,
         ExchangeSinkExec dataNodePlan,
         List<ExternalSplit> splits,
-        long requiredClusterStateVersion
+        long requiredClusterStateVersion,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
     ) {
         return new DataNodeRequest(
             sessionId,
@@ -1111,7 +1141,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             splits,
             requiredClusterStateVersion,
             null,
-            null
+            dynamicSplitSourceRef
         );
     }
 
@@ -1135,7 +1165,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         TransportVersion minTransportVersion,
         ExchangeSourceHandler exchangeSource,
         Set<String> refusers,
-        boolean localOnly
+        boolean localOnly,
+        @Nullable DynamicSplitSourceRef dynamicSplitSourceRef
     ) {}
 
     /**
@@ -1339,7 +1370,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             if (ended.get() || claimedAttempt.get() != attempt) {
                 return false;
             }
-            if (shouldRerouteExternalWorker(e, pagesFetched.get(), dispatch.writesInto(), requestSent.get()) == false) {
+            // Dynamic split sources have no replay ledger: once DataNodeRequest is sent, the worker may
+            // have pulled splits from the coordinator broker, so any failure after send is terminal.
+            if (shouldRerouteExternalWorker(
+                e,
+                pagesFetched.get(),
+                dispatch.writesInto() || dispatch.dynamicSplitSourceRef() != null,
+                requestSent.get()
+            ) == false) {
                 return false;
             }
             claimedAttempt.set(attempt + 1);
@@ -1530,6 +1568,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          */
         private void runAttempt(int attempt, ExternalDispatchResolution.ResolvedExternalNode worker, @Nullable Exception cause) {
             final DiscoveryNode previous = currentNode.getAndSet(worker.node());
+            final String childSessionId = computeService.newChildSession(dispatch.sessionId());
             final boolean previousSent;
             synchronized (this) {
                 previousSent = requestSent.get();
@@ -1538,7 +1577,6 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             // This attempt's sink slot, acquired while the walk ref keeps the inner ComputeListener open, and completed exactly
             // once: by the remote sink, or here when nothing was sent and no sink was added.
             final ActionListener<Void> sink = ActionListener.notifyOnce(computeListener.acquireAvoid());
-            final String childSessionId = computeService.newChildSession(dispatch.sessionId());
             final ActionListener<Void> opened = ActionListener.wrap(unused -> onOpened(attempt, worker, childSessionId, sink), e -> {
                 if (DataNodeRequestSender.classifyNodeFailure(e) == DataNodeRequestSender.NodeFailure.REFUSED) {
                     // before the hop, so that the route skips it
@@ -1594,7 +1632,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     dispatch.configuration(),
                     dispatch.dataNodePlan(),
                     splits,
-                    dispatch.requiredClusterStateVersion()
+                    dispatch.requiredClusterStateVersion(),
+                    dispatch.dynamicSplitSourceRef()
                 );
                 sinkPart = computeService.remoteSinkPart(queryId, groupTask);
                 try {
@@ -1881,7 +1920,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         null,
                         FetchOperatorProvider.UNSUPPORTED,
                         null,
-                        batchLoad
+                        batchLoad,
+                        null,
+                        null
                     );
                     computeService.runCompute(
                         parentTask,
@@ -2139,7 +2180,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         reduceLoad(request.shards(), searchContexts),
                         FetchOperatorProvider.UNSUPPORTED,
                         null,
-                        new QueryLoad()
+                        new QueryLoad(),
+                        null,
+                        null
                     ),
                     reductionPlan.nodeReducePlan(),
                     plannerSettings,
@@ -2249,22 +2292,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             });
         final CancellableTask cancellableTask = (CancellableTask) task;
         final TransportVersion channelVersion = channel.getVersion();
-        boolean pagedEmptyExternal = request.shards().isEmpty()
-            && request.externalSplits().isEmpty()
-            && ComputeService.hasPagedListing(request.plan());
-        if (ReceivedExternalPlans.readsExternalData(request.plan())) {
-            final Exception refusal;
-            if (request.externalSplits().isEmpty() && request.shards().isEmpty() && pagedEmptyExternal == false) {
-                refusal = ReceivedExternalPlans.unexpectedShapeRefusal("a data node request with neither shards nor external splits");
-            } else if (viaRemoteClusterPort(channel.getProfileName(), threadPool.getThreadContext())) {
-                refusal = ReceivedExternalPlans.remoteClusterRefusal();
-            } else {
-                refusal = null;
-            }
-            if (refusal != null) {
-                failWithoutStarting(request, listener, refusal);
-                return;
-            }
+        final boolean pagedEmptyExternal = isPagedEmptyExternal(request);
+        final Exception refusal = externalRequestRefusal(request, channel.getProfileName(), threadPool.getThreadContext());
+        if (refusal != null) {
+            failWithoutStarting(request, listener, refusal);
+            return;
         }
         final Runnable start = () -> start(request, channelVersion, cancellableTask, listener);
         if (request.isExternalOnly() || pagedEmptyExternal) {
@@ -2277,6 +2309,26 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             }
         }
         start.run();
+    }
+
+    static boolean isPagedEmptyExternal(DataNodeRequest request) {
+        return request.shards().isEmpty()
+            && request.externalSplits().isEmpty()
+            && (ComputeService.hasPagedListing(request.plan()) || request.dynamicSplitSourceRef() != null);
+    }
+
+    @Nullable
+    static Exception externalRequestRefusal(DataNodeRequest request, String profileName, ThreadContext threadContext) {
+        if (ReceivedExternalPlans.readsExternalData(request.plan()) == false) {
+            return null;
+        }
+        if (request.externalSplits().isEmpty() && request.shards().isEmpty() && isPagedEmptyExternal(request) == false) {
+            return ReceivedExternalPlans.unexpectedShapeRefusal("a data node request with neither shards nor external splits");
+        }
+        if (viaRemoteClusterPort(profileName, threadContext)) {
+            return ReceivedExternalPlans.remoteClusterRefusal();
+        }
+        return null;
     }
 
     /**
@@ -2328,7 +2380,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             planTimeProfile = new PlanTimeProfile();
         }
 
-        if (request.shards().isEmpty() && ComputeService.isExternalSourceCompute(request.externalSplits(), request.plan())) {
+        if (request.shards().isEmpty()
+            && ComputeService.isExternalSourceCompute(request.externalSplits(), request.plan(), request.dynamicSplitSourceRef())) {
             handleExternalSourceRequest(request, task, listener, planTimeProfile);
             return;
         }
@@ -2653,6 +2706,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             failWithoutStarting(request, listener, e);
             return;
         }
+        final boolean hasDynamicSplitSource = request.dynamicSplitSourceRef() != null;
         final PhysicalPlan planWithSplits;
         try {
             planWithSplits = PlannerUtils.localPlan(
@@ -2664,7 +2718,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 SearchStats.EMPTY,
                 computeService.formatReaderRegistry(),
                 request.externalSplits(),
-                planTimeProfile
+                planTimeProfile,
+                hasDynamicSplitSource
             );
         } catch (Exception e) {
             LOGGER.warn(
@@ -2690,7 +2745,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         final long estimatedBytes = dataNodeAdmissionEnabled.get()
             && configuration.explainOnly() == false
             && searchService.queryScheduler().hasMemoryLimit()
-                ? ExternalReadEstimate.of(planWithSplits, configuration.pragmas(), clusterService.getSettings())
+                ? ExternalReadEstimate.of(planWithSplits, configuration.pragmas(), clusterService.getSettings(), hasDynamicSplitSource)
                 : 0L;
         if (estimatedBytes <= 0L) {
             startExternalCompute(
@@ -2878,6 +2933,46 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             );
             try {
                 String internalSessionId = sessionId + INTERNAL_SESSION_SUFFIX;
+                final DynamicSplitSourceRef splitSourceRef = request.dynamicSplitSourceRef();
+                LocalExecutionPlanner.RemoteSplitSource remoteSplitSource = null;
+                if (splitSourceRef != null) {
+                    Supplier<ThreadContext.StoredContext> restorable = threadContext.newRestorableContext(true);
+                    LocalExecutionPlanner.RemoteSplitPuller puller = (ref, isCancelled, pullListener) -> {
+                        if (task.isCancelled() || isCancelled.getAsBoolean()) {
+                            pullListener.onFailure(new TaskCancelledException(task.getReasonCancelled()));
+                            return;
+                        }
+                        DiscoveryNode coordinatorNode = clusterService.state().nodes().get(ref.coordinatorNodeId());
+                        if (coordinatorNode == null) {
+                            pullListener.onFailure(
+                                new IllegalStateException("coordinator node [" + ref.coordinatorNodeId() + "] is not in cluster state")
+                            );
+                            return;
+                        }
+                        try (ThreadContext.StoredContext ignored = restorable.get()) {
+                            transportService.sendChildRequest(
+                                coordinatorNode,
+                                ComputeService.NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+                                new NextExternalSplitsRequest(ref.sessionId(), sessionId, ref.batchSize()),
+                                task,
+                                TransportRequestOptions.EMPTY,
+                                new ActionListenerResponseHandler<>(
+                                    ActionListener.wrap(
+                                        resp -> pullListener.onResponse(
+                                            new ExternalSliceQueue.RemoteBatch(resp.splits(), resp.eof(), resp.warnings())
+                                        ),
+                                        pullListener::onFailure
+                                    ),
+                                    NextExternalSplitsResponse::new,
+                                    searchExecutor
+                                )
+                            );
+                        } catch (Exception e) {
+                            pullListener.onFailure(e);
+                        }
+                    };
+                    remoteSplitSource = new LocalExecutionPlanner.RemoteSplitSource(splitSourceRef, puller);
+                }
                 var computeContext = new ComputeContext(
                     internalSessionId,
                     queryId(request, task),
@@ -2890,7 +2985,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     null,
                     () -> externalSink.createExchangeSink(() -> {}),
                     false,
-                    ComputeService.datasetLoad(projectResolver.getProjectId(), sinkExec)
+                    null,
+                    ComputeService.datasetLoad(projectResolver.getProjectId(), sinkExec),
+                    FetchOperatorProvider.UNSUPPORTED,
+                    null,
+                    new QueryLoad(),
+                    null,
+                    remoteSplitSource
                 );
                 computeService.runCompute(
                     task,

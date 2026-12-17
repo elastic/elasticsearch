@@ -496,7 +496,8 @@ public class PlannerUtils {
             searchStats,
             formatReaderRegistry,
             List.of(),
-            planTimeProfile
+            planTimeProfile,
+            false
         );
     }
 
@@ -514,7 +515,8 @@ public class PlannerUtils {
         SearchStats searchStats,
         FormatReaderRegistry formatReaderRegistry,
         List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile
+        PlanTimeProfile planTimeProfile,
+        boolean hasDynamicSplitSource
     ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
@@ -526,7 +528,7 @@ public class PlannerUtils {
                 configuration,
                 foldCtx,
                 searchStats,
-                new ExternalOptimizerContext(formatReaderRegistry)
+                new ExternalOptimizerContext(formatReaderRegistry, hasDynamicSplitSource)
             )
         );
 

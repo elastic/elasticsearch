@@ -13,6 +13,12 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.CompositeBytesReference;
@@ -23,6 +29,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -33,6 +40,7 @@ import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.http.HttpChannel;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.rest.AbstractRestChannel;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestChannel;
@@ -44,8 +52,11 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -88,6 +99,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class EsqlStreamResponseListenerTests extends ESTestCase {
@@ -95,6 +107,7 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     private BlockFactory blockFactory;
     private RecordingMeterRegistry meterRegistry;
     private StreamMetrics streamMetrics;
+    private ThreadPool threadPool;
 
     private final StreamId storedStreamId = StreamIdTests.randomStreamId();
 
@@ -114,6 +127,13 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
     @After
     public void blockFactoryEmpty() {
         assertThat(blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    @After
+    public void terminateThreadPool() {
+        if (threadPool != null) {
+            terminate(threadPool);
+        }
     }
 
     @SuppressWarnings("unchecked")
@@ -1772,6 +1792,136 @@ public class EsqlStreamResponseListenerTests extends ESTestCase {
 
         assertResponseRecorded(StreamMetrics.Termination.FAILED, false, false, 0);
         assertThat("all page blocks must be released after close", blockFactory.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testRowEncodingFailureFailsAStoredStream() throws IOException {
+        Subscribed s = subscribeWithWriter();
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(3, 100));
+
+        expectThrows(
+            IllegalStateException.class,
+            equalTo("simulated failure while encoding a chunk"),
+            () -> pagePart.encodeChunk(1024, new FailingRecycler())
+        );
+        s.response().close();
+
+        assertTrue(s.publisher().isClosed());
+        assertThat(s.publisher().failure().getMessage(), equalTo("simulated failure while encoding a chunk"));
+    }
+
+    public void testDisconnectBeforeTheStreamIdIsSentCancelsAStoredStream() {
+        Subscribed s = subscribeWithWriter();
+        s.producer().addPage(buildLargePage(3, 1));
+
+        s.response().close();
+
+        assertTrue(s.publisher().isClosed());
+    }
+
+    public void testDisconnectBeforeTheFirstPageCancelsAStoredStream() {
+        Subscribed s = subscribeWithWriter();
+
+        s.channel().request().getHttpChannel().close();
+
+        assertTrue(s.publisher().isClosed());
+        assertThat(s.publisher().failure(), instanceOf(TaskCancelledException.class));
+        assertNotNull("the failure must still send a response", s.response());
+        s.response().close();
+    }
+
+    public void testDisconnectAfterTheStreamIdIsSentKeepsAStoreAllStreamRunning() throws IOException {
+        Subscribed s = subscribeWithWriter(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT);
+        sendFirstPage(s, buildLargePage(3, 1));
+
+        s.response().close();
+
+        assertFalse(s.publisher().isClosed());
+    }
+
+    public void testDisconnectBeforeTheResponseEndsCancelsAnOverflowStream() throws IOException {
+        Subscribed s = subscribeWithWriter(StreamOptions.Store.OVERFLOW, StreamOptions.NO_LIMIT);
+        decodeRows(sendFirstPage(s, buildLargePage(3, 1)));
+
+        s.response().close();
+
+        assertTrue(s.publisher().isClosed());
+    }
+
+    public void testDisconnectAfterALimitKeepsAnOverflowStreamRunning() throws IOException {
+        Subscribed s = subscribeWithWriter(StreamOptions.Store.OVERFLOW, 3);
+        ChunkedRestResponseBodyPart pagePart = sendFirstPage(s, buildLargePage(5, 1));
+        assertThat(decodeRows(pagePart), hasSize(3));
+        Map<String, Object> footer = decodeLine(nextPart(pagePart, () -> {}));
+        assertThat(footer.get("complete"), equalTo(false));
+        assertThat(footer.get("next_offset"), equalTo(3));
+
+        s.response().close();
+
+        assertFalse(s.publisher().isClosed());
+    }
+
+    public void testDisconnectAfterAStoreFailureCancelsAStoredStream() throws IOException {
+        Subscribed s = subscribeWithWriter();
+        sendFirstPage(s, buildLargePage(3, 1));
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+        assertFalse(s.publisher().isClosed());
+
+        s.response().close();
+
+        assertTrue(s.publisher().isClosed());
+    }
+
+    public void testStoreFailureAfterADisconnectCancelsAStoreAllStream() throws IOException {
+        Subscribed s = subscribeWithWriter(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT);
+        sendFirstPage(s, buildLargePage(3, 1));
+        s.response().close();
+        assertFalse(s.publisher().isClosed());
+
+        s.listener().onStoreFailure(new IllegalStateException("store failed"));
+
+        assertTrue(s.publisher().isClosed());
+    }
+
+    private Subscribed subscribeWithWriter() {
+        return subscribeWithWriter(randomFrom(StreamOptions.Store.ALL, StreamOptions.Store.OVERFLOW), StreamOptions.NO_LIMIT);
+    }
+
+    private Subscribed subscribeWithWriter(StreamOptions.Store store, long maxRows) {
+        if (threadPool == null) {
+            threadPool = new TestThreadPool(getTestName());
+        }
+        StreamOptions options = new StreamOptions(store, maxRows, StreamOptions.NO_LIMIT);
+        PageStreamPublisher publisher = new PageStreamPublisher();
+        PageStreamPublisher.Producer producer = publisher.registerProducer();
+        FakeRestChannel channel = new FakeRestChannel(requestWithClosableChannel(), true);
+        NoOpNodeClient client = new NoOpNodeClient(threadPool) {
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {}
+        };
+        EsqlStreamResponseListener listener = new EsqlStreamResponseListener(
+            channel,
+            threadPool.getThreadContext(),
+            client,
+            ProjectId.DEFAULT,
+            new EscfBulkService(
+                new IndexingPressure(Settings.EMPTY),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                BytesRefRecycler.NON_RECYCLING_INSTANCE
+            ),
+            new NoopCircuitBreaker("test"),
+            options,
+            EsqlQueryRequest.DEFAULT_KEEP_ALIVE,
+            streamMetrics
+        );
+        new StreamListenerSubscriber(listener).start(
+            new StreamHeader(simpleColumns(), null, ZoneOffset.UTC, storedStreamId, null, () -> false, Set::of, Map.of()),
+            publisher
+        );
+        return new Subscribed(publisher, producer, channel, listener);
     }
 
     /**

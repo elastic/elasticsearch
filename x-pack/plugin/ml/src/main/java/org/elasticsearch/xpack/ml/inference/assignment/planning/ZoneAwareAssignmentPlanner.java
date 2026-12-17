@@ -61,14 +61,39 @@ public class ZoneAwareAssignmentPlanner {
         // First we try to compute a plan without forcing assigning previously assigned models as this may
         // produce better plans. If that plan has failed to assign previously assigned models we then try
         // again this time prioritizing assigning such models.
-        AssignmentPlan plan = computePlan(false);
-        if (plan.arePreviouslyAssignedModelsAssigned() == false) {
-            plan = computePlan(true);
+        AssignmentPlan plan = computePlan(false, Set.of());
+        if (plan.arePreviouslyAssignedModelsAssigned()) {
+            return plan;
         }
-        return plan;
+
+        AssignmentPlan reservedPlan = computePlan(true, Set.of());
+        if (reservedPlan.arePreviouslyAssignedModelsAssigned()) {
+            return reservedPlan;
+        }
+
+        Set<String> nodeIds = allNodeIds();
+        Set<String> deploymentIdsToRecover = reservedPlan.deployments()
+            .stream()
+            .filter(deployment -> deployment.hasEverBeenAllocated() && deployment.allocations() > 0)
+            .filter(deployment -> reservedPlan.assignments(deployment).isEmpty())
+            .filter(deployment -> currentAllocationsOnNodes(deployment, nodeIds) > 0)
+            .map(AssignmentPlan.Deployment::deploymentId)
+            .collect(Collectors.toSet());
+        if (deploymentIdsToRecover.isEmpty()) {
+            return reservedPlan;
+        }
+
+        // A recorded allocation may no longer fit. Retry without those routes while keeping the other reservations.
+        AssignmentPlan recoveryPlan = computePlan(true, deploymentIdsToRecover);
+        return recoveryPlan.countPreviouslyAssignedModelsThatAreStillAssigned() > reservedPlan
+            .countPreviouslyAssignedModelsThatAreStillAssigned() ? recoveryPlan : reservedPlan;
     }
 
-    private AssignmentPlan computePlan(boolean tryAssigningPreviouslyAssignedModels) {
+    private Set<String> allNodeIds() {
+        return nodesByZone.values().stream().flatMap(List::stream).map(Node::id).collect(Collectors.toSet());
+    }
+
+    private AssignmentPlan computePlan(boolean tryAssigningPreviouslyAssignedModels, Set<String> deploymentIdsToRecover) {
         logger.debug(
             () -> format(
                 "computing plan%s trying to assign previously assigned models",
@@ -81,7 +106,7 @@ public class ZoneAwareAssignmentPlanner {
         // allocated on the first per zone assignment plans.
 
         int remainingZones = nodesByZone.size();
-        Set<String> nodeIdsInLaterZones = nodesByZone.values().stream().flatMap(List::stream).map(Node::id).collect(Collectors.toSet());
+        Set<String> nodeIdsInLaterZones = allNodeIds();
         Map<String, Integer> deploymentIdToRemainingAllocations = deployments.stream()
             .collect(Collectors.toMap(AssignmentPlan.Deployment::deploymentId, AssignmentPlan.Deployment::allocations));
         List<AssignmentPlan> plans = new ArrayList<>();
@@ -94,7 +119,8 @@ public class ZoneAwareAssignmentPlanner {
                 deploymentIdToRemainingAllocations,
                 remainingZones,
                 tryAssigningPreviouslyAssignedModels,
-                nodeIdsInLaterZones
+                nodeIdsInLaterZones,
+                deploymentIdsToRecover
             );
 
             // Update remaining allocations to account for allocations satisfied in this zone
@@ -118,7 +144,8 @@ public class ZoneAwareAssignmentPlanner {
         Map<String, Integer> deploymentIdToRemainingAllocations,
         int remainingZones,
         boolean tryAssigningPreviouslyAssignedModels,
-        Set<String> nodeIdsInLaterZones
+        Set<String> nodeIdsInLaterZones,
+        Set<String> deploymentIdsToRecover
     ) {
         Map<String, Integer> deploymentIdToTargetAllocationsPerZone = deploymentIdToRemainingAllocations.entrySet()
             .stream()
@@ -131,6 +158,9 @@ public class ZoneAwareAssignmentPlanner {
             Set<String> zoneNodeIds = nodes.stream().map(Node::id).collect(Collectors.toSet());
             for (AssignmentPlan.Deployment deployment : deployments) {
                 String id = deployment.deploymentId();
+                if (deploymentIdsToRecover.contains(id)) {
+                    continue;
+                }
                 int allocationsInLaterZones = currentAllocationsOnNodes(deployment, nodeIdsInLaterZones);
                 currentAllocationsInLaterZones.put(id, allocationsInLaterZones);
                 deploymentIdToTargetAllocationsPerZone.computeIfPresent(id, (ignored, target) -> {
@@ -154,11 +184,11 @@ public class ZoneAwareAssignmentPlanner {
                     d.memoryBytes(),
                     deploymentIdToTargetAllocationsPerZone.get(d.deploymentId()),
                     d.threadsPerAllocation(),
-                    d.currentAllocationsByNodeId(),
+                    deploymentIdsToRecover.contains(d.deploymentId()) ? Map.of() : d.currentAllocationsByNodeId(),
                     // Force an allocation only when neither the plan so far nor a later zone has one.
                     (tryAssigningPreviouslyAssignedModels
                         && deploymentIdToRemainingAllocations.get(d.deploymentId()) == d.allocations()
-                        && currentAllocationsInLaterZones.get(d.deploymentId()) == 0) ? d.maxAssignedAllocations() : 0,
+                        && currentAllocationsInLaterZones.getOrDefault(d.deploymentId(), 0) == 0) ? d.maxAssignedAllocations() : 0,
                     d.getAdaptiveAllocationsSettings(),
                     d.perDeploymentMemoryBytes(),
                     d.perAllocationMemoryBytes()

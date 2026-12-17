@@ -50,6 +50,32 @@ public class ZoneAwareAssignmentPlannerTests extends ESTestCase {
         assertThat(plan.assignments(cannotFit).isEmpty(), is(true));
     }
 
+    public void testPreviouslyAssignedDeploymentWithInsufficientCoresInItsZoneShouldMoveToAnotherZone() {
+        Node firstZoneNode = new Node("n_1", ByteSizeValue.ofGb(4).getBytes(), 2);
+        Node secondZoneNode = new Node("n_2", ByteSizeValue.ofGb(4).getBytes(), 1);
+        Deployment previouslyAssigned = new Deployment(
+            "m_1",
+            "m_1",
+            ByteSizeValue.ofMb(100).getBytes(),
+            1,
+            2,
+            Map.of("n_2", 1),
+            1,
+            null,
+            0,
+            0
+        );
+        Deployment newDeployment = new Deployment("m_3", "m_3", ByteSizeValue.ofMb(100).getBytes(), 1, 2, Map.of(), 0, null, 0, 0);
+
+        AssignmentPlan plan = new ZoneAwareAssignmentPlanner(
+            Map.of(List.of("z1"), List.of(firstZoneNode), List.of("z2"), List.of(secondZoneNode)),
+            List.of(previouslyAssigned, newDeployment)
+        ).computePlan();
+
+        assertThat(plan.assignments(previouslyAssigned).orElse(Map.of()), equalTo(Map.of(firstZoneNode, 1)));
+        assertThat(plan.assignments(newDeployment).isEmpty(), is(true));
+    }
+
     public void testGivenOneModel_OneNode_OneZone_DoesNotFit() {
         Node node = new Node("n_1", 100, 1);
         AssignmentPlan.Deployment deployment = new AssignmentPlan.Deployment("m_1", "m_1", 100, 1, 2, Map.of(), 0, null, 0, 0);

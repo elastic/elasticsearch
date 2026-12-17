@@ -41,7 +41,7 @@ public final class FlakinessProjectModel {
     /**
      * The source sets flakiness detection resolves refs <em>into</em> (only these are recorded).
      *
-     * <p>Being a fixed list leaves three things out of scope: {@code csvSpecTest} (the ES|QL per-spec-file
+     * <p>Being a fixed list leaves three things out of scope: {@code csvSpecTest} (the ES|QL per-category
      * tests, whose classes are generated rather than checked in, so a class-ref probe of the source tree
      * would not find them either), {@code yamlRestCompatTest}, and non-Java test sources such as the Groovy
      * {@code integTest} func tests. A ref naming one of those is reported {@code no-source-file} rather than

@@ -31,6 +31,7 @@ dependencies {
 
 esqlCsvSpecTests {
     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+    specDataYml = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
     packageName = 'org.elasticsearch.xpack.esql.ccq'
     variant 'MultiClusterSpec', 'AbstractMultiClusterSpecIT'
 }

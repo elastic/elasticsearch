@@ -209,7 +209,7 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
             selected.size(),
             excluded
         );
-        return List.copyOf(selected);
+        return CsvIT.groupByCategory(selected);
     }
 
     @BeforeClass

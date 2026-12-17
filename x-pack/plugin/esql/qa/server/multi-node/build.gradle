@@ -45,9 +45,10 @@ GradleUtils.extendSourceSet(project, "javaRestTest", "yamlRestTest")
 
 esqlCsvSpecTests {
     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+    specDataYml = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
     packageName = 'org.elasticsearch.xpack.esql.qa.multi_node'
     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
-    // A class for every spec file, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
+    // A class for every category, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
     variant 'EsqlSpecLoadAll', 'AbstractEsqlSpecLoadAllIT'
 }
 

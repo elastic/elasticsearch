@@ -48,13 +48,13 @@ public abstract class GenerativeApproximationRestTest extends EsqlSpecTestCase {
     }
 
     /**
-     * Keeps the test cases that are eligible for query approximation. Hides {@link EsqlSpecTestCase#readScriptSpec(String)}.
+     * Keeps the test cases that are eligible for query approximation. Hides {@link EsqlSpecTestCase#readCategory(String)}.
      */
-    protected static List<Object[]> readScriptSpec(String specFile) throws Exception {
+    protected static List<Object[]> readCategory(String category) throws Exception {
         if (APPROXIMATION_V7.isEnabled() == false) {
             return List.of();
         }
-        return readScriptSpec(specFile, GenerativeApproximationRestTest::isApproximationCandidate);
+        return readCategory(category, GenerativeApproximationRestTest::isApproximationCandidate);
     }
 
     private static boolean isApproximationCandidate(CsvSpecReader.CsvTestCase testCase) {

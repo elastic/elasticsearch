@@ -140,7 +140,7 @@ public class CsvFillNullIT extends CsvIT {
             selected.size(),
             excluded
         );
-        return List.copyOf(selected);
+        return CsvIT.groupByCategory(selected);
     }
 
     private static String exclusionReason(CsvSpecReader.CsvTestCase testCase) {

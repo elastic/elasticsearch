@@ -56,10 +56,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      * @param childrenInFile the children that the file has, at whatever type, or all when it has the list in another shape
      * @param nullReasons    why the list, or a child, reads as null although the file has it
      */
-    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons) {
-        /** Without a list to expand, or in a file that does not have it. */
-        static final Resolved NONE = new Resolved(null, Set.of(), List.of());
-    }
+    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons) {}
 
     /** Every column to read. */
     Set<ColumnDescriptor> leaves() {
@@ -90,7 +87,7 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
         String column = request.column();
         String[] colPath = find(fileSchema, column, ExpansionPlan::isListOfStructs);
         if (colPath == null) {
-            return Resolved.NONE;
+            return new Resolved(null, Set.of(), List.of());
         }
         Type collection = fileSchema.getType(colPath);
         // Inference describes a list's element only up to a depth.

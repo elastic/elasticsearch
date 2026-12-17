@@ -199,6 +199,35 @@ public class NestedQueryFilterTests extends ListReadTestCase {
         assertThat(survivors(file, rowCount, query(body, NAME, TAG)), equalTo(expected));
     }
 
+    /** Predicates over one list that read different fields share the pass and each holds on an element of its own. */
+    public void testQueriesOverDifferentFieldsOfOneListAreSeparateExistentials() throws IOException {
+        File file = file(
+            FIELDS,
+            row(element("ada", "tin"), element("bob", "pin")),
+            row(element("ada", "pin")),
+            row(element("bob", "tin"), element("bea", "tin"))
+        );
+
+        NestedQueryFilter filter = NestedQueryFilter.of(
+            List.of(query(startsWith(NAME, "a"), NAME), query(startsWith(TAG, "p"), TAG)),
+            file.schema(),
+            FILE,
+            blockFactory
+        );
+        List<Integer> kept = new ArrayList<>();
+        try (filter; ParquetFileReader reader = open(file)) {
+            PageReadStore rowGroup = reader.readNextRowGroup();
+            filter.startRowGroup(rowGroup, 0, rowGroup.getRowCount(), 0, null, warnings::add);
+            for (int row = 0; row < rowGroup.getRowCount(); row++) {
+                if (filter.keeps(row)) {
+                    kept.add(row);
+                }
+            }
+        }
+
+        assertThat(kept, equalTo(List.of(0, 1)));
+    }
+
     /** The row masks scale with the row group, so they are charged to the breaker while the filter is open. */
     public void testRowMasksAreChargedToTheBreakerUntilClosed() throws IOException {
         File file = file(FIELDS, row(element("ada", "p")), row(element("bob", "p")));
@@ -223,14 +252,7 @@ public class NestedQueryFilterTests extends ListReadTestCase {
         List<Integer> kept = new ArrayList<>();
         try (
             NestedQueryFilter filter = NestedQueryFilter.of(query, file.schema(), FILE, blockFactory);
-            ParquetFileReader reader = ParquetFileReader.open(
-                new ParquetStorageObjectAdapter(
-                    ExpansionPlanTests.storageObject(file.data()),
-                    FooterByteCache.fromSettings(Settings.EMPTY),
-                    NoopCircuitBreaker.INSTANCE
-                ),
-                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
-            )
+            ParquetFileReader reader = open(file)
         ) {
             long before = 0;
             for (int ordinal = 0; ordinal < reader.getRowGroups().size(); ordinal++) {
@@ -248,6 +270,17 @@ public class NestedQueryFilterTests extends ListReadTestCase {
             beforeClose.accept(filter);
         }
         return kept;
+    }
+
+    private static ParquetFileReader open(File file) throws IOException {
+        return ParquetFileReader.open(
+            new ParquetStorageObjectAdapter(
+                ExpansionPlanTests.storageObject(file.data()),
+                FooterByteCache.fromSettings(Settings.EMPTY),
+                NoopCircuitBreaker.INSTANCE
+            ),
+            PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+        );
     }
 
     private static ParquetNestedQuery query(Expression body, Attribute... inputs) {

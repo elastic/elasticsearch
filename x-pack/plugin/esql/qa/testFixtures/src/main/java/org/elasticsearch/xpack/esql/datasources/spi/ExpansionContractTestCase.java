@@ -324,6 +324,17 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
+    public void testAnEmptyListAfterAnExpansionReadsTheFileRows() throws IOException {
+        StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(1L, "p"), element(2L, "q")))));
+        try (
+            FormatReader reader = newReader();
+            FormatReader expanding = reader.withExpansion(List.of(items("qty")));
+            FormatReader cleared = expanding.withExpansion(List.of())
+        ) {
+            assertEquals(List.of(List.of(1L, "a")), read(cleared, file, List.of("id", "name"), FormatReader.NO_LIMIT));
+        }
+    }
+
     /**
      * The file source sets the expansion on its base reader. For each file it then sets a pushed filter, a dynamic threshold
      * when the reader takes one, the read config, the block factory and the schema, in that order. Every one of those copies

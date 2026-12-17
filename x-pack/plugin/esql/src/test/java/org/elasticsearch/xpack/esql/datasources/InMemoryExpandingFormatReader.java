@@ -210,7 +210,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     @Override
     public FormatReader withExpansion(List<DatasetField> columns) {
         if (columns.isEmpty()) {
-            return this;
+            return expansion == null ? this : new InMemoryExpandingFormatReader(blockFactory, null, filter);
         }
         if (columns.size() > 1) {
             throw new IllegalArgumentException("cannot expand more than one column, got " + columns.size());

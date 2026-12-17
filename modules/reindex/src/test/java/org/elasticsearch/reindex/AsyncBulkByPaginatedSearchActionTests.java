@@ -195,7 +195,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
         meterRegistry = new RecordingMeterRegistry();
-        metrics = null;
         taskKind = randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values());
     }
 
@@ -3346,6 +3345,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(recordedBulksPerPage(), empty());
     }
 
+    /**
+     * Assert a page whose docs are all noops, so it sends no bulk, records no bulks per page.
+     */
     public void testPageOfAllNoopsRecordsNoBulksPerPage() {
         recordMetrics();
         setBulkMaxSize(bulkMaxSizeForDocs(between(2, 5)));
@@ -3407,7 +3409,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var action = new AtomicReference<DummyAsyncBulkByPaginatedSearchAction>();
         final var finishOnce = new AtomicBoolean();
-        // The bulk's timeout is read after the rest of the page is handed to finishHim and before the bulk is sent
+        // Relies on the main request's getTimeout() being read after the page is handed back to finishHim and before the bulk is sent,
+        // so moving that read weakens this test.
         testRequest = new DummyAbstractBulkByPaginatedSearchRequest(new SearchRequest()) {
             @Override
             public TimeValue getTimeout() {
@@ -3428,6 +3431,25 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(finishOnce.get(), equalTo(true));
         assertThat(listener.isDone(), equalTo(true));
         assertThat(recordedBulksPerPage(), empty());
+    }
+
+    /**
+     * Assert a page split three ways records three bulks per page once, and the bulk sizes in the order the bulks were sent, when the
+     * scheduler runs the next bulk inside the send of the previous one.
+     */
+    public void testInlineSchedulerNestingTheNextBulkStillRecordsBulksPerPageOnceAndSizesInOrder() {
+        recordMetrics();
+        setupClient(inlineSchedulingThreadPool());
+        final int docsPerBulk = between(2, 5);
+        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
+        final var page = page(between(2 * docsPerBulk + 1, 3 * docsPerBulk), DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
+
+        safeGet(listener);
+        assertThat(client.bulks, hasSize(3));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
+        assertThat(recordedBulkSizes(), equalTo(client.bulks.stream().map(BulkRequest::estimatedSizeInBytes).toList()));
     }
 
     private static final int DOC_SOURCE_BYTES = 990;
@@ -3649,6 +3671,37 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     private void runPage(DummyAsyncBulkByPaginatedSearchAction action, SplitPage page) {
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+    }
+
+    /** A thread pool whose scheduled commands run on the calling thread, so the next prepare step nests inside the previous send. */
+    private ThreadPool inlineSchedulingThreadPool() {
+        return new TestThreadPool(getTestName()) {
+            @Override
+            public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
+                command.run();
+                return new ScheduledCancellable() {
+                    @Override
+                    public long getDelay(TimeUnit unit) {
+                        return 0;
+                    }
+
+                    @Override
+                    public int compareTo(Delayed o) {
+                        return 0;
+                    }
+
+                    @Override
+                    public boolean cancel() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isCancelled() {
+                        return false;
+                    }
+                };
+            }
+        };
     }
 
     private void recordMetrics() {

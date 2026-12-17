@@ -22,6 +22,7 @@ import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -43,6 +44,8 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
+import org.elasticsearch.index.mapper.IpFieldMapper;
+import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
@@ -68,6 +71,9 @@ import static org.apache.lucene.util.hnsw.HnswGraphBuilder.DEFAULT_MAX_CONN;
  * vectors.
  */
 public class PerFieldFormatSupplier {
+
+    /** Gates the Bloom filters of columnar string columns while they are under development. */
+    public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
 
     private static final Set<String> INCLUDE_META_FIELDS;
     private static final Set<String> EXCLUDE_MAPPER_TYPES;
@@ -383,6 +389,8 @@ public class PerFieldFormatSupplier {
         // plain or escaped value decompresses at 32KB, however long the values are.
         private static final int VECTORDB_MAX_VALUES_PER_CHUNK = 128;
         private static final int VECTORDB_MAX_CHUNK_BYTES = 32 * 1024;
+        /** Bits a value spends in a Bloom filter; about 1% of absent terms pass at 10. */
+        private static final int BLOOM_FILTER_BITS_PER_VALUE = 10;
         private static final ChunkBounds VECTORDB_PLAIN_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
         /** Escaped values are reached one at a time, so they are chunked no larger than the values. */
         private static final ChunkBounds VECTORDB_ESCAPE_CHUNKS = new ChunkBounds(VECTORDB_MAX_CHUNK_BYTES, VECTORDB_MAX_VALUES_PER_CHUNK);
@@ -482,6 +490,20 @@ public class PerFieldFormatSupplier {
         }
 
         /**
+         * Whether a string column keeps Bloom filters: a keyword or ip field without an index, which has nothing else to answer
+         * its term queries, on an index that supports them.
+         */
+        private boolean writesBloomFilters(final String field) {
+            final Mapper mapper = mapperService.mappingLookup().getMapper(field);
+            final IndexSettings indexSettings = mapperService.getIndexSettings();
+            return COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+                && indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+                && (mapper instanceof KeywordFieldMapper || mapper instanceof IpFieldMapper)
+                && ((FieldMapper) mapper).fieldType().indexType().hasDenseIndex() == false;
+        }
+
+        /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
          * has its plain column bounded by block, because the sort puts its values in order.
@@ -493,8 +515,10 @@ public class PerFieldFormatSupplier {
                     "field [" + field + "] is written as a ColumNAR string column but its mapper has no string options"
                 );
             }
+            // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
             final StringColumnOptions options = mapperService.getIndexSettings().getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
+                : writesBloomFilters(field) ? fieldOptions.withMembershipFilter(BLOOM_FILTER_BITS_PER_VALUE)
                 : fieldOptions;
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;

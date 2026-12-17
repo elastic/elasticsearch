@@ -76,7 +76,11 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
         )
             .put(InternalClusterInfoService.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_THRESHOLD_DECIDER_ENABLED.getKey(), true)
             // Ensure the decider is enabled even for the small (512 MB) test JVM.
-            .put(EstimatedHeapUsageAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT.getKey(), "100mb");
+            .put(EstimatedHeapUsageAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT.getKey(), "100mb")
+            .put(
+                AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL.getKey(),
+                TimeValue.ZERO
+            );
     }
 
     @TestLogging(value = "org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageMonitor:DEBUG", reason = "debug log for test")

@@ -9,10 +9,7 @@ package org.elasticsearch.compute.operator;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
-import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.ArrayDeque;
 import java.util.List;
@@ -54,35 +51,6 @@ import java.util.concurrent.Flow;
  * must only be chosen when a page is actually ready to deliver.
  */
 public class PageStreamPublisher implements Flow.Publisher<Page> {
-
-    /**
-     * @param failedPeakMemoryBytes The most memory a failed query held at once on one of its nodes, as far as it is known. A
-     *                              footer with {@code completionInfo} reports the peak from there.
-     */
-    public record StreamFooter(
-        int status,
-        long tookMillis,
-        boolean isPartial,
-        List<String> warnings,
-        DriverCompletionInfo completionInfo,
-        @Nullable ToXContent clusters,
-        Exception error,
-        @Nullable ChunkedToXContent profile,
-        long failedPeakMemoryBytes
-    ) {
-        public StreamFooter(
-            int status,
-            long tookMillis,
-            boolean isPartial,
-            List<String> warnings,
-            DriverCompletionInfo completionInfo,
-            @Nullable ToXContent clusters,
-            Exception error,
-            @Nullable ChunkedToXContent profile
-        ) {
-            this(status, tookMillis, isPartial, warnings, completionInfo, clusters, error, profile, 0L);
-        }
-    }
 
     private final ArrayDeque<Page> buffer = new ArrayDeque<>();
 
@@ -198,7 +166,7 @@ public class PageStreamPublisher implements Flow.Publisher<Page> {
     }
 
     public void completeWithFooter(long tookMillis, List<String> warnings, boolean isPartial) {
-        completeWithFooter(new StreamFooter(200, tookMillis, isPartial, warnings, null, null, null, null));
+        completeWithFooter(new StreamFooter(200, tookMillis, isPartial, warnings, null, null, null, null, true, 0L));
     }
 
     public synchronized StreamFooter footer() {

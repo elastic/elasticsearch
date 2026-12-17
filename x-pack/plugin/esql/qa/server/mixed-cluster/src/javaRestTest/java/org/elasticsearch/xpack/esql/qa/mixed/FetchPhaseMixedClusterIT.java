@@ -159,7 +159,6 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
     public void testAMasterWithoutTheFetchPhaseRejectsTheSetting() throws Exception {
         assumeFalse("a stateless cluster can't move its master with voting exclusions", isStateless());
         List<ClusterNode> nodes = nodes();
-        // without the feature flag no node reports the fetch phase, although the current ones know the setting
         assumeTrue("a node has the fetch phase", nodes.stream().anyMatch(ClusterNode::hasFetchPhase));
         List<ClusterNode> without = nodes.stream().filter(node -> node.hasFetchPhase() == false && node.masterEligible()).toList();
         assumeFalse("a node without the fetch phase can be the master", without.isEmpty());
@@ -320,7 +319,7 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
     }
 
     /**
-     * The nodes with the fetch phase. Skips the test without one, as in a build without the feature flag.
+     * The nodes with the fetch phase. Skips the test without one.
      */
     private static List<ClusterNode> withTheFetchPhase(List<ClusterNode> nodes) {
         List<ClusterNode> with = nodes.stream().filter(ClusterNode::hasFetchPhase).toList();

@@ -154,7 +154,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(footer, hasKey("is_partial"));
         assertThat(footer.get("is_partial"), equalTo(false));
         assertThat("a result that was sent whole is complete", footer.get("complete"), equalTo(true));
-        assertThat("next_offset is the first row that was not sent", footer.get("next_offset"), equalTo(4));
+        assertThat("a complete result has no rows left to read", footer, not(hasKey("next_offset")));
         assertThat(footer, not(hasKey("columns")));
         assertThat(footer, not(hasKey("values")));
         assertThat(footer, not(hasKey("error")));
@@ -312,7 +312,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat("took must be non-negative", (int) errorLine.get("took"), greaterThan(-1));
         assertThat("pre-header error line must carry warnings", errorLine, hasKey("warnings"));
         assertThat("an error is never complete", errorLine.get("complete"), equalTo(false));
-        assertThat("no row was sent before the error", errorLine.get("next_offset"), equalTo(0));
+        assertThat("nothing is stored, so there are no rows to read later", errorLine, not(hasKey("next_offset")));
         assertThat("root_cause must be present (standard ES error shape)", error, hasKey("root_cause"));
         assertThat(errorLine, not(hasKey("documents_found")));
         assertThat(errorLine, not(hasKey("values_loaded")));
@@ -410,7 +410,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(streamed.rows(), equalTo(List.of(List.of(1), List.of(2))));
         Map<String, Object> footer = streamed.footer();
         assertThat("rows were left unsent", footer.get("complete"), equalTo(false));
-        assertThat("next_offset is the first row that was not sent", footer.get("next_offset"), equalTo(2));
+        assertThat("the rows that were not sent are not stored, so they cannot be read", footer, not(hasKey("next_offset")));
         assertThat(footer.get("status"), equalTo(200));
         assertThat(footer, hasKey("took"));
         assertThat(footer, not(hasKey("error")));
@@ -425,7 +425,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
             assertThat("max_rows " + maxRows, streamed.rows(), hasSize(4));
             assertThat("max_rows " + maxRows, streamed.footer().get("complete"), equalTo(true));
-            assertThat("max_rows " + maxRows, streamed.footer().get("next_offset"), equalTo(4));
+            assertThat("max_rows " + maxRows, streamed.footer(), not(hasKey("next_offset")));
         }
     }
 
@@ -437,7 +437,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(streamed.lines(), hasSize(2));
         assertThat(streamed.header(), hasKey("columns"));
         assertThat(streamed.footer().get("complete"), equalTo(false));
-        assertThat(streamed.footer().get("next_offset"), equalTo(0));
+        assertThat(streamed.footer(), not(hasKey("next_offset")));
     }
 
     public void testMaxBytesEndsTheResponseBetweenRows() throws IOException {
@@ -449,7 +449,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
             assertThat("max_bytes " + maxBytes, streamed.rows(), equalTo(List.of(List.of(1))));
             assertThat("max_bytes " + maxBytes, streamed.footer().get("complete"), equalTo(false));
-            assertThat("max_bytes " + maxBytes, streamed.footer().get("next_offset"), equalTo(1));
+            assertThat("max_bytes " + maxBytes, streamed.footer(), not(hasKey("next_offset")));
         }
     }
 
@@ -460,7 +460,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
         assertThat(streamed.rows(), hasSize(4));
         assertThat(streamed.footer().get("complete"), equalTo(true));
-        assertThat(streamed.footer().get("next_offset"), equalTo(4));
+        assertThat(streamed.footer(), not(hasKey("next_offset")));
     }
 
     public void testStoreNoneIsAccepted() throws IOException {
@@ -518,7 +518,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
             assertThat("max_rows " + maxRows, streamed.rows(), hasSize(maxRows));
             assertThat("max_rows " + maxRows, streamed.footer().get("complete"), equalTo(false));
-            assertThat("max_rows " + maxRows, streamed.footer().get("next_offset"), equalTo(maxRows));
+            assertThat("max_rows " + maxRows, streamed.footer(), not(hasKey("next_offset")));
             assertBusy(() -> assertThat("the streaming query must have been cancelled", runningStreamTasks(), equalTo(0)));
         }
     }
@@ -544,7 +544,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
         assertThat(streamed.rows(), hasSize(5));
         assertThat(streamed.footer().get("complete"), equalTo(false));
-        assertThat(streamed.footer().get("next_offset"), equalTo(5));
+        assertThat(streamed.footer(), not(hasKey("next_offset")));
         assertTrue(
             "the footer must carry the warning raised while planning: " + streamed.footer().get("warnings"),
             ((List<String>) streamed.footer().get("warnings")).stream().anyMatch(w -> w.contains("evaluation of [TO_INT(\"a\")] failed"))
@@ -717,6 +717,31 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     /** Puts {@code count} documents with a single integer field {@code v} into the index {@code stream-many}. */
     private void indexManyDocs(int count) throws IOException {
+        bulkIndexManyDocs(count);
+    }
+
+    /**
+     * Creates {@code stream-many} with {@code shards} shards and an explicit mapping, then puts {@code count} documents into it.
+     * Pin the shard count when a test depends on how rows split into pages: the last page of each shard is shorter than the page
+     * size, and the pages of different shards interleave.
+     */
+    private void indexManyDocs(int count, int shards) throws IOException {
+        Request createIndex = new Request("PUT", "/stream-many");
+        createIndex.setJsonEntity(Strings.format("""
+            {
+              "settings": { "index": { "number_of_shards": %d } },
+              "mappings": {
+                "properties": {
+                  "v": { "type": "integer" }
+                }
+              }
+            }
+            """, shards));
+        assertOK(client().performRequest(createIndex));
+        bulkIndexManyDocs(count);
+    }
+
+    private void bulkIndexManyDocs(int count) throws IOException {
         Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
         StringBuilder docs = new StringBuilder();
         for (int i = 0; i < count; i++) {
@@ -1265,7 +1290,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat("the first line is the one of the POST", read.header(), equalTo(posted.header()));
         assertThat(read.rows(), equalTo(posted.rows()));
         assertThat(read.footer().get("complete"), equalTo(true));
-        assertThat(read.footer().get("next_offset"), equalTo(4));
+        assertThat(read.footer(), not(hasKey("next_offset")));
         assertThat(read.footer().get("is_partial"), equalTo(false));
         assertThat(read.footer(), not(hasKey("error")));
     }
@@ -1279,7 +1304,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         Streamed rest = getStoredStream(streamId, "offset=3");
         assertThat(rest.rows(), equalTo(List.of(List.of(4))));
         assertThat(rest.footer().get("complete"), equalTo(true));
-        assertThat(rest.footer().get("next_offset"), equalTo(4));
+        assertThat(rest.footer(), not(hasKey("next_offset")));
     }
 
     public void testOverflowIsReadWithGetFromWhereThePostEnded() throws Exception {
@@ -1297,18 +1322,13 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat("the first line is the one of the POST", rest.header(), equalTo(posted.header()));
         assertThat(rest.rows(), equalTo(List.of(List.of(3), List.of(4))));
         assertThat(rest.footer().get("complete"), equalTo(true));
-        assertThat(rest.footer().get("next_offset"), equalTo(4));
+        assertThat(rest.footer(), not(hasKey("next_offset")));
     }
 
     public void testGetBelowTheStoredOverflowIsRejected() throws Exception {
         enableBatchIndexing();
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 100; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        // one shard, so that every page before the limit has page_size rows and the page holding the limit starts at row 20
+        indexManyDocs(100, 1);
 
         Streamed posted = stream("""
             {"query": "FROM stream-many | KEEP v | LIMIT 100", "store": "overflow", "max_rows": 25,
@@ -1321,6 +1341,11 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         ResponseException e = expectThrows(ResponseException.class, () -> getStoredStream(posted.streamId(), "offset=0"));
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
         assertThat(e.getMessage(), containsString("the rows from [0] to [20] of the stream are not stored"));
+        List<Object> lines = parseNdjson(e.getResponse());
+        assertThat(lines, hasSize(1));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> errorLine = (Map<String, Object>) lines.get(0);
+        assertThat("the same offset is rejected again", errorLine, not(hasKey("next_offset")));
 
         // the rows after the ones of the POST can still be read, each of them once
         List<List<Object>> all = new ArrayList<>(posted.rows());

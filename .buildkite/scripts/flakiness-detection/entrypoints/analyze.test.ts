@@ -194,6 +194,7 @@ describe("summarizeJobReport", () => {
     failures,
     failureKinds: [],
     exampleFailures: [],
+    iterationDependent: false,
     ...(exemptReason === undefined ? {} : { exemptReason }),
   });
 

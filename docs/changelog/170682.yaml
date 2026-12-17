@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170682
+summary: Read binary Parquet IP columns
+type: enhancement

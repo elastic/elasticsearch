@@ -78,6 +78,7 @@ final class RowExpansion implements RowEmitter {
             rowGroup::getPageReader,
             rowGroup.getRowCount(),
             firstRowOfRowGroup[ordinal],
+            ordinal,
             fileLocation,
             blockFactory.breaker(),
             coercionWarnings,

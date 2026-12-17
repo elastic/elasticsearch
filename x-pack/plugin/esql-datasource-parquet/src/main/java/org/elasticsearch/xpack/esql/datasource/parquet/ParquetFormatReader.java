@@ -1061,7 +1061,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** Only the optimized iterator expands; a read that would use the baseline one is refused. */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
-        if (columns.isEmpty()) {
+        if (columns.isEmpty() && expansion == null) {
             return this;
         }
         if (columns.size() > 1) {
@@ -1078,7 +1078,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
-            ExpansionRequest.of(columns.getFirst()),
+            columns.isEmpty() ? null : ExpansionRequest.of(columns.getFirst()),
             footerBytes,
             parsedFooters,
             splitRanges,

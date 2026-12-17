@@ -84,7 +84,8 @@ public final class ExpandedColumns {
     /**
      * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs that
      * {@link ExpansionRequest#of} accepts, so the reader can be asked for it: each element field it reads is a value, not a
-     * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read the column to expand itself as a column.
+     * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read
+     * the column to expand itself as a column.
      * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
      * for those last two.
      * <p>

@@ -46,6 +46,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -238,6 +239,7 @@ class FieldCapabilitiesFetcher {
         boolean includeEmptyFields
     ) {
         boolean includeParentObjects = checkIncludeParents(filters);
+        boolean excludeNested = Arrays.asList(filters).contains("-nested");
         boolean includeDimensions = checkIncludeDimensions(filters);
 
         Predicate<MappedFieldType> filter = buildFilter(filters, types, context);
@@ -283,7 +285,8 @@ class FieldCapabilitiesFetcher {
                     reported == null ? null : reported.name(),
                     reported == null ? TextFieldMapper.Defaults.POSITION_INCREMENT_GAP : reported.getPositionIncrementGap(ft.name()),
                     indexLocalAnalyzer,
-                    ft.isStaticallySingleValued()
+                    ft.isStaticallySingleValued(),
+                    context.isRuntimeField(field, ft)
                 );
                 responseMap.put(field, fieldCap);
             } else {
@@ -302,9 +305,13 @@ class FieldCapabilitiesFetcher {
                         break;
                     }
                     // checks if the parent field contains sub-fields
-                    if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
+                    boolean nested = context.nestedLookup().getNestedMappers().get(parentField) != null;
+                    // A nested object and the objects inside it are nested fields, even above a runtime field that -nested keeps
+                    if (context.getFieldType(parentField) == null
+                        && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false
+                        && (excludeNested == false || (nested == false && context.nestedLookup().getNestedParent(parentField) == null))) {
                         // no field type and not under a subobjects:false context, it must be an object field
-                        String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
+                        String type = nested ? "nested" : "object";
                         if (types.length > 0) {
                             boolean typeMatches = false;
                             for (String t : types) {
@@ -340,6 +347,7 @@ class FieldCapabilitiesFetcher {
                             null,
                             TextFieldMapper.Defaults.POSITION_INCREMENT_GAP,
                             false,
+                            false,
                             false
                         );
                         responseMap.put(parentField, fieldCap);
@@ -358,12 +366,17 @@ class FieldCapabilitiesFetcher {
 
     /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
-     * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}.
+     * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}. It ends with
+     * {@link #RUNTIME_FIELD_HASH_MARKER}, so it never equals the key of a node before
+     * {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}, whose response for the same mapping does not flag runtime fields and
+     * leaves a runtime field named under a nested object out of {@code -nested}.
      */
     static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
-            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings());
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_HASH_MARKER;
     }
+
+    private static final String RUNTIME_FIELD_HASH_MARKER = "+runtime";
 
     /**
      * Fixed-size digest of the configured analyzer names for the dedup hash. Names are sorted and length-prefixed so
@@ -477,7 +490,8 @@ class FieldCapabilitiesFetcher {
             Predicate<MappedFieldType> next = switch (filter) {
                 case "+metadata" -> ft -> context.isMetadataField(ft.name());
                 case "-metadata" -> ft -> context.isMetadataField(ft.name()) == false;
-                case "-nested" -> ft -> context.nestedLookup().getNestedParent(ft.name()) == null;
+                // A runtime field is defined at the root of the mapping, so one named under a nested object is not a nested field
+                case "-nested" -> ft -> context.isRuntimeField(ft.name(), ft) || context.nestedLookup().getNestedParent(ft.name()) == null;
                 case "-multifield" -> ft -> context.isMultiField(ft.name()) == false;
                 default -> throw new IllegalArgumentException("Unknown field caps filter [" + filter + "]");
             };

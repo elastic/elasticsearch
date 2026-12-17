@@ -20,8 +20,9 @@ import java.util.Map;
 /**
  * Shares file-schema objects inside one path resolve.
  * <p>
- * Each file's metadata carries its own {@link DatasetField} per column; this interner keeps one instance
- * of each distinct column, shape, mapping, and file schema, and charges the breaker only for the overflow above
+ * Each file's metadata carries a list of {@link DatasetField}s, one per column: the reader's own, or on a schema-cache
+ * hit the cache entry's shared list. This interner keeps one instance of each distinct column, shape, mapping, and file
+ * schema, and charges the breaker only for the overflow above
  * the listing credit ({@code SCHEMA_MAP_BYTES_PER_FILE} per file), which is already held until query close.
  * A later pin, shadowed mapping, or overlay does not refund what it replaced. Nothing here is written
  * back into the schema cache, and nothing is shared across queries.
@@ -85,14 +86,15 @@ public final class SchemaInterner {
     }
 
     /**
-     * Bytes of one file's private attribute list: {@link HeapEstimates#columnBytes} per column, which includes the
-     * column name, plus the list shell. Charged on a resolve-scoped run for the gather, not on {@code queryHeld}.
-     * Not a measured deep size.
+     * Bytes of one file's schema list, charged as if the file held it privately; on a schema-cache hit the list is the
+     * cache entry's shared list and is still charged. {@link HeapEstimates#columnBytes(DatasetField)} per column, which
+     * includes the column name and its children, plus the list shell. Charged on a resolve-scoped run for the gather, not
+     * on {@code queryHeld}. Not a measured deep size.
      */
     static long privateListBytes(List<DatasetField> columns) {
         long bytes = SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns.size();
         for (int i = 0; i < columns.size(); i++) {
-            bytes += HeapEstimates.columnBytes(columns.get(i).name().length());
+            bytes += HeapEstimates.columnBytes(columns.get(i));
         }
         return bytes;
     }
@@ -154,7 +156,7 @@ public final class SchemaInterner {
         if (existing != null) {
             return existing;
         }
-        retain(HeapEstimates.columnBytes(raw.name().length()));
+        retain(HeapEstimates.columnBytes(raw));
         columns.put(raw, raw);
         return raw;
     }

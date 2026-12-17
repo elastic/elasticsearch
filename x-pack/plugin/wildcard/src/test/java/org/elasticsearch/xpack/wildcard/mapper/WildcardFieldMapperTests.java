@@ -1354,7 +1354,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
     public void testWildcardAcceleration() throws IOException, ParseException {
 
         // All these expressions should rewrite to MatchAll with no verification step required at all
-        String superfastPattern[] = { "*", "**", "*?" };
+        String superfastPattern[] = { "*", "**" };
         for (String pattern : superfastPattern) {
             Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery(pattern, null, MOCK_CONTEXT);
             assertTrue(
@@ -1382,7 +1382,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }
 
         // TODO All these expressions have no acceleration at all and could be improved
-        String slowPatterns[] = { "??" };
+        // A ? needs a character, so the stored value must be checked even where a * follows or precedes it
+        String slowPatterns[] = { "??", "*?", "?*", "??*" };
         for (String pattern : slowPatterns) {
             Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery(pattern, null, MOCK_CONTEXT);
             wildcardFieldQuery = unwrapAnyConstantScore(wildcardFieldQuery);

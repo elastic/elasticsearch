@@ -32,7 +32,6 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.fetch.FetchRequest;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
@@ -106,7 +105,6 @@ public class EsqlFetchDisruptionIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void checkTheFetchPhaseIsAvailable() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
     }
 

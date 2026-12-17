@@ -796,6 +796,8 @@ public class StatelessPlugin extends Plugin
             clusterService.getClusterSettings(),
             searchRecoveryTimeoutCalculationService
         );
+        // createSharedBlobCacheWarmingService may return a subclass, so we bind the component explicitly
+        components.add(new PluginComponentBinding<>(SharedBlobCacheWarmingService.class, cacheWarmingService));
         setAndGet(this.sharedBlobCacheWarmingService, cacheWarmingService);
 
         var clusterStateCleanupService = new StatelessClusterStateCleanupService(threadPool, objectStoreService, clusterService);
@@ -917,6 +919,7 @@ public class StatelessPlugin extends Plugin
             .addListener(
                 new EstimatedHeapUsageMonitor(
                     clusterService.getClusterSettings(),
+                    threadPool.relativeTimeInMillisSupplier(),
                     clusterService::state,
                     rerouteService,
                     EstimatedHeapUsageAllocationDecider.monitorConfiguration()
@@ -1414,6 +1417,7 @@ public class StatelessPlugin extends Plugin
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK,
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK,
             EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK_ENABLED,
+            AbstractEstimatedHeapAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_REROUTE_INTERVAL,
             AbstractEstimatedHeapAllocationDecider.MINIMUM_LOGGING_INTERVAL,
             AbstractEstimatedHeapAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT,
             SharedCacheCapacityAllocationDecider.ENABLED_SETTING,

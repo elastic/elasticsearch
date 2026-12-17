@@ -22,6 +22,7 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldComparator;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.LeafFieldComparator;
+import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Pruning;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -135,7 +136,8 @@ public final class CompositeAggregator extends BucketsAggregator implements Size
                 aggCtx.bigArrays(),
                 aggCtx.searcher().getIndexReader(),
                 size,
-                this::addRequestCircuitBreakerBytes
+                this::addRequestCircuitBreakerBytes,
+                aggCtx.query() instanceof MatchNoDocsQuery
             );
             if (this.sources[i] instanceof DateHistogramValuesSource) {
                 dateHistogramValuesSources.add((DateHistogramValuesSource) this.sources[i]);

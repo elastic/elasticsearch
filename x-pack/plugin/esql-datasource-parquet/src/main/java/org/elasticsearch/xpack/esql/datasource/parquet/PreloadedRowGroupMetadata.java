@@ -105,14 +105,14 @@ final class PreloadedRowGroupMetadata implements Releasable {
      */
     private final Releasable releasable;
     @Nullable
-    private Map<Integer, ProbeResult> selectiveBloomResults;
+    private final ProbeResult[] selectiveBloomResults;
 
     private final AtomicBoolean closed = new AtomicBoolean();
 
     private static final MessageType EMPTY_SCHEMA = new MessageType("empty");
 
     PreloadedRowGroupMetadata(Map<String, ColumnIndex> columnIndexes, Map<String, OffsetIndex> offsetIndexes, MessageType schema) {
-        this(columnIndexes, offsetIndexes, new TreeMap<>(), schema, () -> {});
+        this(columnIndexes, offsetIndexes, new TreeMap<>(), schema, () -> {}, null);
     }
 
     PreloadedRowGroupMetadata(
@@ -122,12 +122,24 @@ final class PreloadedRowGroupMetadata implements Releasable {
         MessageType schema,
         Releasable releasable
     ) {
+        this(columnIndexes, offsetIndexes, preWarmedChunks, schema, releasable, null);
+    }
+
+    PreloadedRowGroupMetadata(
+        Map<String, ColumnIndex> columnIndexes,
+        Map<String, OffsetIndex> offsetIndexes,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        MessageType schema,
+        Releasable releasable,
+        @Nullable ProbeResult[] selectiveBloomResults
+    ) {
         this.columnIndexes = Map.copyOf(columnIndexes);
         this.offsetIndexes = Map.copyOf(offsetIndexes);
         // Defensive copy: the caller's map is no longer referenced after construction.
         this.preWarmedChunks = preWarmedChunks.isEmpty() ? new TreeMap<>() : new TreeMap<>(preWarmedChunks);
         this.schema = schema;
         this.releasable = releasable;
+        this.selectiveBloomResults = selectiveBloomResults;
     }
 
     static PreloadedRowGroupMetadata empty() {
@@ -587,14 +599,16 @@ final class PreloadedRowGroupMetadata implements Releasable {
                         addDictionaryRange(ranges, rangeMetas, rgIdx, col);
                     }
                     if (bloomForRg) {
-                        SpeculativeLayout layout = selectiveEligible && selectivePlans.size() < 16
-                            ? ParquetBloomProbe.tryPlan(storageObject, footerBytes, block, col, selectiveBloom)
-                            : null;
-                        if (layout != null) {
+                        ParquetBloomProbe.PlannedProbe planned = selectiveEligible
+                            && selectivePlans.size() < ParquetBloomProbe.MAX_SELECTIVE_BLOOM_PROBES
+                                ? ParquetBloomProbe.tryPlan(storageObject, footerBytes, block, col, selectiveBloom)
+                                : null;
+                        if (planned != null) {
                             long off = col.getBloomFilterOffset();
+                            SpeculativeLayout layout = planned.layout();
                             var hdr = new ByteRange(off, layout.headerLength());
                             var blk = new ByteRange(off + layout.blockRelativeOffset(), 32);
-                            selectivePlans.add(new SelectivePlan(rgIdx, layout, hdr, blk, false));
+                            selectivePlans.add(new SelectivePlan(rgIdx, layout, planned.candidate().hash(), hdr, blk, false));
                         } else {
                             addBloomFilterRange(ranges, rangeMetas, rgIdx, col);
                         }
@@ -627,7 +641,7 @@ final class PreloadedRowGroupMetadata implements Releasable {
         long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(coalescedJoinTimeoutMs);
         long span = neededSpan(ranges);
         // Floor first so VPC-sized opens never take the budget lock to count waiters.
-        boolean singleBatch = selectivePlans.isEmpty() && span > 0L && span <= ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
+        boolean singleBatch = span > 0L && span <= ParquetFormatReader.FOOTER_TAIL_PREFETCH_BYTES;
         ParquetIoWatermark.AdmitHold hold = null;
         if (selectivePlans.isEmpty() && singleBatch == false && preWarmRanges.isEmpty() == false) {
             long allowance = singleBatchAllowance(ioWatermark, externalIoThreads);
@@ -642,84 +656,68 @@ final class PreloadedRowGroupMetadata implements Releasable {
         );
         CoalescedRangeReader.CoalescedRangeResult indexFetched = null;
         CoalescedRangeReader.CoalescedRangeResult preWarmFetched = null;
-        Map<Integer, ProbeResult> selectiveBloomResults = null;
+        ProbeResult[] selectiveBloomResults = null;
+        StartedCoalescedRead indexStarted = null, preWarmStarted = null, selectiveStarted = null;
         try {
             if (singleBatch) {
-                StartedCoalescedRead allStarted = startCoalescedRead(storageObject, ranges, breaker, ioWatermark, footerBytes, false, hold);
-                indexFetched = awaitStartedCoalescedRead(allStarted, remainingMs(deadlineNanos));
+                List<ByteRange> selRanges = selectivePlans.isEmpty()
+                    ? List.of()
+                    : collectUncoveredSelectiveRanges(
+                        selectivePlans,
+                        CoalescedRangeReader.mergeRanges(ranges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, false),
+                        List.of()
+                    );
+                indexStarted = startCoalescedRead(storageObject, ranges, breaker, ioWatermark, footerBytes, false, hold);
+                if (selRanges.isEmpty() == false) {
+                    selectiveStarted = startCoalescedRead(storageObject, selRanges, breaker, ioWatermark, footerBytes, true);
+                }
+                indexFetched = awaitCoalesced(indexStarted.future(), remainingMs(deadlineNanos));
                 preWarmFetched = CoalescedRangeReader.CoalescedRangeResult.empty();
             } else {
-                List<CoalescedRangeReader.ByteRange> selRanges = new ArrayList<>();
-                if (selectivePlans.isEmpty() == false) {
-                    var idxMerged = indexRanges.isEmpty()
-                        ? List.<CoalescedRangeReader.MergedRange>of()
-                        : CoalescedRangeReader.mergeRanges(indexRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, false);
-                    var pwMerged = preWarmRanges.isEmpty()
-                        ? List.<CoalescedRangeReader.MergedRange>of()
-                        : CoalescedRangeReader.mergeRanges(preWarmRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, true);
-                    for (int i = 0; i < selectivePlans.size(); i++) {
-                        SelectivePlan sp = selectivePlans.get(i);
-                        boolean covered = (isCovered(idxMerged, sp.hdr()) && isCovered(idxMerged, sp.blk()))
-                            || (isCovered(pwMerged, sp.hdr()) && isCovered(pwMerged, sp.blk()));
-                        if (covered) {
-                            selectivePlans.set(i, new SelectivePlan(sp.rgIdx(), sp.layout(), sp.hdr(), sp.blk(), true));
-                        } else {
-                            selRanges.add(sp.hdr());
-                            selRanges.add(sp.blk());
-                        }
-                    }
+                var idxMerged = selectivePlans.isEmpty() || indexRanges.isEmpty()
+                    ? List.<CoalescedRangeReader.MergedRange>of()
+                    : CoalescedRangeReader.mergeRanges(indexRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, false);
+                var pwMerged = selectivePlans.isEmpty() || preWarmRanges.isEmpty()
+                    ? List.<CoalescedRangeReader.MergedRange>of()
+                    : CoalescedRangeReader.mergeRanges(preWarmRanges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, true);
+                List<ByteRange> selRanges = selectivePlans.isEmpty()
+                    ? List.of()
+                    : collectUncoveredSelectiveRanges(selectivePlans, idxMerged, pwMerged);
+                indexStarted = startCoalescedRead(storageObject, indexRanges, breaker, ioWatermark, footerBytes, false);
+                preWarmStarted = startCoalescedRead(storageObject, preWarmRanges, breaker, ioWatermark, footerBytes, true);
+                if (selRanges.isEmpty() == false) {
+                    selectiveStarted = startCoalescedRead(storageObject, selRanges, breaker, ioWatermark, footerBytes, true);
                 }
-                StartedCoalescedRead indexStarted = startCoalescedRead(
-                    storageObject,
-                    indexRanges,
-                    breaker,
-                    ioWatermark,
-                    footerBytes,
-                    false
-                );
-                StartedCoalescedRead preWarmStarted = null, selectiveStarted = null;
+                indexFetched = awaitCoalesced(indexStarted.future(), remainingMs(deadlineNanos));
+                preWarmFetched = awaitCoalesced(preWarmStarted.future(), remainingMs(deadlineNanos));
+            }
+            CoalescedRangeReader.CoalescedRangeResult sf = null;
+            if (selectiveStarted != null) {
                 try {
-                    preWarmStarted = startCoalescedRead(storageObject, preWarmRanges, breaker, ioWatermark, footerBytes, true);
-                    if (selRanges.isEmpty() == false) {
-                        selectiveStarted = startCoalescedRead(storageObject, selRanges, breaker, ioWatermark, footerBytes, true);
+                    sf = awaitCoalesced(selectiveStarted.future(), remainingMs(deadlineNanos));
+                    selectiveStarted = null;
+                } catch (ElasticsearchTimeoutException timeoutOrDrain) {
+                    throw timeoutOrDrain;
+                } catch (Exception selectiveFailure) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        throw selectiveFailure;
                     }
-                    indexFetched = awaitCoalesced(indexStarted.future(), remainingMs(deadlineNanos));
-                    preWarmFetched = awaitCoalesced(preWarmStarted.future(), remainingMs(deadlineNanos));
-                    CoalescedRangeReader.CoalescedRangeResult sf = null;
-                    if (selectiveStarted != null) {
-                        try {
-                            sf = awaitCoalesced(selectiveStarted.future(), remainingMs(deadlineNanos));
-                            selectiveStarted = null;
-                        } catch (ElasticsearchTimeoutException timeoutOrDrain) {
-                            throw timeoutOrDrain;
-                        } catch (Exception selectiveFailure) {
-                            if (Thread.currentThread().isInterrupted()) {
-                                throw selectiveFailure;
-                            }
-                            logger.debug("Selective Bloom preload failed, keeping groups eligible", selectiveFailure);
-                            StartedCoalescedRead s = selectiveStarted;
-                            selectiveStarted = null;
-                            releaseOrAbandon(s, null, selectiveFailure);
-                        }
-                    }
-                    if (selectivePlans.isEmpty() == false) {
-                        try (Releasable r = sf != null ? sf.release() : () -> {}) {
-                            selectiveBloomResults = probeSelective(
-                                selectivePlans,
-                                selectiveBloom.candidate().hash(),
-                                indexFetched,
-                                preWarmFetched,
-                                sf
-                            );
-                        }
-                    }
-                } catch (Throwable t) {
-                    releaseOrAbandon(indexStarted, indexFetched, t);
-                    releaseOrAbandon(preWarmStarted, preWarmFetched, t);
-                    releaseOrAbandon(selectiveStarted, null, t);
-                    throw t;
+                    logger.debug("Selective Bloom preload failed, keeping groups eligible", selectiveFailure);
+                    StartedCoalescedRead s = selectiveStarted;
+                    selectiveStarted = null;
+                    releaseOrAbandon(s, null, selectiveFailure);
                 }
             }
+            if (selectivePlans.isEmpty() == false) {
+                try (Releasable r = sf != null ? sf.release() : () -> {}) {
+                    selectiveBloomResults = probeSelective(selectivePlans, indexFetched, preWarmFetched, sf, rowGroups.size());
+                }
+            }
+        } catch (Throwable t) {
+            releaseOrAbandon(indexStarted, indexFetched, t);
+            releaseOrAbandon(preWarmStarted, preWarmFetched, t);
+            releaseOrAbandon(selectiveStarted, null, t);
+            throw t;
         } finally {
             if (hold != null) {
                 try {
@@ -836,21 +834,20 @@ final class PreloadedRowGroupMetadata implements Releasable {
             }
         }
 
-        var result = new PreloadedRowGroupMetadata(
+        return new PreloadedRowGroupMetadata(
             columnIndexes,
             offsetIndexes,
             preWarmedChunks,
             reader.getFileMetaData().getSchema(),
-            Releasables.wrap(readRelease, omittedDictRelease)
+            Releasables.wrap(readRelease, omittedDictRelease),
+            selectiveBloomResults
         );
-        result.selectiveBloomResults = selectiveBloomResults;
-        return result;
     }
 
     ProbeResult selectiveBloomResult(int rowGroupOrdinal) {
-        return selectiveBloomResults == null
+        return selectiveBloomResults == null || rowGroupOrdinal < 0 || rowGroupOrdinal >= selectiveBloomResults.length
             ? ProbeResult.NOT_APPLICABLE
-            : selectiveBloomResults.getOrDefault(rowGroupOrdinal, ProbeResult.NOT_APPLICABLE);
+            : selectiveBloomResults[rowGroupOrdinal];
     }
 
     private static void releaseOrAbandon(StartedCoalescedRead s, @Nullable CoalescedRangeReader.CoalescedRangeResult f, Throwable t) {
@@ -865,7 +862,27 @@ final class PreloadedRowGroupMetadata implements Releasable {
         }
     }
 
-    private record SelectivePlan(int rgIdx, SpeculativeLayout layout, ByteRange hdr, ByteRange blk, boolean inMeta) {}
+    private record SelectivePlan(int rgIdx, SpeculativeLayout layout, long hash, ByteRange hdr, ByteRange blk, boolean inMeta) {}
+
+    private static List<ByteRange> collectUncoveredSelectiveRanges(
+        List<SelectivePlan> selectivePlans,
+        List<CoalescedRangeReader.MergedRange> firstMerged,
+        List<CoalescedRangeReader.MergedRange> secondMerged
+    ) {
+        List<ByteRange> selRanges = new ArrayList<>();
+        for (int i = 0; i < selectivePlans.size(); i++) {
+            SelectivePlan sp = selectivePlans.get(i);
+            boolean covered = (isCovered(firstMerged, sp.hdr()) && isCovered(firstMerged, sp.blk()))
+                || (isCovered(secondMerged, sp.hdr()) && isCovered(secondMerged, sp.blk()));
+            if (covered) {
+                selectivePlans.set(i, new SelectivePlan(sp.rgIdx(), sp.layout(), sp.hash(), sp.hdr(), sp.blk(), true));
+            } else {
+                selRanges.add(sp.hdr());
+                selRanges.add(sp.blk());
+            }
+        }
+        return selRanges;
+    }
 
     private static boolean isCovered(List<CoalescedRangeReader.MergedRange> merged, ByteRange r) {
         for (var mr : merged) {
@@ -876,20 +893,21 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return false;
     }
 
-    private static Map<Integer, ProbeResult> probeSelective(
+    private static ProbeResult[] probeSelective(
         List<SelectivePlan> plans,
-        long hash,
         CoalescedRangeReader.CoalescedRangeResult indexFetched,
         CoalescedRangeReader.CoalescedRangeResult preWarmFetched,
-        @Nullable CoalescedRangeReader.CoalescedRangeResult sf
+        @Nullable CoalescedRangeReader.CoalescedRangeResult sf,
+        int rowGroupCount
     ) {
-        Map<Integer, ProbeResult> res = new HashMap<>(plans.size() * 2);
+        ProbeResult[] res = new ProbeResult[rowGroupCount];
+        java.util.Arrays.fill(res, ProbeResult.NOT_APPLICABLE);
         var selMap = sf != null ? sf.ranges() : Map.<ByteRange, ByteBuffer>of();
         for (SelectivePlan sp : plans) {
             ByteBuffer hb = sp.inMeta() ? sliceCovered(indexFetched, preWarmFetched, sp.hdr()) : selMap.get(sp.hdr());
             ByteBuffer bb = sp.inMeta() ? sliceCovered(indexFetched, preWarmFetched, sp.blk()) : selMap.get(sp.blk());
             if (hb != null && bb != null) {
-                res.put(sp.rgIdx(), ParquetBloomProbe.probe(hb, sp.layout(), bb, hash));
+                res[sp.rgIdx()] = ParquetBloomProbe.probe(hb, sp.layout(), bb, sp.hash());
             }
         }
         return res;

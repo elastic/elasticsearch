@@ -3308,8 +3308,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         ParsedParquetFooter parsedFooter;
         if (context.fileContext() instanceof ParsedParquetFooter cached) {
             parsedFooter = cached;
-        } else if (context.fileContext() instanceof ParquetMetadata m) {
-            parsedFooter = ParsedParquetFooter.withoutExactness(m);
         } else {
             long t0 = System.nanoTime();
             parsedFooter = loadFooter(object, parquetInputFile, counters);
@@ -3683,10 +3681,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dictionaryColumns = new ArrayList<>(Collections.nCopies(blocks.size(), Set.<String>of()));
             FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful, dictionaryColumns);
             long fs = fullFooter.footerStart();
-            var cand = fs > 0L
-                ? ParquetBloomProbe.extractCandidate(pushedExpressions, reader.getFileMetaData().getSchema(), declaredDateFormats)
-                : null;
-            selectiveBloom = cand == null ? null : new ParquetBloomProbe.Request(cand, filterPredicate, fs);
+            var cands = fs > 0L
+                ? ParquetBloomProbe.extractCandidates(pushedExpressions, reader.getFileMetaData().getSchema(), declaredDateFormats)
+                : List.<ParquetBloomProbe.Candidate>of();
+            selectiveBloom = cands.isEmpty() ? null : new ParquetBloomProbe.Request(cands, filterPredicate, fs);
         }
         PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preload(
             reader,
@@ -4113,11 +4111,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 BlockMetaData block = blocks.get(i);
                 if (bloomFilterLevelApplies(block, predicateColumnPaths, preWarmedChunks)) {
                     bloomCandidates.add(block);
-                } else if (preloadedMetadata == null || preloadedMetadata.selectiveBloomResult(i) == ProbeResult.NOT_APPLICABLE) {
-                    flags[i] = true;
-                    bloomSkipped++;
                 } else {
-                    flags[i] = preloadedMetadata.selectiveBloomResult(i) != ProbeResult.DEFINITE_MISS;
+                    ProbeResult selective = preloadedMetadata == null
+                        ? ProbeResult.NOT_APPLICABLE
+                        : preloadedMetadata.selectiveBloomResult(i);
+                    if (selective == ProbeResult.NOT_APPLICABLE) {
+                        flags[i] = true;
+                        bloomSkipped++;
+                    } else {
+                        flags[i] = selective != ProbeResult.DEFINITE_MISS;
+                    }
                 }
             }
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_BLOOM_ONLY, recordFilter, bloomCandidates, reader), flags);

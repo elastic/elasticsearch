@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.LogicalInverseRewriter;
-import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.format.BloomFilterHeader;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
@@ -20,6 +19,8 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -32,10 +33,25 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equ
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /** Speculative single-block Bloom probe for flat, signed {@code INT64} equality conjuncts. */
 final class ParquetBloomProbe {
+
+    private static final Logger logger = LogManager.getLogger(ParquetBloomProbe.class);
+
+    /**
+     * Minimum Bloom bitset size eligible for selective header+block probing. Using exact footer
+     * {@code getBloomFilterLength()}, at S3 ~100 MB/s a 256 KiB filter transfers in ~2.5 ms vs
+     * 20–50 ms RTT, avoiding 2x GETs on small Blooms while still cutting 99.9%+ of bytes on
+     * 512 KiB–2 MiB high-cardinality Blooms.
+     */
+    static final int MIN_SELECTIVE_BLOOM_BITSET_BYTES = 256 * 1024;
+
+    /** Maximum selective Bloom probes planned per file open to bound speculative GET fanout. */
+    static final int MAX_SELECTIVE_BLOOM_PROBES = 16;
 
     enum ProbeResult {
         DEFINITE_MISS,
@@ -47,29 +63,37 @@ final class ParquetBloomProbe {
 
     record SpeculativeLayout(int headerLength, int bitsetBytes, long blockRelativeOffset) {}
 
-    record Request(Candidate candidate, @Nullable FilterPredicate filterPredicate, long upperBound) {
+    record PlannedProbe(Candidate candidate, SpeculativeLayout layout) {}
+
+    record Request(List<Candidate> candidates, @Nullable FilterPredicate filterPredicate, long upperBound) {
         Request {
+            candidates = List.copyOf(candidates);
             filterPredicate = filterPredicate == null ? null : LogicalInverseRewriter.rewrite(filterPredicate);
         }
     }
 
-    @Nullable
-    static Candidate extractCandidate(@Nullable ParquetPushedExpressions p, @Nullable MessageType s, @Nullable Map<String, String> df) {
-        if (p != null && s != null) {
-            for (Expression expr : p.expressions()) {
-                if (ParquetFilterPushdownSupport.canConvert(expr) && findAndCandidate(expr, s, df) instanceof Candidate c) {
-                    return c;
-                }
+    static List<Candidate> extractCandidates(
+        @Nullable ParquetPushedExpressions p,
+        @Nullable MessageType s,
+        @Nullable Map<String, String> df
+    ) {
+        if (p == null || s == null) {
+            return List.of();
+        }
+        List<Candidate> out = new ArrayList<>();
+        for (Expression expr : p.expressions()) {
+            if (ParquetFilterPushdownSupport.canConvert(expr)) {
+                collectAndCandidates(expr, s, df, out);
             }
         }
-        return null;
+        return out;
     }
 
-    @Nullable
-    private static Candidate findAndCandidate(Expression expr, MessageType schema, @Nullable Map<String, String> dfs) {
+    private static void collectAndCandidates(Expression expr, MessageType schema, @Nullable Map<String, String> dfs, List<Candidate> out) {
         if (expr instanceof And and) {
-            Candidate left = findAndCandidate(and.left(), schema, dfs);
-            return left != null ? left : findAndCandidate(and.right(), schema, dfs);
+            collectAndCandidates(and.left(), schema, dfs, out);
+            collectAndCandidates(and.right(), schema, dfs, out);
+            return;
         }
         String[] path;
         if (!(expr instanceof Equals eq)
@@ -80,58 +104,47 @@ final class ParquetBloomProbe {
             || !(Foldables.literalValueOf(eq.right()) instanceof Number raw)
             || !(raw instanceof Long || raw instanceof Integer || raw instanceof Short || raw instanceof Byte)
             || (path = ParquetPushedExpressions.resolveUnambiguousFlatPath(schema, ne.name())) == null) {
-            return null;
+            return;
         }
         PrimitiveType pt = schema.getColumnDescription(path).getPrimitiveType();
         var lta = pt.getLogicalTypeAnnotation();
         if (pt.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT64
             || (lta != null && (!(lta instanceof IntLogicalTypeAnnotation il) || !il.isSigned() || il.getBitWidth() != 64))) {
-            return null;
+            return;
         }
         long lit = raw.longValue();
-        return new Candidate(ColumnPath.get(path), lit, new BlockSplitBloomFilter(new byte[32]).hash(lit));
+        out.add(new Candidate(ColumnPath.get(path), lit, new BlockSplitBloomFilter(new byte[32]).hash(lit)));
     }
 
     @Nullable
-    static SpeculativeLayout tryPlan(StorageObject s, @Nullable FooterByteCache fc, BlockMetaData b, ColumnChunkMetaData c, Request req) {
+    static PlannedProbe tryPlan(StorageObject s, @Nullable FooterByteCache fc, BlockMetaData b, ColumnChunkMetaData c, Request req) {
         long off = c.getBloomFilterOffset();
         int len = c.getBloomFilterLength();
         if (req.upperBound() <= 0L
+            || req.filterPredicate() == null
             || c.isEncrypted()
             || off < 4L
             || len <= 0
-            || off > req.upperBound() - len
-            || !c.getPath().equals(req.candidate().columnPath())
-            || CoalescedRangeReader.isCoveredByFooterCache(s, off, len, fc)) {
+            || off > req.upperBound() - len) {
             return null;
         }
-        SpeculativeLayout l = plan(len, req.candidate().hash());
-        return l != null
-            && l.bitsetBytes() >= 64 * 1024
-            && req.filterPredicate() != null
-            && countBloomLeaves(req.filterPredicate(), b, req.candidate()) == 1 ? l : null;
-    }
-
-    static int countBloomLeaves(FilterPredicate p, BlockMetaData b, Candidate cand) {
-        if (p instanceof Operators.Eq<?> eq && eq.getValue() != null && hasBloom(b, eq.getColumn().getColumnPath())) {
-            return eq.getColumn().getColumnPath().equals(cand.columnPath()) && eq.getValue() instanceof Long l && l == cand.value() ? 1 : 2;
+        Candidate match = null;
+        for (Candidate cand : req.candidates()) {
+            if (c.getPath().equals(cand.columnPath())) {
+                match = cand;
+                break;
+            }
         }
-        if (p instanceof Operators.In<?> in && in.getValues() != null && !in.getValues().contains(null)) {
-            return hasBloom(b, in.getColumn().getColumnPath()) ? 2 : 0;
+        if (match == null || CoalescedRangeReader.isCoveredByFooterCache(s, off, len, fc)) {
+            return null;
         }
-        if (p instanceof Operators.Not not) {
-            return countBloomLeaves(not.getPredicate(), b, cand);
+        SpeculativeLayout l = plan(len, match.hash());
+        if (l != null
+            && l.bitsetBytes() >= MIN_SELECTIVE_BLOOM_BITSET_BYTES
+            && FilterLevelUsefulness.isSingleMatchingBloomLeaf(req.filterPredicate(), b, match.columnPath(), match.value())) {
+            return new PlannedProbe(match, l);
         }
-        FilterPredicate l = p instanceof Operators.And a ? a.getLeft() : p instanceof Operators.Or o ? o.getLeft() : null;
-        FilterPredicate r = p instanceof Operators.And a ? a.getRight() : p instanceof Operators.Or o ? o.getRight() : null;
-        int n = l == null ? 0 : countBloomLeaves(l, b, cand);
-        return l == null || n > 1 ? n : n + countBloomLeaves(r, b, cand);
-    }
-
-    private static boolean hasBloom(BlockMetaData b, ColumnPath p) {
-        return b.getColumns()
-            .stream()
-            .anyMatch(c -> c.getPath().equals(p) && c.getBloomFilterOffset() > 0L && c.getBloomFilterLength() > 0);
+        return null;
     }
 
     @Nullable
@@ -163,7 +176,10 @@ final class ParquetBloomProbe {
                     block32Buf.duplicate().get(block32);
                     return new BlockSplitBloomFilter(block32).findHash(hash) ? ProbeResult.MIGHT_MATCH : ProbeResult.DEFINITE_MISS;
                 }
-            } catch (IOException | RuntimeException ignored) {}
+                logger.debug("Selective Bloom header mismatch/error; falling back to no Bloom pruning");
+            } catch (IOException | RuntimeException e) {
+                logger.debug("Selective Bloom header mismatch/error; falling back to no Bloom pruning", e);
+            }
         }
         return ProbeResult.NOT_APPLICABLE;
     }

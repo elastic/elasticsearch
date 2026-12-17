@@ -50,6 +50,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -614,8 +615,8 @@ public class ParquetBloomFilterTests extends ESTestCase {
         byte[] brBase = writeBloomFile(
             2,
             10_000,
-            64 * 1024,
-            50_000L,
+            256 * 1024,
+            200_000L,
             0.01d,
             true,
             (rg, i, g) -> g.append("id", rg == 1 && i == 51 ? brQ : i * 2L)
@@ -657,48 +658,106 @@ public class ParquetBloomFilterTests extends ESTestCase {
         }
     }
 
-    public void testSelectiveBloomColdProductionPathGate() throws Exception {
-        OneMibBloomFixture f = writeOneMibBloomFixture();
-        Expression rootEq = eqCol("id", f.queryId()), eqTs = eqCol("ts", 100L);
-        Expression andExpr = new And(Source.EMPTY, rootEq, eqTs), orExpr = new Or(Source.EMPTY, rootEq, eqTs);
+    private void withAsyncPool(CheckedConsumer<ExecutorService, Exception> body) throws Exception {
         ExecutorService pool = Executors.newFixedThreadPool(4);
         try {
-            var rdr = new ParquetFormatReader(blockFactory);
-            List<Long> refEq = List.of(f.expectedRowId()), refOr = List.of(f.orRowId(), f.expectedRowId());
-            assertEquals(refOr, readIds(rdr, new GatedAsyncStorage(f.data(), pool), null, null, f.queryId(), 2));
+            body.accept(pool);
+        } finally {
+            terminate(pool);
+        }
+    }
 
+    public void testSelectiveBloomUnfilteredBaseline() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
+            assertEquals(
+                List.of(f.orRowId(), f.expectedRowId()),
+                readIds(rdr, new GatedAsyncStorage(f.data(), pool), null, null, f.queryId(), 2)
+            );
+        });
+    }
+
+    public void testSelectiveBloomRootEqualityColdGate() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression rootEq = eqCol("id", f.queryId());
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
             var rootS = new GatedAsyncStorage(f.data(), pool);
             var rootC = (ParquetReaderCounters) rdr.newReadCounters();
-            assertEquals(refEq, readIds(rdr, rootS, rootEq, rootC, f.queryId(), 0));
+            assertEquals(List.of(f.expectedRowId()), readIds(rdr, rootS, rootEq, rootC, f.queryId(), 0));
             assertBloomGate(f, rootS, rootC.snapshot(), false);
+        });
+    }
 
+    public void testSelectiveBloomAndColdAndWarmDictionaryGate() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression andExpr = new And(Source.EMPTY, eqCol("id", f.queryId()), eqCol("ts", 100L));
+        withAsyncPool(pool -> {
             var mixReader = new ParquetFormatReader(blockFactory);
             var mixS = new GatedAsyncStorage(f.data(), pool);
             var coldC = (ParquetReaderCounters) mixReader.newReadCounters();
-            assertEquals(refEq, readIds(mixReader, mixS, andExpr, coldC, f.queryId(), 1));
+            assertEquals(List.of(f.expectedRowId()), readIds(mixReader, mixS, andExpr, coldC, f.queryId(), 1));
             assertBloomGate(f, mixS, coldC.snapshot(), true);
             assertTrue(ov(mixS.syncRanges, f.footerStart(), f.data().length - f.footerStart()) > 0L);
 
             mixS.syncRanges.clear();
             mixS.asyncRanges.clear();
             var warmC = (ParquetReaderCounters) mixReader.newReadCounters();
-            assertEquals(refEq, readIds(mixReader, mixS, andExpr, warmC, f.queryId(), 1));
+            assertEquals(List.of(f.expectedRowId()), readIds(mixReader, mixS, andExpr, warmC, f.queryId(), 1));
             assertBloomGate(f, mixS, warmC.snapshot(), true);
             assertTrue(mixS.syncRanges.isEmpty());
+        });
+    }
 
-            assertEquals(refOr, readIds(rdr, new GatedAsyncStorage(f.data(), pool), orExpr, null, f.queryId(), 2));
-            byte[] corrupt = f.data().clone();
-            for (long[] sp : f.spans()) {
-                corrupt[(int) sp[0]] = (byte) 0xFF;
-            }
+    public void testSelectiveBloomProbesSecondConjunctWhenFirstHasNoBloom() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        // ts has no Bloom filter; id has a 1 MiB Bloom. Selective Bloom must still probe id.
+        Expression tsFirstAnd = new And(Source.EMPTY, eqCol("ts", 100L), eqCol("id", f.queryId()));
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
+            var s = new GatedAsyncStorage(f.data(), pool);
+            var c = (ParquetReaderCounters) rdr.newReadCounters();
+            assertEquals(List.of(f.expectedRowId()), readIds(rdr, s, tsFirstAnd, c, f.queryId(), 1));
+            assertBloomGate(f, s, c.snapshot(), true);
+        });
+    }
+
+    public void testSelectiveBloomDeclinesOrPredicate() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression orExpr = new Or(Source.EMPTY, eqCol("id", f.queryId()), eqCol("ts", 100L));
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
+            assertEquals(
+                List.of(f.orRowId(), f.expectedRowId()),
+                readIds(rdr, new GatedAsyncStorage(f.data(), pool), orExpr, null, f.queryId(), 2)
+            );
+        });
+    }
+
+    public void testSelectiveBloomCorruptHeaderFallsBackSafely() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression rootEq = eqCol("id", f.queryId());
+        byte[] corrupt = f.data().clone();
+        for (long[] sp : f.spans()) {
+            corrupt[(int) sp[0]] = (byte) 0xFF;
+        }
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
             var corrC = (ParquetReaderCounters) rdr.newReadCounters();
-            assertEquals(refEq, readIds(rdr, new GatedAsyncStorage(corrupt, pool), rootEq, corrC, f.queryId(), 0));
+            assertEquals(List.of(f.expectedRowId()), readIds(rdr, new GatedAsyncStorage(corrupt, pool), rootEq, corrC, f.queryId(), 0));
             assertEquals(2L, corrC.snapshot().rowGroupsKept());
+        });
+    }
 
-            // Layout where ColumnIndex and OffsetIndex bracket a 64 KiB (< 1 MiB) Bloom span.
-            long brQ = f.queryId();
-            var bf = writeBracketedFixture(brQ);
-            long[] brBounds = bf.bounds();
+    public void testSelectiveBloomBracketedSingleBatchPath() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression rootEq = eqCol("id", f.queryId());
+        long brQ = f.queryId();
+        var bf = writeBracketedFixture(brQ);
+        long[] brBounds = bf.bounds();
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
             var brS = new GatedAsyncStorage(bf.data(), pool);
             var brC = (ParquetReaderCounters) rdr.newReadCounters();
             assertEquals(List.of(10_051L), readIds(rdr, brS, rootEq, brC, brQ, 0));
@@ -709,7 +768,17 @@ public class ParquetBloomFilterTests extends ESTestCase {
             assertEquals(1L, brS.asyncRanges.stream().filter(rg -> ov(List.of(rg), brBounds[1], brBounds[2]) > 0L).count());
             assertTrue(brS.syncRanges.stream().noneMatch(rg -> rg[0] == brBounds[1]));
             assertTrue(brS.asyncRanges.stream().noneMatch(rg -> rg[1] == 32L));
+        });
+    }
 
+    public void testSelectiveBloomBracketedDistantDictSplitPath() throws Exception {
+        OneMibBloomFixture f = writeOneMibBloomFixture();
+        Expression andExpr = new And(Source.EMPTY, eqCol("id", f.queryId()), eqCol("ts", 100L));
+        long brQ = f.queryId();
+        var bf = writeBracketedFixture(brQ);
+        long[] brBounds = bf.bounds();
+        withAsyncPool(pool -> {
+            var rdr = new ParquetFormatReader(blockFactory);
             // Covered selective plans with a distant dictionary must stay on split path (no single-batch gap inflation).
             var brAndS = new GatedAsyncStorage(bf.data(), pool);
             var brAndC = (ParquetReaderCounters) rdr.newReadCounters();
@@ -719,9 +788,7 @@ public class ParquetBloomFilterTests extends ESTestCase {
             assertEquals(bf.tsDict0()[1], ov(brAndS.asyncRanges, bf.tsDict0()[0], bf.tsDict0()[1]));
             assertEquals(1L, brAndS.asyncRanges.stream().filter(rg -> ov(List.of(rg), brBounds[1], brBounds[2]) > 0L).count());
             assertTrue(brAndS.asyncRanges.stream().noneMatch(rg -> rg[1] == 32L));
-        } finally {
-            pool.shutdownNow();
-        }
+        });
     }
 
     private static void assertBloomGate(OneMibBloomFixture f, GatedAsyncStorage s, ParquetReaderStatus st, boolean expectDict) {
@@ -743,15 +810,15 @@ public class ParquetBloomFilterTests extends ESTestCase {
 
     public void testSmallSpanCapAndRandomizedOracle() throws Exception {
         byte[] small = writeTestBloom(2, 10_000, 16 * 1024, 20_000L, 0.01d, 0);
-        byte[] cap17 = writeTestBloom(17, 10_000, 128 * 1024, 100_000L, 0.01d, 0);
-        byte[] highFpp = writeTestBloom(2, 80_000, 64 * 1024, 100_000L, 0.5d, 100);
+        byte[] cap17 = writeTestBloom(17, 10_000, 256 * 1024, 200_000L, 0.01d, 0);
+        byte[] highFpp = writeTestBloom(2, 80_000, 256 * 1024, 3_000_000L, 0.5d, 100);
         assertGate(small, Runnable::run, 0, false);
         assertGate(cap17, null, 0, true);
         assertGate(cap17, Runnable::run, 16, true);
 
-        var hasher = new BlockSplitBloomFilter(128 * 1024);
+        var hasher = new BlockSplitBloomFilter(256 * 1024);
         long highBit = 1L;
-        while (((hasher.hash(highBit) >>> 32) * (128 * 1024 / 32) >>> 32) == 0 || hasher.hash(highBit) >= 0) {
+        while (((hasher.hash(highBit) >>> 32) * (256 * 1024 / 32) >>> 32) == 0 || hasher.hash(highBit) >= 0) {
             highBit += 2L;
         }
         List<Long> probes = new ArrayList<>(List.of(0L, 1L, 2L, 3L, 10_000L, 10_001L, Long.MIN_VALUE, Long.MAX_VALUE, -1L, highBit));
@@ -776,7 +843,7 @@ public class ParquetBloomFilterTests extends ESTestCase {
                 int off = (int) col.getBloomFilterOffset();
                 raws.add(Arrays.copyOfRange(highFpp, off, off + col.getBloomFilterLength()));
             }
-            for (long c = 1L; c < 10_000L && !sawFp; c += 2L) {
+            for (long c = 1L; c < 1_000_000L && !sawFp; c += 2L) {
                 if (blooms.get(0).findHash(blooms.get(0).hash(c))) {
                     probes.add(fpVal = c);
                     sawFp = true;
@@ -850,24 +917,32 @@ public class ParquetBloomFilterTests extends ESTestCase {
     }
 
     public void testCandidateEligibilityAndGroupGuards() {
-        String ddl = "message s { required int64 id; required int64 ts (TIMESTAMP(MILLIS,true)); required int64 u64 (INTEGER(64,false));"
-            + " required int64 dec (DECIMAL(10,2)); required int32 i32; required binary ip (STRING); repeated int64 rep; }";
+        String ddl = "message s { required int64 id; required int64 tenant; required int64 ts (TIMESTAMP(MILLIS,true));"
+            + " required int64 u64 (INTEGER(64,false)); required int64 dec (DECIMAL(10,2)); required int32 i32;"
+            + " required binary ip (STRING); repeated int64 rep; }";
         MessageType schema = MessageTypeParser.parseMessageType(ddl);
         Expression idEqExpr = eqCol("id", 7L);
         var lit7 = new Literal(Source.EMPTY, 7L, DataType.LONG);
         var ipRef = new ReferenceAttribute(Source.EMPTY, "ip", DataType.IP);
         var ipLit = new Literal(Source.EMPTY, StringUtils.parseIP("10.0.0.1"), DataType.IP);
-        assertNotNull(extract(schema, null, new And(Source.EMPTY, new Equals(Source.EMPTY, ipRef, ipLit), idEqExpr)));
+        assertEquals(1, extract(schema, null, new And(Source.EMPTY, new Equals(Source.EMPTY, ipRef, ipLit), idEqExpr)).size());
+        var twoCands = extract(schema, null, new And(Source.EMPTY, eqCol("tenant", 5L), idEqExpr));
+        assertEquals(
+            List.of(ColumnPath.get("tenant"), ColumnPath.get("id")),
+            twoCands.stream().map(ParquetBloomProbe.Candidate::columnPath).toList()
+        );
+        var multiCands = extract(schema, null, new And(Source.EMPTY, eqCol("ts", 1L), idEqExpr));
+        assertEquals(List.of(ColumnPath.get("id")), multiCands.stream().map(ParquetBloomProbe.Candidate::columnPath).toList());
         for (Expression bad : List.of(
             new Not(Source.EMPTY, idEqExpr),
             new Equals(Source.EMPTY, new ToLong(Source.EMPTY, new ReferenceAttribute(Source.EMPTY, "i32", DataType.INTEGER)), lit7)
         )) {
-            assertNull(extract(schema, null, bad));
+            assertTrue(extract(schema, null, bad).isEmpty());
         }
         for (String col : List.of("ts", "u64", "dec", "i32", "rep")) {
-            assertNull(extract(schema, null, eqCol(col, 7L)));
+            assertTrue(extract(schema, null, eqCol(col, 7L)).isEmpty());
         }
-        assertNull(extract(schema, Map.of("id", "epoch_millis"), idEqExpr));
+        assertTrue(extract(schema, Map.of("id", "epoch_millis"), idEqExpr).isEmpty());
 
         var block = new BlockMetaData();
         for (String name : List.of("id", "u64")) {
@@ -886,7 +961,7 @@ public class ParquetBloomFilterTests extends ESTestCase {
                 100
             );
             c.setBloomFilterOffset(1000L);
-            c.setBloomFilterLength(128 * 1024 + 17);
+            c.setBloomFilterLength(256 * 1024 + 17);
             block.addColumn(c);
         }
         var cand = new ParquetBloomProbe.Candidate(ColumnPath.get("id"), 7L, 123L);
@@ -899,16 +974,53 @@ public class ParquetBloomFilterTests extends ESTestCase {
             FilterApi.and(idEq, FilterApi.not(FilterApi.notEq(u64, 2L))),
             FilterApi.and(idEq, FilterApi.not(FilterApi.notEq(idCol, 2L)))
         )) {
-            assertNull(ParquetBloomProbe.tryPlan(null, null, block, idChunk, new ParquetBloomProbe.Request(cand, bad, Long.MAX_VALUE)));
+            assertNull(
+                ParquetBloomProbe.tryPlan(null, null, block, idChunk, new ParquetBloomProbe.Request(List.of(cand), bad, Long.MAX_VALUE))
+            );
         }
         var udp = FilterApi.userDefined(FilterApi.intColumn("i32"), FilterLevelUsefulnessTests.NeverDropUdp.class);
         for (FilterPredicate ok : List.of(FilterApi.and(idEq, FilterApi.not(FilterApi.eq(u64, 2L))), FilterApi.and(idEq, udp))) {
-            assertNotNull(ParquetBloomProbe.tryPlan(null, null, block, idChunk, new ParquetBloomProbe.Request(cand, ok, Long.MAX_VALUE)));
+            assertNotNull(
+                ParquetBloomProbe.tryPlan(null, null, block, idChunk, new ParquetBloomProbe.Request(List.of(cand), ok, Long.MAX_VALUE))
+            );
         }
+
+        // When stats already decide another Bloom column (min == max == 2 on u64), selective probe on id still plans.
+        var constBlock = new BlockMetaData();
+        constBlock.addColumn(idChunk);
+        var u64Type = Types.required(INT64).named("u64");
+        var constStats = Statistics.createStats(u64Type);
+        constStats.updateStats(2L);
+        constStats.setNumNulls(0L);
+        var u64Const = ColumnChunkMetaData.get(
+            ColumnPath.get("u64"),
+            u64Type,
+            CompressionCodecName.UNCOMPRESSED,
+            new EncodingStats.Builder().build(),
+            Set.of(),
+            constStats,
+            0,
+            0,
+            1,
+            100,
+            100
+        );
+        u64Const.setBloomFilterOffset(1000L);
+        u64Const.setBloomFilterLength(256 * 1024 + 17);
+        constBlock.addColumn(u64Const);
+        assertNotNull(
+            ParquetBloomProbe.tryPlan(
+                null,
+                null,
+                constBlock,
+                idChunk,
+                new ParquetBloomProbe.Request(List.of(cand), FilterApi.and(idEq, FilterApi.eq(u64, 2L)), Long.MAX_VALUE)
+            )
+        );
     }
 
-    private static ParquetBloomProbe.Candidate extract(MessageType s, Map<String, String> dfs, Expression e) {
-        return ParquetBloomProbe.extractCandidate(new ParquetPushedExpressions(List.of(e)), s, dfs);
+    private static List<ParquetBloomProbe.Candidate> extract(MessageType s, Map<String, String> dfs, Expression e) {
+        return ParquetBloomProbe.extractCandidates(new ParquetPushedExpressions(List.of(e)), s, dfs);
     }
 
     private static byte[] writeHeader(int numBytes) throws IOException {
@@ -923,7 +1035,7 @@ public class ParquetBloomFilterTests extends ESTestCase {
         var s = new GatedAsyncStorage(data, pool);
         readIds(new ParquetFormatReader(blockFactory), s, eqCol("id", 1L), null, 1L, 0);
         assertEquals(exp32, s.asyncRanges.stream().filter(r -> r[1] == 32).count());
-        assertEquals(expFull, s.asyncRanges.stream().anyMatch(r -> r[1] >= 128 * 1024));
+        assertEquals(expFull, s.asyncRanges.stream().anyMatch(r -> r[1] >= 256 * 1024));
     }
 
     static byte[] writeTestBloom(int groups, int rows, int maxBloom, long ndv, double fpp, int seed) throws IOException {

@@ -14,21 +14,33 @@ import org.apache.parquet.column.statistics.FloatStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.LongStatistics;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.conf.PlainParquetConfiguration;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.io.LocalInputFile;
+import org.apache.parquet.io.LocalOutputFile;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.ColumnOrder;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
 
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.AbstractSet;
+import java.util.Arrays;
 import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -172,6 +184,24 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
     public void testInDoesNotTriviallyPassWhenColumnHasNulls() {
         BlockMetaData block = blockWithIntStats(5, 5, 1L, 50L);
         assertFalse(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), Set.of(5, 10)), block));
+    }
+
+    public void testInIgnoresNullMemberWhenAnotherMemberMatchesConstantColumn() {
+        BlockMetaData block = blockWithIntStats(5, 5, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList(5, null));
+        assertTrue(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), values), block));
+    }
+
+    public void testInWithOnlyNullMemberDoesNotTriviallyPass() {
+        BlockMetaData block = blockWithIntStats(5, 5, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList((Integer) null));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.in(FilterApi.intColumn(COL), values), block));
+    }
+
+    public void testNotInWithNullMemberDoesNotTriviallyPass() {
+        BlockMetaData block = blockWithIntStats(5, 9, 0L, 100L);
+        Set<Integer> values = new HashSet<>(Arrays.asList(99, null));
+        assertFalse(TriviallyPassesChecker.check(FilterApi.notIn(FilterApi.intColumn(COL), values), block));
     }
 
     public void testInWithContiguousSignedRangeTriviallyPasses() {
@@ -669,6 +699,94 @@ public class TriviallyPassesCheckerTests extends ESTestCase {
         block.addColumn(ccm);
         assertTrue(TriviallyPassesChecker.check(FilterApi.gtEq(FilterApi.longColumn(COL), 50L), block));
         assertFalse(TriviallyPassesChecker.check(FilterApi.gtEq(FilterApi.longColumn(COL), 150L), block));
+    }
+
+    // ----- floating point: min/max omit NaN -----
+
+    public void testFloat16MayOmitNaN() {
+        PrimitiveType float16 = Types.required(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(2)
+            .as(LogicalTypeAnnotation.float16Type())
+            .named(COL);
+        ColumnChunkMetaData chunk = ColumnChunkMetaData.get(
+            ColumnPath.get(COL),
+            float16,
+            CompressionCodecName.UNCOMPRESSED,
+            null,
+            EnumSet.of(Encoding.PLAIN),
+            Statistics.createStats(float16),
+            0L,
+            0L,
+            1L,
+            0L,
+            0L
+        );
+        assertTrue(NonNullableMinMax.mayOmitNaN(chunk));
+    }
+
+    public void testFloat16ComparisonDoesNotTriviallyPassBecauseMinMaxOmitNaN() {
+        PrimitiveType float16 = Types.required(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY)
+            .length(2)
+            .as(LogicalTypeAnnotation.float16Type())
+            .named(COL);
+        Statistics<?> stats = Statistics.createStats(float16);
+        stats.updateStats(Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 }));
+        stats.setNumNulls(0L);
+        ColumnChunkMetaData chunk = ColumnChunkMetaData.get(
+            ColumnPath.get(COL),
+            float16,
+            CompressionCodecName.UNCOMPRESSED,
+            null,
+            EnumSet.of(Encoding.PLAIN),
+            stats,
+            0L,
+            0L,
+            100L,
+            0L,
+            0L
+        );
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100L);
+        block.addColumn(chunk);
+        Binary below = Binary.fromConstantByteArray(new byte[] { 0x00, 0x3C });
+        assertFalse(TriviallyPassesChecker.check(FilterApi.gt(FilterApi.binaryColumn(COL), below), block));
+        assertFalse(
+            TriviallyPassesChecker.check(
+                FilterApi.eq(FilterApi.binaryColumn(COL), Binary.fromConstantByteArray(new byte[] { 0x00, 0x45 })),
+                block
+            )
+        );
+    }
+
+    /** A real footer: parquet-mr omits NaN from min/max, which is why the checker must not trust them on floats. */
+    public void testRealFooterOmitsNaNSoGreaterThanDoesNotTriviallyPass() throws IOException {
+        Path file = createTempDir().resolve("nan.parquet");
+        MessageType schema = Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.DOUBLE).named(COL).named("nan_test");
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            writer.write(factory.newGroup().append(COL, 5.0));
+            writer.write(factory.newGroup().append(COL, 9.0));
+            writer.write(factory.newGroup().append(COL, Double.NaN));
+        }
+        try (
+            ParquetFileReader reader = ParquetFileReader.open(
+                new LocalInputFile(file),
+                PlainParquetReadOptions.builder(new PlainCompressionCodecFactory()).build()
+            )
+        ) {
+            BlockMetaData block = reader.getFooter().getBlocks().getFirst();
+            DoubleStatistics stats = (DoubleStatistics) block.getColumns().getFirst().getStatistics();
+            assertEquals(5.0, stats.getMin(), 0.0);
+            assertEquals(9.0, stats.getMax(), 0.0);
+            assertFalse(TriviallyPassesChecker.check(FilterApi.gt(FilterApi.doubleColumn(COL), 4.0), block));
+        }
     }
 
     // ----- helpers -----

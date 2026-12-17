@@ -404,6 +404,27 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected, read(reader, storage(file), context(List.of("outer.items.x", "tags", "outer.n"), between(2, 30))));
     }
 
+    /**
+     * A condition on a string beside the list, on a value inside every row group's range and in one group's dictionary.
+     * Whatever drops the other groups drops them whole.
+     */
+    public void testFilterOnADictionaryColumnBesideTheList() throws IOException {
+        List<List<Elem>> rows = randomRows(400, true);
+        IntPredicate keep = i -> i / 100 == 2 && i % 7 == 0;
+        byte[] file = write("standard", rows, 3, 100, i -> keep.test(i) ? "a5" : i % 2 == 0 ? "a0" : "a9");
+        Expression filter = new Equals(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "code", DataType.KEYWORD),
+            new Literal(Source.EMPTY, new BytesRef("a5"), DataType.KEYWORD),
+            null
+        );
+        List<String> expected = expected(rows, List.of("id", "items.x", "items.s"), keep).stream().map(r -> r + ",a5").toList();
+        List<String> columns = List.of("id", "items.x", "items.s", "code");
+        FormatReader reader = reader(X, S).withPushedFilter(new ParquetPushedExpressions(List.of(filter)));
+        assertEquals(expected, read(reader, storage(file), context(columns, 8)));
+        assertEquals(expected, read(reader, asyncStorage(file, new AtomicLong()), context(columns, 8)));
+    }
+
     /** A row group whose statistics rule a condition out is not read, and rows are counted after expanding. */
     public void testSkipsRowGroups() throws IOException {
         List<List<Elem>> rows = randomRows(300, true);

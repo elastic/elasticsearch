@@ -34,8 +34,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * The behaviour of {@link FormatReader#withExpansion} that every format must share. A subclass writes each test's rows as a
@@ -94,8 +96,16 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         /** No column {@code items}: the file has {@code id} and {@code name} only. */
         ABSENT,
         /** A keyword column {@code items}: {@code "x"} for a row whose {@link Row#items()} is not null, else null. */
-        KEYWORD
+        KEYWORD,
+        /**
+         * The list of structs of {@link #FILE_SCHEMA}, and after it a fourth, top-level keyword column whose name is
+         * literally {@code items.qty}, holding {@link #TOP_LEVEL_ITEMS_QTY} in every row.
+         */
+        LIST_OF_STRUCTS_AND_DOTTED_COLUMN
     }
+
+    /** The value of the top-level column {@code items.qty} in a file of shape {@link ItemsShape#LIST_OF_STRUCTS_AND_DOTTED_COLUMN}. */
+    public static final String TOP_LEVEL_ITEMS_QTY = "top";
 
     /** Writes {@code rows} as a file of this format, with {@code id}, {@code name}, and {@code items} shaped as {@code shape}. */
     protected abstract StorageObject writeFile(List<Row> rows, ItemsShape shape) throws IOException;
@@ -106,8 +116,8 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * The context of a read. A format that needs more than the projection, the row limit, the read schema and the warning
-     * sink overrides this to add it.
+     * The context of a read, with a random small batch size. Every read goes through
+     * {@link #readContext(List, int, List, Consumer, int)}, so a format that needs more in the context overrides that one.
      *
      * @param readSchema {@code null} unless a test passes one
      * @param warnings   receives the read's warnings; some cases assert on them
@@ -118,9 +128,26 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         @Nullable List<DatasetField> readSchema,
         Consumer<String> warnings
     ) {
+        return readContext(projection, rowLimit, readSchema, warnings, randomIntBetween(1, 3));
+    }
+
+    /**
+     * The context of a read with the given batch size. A format that needs more than the projection, the row limit, the
+     * read schema and the warning sink overrides this to add it, and must keep {@code batchSize}.
+     *
+     * @param readSchema {@code null} unless a test passes one
+     * @param warnings   receives the read's warnings; some cases assert on them
+     */
+    protected FormatReadContext readContext(
+        List<String> projection,
+        int rowLimit,
+        @Nullable List<DatasetField> readSchema,
+        Consumer<String> warnings,
+        int batchSize
+    ) {
         return FormatReadContext.builder()
             .projectedColumns(projection)
-            .batchSize(randomIntBetween(1, 3))
+            .batchSize(batchSize)
             .rowLimit(rowLimit)
             .readSchema(readSchema)
             .informationalWarningSink(warnings)
@@ -305,6 +332,52 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * The batch size counts the rows after expanding. A page may end early, at the end of a file row or of a block of the
+     * file, so only its largest size is fixed.
+     */
+    public void testBatchSizeCountsExpandedRows() throws IOException {
+        StorageObject file = writeFile(
+            List.of(
+                new Row(1, "a", elements(element(1L, "p"), element(2L, "q"), element(3L, "r"))),
+                new Row(2, "b", elements(element(4L, "s"))),
+                new Row(3, "c", elements(element(5L, "t"), element(6L, "u"), element(7L, "v"), element(8L, "w")))
+            )
+        );
+        int batchSize = randomIntBetween(1, 2);
+        List<Integer> pageSizes = new ArrayList<>();
+        try (FormatReader reader = newReader(); FormatReader expanding = reader.withExpansion(List.of(items("qty")))) {
+            assertEquals(
+                List.of(
+                    List.of(1L, 1L),
+                    List.of(1L, 2L),
+                    List.of(1L, 3L),
+                    List.of(2L, 4L),
+                    List.of(3L, 5L),
+                    List.of(3L, 6L),
+                    List.of(3L, 7L),
+                    List.of(3L, 8L)
+                ),
+                read(expanding, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT, batchSize, pageSizes::add)
+            );
+        }
+        for (int pageSize : pageSizes) {
+            assertThat(pageSizes.toString(), pageSize, lessThanOrEqualTo(batchSize));
+        }
+    }
+
+    /** A name below the expanded column reads the element's child, even when the file has a top-level column of that name. */
+    public void testANameBelowTheColumnNeverReadsATopLevelColumnOfThatName() throws IOException {
+        StorageObject file = writeFile(
+            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z")))),
+            ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN
+        );
+        assertEquals(
+            List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(2L, 30L)),
+            readExpanded(file, items("qty"), List.of("id", "items.qty"), FormatReader.NO_LIMIT)
+        );
+    }
+
     public void testTheExpandedColumnItselfInTheProjectionIsRefused() throws IOException {
         StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(1L, "p")))));
         expectThrows(IllegalStateException.class, () -> readExpanded(file, items("qty"), List.of("id", "items"), FormatReader.NO_LIMIT));
@@ -435,11 +508,34 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         int rowLimit,
         @Nullable List<DatasetField> readSchema
     ) throws IOException {
+        return read(reader, file, projection, readContext(projection, rowLimit, readSchema, warnings::add), size -> {});
+    }
+
+    /** Like {@link #read(FormatReader, StorageObject, List, int)}, with a fixed batch size. Each page's size goes to {@code pageSizes}. */
+    protected final List<List<Object>> read(
+        FormatReader reader,
+        StorageObject file,
+        List<String> projection,
+        int rowLimit,
+        int batchSize,
+        IntConsumer pageSizes
+    ) throws IOException {
+        return read(reader, file, projection, readContext(projection, rowLimit, null, warnings::add, batchSize), pageSizes);
+    }
+
+    private static List<List<Object>> read(
+        FormatReader reader,
+        StorageObject file,
+        List<String> projection,
+        FormatReadContext context,
+        IntConsumer pageSizes
+    ) throws IOException {
         List<List<Object>> rows = new ArrayList<>();
-        try (CloseableIterator<Page> pages = reader.read(file, readContext(projection, rowLimit, readSchema, warnings::add))) {
+        try (CloseableIterator<Page> pages = reader.read(file, context)) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 try {
+                    pageSizes.accept(page.getPositionCount());
                     assertEquals("one block per projected column", projection.size(), page.getBlockCount());
                     for (int p = 0; p < page.getPositionCount(); p++) {
                         List<Object> row = new ArrayList<>(projection.size());

@@ -1146,7 +1146,7 @@ public final class TextFieldMapper extends FieldMapper {
 
             List<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
             if (usesBinaryDocValues) {
-                return binaryQueries().terms(name(), bytesRefs);
+                return chargeTermsQuery(binaryQueries().terms(name(), bytesRefs), context);
             } else {
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);
             }

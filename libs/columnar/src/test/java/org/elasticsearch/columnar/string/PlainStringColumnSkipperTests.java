@@ -30,6 +30,12 @@ import static org.hamcrest.Matchers.instanceOf;
 
 public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private static final int INTERVAL = MultiLevelSkipIndexCodec.INTERVAL_SIZE;
 
     private static final DictionaryPolicy FORCED = new DictionaryPolicy(512 * 1024, 0.0, Double.MAX_VALUE);

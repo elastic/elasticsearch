@@ -12,6 +12,7 @@ package org.elasticsearch.columnar.string;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
@@ -35,7 +36,6 @@ final class SummaryFormat {
         boolean dictionaryHoldsTheTerms,
         long numValues,
         ChunkCodec chunkCodec,
-        int compressionLevel,
         StringColumnOptions.Sizes sizes,
         ColumnOutputs outputs
     ) throws IOException {
@@ -49,8 +49,8 @@ final class SummaryFormat {
             final BytesRef term = new BytesRef();
             final ValueStream.Writer writer = new ValueStream.Writer(
                 chunkCodec,
-                compressionLevel,
                 sizes.escapeChunks(),
+                BlockWindows.NONE,
                 sizes.valuesPerBlock(),
                 outputs
             );

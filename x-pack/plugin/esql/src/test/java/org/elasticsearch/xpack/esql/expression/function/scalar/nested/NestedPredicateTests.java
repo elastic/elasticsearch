@@ -364,7 +364,10 @@ public class NestedPredicateTests extends ESTestCase {
 
     public void testSearchingAChildThatIsAFlattenedKeyOfAKeywordColumnOnTheShardIsAllowed() throws IOException {
         NestedPredicate predicate = analyzedPredicate("FROM ne_attrs | WHERE NESTED_ANY(MATCH(items.attrs.label, \"x\")) | LIMIT 10");
-        withShard(FLATTENED_ATTRS_MAPPING, shard -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))));
+        withShard(
+            FLATTENED_ATTRS_MAPPING,
+            shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue()))
+        );
     }
 
     public void testSearchingAFlattenedKeyOnAShardWhereThePathIsNotNestedIsAllowed() throws IOException {
@@ -372,7 +375,7 @@ public class NestedPredicateTests extends ESTestCase {
         // The shard maps no nested objects at the path, so it gives its parents no children to search.
         withShard("""
             { "_doc": { "properties": { "items": { "properties": { "attrs": { "type": "flattened" } } } } } }
-            """, shard -> predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))));
+            """, shard -> assertThat(predicate.toEvaluator(toEvaluator(new IndexedByShardIdFromSingleton<>(shard))), is(notNullValue())));
     }
 
     private static final String RUNTIME_NOTE_MAPPING = """

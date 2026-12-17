@@ -11,14 +11,17 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.hamcrest.Matcher;
 import org.junit.After;
 import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -173,20 +176,34 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testMatchOnAFlattenedKeyConvertedToAnotherTypeIsRefused() {
+    public void testFullTextSearchOnAFlattenedKeyConvertedToAnotherTypeIsRefused() {
         createScores();
-        String message =
-            "NESTED_ANY cannot search [items.attrs.score] with [MATCH]: it is a key of a flattened field in [scores_flattened:";
-        for (String query : List.of(
-            "FROM scores_* | WHERE NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id",
-            "FROM scores_* | EVAL h = NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id, h"
-        )) {
-            for (boolean expensive : new boolean[] { true, false }) {
-                allowExpensiveQueries(expensive);
-                Exception e = expectThrows(Exception.class, () -> run(query).close());
-                assertThat(query, e.getMessage(), containsString(message));
+        Matcher<String> match = containsString(flattenedKeyRefusal("MATCH"));
+        // A plan read back from the wire holds the : operator as MATCH.
+        Map<String, Matcher<String>> searches = Map.of(
+            "MATCH(items.attrs.score, \"not-a-number\")",
+            match,
+            "items.attrs.score:\"not-a-number\"",
+            anyOf(match, containsString(flattenedKeyRefusal(":")))
+        );
+        for (Map.Entry<String, Matcher<String>> search : searches.entrySet()) {
+            for (String query : List.of(
+                "FROM scores_* | WHERE NESTED_ANY(" + search.getKey() + ") | KEEP id",
+                "FROM scores_* | EVAL h = NESTED_ANY(" + search.getKey() + ") | KEEP id, h"
+            )) {
+                for (boolean expensive : new boolean[] { true, false }) {
+                    allowExpensiveQueries(expensive);
+                    Exception e = expectThrows(Exception.class, () -> run(query).close());
+                    assertThat(query, e.getMessage(), search.getValue());
+                }
             }
         }
+    }
+
+    private static String flattenedKeyRefusal(String function) {
+        return "NESTED_ANY cannot search [items.attrs.score] with ["
+            + function
+            + "]: it is a key of a flattened field in [scores_flattened:";
     }
 
     public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {

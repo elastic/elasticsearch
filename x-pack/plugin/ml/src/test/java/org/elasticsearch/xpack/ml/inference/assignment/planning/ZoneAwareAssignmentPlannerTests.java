@@ -34,6 +34,22 @@ import static org.hamcrest.Matchers.is;
 
 public class ZoneAwareAssignmentPlannerTests extends ESTestCase {
 
+    public void testFullyAllocatedDeploymentInLaterZoneShouldKeepItsAllocationsDuringRetry() {
+        Node node1 = new Node("n_1", ByteSizeValue.ofGb(1).getBytes(), 4);
+        Node node2 = new Node("n_2", ByteSizeValue.ofGb(1).getBytes(), 4);
+        Deployment fullyAllocated = new Deployment("m_1", "m_1", ByteSizeValue.ofMb(100).getBytes(), 2, 1, Map.of("n_2", 2), 2, null, 0, 0);
+        // This deployment was assigned before and now fits in neither zone, so the planner retries.
+        Deployment cannotFit = new Deployment("m_2", "m_2", ByteSizeValue.ofGb(10).getBytes(), 1, 1, Map.of(), 1, null, 0, 0);
+
+        AssignmentPlan plan = new ZoneAwareAssignmentPlanner(
+            Map.of(List.of("z1"), List.of(node1), List.of("z2"), List.of(node2)),
+            List.of(fullyAllocated, cannotFit)
+        ).computePlan();
+
+        assertThat(plan.assignments(fullyAllocated).orElseThrow(), equalTo(Map.of(node2, 2)));
+        assertThat(plan.assignments(cannotFit).isEmpty(), is(true));
+    }
+
     public void testGivenOneModel_OneNode_OneZone_DoesNotFit() {
         Node node = new Node("n_1", 100, 1);
         AssignmentPlan.Deployment deployment = new AssignmentPlan.Deployment("m_1", "m_1", 100, 1, 2, Map.of(), 0, null, 0, 0);

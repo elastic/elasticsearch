@@ -2,16 +2,23 @@ area: Columnar
 breaking:
   area: Index setting
   details: >-
-    In strict columnar index modes, ignore `enabled: false` on objects, in
-    `prefix_properties` and on the root mapping instead of rejecting it logging
-    a deprecation warning. The setting is no longer stored in the mapping, so data
-    under such objects, previously dropped, is now indexed and can change field
-    counts or trigger strict dynamic rejections for existing templates.
+    In strict columnar index modes, `enabled: false` on objects, in
+    `prefix_properties` and on the root mapping is now ignored and logs a
+    deprecation warning. Previously the setting was accepted and data under
+    such objects was silently dropped at index time. Because the setting is no
+    longer stored in the mapping, that data is now mapped, indexed and
+    returned in the synthetic source.
   impact: >-
-    Columnar indices that already exist are not affected. The creation of new
-    indices, index templates and component templates which defines in their
-    mapping part the setting `enabled: false` now no longer prohibit the creation but
-    simply logs a deprecation line.
+    Existing columnar indices are not affected. Creating new indices, index
+    templates or component templates whose mappings set `enabled: false` on
+    objects, in `prefix_properties` or on the root mapping is no longer
+    ignored at index time: the setting is ignored and a deprecation warning is logged.
+    Fields under those objects, which were previously dropped at index time,
+    are now mapped and indexed. This can push an index toward the
+    `index.mapping.total_fields.limit` limit, cause documents to be rejected
+    under `dynamic: strict`, and expose unintended fields in the synthetic
+    source. Review mappings that use `enabled: false` and remove the setting or
+    the unwanted fields from your documents.
   notable: false
   title: "Logs a deprecation if enabled set to false is present instead of fail"
 issues:
@@ -19,8 +26,9 @@ issues:
 pr: 169396
 summary: >-
   In strict columnar index modes, ignore `enabled: false` on objects, in
-  `prefix_properties` and on the root mapping instead of rejecting it, and log
-  a deprecation warning. The setting is no longer stored in the mapping, so data
-  under such objects, previously dropped, is now indexed and can change field
+  `prefix_properties` and on the root mapping instead of accepting it and 
+  dropping data at index time now logs a deprecation warning. 
+  The setting is no longer stored in the mapping, so data
+  under such objects, previously dropped, is now mapped and can change field
   counts or trigger strict dynamic rejections for existing templates.
 type: breaking

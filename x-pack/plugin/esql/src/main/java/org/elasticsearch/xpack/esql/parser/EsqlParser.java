@@ -16,7 +16,6 @@ import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenSource;
 import org.antlr.v4.runtime.VocabularyImpl;
 import org.antlr.v4.runtime.atn.PredictionMode;
-import org.antlr.v4.runtime.misc.Interval;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
@@ -100,14 +99,6 @@ public class EsqlParser {
 
         VocabularyImpl lexerVocab = (VocabularyImpl) EsqlBaseLexer.VOCABULARY;
         replaceSymbolWithLiteral(symbolReplacements, lexerVocab.getLiteralNames(), lexerVocab.getSymbolicNames());
-    }
-
-    static {
-        // Interval.of publishes its cached intervals unsafely, so a concurrent first use can read (0, 0).
-        // Fixed upstream but unreleased: antlr/antlr4#4901
-        for (int i = 0; i <= Interval.INTERVAL_POOL_MAX_VALUE; i++) {
-            Interval.of(i, i);
-        }
     }
 
     private final EsqlConfig config;

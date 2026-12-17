@@ -1051,7 +1051,8 @@ public class TrainedModelAssignmentClusterService implements ClusterStateListene
         ActionListener<TrainedModelAssignmentMetadata.Builder> listener
     ) {
         List<DiscoveryNode> assignableNodes = getAssignableNodes(clusterState);
-        TrainedModelAssignment.Builder updatedAssignment = numberOfAllocations < assignment.totalTargetAllocations()
+        boolean releasesAllocations = numberOfAllocations < assignment.totalTargetAllocations();
+        TrainedModelAssignment.Builder updatedAssignment = releasesAllocations
             ? new AllocationReducer(assignment, nodeAvailabilityZoneMapper.buildMlNodesByAvailabilityZone(assignableNodes)).reduceTo(
                 numberOfAllocations
             )
@@ -1064,7 +1065,28 @@ public class TrainedModelAssignmentClusterService implements ClusterStateListene
         }
         TrainedModelAssignmentMetadata.Builder builder = TrainedModelAssignmentMetadata.builder(clusterState);
         builder.updateAssignment(assignment.getDeploymentId(), updatedAssignment);
-        listener.onResponse(builder);
+        if (releasesAllocations && hasWaitingDeployment(clusterState, assignableNodes, assignment.getDeploymentId())) {
+            ActionListener.completeWith(listener, () -> rebalanceAssignments(update(clusterState, builder), Optional.empty()));
+        } else {
+            listener.onResponse(builder);
+        }
+    }
+
+    private static boolean hasWaitingDeployment(
+        ClusterState clusterState,
+        List<DiscoveryNode> assignableNodes,
+        String updatedDeploymentId
+    ) {
+        Set<String> assignableNodeIds = assignableNodes.stream().map(DiscoveryNode::getId).collect(Collectors.toSet());
+        return TrainedModelAssignmentMetadata.fromState(clusterState)
+            .allAssignments()
+            .values()
+            .stream()
+            .anyMatch(
+                candidate -> candidate.getDeploymentId().equals(updatedDeploymentId) == false
+                    && candidate.getAssignmentState() != AssignmentState.STOPPING
+                    && candidate.isSatisfied(assignableNodeIds) == false
+            );
     }
 
     static ClusterState setToStopping(ClusterState clusterState, String deploymentId, String reason) {

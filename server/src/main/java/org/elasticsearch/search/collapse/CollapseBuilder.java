@@ -18,15 +18,12 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.KeywordFieldMapper.KeywordFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.CollapseType;
-import org.elasticsearch.index.mapper.MappedFieldType.FielddataOperation;
-import org.elasticsearch.index.mapper.NumberFieldMapper.DocValuesDiskFormat;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -244,7 +241,7 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
                 yield (sort, topN, after) -> SinglePassGroupingCollector.createKeyword(field, fieldType, binaryValues, sort, topN, after);
             }
             case NUMERIC -> {
-                var binaryValuesReader = numericBinaryValuesReader(fieldType, searchExecutionContext);
+                var binaryValuesReader = numericBinaryValuesReader(fieldType);
                 yield (sort, topN, after) -> SinglePassGroupingCollector.createNumeric(
                     field,
                     fieldType,
@@ -280,18 +277,13 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
 
     /**
      * Binds a reader for a number field's binary doc values, or returns {@code null} for a field that writes
-     * {@code NUMERIC} or {@code SORTED_NUMERIC} doc values. The values come through the field's own field data, which
-     * knows the payload layout, so the grouping collector does not.
+     * {@code NUMERIC} or {@code SORTED_NUMERIC} doc values. The field type decides how its binary doc values become the
+     * longs to group on, so the grouping collector knows nothing of the payload layout or the number type.
      */
     @Nullable
     private static CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> numericBinaryValuesReader(
-        MappedFieldType fieldType,
-        SearchExecutionContext searchExecutionContext
+        MappedFieldType fieldType
     ) {
-        if (fieldType instanceof NumberFieldType numberFieldType && numberFieldType.diskFormat() == DocValuesDiskFormat.BINARY) {
-            IndexNumericFieldData fieldData = searchExecutionContext.getForField(fieldType, FielddataOperation.SEARCH);
-            return context -> fieldData.load(context).getLongValues();
-        }
-        return null;
+        return fieldType instanceof NumberFieldType numberFieldType ? numberFieldType.binaryCollapseValues() : null;
     }
 }

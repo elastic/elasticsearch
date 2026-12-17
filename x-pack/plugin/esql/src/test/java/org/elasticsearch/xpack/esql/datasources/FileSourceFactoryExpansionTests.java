@@ -327,7 +327,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     public void testASplitReadWithoutAnExpansionAsksForTheFileColumnsOnly() {
         assertEquals(
             List.of("id"),
-            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema(), null)
+            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema(), List.of(), Map.of())
         );
     }
 

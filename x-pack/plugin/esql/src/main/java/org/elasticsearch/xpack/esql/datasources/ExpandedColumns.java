@@ -142,10 +142,6 @@ public final class ExpandedColumns {
     }
 
     private static void check(DatasetField expanded, List<Attribute> columns, Map<String, String> renames) {
-        DatasetField element = expanded.element();
-        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
-            throw new IllegalStateException("a scan cannot expand [" + expanded.name() + "], which is not a list of structs");
-        }
         // The reader is asked for the same column, so the scan refuses what the reader would
         ExpansionRequest request;
         try {

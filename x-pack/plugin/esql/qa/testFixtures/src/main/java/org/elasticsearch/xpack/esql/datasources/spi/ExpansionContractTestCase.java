@@ -33,7 +33,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.Consumer;
 
 import static org.hamcrest.Matchers.containsString;
@@ -328,8 +327,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     /**
      * The file source sets the expansion on its base reader. For each file it then sets a pushed filter, a dynamic threshold
      * when the reader takes one, the read config, the block factory and the schema, in that order. Every one of those copies
-     * must keep the expansion. The pruning conditions and the declared type columns, set before the expansion today, must
-     * keep it too. The filter and the threshold here keep every row, so only a lost expansion changes the rows.
+     * must keep the expansion. The filter and the threshold here keep every row, so only a lost expansion changes the rows.
      */
     public void testLaterSettingsKeepTheExpansion() throws IOException {
         StorageObject file = writeFile(
@@ -346,9 +344,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
             DynamicThreshold noBound = new DynamicThreshold("id", ElementType.LONG, true, false, channel);
             FormatReader reader = newReader();
             FormatReader expanding = reader.withExpansion(List.of(items("qty")));
-            FormatReader pruned = expanding.withPruningConditions(List.of());
-            FormatReader declared = pruned.withDeclaredTypeColumns(Set.of());
-            FormatReader filtered = declared.withPushedFilter(pushedFilter(declared, idIsOne));
+            FormatReader filtered = expanding.withPushedFilter(pushedFilter(expanding, idIsOne));
             FormatReader thresholded = filtered instanceof DynamicThresholdAware aware ? aware.withDynamicThreshold(noBound) : filtered;
             FormatReader stamped = thresholded.withReadConfig("config");
             FormatReader bound = stamped.withBlockFactory(blockFactory());

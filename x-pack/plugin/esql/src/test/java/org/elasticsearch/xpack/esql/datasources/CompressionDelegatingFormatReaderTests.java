@@ -697,8 +697,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
-    public void testWithExpansionReachesTheInnerReader() {
-        ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
+    public void testAnExpansionIsHandedDownAndWrappedAgain() {
+        ExpandingFormatReader inner = new ExpandingFormatReader();
         FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
         DatasetField items = DatasetField.list(
             "items",
@@ -710,8 +710,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
 
         assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
         FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
-        assertThat(unwrapped, instanceOf(ExpansionRecordingFormatReader.class));
-        assertEquals(items, ((ExpansionRecordingFormatReader) unwrapped).expansion);
+        assertThat(unwrapped, instanceOf(ExpandingFormatReader.class));
+        assertEquals(items, ((ExpandingFormatReader) unwrapped).expansion);
     }
 
     public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
@@ -836,7 +836,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /** Records the expansion the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
-    private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
+    private static class ExpandingFormatReader implements NoConfigFormatReader {
         DatasetField expansion;
 
         @Override
@@ -846,7 +846,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
 
         @Override
         public FormatReader withExpansion(List<DatasetField> columns) {
-            ExpansionRecordingFormatReader configured = new ExpansionRecordingFormatReader();
+            ExpandingFormatReader configured = new ExpandingFormatReader();
             configured.expansion = columns.getFirst();
             return configured;
         }

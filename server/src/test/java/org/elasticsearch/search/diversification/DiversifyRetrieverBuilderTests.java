@@ -53,6 +53,8 @@ import org.elasticsearch.search.retriever.CompoundRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
 import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.retriever.TestRetrieverBuilder;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.vectors.TestQueryVectorBuilderPlugin;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.ESTestCase;
@@ -316,7 +318,38 @@ public class DiversifyRetrieverBuilderTests extends ESTestCase {
         assertNull(source.fetchSource());
 
         assertEquals(Map.of("dense_vector_field", VectorType.DENSE_VECTOR), source.fetchEmbeddingsFields());
-        assertTrue(source.trackScores());
+        // the sub-search sorts by _score, so hit scores come from the sort values and must not be re-computed in the fetch phase
+        assertFalse(source.trackScores());
+    }
+
+    /**
+     * With {@code _score} in the sort the coordinator takes hit scores from the sort values, so the sub-search must not set
+     * {@code track_scores}: that would make the fetch phase re-run the query to re-score every hit.
+     */
+    public void testSubSearchDoesNotTrackScoresWhenSortedByScore() {
+        SearchSourceBuilder source = new SearchSourceBuilder().sort(new ScoreSortBuilder())
+            .sort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
+        assertFalse(newRetrieverForSourceTests().finalizeSourceBuilder(source).trackScores());
+    }
+
+    /** Without {@code _score} in the sort, scores are only available if tracked. */
+    public void testSubSearchTracksScoresWhenNotSortedByScore() {
+        SearchSourceBuilder source = new SearchSourceBuilder().sort(new FieldSortBuilder("price"))
+            .sort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
+        assertTrue(newRetrieverForSourceTests().finalizeSourceBuilder(source).trackScores());
+    }
+
+    private static DiversifyRetrieverBuilder newRetrieverForSourceTests() {
+        return new DiversifyRetrieverBuilder(
+            new CompoundRetrieverBuilder.RetrieverSource(new StandardRetrieverBuilder(new MatchAllQueryBuilder()), null),
+            ResultDiversificationType.MMR,
+            "dense_vector_field",
+            10,
+            3,
+            new VectorData(getRandomFloatQueryVector(256)),
+            null,
+            0.3f
+        );
     }
 
     public void testMmrResultDiversification() {

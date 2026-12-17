@@ -508,8 +508,7 @@ public class DefinitionLevelDecoderTests extends ESTestCase {
         byte[] wrapsNegative = { (byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08, 0, 0, 0 };
         // 0x55555556 groups of 3 bits: the byte count wraps to 2.
         byte[] wrapsSmall = { (byte) 0xAD, (byte) 0xD5, (byte) 0xAA, (byte) 0xD5, 0x0A, 0, 0, 0 };
-        // Two groups of 3 bits need 6 bytes and 3 follow. Only the byte count refuses this one; the count of levels is the
-        // other half of the check, and alone it takes 256mb of levels to reach.
+        // Two groups of 3 bits need 6 bytes and 3 follow.
         byte[] tooShort = { 0x05, 0, 0, 0 };
         for (byte[] levels : List.of(wrapsNegative, wrapsSmall, tooShort)) {
             DefinitionLevelDecoder flat = new DefinitionLevelDecoder();

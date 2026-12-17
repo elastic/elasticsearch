@@ -1660,8 +1660,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             // (already failed) shard and reports failure to master anyway, since failAndRemoveShard doesn't check
             // ticket ownership, only that the routing still matches. Harmless, master just gets told twice.
             switch (failureStrategy) {
-                case RETRY, FAIL_SEND -> {
-                    // RETRY is always downgraded to FAIL_SEND: local recovery retries are no longer supported.
+                case FAIL_SEND -> {
                     // The sendFailShard() method handles its own exceptions.
                     sendFailShard(shardRouting, primaryTerm, message, failure, clusterService.state());
                 }

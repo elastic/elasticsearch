@@ -216,7 +216,6 @@ import static org.elasticsearch.index.seqno.RetentionLeaseActions.RETAIN_ALL;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
 import static org.elasticsearch.indices.recovery.FailureStrategy.ABORT;
 import static org.elasticsearch.indices.recovery.FailureStrategy.FAIL_SEND;
-import static org.elasticsearch.indices.recovery.FailureStrategy.RETRY;
 import static org.elasticsearch.threadpool.ThreadPool.Names.WRITE;
 
 public class IndexShard extends AbstractIndexShardComponent implements IndicesClusterStateService.Shard, BatchMappingShardContext {
@@ -4077,19 +4076,10 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         ActionListener<Void> actionListener = ActionListener.wrap(
             ignored -> recoveryListener.onRecoveryDone(recoveryState, getTimestampRange(), getEventIngestedRange()),
             e -> {
-                // See IndicesClusterStateService#handleRecoveryFailure for how each strategy is handled.
-                final FailureStrategy failureStrategy;
-                if (state() == IndexShardState.CLOSED) {
-                    // ABORT skips notifying the master, so we only use it only if this shard copy is CLOSED. Whatever closed it
-                    // has either already been reflected in a cluster state from the master (e.g. the shard moved or the index
-                    // was deleted), or will send its own shard-failed request.
-                    failureStrategy = ABORT;
-                } else if (ExceptionsHelper.unwrap(e, RecoveryCancelledException.class) != null) {
-                    failureStrategy = FAIL_SEND;
-                } else {
-                    // Note! Doesn't guarantee local retry, see IndicesClusterStateService#handleRecoveryFailure
-                    failureStrategy = RETRY;
-                }
+                // ABORT skips notifying the master, so we only use it only if this shard copy is CLOSED. Whatever closed it
+                // has either already been reflected in a cluster state from the master (e.g. the shard moved or the index
+                // was deleted), or will send its own shard-failed request. Otherwise, report the failure to master.
+                final FailureStrategy failureStrategy = state() == IndexShardState.CLOSED ? ABORT : FAIL_SEND;
                 recoveryListener.onRecoveryFailure(new RecoveryFailedException(recoveryState, null, e), failureStrategy);
             }
         );

@@ -75,7 +75,6 @@ import static org.elasticsearch.indices.recovery.FailureStrategy.ABORT;
 import static org.elasticsearch.indices.recovery.FailureStrategy.FAIL_SEND;
 import static org.elasticsearch.indices.recovery.FailureStrategy.FAIL_SILENT;
 import static org.elasticsearch.indices.recovery.FailureStrategy.FAIL_SILENT_AND_BLOCK;
-import static org.elasticsearch.indices.recovery.FailureStrategy.RETRY;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.mockito.ArgumentMatchers.any;
@@ -143,23 +142,6 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         indicesClusterStateService.handleRecoveryFailure(
             shardRouting,
             FAIL_SEND,
-            primaryTerm(shardRouting),
-            new Exception("simulated recovery failure"),
-            currentInFlight(shardRouting)
-        );
-
-        assertNull(indicesService.getShardOrNull(shardRouting.shardId()));
-        assertTrue(isFailureReported(shardRouting));
-        verify(shardStateAction).localShardFailed(eq(shardRouting), anyString(), any(), any(), any());
-    }
-
-    /// Local recovery retries no longer exist: a RETRY classification is now always treated the same as FAIL_SEND.
-    public void testRetryBecomesFailSend() {
-        ShardRouting shardRouting = applyInitializingPrimary();
-
-        indicesClusterStateService.handleRecoveryFailure(
-            shardRouting,
-            RETRY,
             primaryTerm(shardRouting),
             new Exception("simulated recovery failure"),
             currentInFlight(shardRouting)

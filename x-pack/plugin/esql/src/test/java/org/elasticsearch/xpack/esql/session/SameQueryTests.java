@@ -169,12 +169,23 @@ public class SameQueryTests extends ESTestCase {
         assertThat(SameQuery.exceptIds(two, one), is(false));
     }
 
+    public void testSameDatasetWithDifferentAttributeIds() {
+        var first = dataset("employees", getFieldAttribute("emp_no", DataType.INTEGER));
+        var second = dataset("employees", getFieldAttribute("emp_no", DataType.INTEGER));
+        assertThat(SameQuery.key(first), equalTo(SameQuery.key(second)));
+        assertThat(SameQuery.exceptIds(first, second), is(true));
+    }
+
     public void testAnotherDatasetNameOnTheSameFileIsRejected() {
-        String path = "file:///employees.csv";
-        List<Attribute> output = List.of(getFieldAttribute("emp_no", DataType.INTEGER));
-        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "csv", path);
-        var first = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "employees");
-        var second = new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), "staff");
+        FieldAttribute empNo = getFieldAttribute("emp_no", DataType.INTEGER);
+        assertThat(SameQuery.exceptIds(dataset("employees", empNo), dataset("staff", empNo)), is(false));
+    }
+
+    public void testSameDatasetWithDifferentPruningConditionsIsRejected() {
+        FieldAttribute empNo = getFieldAttribute("emp_no", DataType.INTEGER);
+        var employees = dataset("employees", empNo);
+        var first = employees.withPruningConditions(List.of(new Equals(Source.EMPTY, empNo, Literal.integer(Source.EMPTY, 1))));
+        var second = employees.withPruningConditions(List.of(new Equals(Source.EMPTY, empNo, Literal.integer(Source.EMPTY, 2))));
         assertThat(SameQuery.exceptIds(first, second), is(false));
     }
 
@@ -251,6 +262,13 @@ public class SameQueryTests extends ESTestCase {
             Literal.integer(Source.EMPTY, 10),
             new Sample(Source.EMPTY, Literal.fromDouble(Source.EMPTY, 0.5), relation(getFieldAttribute("a", DataType.INTEGER)))
         );
+    }
+
+    private static ExternalRelation dataset(String name, Attribute empNo) {
+        String path = "file:///employees.csv";
+        List<Attribute> output = List.of(empNo);
+        var metadata = new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "csv", path);
+        return new ExternalRelation(Source.EMPTY, path, metadata, output, FileList.UNRESOLVED, Map.of(), name);
     }
 
     private static LocalRelation relation(Attribute... output) {

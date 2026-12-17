@@ -17,6 +17,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.IOSupplier;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.substrate.BytesSink;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
 
@@ -54,7 +55,8 @@ public class PlainStringColumnTempFileTests extends ColumnarStringTestCase {
                 dir,
                 IOContext.DEFAULT,
                 out.outputs(),
-                out.skipIndex()
+                out.skipIndex(),
+                ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE
             );
         }
     }

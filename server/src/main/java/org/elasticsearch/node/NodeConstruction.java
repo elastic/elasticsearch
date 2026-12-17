@@ -24,6 +24,7 @@ import org.elasticsearch.action.admin.indices.template.reservedstate.ReservedCom
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.FailureStoreMetrics;
 import org.elasticsearch.action.bulk.IncrementalBulkService;
+import org.elasticsearch.action.bulk.TimeSeriesRoutingMetrics;
 import org.elasticsearch.action.datastreams.autosharding.DataStreamAutoShardingService;
 import org.elasticsearch.action.ingest.ReservedPipelineAction;
 import org.elasticsearch.action.search.OnlinePrewarmingService;
@@ -181,6 +182,7 @@ import org.elasticsearch.injection.guice.Module;
 import org.elasticsearch.injection.guice.ModulesBuilder;
 import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.monitor.MonitorService;
+import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.monitor.fs.FsHealthService;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.monitor.metrics.AnalyzerMetrics;
@@ -601,8 +603,6 @@ class NodeConstruction {
         );
         modules.add(settingsModule);
 
-        // creating `NodeEnvironment` breaks the ability to rollback to 7.x on an 8.0 upgrade (`upgradeLegacyNodeFolders`) so do this
-        // after settings validation.
         nodeEnvironment = new NodeEnvironment(envSettings, environment);
         logger.info(
             "node name [{}], node ID [{}], cluster name [{}], roles {}",
@@ -804,6 +804,7 @@ class NodeConstruction {
         FeatureService featureService = new FeatureService(pluginsService.loadServiceProviders(FeatureSpecification.class));
 
         FailureStoreMetrics failureStoreMetrics = new FailureStoreMetrics(telemetryProvider.getMeterRegistry());
+        TimeSeriesRoutingMetrics timeSeriesRoutingMetrics = new TimeSeriesRoutingMetrics(telemetryProvider.getMeterRegistry());
         MatcherWatchdog matcherWatchdog = IngestService.createGrokThreadWatchdog(environment, threadPool);
         UserAgentParserRegistry userAgentParserRegistry = getSinglePlugin(UserAgentParserRegistryProvider.class).map(
             p -> p.createRegistry(environment)
@@ -1570,6 +1571,7 @@ class NodeConstruction {
             b.bind(CompatibilityVersions.class).toInstance(compatibilityVersions);
             b.bind(DataStreamAutoShardingService.class).toInstance(dataStreamAutoShardingService);
             b.bind(FailureStoreMetrics.class).toInstance(failureStoreMetrics);
+            b.bind(TimeSeriesRoutingMetrics.class).toInstance(timeSeriesRoutingMetrics);
             b.bind(ShutdownPrepareService.class).toInstance(shutdownPrepareService);
             b.bind(OnlinePrewarmingService.class).toInstance(onlinePrewarmingService);
             b.bind(MergeMetrics.class).toInstance(mergeMetrics);
@@ -1968,6 +1970,14 @@ class NodeConstruction {
     ) {
         GatewayMetaState gatewayMetaState = new GatewayMetaState();
         FsHealthService fsHealthService = new FsHealthService(settings, clusterService.getClusterSettings(), threadPool, nodeEnvironment);
+        NodeHealthService nodeHealthService = NodeHealthService.combine(
+            Stream.concat(
+                Stream.of(fsHealthService),
+                pluginsService.filterPlugins(ClusterCoordinationPlugin.class)
+                    .map(ClusterCoordinationPlugin::getNodeHealthService)
+                    .flatMap(Optional::stream)
+            ).toList()
+        );
 
         DiscoveryModule module = new DiscoveryModule(
             settings,
@@ -1984,7 +1994,7 @@ class NodeConstruction {
             environment.configDir(),
             gatewayMetaState,
             rerouteService,
-            fsHealthService,
+            nodeHealthService,
             circuitBreakerService,
             compatibilityVersions,
             featureService,

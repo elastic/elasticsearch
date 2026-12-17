@@ -27,6 +27,7 @@ import org.elasticsearch.columnar.numeric.NumericColumnWriter;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.numeric.SkipIndexCodec;
 import org.elasticsearch.columnar.substrate.BlockBytesCodec;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnIteratorMetadata;
@@ -103,6 +104,7 @@ public final class StringColumnWriter {
      *                                  and per-chunk tables to its navigation
      * @param skipIndex                 where a dictionary column without escapes writes the ordinal bounds of
      *                                  its intervals, and a plain column the bounds of its chunks
+     * @param blockWindowSize           documents in a block window, a power of two; see {@link BlockWindows}
      */
     public static StringColumnMetadata write(
         int maxDoc,
@@ -114,8 +116,10 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        int blockWindowSize
     ) throws IOException {
+        final BlockWindows windows = BlockWindows.of(blockWindowSize);
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
         final long numNullSlots = totals.numNullSlots();
@@ -183,7 +187,8 @@ public final class StringColumnWriter {
                         directory,
                         context,
                         outputs,
-                        options.enableSkipIndex() ? skipIndex : null
+                        options.enableSkipIndex() ? skipIndex : null,
+                        windows
                     ),
                     vocabulary,
                     summaryPolicy,
@@ -220,6 +225,7 @@ public final class StringColumnWriter {
             numValues,
             totals.constantLength(),
             outputs,
+            windows,
             plan.capturesBounds()
         );
         final AddressingWriter slots = AddressingWriter.open(
@@ -242,6 +248,7 @@ public final class StringColumnWriter {
                 // piece at a time.
                 sorted = false;
                 for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
                     slots.startDocument(valueAddress);
                     for (int i = 0, count = values.valueCount(); i < count; i++) {
                         values.nextValue();
@@ -255,6 +262,33 @@ public final class StringColumnWriter {
                         valueAddress++;
                     }
                 }
+            } else if (plan.skipsRepeatedValueReads()) {
+                // Kept apart from the loop below: with the repeat check inside that loop, a merge of values that rarely
+                // repeat ran about 4% slower.
+                for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
+                    slots.startDocument(valueAddress);
+                    for (int i = 0, count = values.valueCount(); i < count; i++) {
+                        values.nextValue();
+                        if (values.repeatsPrevious()) {
+                            stream.addRepeat();
+                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk());
+                            valueAddress++;
+                            continue;
+                        }
+                        final BytesRef value = values.value();
+                        if (value == null) {
+                            sorted = false;
+                            nulls++;
+                            stream.addNull();
+                            bounds.add(valueAddress, doc, stream.ownerChunk(), null, false);
+                        } else {
+                            final boolean repeat = stream.add(value);
+                            bounds.add(valueAddress, doc, stream.ownerChunk(), value, repeat);
+                        }
+                        valueAddress++;
+                    }
+                }
             } else {
                 // Whether the values arrive in term order, which lets a search bisect them instead of comparing
                 // every one. Free to know here: the values are already in hand, and the comparison is one memcmp.
@@ -263,6 +297,7 @@ public final class StringColumnWriter {
                 final BytesRefBuilder previous = new BytesRefBuilder();
                 boolean hasPrevious = false;
                 for (int doc = values.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = values.nextDoc()) {
+                    stream.startDoc(doc);
                     slots.startDocument(valueAddress);
                     for (int i = 0, count = values.valueCount(); i < count; i++) {
                         values.nextValue();
@@ -400,7 +435,8 @@ public final class StringColumnWriter {
         Directory directory,
         IOContext context,
         ColumnOutputs outputs,
-        IndexOutput skipIndex
+        IndexOutput skipIndex,
+        BlockWindows windows
     ) throws IOException {
         final int numDocsWithField = totals.numDocsWithField();
         final long numValues = totals.numValues();
@@ -428,6 +464,7 @@ public final class StringColumnWriter {
         final ValueStream.Writer dictionaryWriter = new ValueStream.Writer(
             ChunkCodec.IDENTITY,
             DICTIONARY_CHUNKS,
+            BlockWindows.NONE,
             TERMS_PER_BLOCK,
             outputs
         );
@@ -444,6 +481,7 @@ public final class StringColumnWriter {
         String escapeTempName = null;
         try {
             long escapes = 0;
+            int previousEscapeDoc = 0;
             // The shortest and longest value written, checked against the totals below.
             int minLength = Integer.MAX_VALUE;
             int maxLength = -1;
@@ -546,6 +584,8 @@ public final class StringColumnWriter {
                             escapeTemp = directory.createTempOutput(data.getName(), "columnar-escapes", context);
                             escapeTempName = escapeTemp.getName();
                         }
+                        escapeTemp.writeVInt(doc - previousEscapeDoc);
+                        previousEscapeDoc = doc;
                         escapeTemp.writeVInt(value.length);
                         escapeTemp.writeBytes(value.bytes, value.offset, value.length);
                         escapes++;
@@ -591,7 +631,7 @@ public final class StringColumnWriter {
             // Finished before the escapes are replayed: both write the data, and the ordinals' blocks have to
             // be whole before the escapes' chunks follow them.
             final NumericColumnMetadata ordinals = ordinalStream.finish(skipOrdinals, skipIndex);
-            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, outputs);
+            escapeStream = replayEscapes(directory, escapeTempName, escapes, chunkCodec, sizes, windows, outputs);
             escapeRanks = escapes == 0 ? MonotonicWriter.Table.NONE : ranks.finish();
             return StringColumnMetadata.dictionary(
                 iterator,
@@ -736,22 +776,32 @@ public final class StringColumnWriter {
         return (numValues + escapeRankBlockSize - 1) / escapeRankBlockSize + 1L;
     }
 
-    /** Writes the staged escaped values, now that how many of them there are is known. */
+    /** Writes the staged escaped values, each with its document, now that how many of them there are is known. */
     private static ValueStream.Metadata replayEscapes(
         Directory directory,
         String name,
         long count,
         ChunkCodec chunkCodec,
         StringColumnOptions.Sizes sizes,
+        BlockWindows windows,
         ColumnOutputs outputs
     ) throws IOException {
         if (count == 0) {
             return ValueStream.Metadata.empty();
         }
-        final ValueStream.Writer writer = new ValueStream.Writer(chunkCodec, sizes.escapeChunks(), sizes.valuesPerBlock(), outputs);
+        final ValueStream.Writer writer = new ValueStream.Writer(
+            chunkCodec,
+            sizes.escapeChunks(),
+            windows,
+            sizes.valuesPerBlock(),
+            outputs
+        );
         try (IndexInput staged = directory.openInput(name, IOContext.READONCE)) {
             final BytesRef value = new BytesRef();
+            int doc = 0;
             for (long i = 0; i < count; i++) {
+                doc += staged.readVInt();
+                writer.startDoc(doc);
                 final int length = staged.readVInt();
                 if (value.bytes.length < length) {
                     value.bytes = new byte[ArrayUtil.oversize(length, Byte.BYTES)];

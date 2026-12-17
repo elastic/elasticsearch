@@ -1,5 +1,12 @@
 setup:
   - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_search
+          capabilities: [slice_required_to_search]
+      reason: a search of a slice-enabled index must name its slices
+  - requires:
       cluster_features: ["index.slice_indexing"]
       reason: "requires slice indexing support"
 
@@ -70,25 +77,54 @@ setup:
 
   - do:
       count:
-        index: sliced
+        index:  sliced
+        _slice: tenant-a,tenant-b
   - match: {count: 0}
 
 ---
-"Delete by query without a slice deletes from every slice":
+"Delete by query without a slice is rejected on a slice-enabled index":
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       delete_by_query:
         index:   sliced
         refresh: true
         body:
           query:
             match_all: {}
-  - match: {deleted: 3}
-  - match: {failures: []}
 
   - do:
       count:
-        index: sliced
-  - match: {count: 0}
+        index:  sliced
+        _slice: tenant-a,tenant-b
+  - match: {count: 3}
+
+---
+"Delete by query without a slice is rejected when it runs as parallel workers":
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      delete_by_query:
+        index:   sliced
+        slices:  2
+        refresh: true
+        body:
+          query:
+            match_all: {}
+
+  - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
+      delete_by_query:
+        index:   sliced
+        slices:  auto
+        refresh: true
+        body:
+          query:
+            match_all: {}
+
+  - do:
+      count:
+        index:  sliced
+        _slice: tenant-a,tenant-b
+  - match: {count: 3}
 
 ---
 "Delete by query with a slice in the path matches nothing on a non-sliced index":
@@ -116,7 +152,7 @@ setup:
   - match: {count: 1}
 
 ---
-"Delete by query without a slice covers slice-enabled and plain indices":
+"Delete by query without a slice is rejected when a slice-enabled index is among the targets":
   - do:
       index:
         index:   plain_mixed
@@ -126,16 +162,15 @@ setup:
         body:    { "company": "hen" }
 
   - do:
+      catch: /\[_slice\] is required when \[index.slice.enabled\] is true/
       delete_by_query:
         index:   sliced,plain_mixed
         refresh: true
         body:
           query:
             match_all: {}
-  - match: {deleted: 4}
-  - match: {failures: []}
 
   - do:
       count:
-        index: sliced,plain_mixed
-  - match: {count: 0}
+        index: plain_mixed
+  - match: {count: 1}

@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.utils.Intervals;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 
 import java.util.Objects;
 
@@ -42,35 +41,18 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
     @Override
     public DataExtractor newExtractor(long start, long end) {
         ChunkedDataExtractorContext.TimeAligner timeAligner = newTimeAligner();
-        long alignedStart = alignStart(timeAligner, start);
         // End rounds down so the still-open bucket at the window edge is never extracted (real-time relies on this).
-        long alignedEnd = timeAligner.alignToFloor(end);
-        boolean hasEsqlQuery = datafeedConfig.getEsqlQuery() != null;
-        // DSL ceils start and floors end, so a window inside one histogram bucket inverts and is treated as empty.
-        assert hasEsqlQuery == false || alignedStart <= alignedEnd
-            : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
-        boolean injectsEsqlRowLimit = hasEsqlQuery && EsqlDataExtractor.injectsRowLimit(datafeedConfig.getEsqlQuery());
         ChunkedDataExtractorContext dataExtractorContext = new ChunkedDataExtractorContext(
             job.getId(),
             datafeedConfig.getScrollSize(),
-            alignedStart,
-            alignedEnd,
+            timeAligner.alignToCeil(start),
+            timeAligner.alignToFloor(end),
             datafeedConfig.getChunkingConfig().getTimeSpan(),
             timeAligner,
             datafeedConfig.hasAggregations(),
-            datafeedConfig.hasAggregations() ? datafeedConfig.getHistogramIntervalMillis(xContentRegistry) : null,
-            hasEsqlQuery,
-            injectsEsqlRowLimit
+            datafeedConfig.hasAggregations() ? datafeedConfig.getHistogramIntervalMillis(xContentRegistry) : null
         );
         return new ChunkedDataExtractor(dataExtractorFactory, dataExtractorContext);
-    }
-
-    /**
-     * ES|QL floors start so the bucket containing an unaligned job start is kept (row time = bucket floor). DSL ceils start to skip
-     * the partial first histogram bucket. Example: 10:30 start, 1h interval — ES|QL from 10:00, DSL from 11:00.
-     */
-    private long alignStart(ChunkedDataExtractorContext.TimeAligner timeAligner, long start) {
-        return datafeedConfig.getEsqlQuery() != null ? timeAligner.alignToFloor(start) : timeAligner.alignToCeil(start);
     }
 
     @Override
@@ -91,10 +73,6 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
             // This allows us to steer away from partial buckets, and thus avoid the problem of
             // dropping or duplicating data.
             return newIntervalTimeAligner(datafeedConfig.getHistogramIntervalMillis(xContentRegistry));
-        }
-        if (EsqlDataExtractor.emitsBucketTimes(datafeedConfig.getEsqlQuery())) {
-            // Raw rows keep source timestamps, so their windows need no grid; flooring a resume start would re-read posted rows.
-            return newIntervalTimeAligner(datafeedConfig.getGroupingInterval().millis());
         }
         return newIdentityTimeAligner();
     }

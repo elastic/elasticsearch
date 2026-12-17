@@ -68,6 +68,7 @@ import java.util.Set;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateNanosToLong;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.dateTimeToLong;
+import static org.hamcrest.Matchers.is;
 
 public class SearchContextStatsTests extends MapperServiceTestCase {
     private final Directory directory = newDirectory();
@@ -942,6 +943,31 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    public void testRuntimeFieldNamedUnderANestedFieldIsExtractable() throws IOException {
+        final MapperService mapper = createMapperService("""
+            { "doc": {
+                "runtime": { "item.calc": { "type": "long" } },
+                "properties": {
+                    "id": { "type": "keyword" },
+                    "item": { "type": "nested", "properties": { "value": { "type": "integer" } } }
+                }
+            }}""");
+        final Directory dir = newDirectory();
+        final IndexReader reader;
+        try (RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+            writer.addDocument(List.of(new StringField("id", "a", Field.Store.NO)));
+            reader = writer.getReader();
+        }
+        try {
+            SearchExecutionContext context = createSearchExecutionContext(mapper, newSearcher(reader));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.calc"), is(true));
+            assertThat(SearchContextStats.isExtractableMappedField(context, "item.value"), is(false));
+            assertThat(SearchContextStats.from(List.of(context)).exists(new FieldAttribute.FieldName("item.calc")), is(true));
+        } finally {
+            IOUtils.close(reader, mapper, dir);
+        }
+    }
+
     /**
      * A single-valued numeric field with a point index must be reported as single-valued via the
      * {@code PointValues.size() == PointValues.getDocCount()} check. Covers the points branch of
@@ -1413,6 +1439,19 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         }
     }
 
+    /** A segment with the field but no skipper gives no exact bounds and isn't known to be single-valued. */
+    public void testNothingKnownWithoutTheSkipperOfTheMapping() throws IOException {
+        List<List<IndexableField>> docs = List.of(
+            List.of(new SortedNumericDocValuesField("f", 1), new SortedNumericDocValuesField("f", 2))
+        );
+        try (Shard shard = shard(SKIPPER_SETTINGS, mapping("long", false), docs, false)) {
+            assertNull(shard.reader.leaves().get(0).reader().getDocValuesSkipper("f"));
+            SearchStats stats = exactStats(List.of(shard.context(this)));
+            assertFalse(stats.isSingleValue(F));
+            assertNull(stats.exactMinMax(F));
+        }
+    }
+
     /** A field alias has no data of its own: its bounds are those of the field it points to, also in an object. */
     public void testExactMinMaxThroughFieldAlias() throws IOException {
         ExactType type = EXACT_TYPES.get(2);
@@ -1820,6 +1859,55 @@ public class SearchContextStatsTests extends MapperServiceTestCase {
         assertFalse(SearchContextStats.from(List.of(mapped, normalized)).nestedFieldIsQueryable(field, DataType.KEYWORD));
         assertFalse(SearchContextStats.from(List.of(mapped, missingField)).nestedFieldIsQueryable(field, DataType.KEYWORD));
         assertFalse(SearchContextStats.from(List.of(unmapped)).nestedFieldIsQueryable(field, DataType.KEYWORD));
+    }
+
+    /** A full-text search of a nested child runs on the index, so the child must be searchable as the type the plan reads it as. */
+    public void testNestedChildSearchEligibility() throws IOException {
+        SearchExecutionContext mapped = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": {
+              "note": { "type": "text" },
+              "sku": { "type": "keyword" },
+              "normalized": { "type": "keyword", "normalizer": "lowercase" },
+              "unindexed": { "type": "text", "index": false },
+              "price": { "type": "long" }
+            } } } } }""");
+        SearchStats stats = SearchContextStats.from(List.of(mapped));
+        assertTrue(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.note"), DataType.TEXT));
+        assertTrue(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.sku"), DataType.KEYWORD));
+        assertTrue(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.normalized"), DataType.KEYWORD));
+        assertFalse(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.note"), DataType.KEYWORD));
+        assertFalse(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.unindexed"), DataType.TEXT));
+        assertFalse(stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName("items.missing"), DataType.TEXT));
+    }
+
+    public void testNestedRuntimeChildIsNotSearchable() throws IOException {
+        SearchExecutionContext runtime = statsContext("""
+            { "doc": {
+              "runtime": { "items.calc": { "type": "keyword" } },
+              "properties": { "items": { "type": "nested", "properties": { "note": { "type": "text" } } } } } }""");
+        SearchExecutionContext mapped = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": {
+              "calc": { "type": "keyword" } } } } } }""");
+        var field = new FieldAttribute.FieldName("items.calc");
+        assertFalse(SearchContextStats.from(List.of(runtime)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+        assertFalse(SearchContextStats.from(List.of(mapped, runtime)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+        assertTrue(SearchContextStats.from(List.of(mapped)).nestedFieldIsSearchableAs(field, DataType.KEYWORD));
+    }
+
+    public void testNestedChildSearchEligibilityAcrossShards() throws IOException {
+        SearchExecutionContext mapped = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": { "note": { "type": "text" } } } } } }""");
+        SearchExecutionContext unindexed = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": {
+              "note": { "type": "text", "index": false } } } } } }""");
+        SearchExecutionContext missingField = statsContext("""
+            { "doc": { "properties": { "items": { "type": "nested", "properties": { "other": { "type": "long" } } } } } }""");
+        SearchExecutionContext unmapped = statsContext("""
+            { "doc": { "properties": { "id": { "type": "keyword" } } } }""");
+        var field = new FieldAttribute.FieldName("items.note");
+        assertTrue(SearchContextStats.from(List.of(mapped, unmapped)).nestedFieldIsSearchableAs(field, DataType.TEXT));
+        assertFalse(SearchContextStats.from(List.of(mapped, unindexed)).nestedFieldIsSearchableAs(field, DataType.TEXT));
+        assertFalse(SearchContextStats.from(List.of(mapped, missingField)).nestedFieldIsSearchableAs(field, DataType.TEXT));
     }
 
     private static boolean isQueryable(SearchExecutionContext context, String field, DataType type) {

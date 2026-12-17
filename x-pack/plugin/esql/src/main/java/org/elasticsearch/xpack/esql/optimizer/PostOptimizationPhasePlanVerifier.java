@@ -7,7 +7,7 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
-import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -88,7 +88,7 @@ public abstract class PostOptimizationPhasePlanVerifier<P extends QueryPlan<P>> 
                 && optimizedPlan.output()
                     .subList(expectedOutputAttributes.size(), optimizedPlan.output().size())
                     .stream()
-                    .allMatch(a -> ApproximationPlan.isApproximationColumn(a.name()));
+                    .allMatch(a -> ApproximationColumns.isApproximationColumn(a.name()));
             boolean ignoreError = hasProjectAwayColumns
                 || hasLookupJoinExec
                 || hasTimeSeriesReplacingTsId

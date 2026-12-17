@@ -186,7 +186,7 @@ public class ScriptSortBuilder extends SortBuilder<ScriptSortBuilder> {
             builder.field(SORTMODE_FIELD.getPreferredName(), sortMode);
         }
         if (nestedSort != null) {
-            builder.field(NESTED_FIELD.getPreferredName(), nestedSort);
+            builder.field(NESTED_FIELD.getPreferredName(), nestedSort, builderParams);
         }
         builder.endObject();
         builder.endObject();

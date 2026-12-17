@@ -34,8 +34,19 @@ public final class LoadAllFromLoad {
         "flattened-keys.keyInSubqueryUnderLoadNotNamedByMainBranch",
         "flattened-keys.keyUnderLoadNotNamedBySubquery",
         "unmapped-load.fillNullAllColumnsInSubqueryBranchWithDifferentColumnsUnderLoad",
+        "unmapped-load.loadForkEvalSameNameAsInSubqueryUnmappedField",
+        "unmapped-load.loadSubqueryJoinInOneForkBranch",
         "unmapped-load.loadSubquerySortRefInOneBranchTrailingWildcardKeepSurfacesUnmapped",
         "unmapped-load.loadUnmappedFieldInOneSubqueryBranchNoOuterKeep"
+    );
+
+    /** Tests of a command that {@code LOAD_ALL} doesn't support yet. */
+    private static final Set<String> UNSUPPORTED_BY_LOAD_ALL = Set.of("describe.describePartiallyMappedFieldHasNoOriginalTypes");
+
+    /** Tests of {@code NESTED_EXPAND}, which {@code LOAD_ALL} doesn't support yet. */
+    private static final Set<String> NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
+        "nested_expand.dropUnmappedBeforeExpandLoad",
+        "nested_expand.dropUnmappedBeforeExpandInForkBranchesLoad"
     );
 
     public static final String UNMAPPED_FIELDS_COLUMN = "_unmapped_fields";
@@ -62,6 +73,15 @@ public final class LoadAllFromLoad {
     public static String skipReason(String testId) {
         if (DIFFERS_BY_DESIGN.contains(testId)) {
             return "LOAD_ALL differs from LOAD by design here: it loads the field in the other branches too";
+        }
+        if (UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
+            return "LOAD_ALL doesn't support DESCRIBE yet";
+        }
+        if (NESTED_EXPAND_UNSUPPORTED_BY_LOAD_ALL.contains(testId)) {
+            return "LOAD_ALL doesn't support NESTED_EXPAND yet";
+        }
+        if (testId.startsWith("eql.")) {
+            return "LOAD_ALL doesn't support EQL yet";
         }
         return null;
     }

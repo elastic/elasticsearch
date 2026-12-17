@@ -228,4 +228,9 @@ public class MarkJoin extends AbstractInSubqueryJoin {
     public boolean equals(Object obj) {
         return super.equals(obj) && Objects.equals(markAttribute, ((MarkJoin) obj).markAttribute);
     }
+
+    @Override
+    public String subPlanKind() {
+        return "mark_join";
+    }
 }

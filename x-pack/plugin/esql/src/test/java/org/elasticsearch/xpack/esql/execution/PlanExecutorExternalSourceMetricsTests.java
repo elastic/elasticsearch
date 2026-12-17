@@ -19,6 +19,7 @@ import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
+import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -122,11 +123,6 @@ public class PlanExecutorExternalSourceMetricsTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
         threadContext.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "curl/8.4.0");
         assertThat(PlanExecutor.clientOf(threadContext), equalTo(ExternalSourceMetrics.CLIENT_OTHER));
-    }
-
-    /** A missing thread context, as supplied by callers and mocks that do not wire one, has no origin and so is {@code none}. */
-    public void testClientOfNullContextIsNone() {
-        assertThat(PlanExecutor.clientOf(null), equalTo(ExternalSourceMetrics.CLIENT_NONE));
     }
 
     public void testPartialSuccessBumpsPartialCounter() {
@@ -316,6 +312,12 @@ public class PlanExecutorExternalSourceMetricsTests extends ESTestCase {
         // a cancellation reaches the coordinator wrapped, for example by the transport of the node that was cancelled
         assertThat(
             PlanExecutor.outcomeOf(new ElasticsearchException("wrapped", new TaskCancelledException("cancelled"))),
+            equalTo(QueryMetricsListener.Outcome.CANCELLED)
+        );
+        // a query cut by the cap on its CPU time did not fail: it was cancelled, whichever node noticed
+        assertThat(PlanExecutor.outcomeOf(QueryCpuCap.exceeded(1, 2)), equalTo(QueryMetricsListener.Outcome.CANCELLED));
+        assertThat(
+            PlanExecutor.outcomeOf(new ElasticsearchException("remote", QueryCpuCap.exceeded(1, 2))),
             equalTo(QueryMetricsListener.Outcome.CANCELLED)
         );
     }

@@ -162,8 +162,9 @@ public abstract class FallbackSyntheticSourceBlockLoader implements BlockLoader 
                     docValues = Objects.requireNonNull(
                         MultiValuedSortableBinaryDocValues.fromMultiValued(leafReader, IgnoredSourceFieldMapper.NAME)
                     );
-                    // 0 means no buffer beyond a value's own bytes and -1 means no estimate, so neither adds to what is accounted for
-                    long retained = docValues.maxDecodeBytes();
+                    // 0 means no buffer beyond a value's own bytes, so nothing is added to what is
+                    // accounted for
+                    long retained = docValues.bytesToCharge();
                     if (retained > 0) {
                         // No breaking here, we managed to create docValues instance.
                         // The next reader will do the first breaker check and this would then break.

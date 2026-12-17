@@ -24,10 +24,17 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder;
+import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
+import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
+import org.elasticsearch.xpack.core.esql.action.internal.SharedSecrets;
 import org.elasticsearch.xpack.core.ml.action.FlushJobAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedTimingStats;
@@ -41,7 +48,6 @@ import org.elasticsearch.xpack.ml.action.datafeed.TransportStartDatafeedAction;
 import org.elasticsearch.xpack.ml.annotations.AnnotationPersister;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
-import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
 import org.elasticsearch.xpack.ml.job.persistence.JobResultsPersister;
 import org.elasticsearch.xpack.ml.job.persistence.RestartTimeInfo;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
@@ -55,21 +61,25 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static java.util.Collections.emptySet;
 import static org.elasticsearch.test.ActionListenerUtils.anyActionListener;
 import static org.elasticsearch.test.NodeRoles.nonRemoteClusterClientNode;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -180,7 +190,18 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         DatafeedContext context,
         ActionListener<DatafeedJob> listener
     ) {
-        datafeedJobBuilder.buildWithExtractorFactory(task, context, mock(DataExtractorFactory.class), listener);
+        buildDatafeedJob(task, context, 0L, listener);
+    }
+
+    private void buildDatafeedJob(
+        TransportStartDatafeedAction.DatafeedTask task,
+        DatafeedContext context,
+        long timeBucketMillis,
+        ActionListener<DatafeedJob> listener
+    ) {
+        DataExtractorFactory dataExtractorFactory = mock(DataExtractorFactory.class);
+        when(dataExtractorFactory.timeBucketMillis()).thenReturn(timeBucketMillis);
+        datafeedJobBuilder.buildWithExtractorFactory(task, context, dataExtractorFactory, listener);
     }
 
     public void testBuild_GivenScrollDatafeedAndOldJobWithLatestRecordTimestampAfterLatestBucket() throws Exception {
@@ -245,7 +266,7 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
     }
 
-    public void testBuildGivenRawEsqlDatafeedAndRestartShouldNotAdvanceLatestRecordTime() throws Exception {
+    public void testBuildGivenEsqlFactoryNotEmittingBucketTimesAndRestartShouldNotAdvanceLatestRecordTime() throws Exception {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
@@ -254,8 +275,6 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         jobBuilder.setCreateTime(new Date());
         DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
         datafeed.setEsqlQuery("FROM logs");
-        datafeed.setSourceTimeField("@timestamp");
-        datafeed.setGroupingInterval(TimeValue.timeValueHours(1));
         datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
 
         long hour = TimeValue.timeValueHours(1).millis();
@@ -278,7 +297,47 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
     }
 
-    public void testBuildGivenAggregatingEsqlDatafeedAndRestartShouldAdvanceLatestRecordTimePastGroupingInterval() throws Exception {
+    public void testBuildGivenEsqlBucketShorterThanBucketSpanShouldResumeAfterTheDescribeBucket() throws Exception {
+        long hour = TimeValue.timeValueHours(1).millis();
+        long halfHour = TimeValue.timeValueMinutes(30).millis();
+        assertEsqlRestartOffset(halfHour, 9 * hour + halfHour, 9 * hour + 2 * halfHour - 1);
+    }
+
+    public void testBuildGivenEsqlBucketLongerThanAnHourShouldResumeAfterTheDescribeBucket() throws Exception {
+        long hour = TimeValue.timeValueHours(1).millis();
+        assertEsqlRestartOffset(2 * hour, 10 * hour, 10 * hour + 2 * hour - 1);
+    }
+
+    public void testBuildGivenEsqlBucketAndNoFrequencyShouldScheduleOnMultipleOfDescribeBucket() throws Exception {
+        assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
+        DataDescription.Builder dataDescription = new DataDescription.Builder();
+        dataDescription.setTimeField("time");
+        Job.Builder jobBuilder = DatafeedRunnerTests.createDatafeedJob();
+        jobBuilder.setDataDescription(dataDescription);
+        jobBuilder.setCreateTime(new Date());
+        DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
+        datafeed.setEsqlQuery("FROM logs | STATS c = COUNT(*) BY b = BUCKET(@timestamp, 15 minutes)");
+        datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
+
+        AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
+        ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
+            // a 15 minute frequency searches 96 times a day, the 10 minute default of a one hour job would search 144 times
+            assertThat(datafeedJob.numberOfSearchesIn24Hours(), equalTo(96L));
+            wasHandlerCalled.set(true);
+        });
+
+        DatafeedContext datafeedContext = new DatafeedContext(
+            datafeed.build(),
+            jobBuilder.build(),
+            new RestartTimeInfo(null, null, true),
+            new DatafeedTimingStats(jobBuilder.getId())
+        );
+
+        buildDatafeedJob(newDatafeedTask("datafeed1"), datafeedContext, TimeValue.timeValueMinutes(15).millis(), datafeedJobHandler);
+        assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+    }
+
+    private void assertEsqlRestartOffset(long timeBucketMillis, long recordStamp, long expectedLastEndTimeMs) throws Exception {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
@@ -287,8 +346,34 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         jobBuilder.setCreateTime(new Date());
         DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
         datafeed.setEsqlQuery("FROM logs | STATS c = COUNT(*) BY b = BUCKET(@timestamp, 1 hour)");
-        datafeed.setSourceTimeField("@timestamp");
-        datafeed.setGroupingInterval(TimeValue.timeValueHours(1));
+        datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
+
+        AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
+        ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
+            assertThat(datafeedJob.lastEndTimeMs(), equalTo(expectedLastEndTimeMs));
+            wasHandlerCalled.set(true);
+        });
+
+        DatafeedContext datafeedContext = new DatafeedContext(
+            datafeed.build(),
+            jobBuilder.build(),
+            new RestartTimeInfo(recordStamp - TimeValue.timeValueHours(1).millis(), recordStamp, true),
+            new DatafeedTimingStats(jobBuilder.getId())
+        );
+
+        buildDatafeedJob(newDatafeedTask("datafeed1"), datafeedContext, timeBucketMillis, datafeedJobHandler);
+        assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+    }
+
+    public void testBuildGivenAggregatingQueryTextButFactoryNotEmittingBucketTimesShouldNotAdvanceLatestRecordTime() throws Exception {
+        assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
+        DataDescription.Builder dataDescription = new DataDescription.Builder();
+        dataDescription.setTimeField("time");
+        Job.Builder jobBuilder = DatafeedRunnerTests.createDatafeedJob();
+        jobBuilder.setDataDescription(dataDescription);
+        jobBuilder.setCreateTime(new Date());
+        DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
+        datafeed.setEsqlQuery("FROM logs | STATS c = COUNT(*) BY b = BUCKET(@timestamp, 1 hour)");
         datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
 
         long hour = TimeValue.timeValueHours(1).millis();
@@ -296,7 +381,7 @@ public class DatafeedJobBuilderTests extends ESTestCase {
 
         AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
         ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
-            assertThat(datafeedJob.lastEndTimeMs(), equalTo(10 * hour - 1));
+            assertThat(datafeedJob.lastEndTimeMs(), equalTo(recordStamp));
             wasHandlerCalled.set(true);
         });
 
@@ -307,80 +392,45 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             new DatafeedTimingStats(jobBuilder.getId())
         );
 
-        buildDatafeedJob(newDatafeedTask("datafeed1"), datafeedContext, datafeedJobHandler);
+        buildDatafeedJob(newDatafeedTask("datafeed1"), datafeedContext, 0L, datafeedJobHandler);
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
     }
 
     public void testBuildGivenAggregatingEsqlDatafeedAndRevertedSnapshotShouldResumeFromRevertedLatestRecord() throws Exception {
         // A revert with delete_intervening_results lowers both the latest final bucket and the latest record time.
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            AGGREGATING_ESQL_QUERY,
-            new RestartTimeInfo(5 * HOUR_MS, 6 * HOUR_MS, true),
-            7 * HOUR_MS - 1,
-            7 * HOUR_MS
-        );
+        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(5 * HOUR_MS, 6 * HOUR_MS, true), 7 * HOUR_MS - 1);
     }
 
     public void testBuildGivenRawEsqlDatafeedAndRevertedSnapshotShouldResumeAtRevertedLatestRecord() throws Exception {
         long revertedRecord = 6 * HOUR_MS + TimeValue.timeValueMinutes(30).millis();
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            "FROM logs",
-            new RestartTimeInfo(5 * HOUR_MS, revertedRecord, true),
-            revertedRecord,
-            revertedRecord + 1
-        );
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(5 * HOUR_MS, revertedRecord, true), revertedRecord);
     }
 
-    public void testBuildGivenAggregatingEsqlDatafeedAndEndStampedLatestRecordShouldAdvancePastGroupingInterval() throws Exception {
-        // The record closes the 9:00 bucket (bucket start + span - 1ms). The resume point is one ms before 11:00, and the extractor
-        // factory floors the window start to 10:00, the first bucket that was not emitted yet.
+    public void testBuildGivenAggregatingEsqlDatafeedAndEndStampedLatestRecordShouldAdvancePastTheBucket() throws Exception {
+        // The record closes the 9:00 bucket (bucket start + span - 1ms). The resume point is one ms before 11:00. The ES|QL
+        // extractor factory floors the window start to 10:00, the first bucket that was not emitted yet.
         long endStampedRecord = 10 * HOUR_MS - 1;
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            AGGREGATING_ESQL_QUERY,
-            new RestartTimeInfo(8 * HOUR_MS, endStampedRecord, true),
-            11 * HOUR_MS - 2,
-            10 * HOUR_MS
-        );
+        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(8 * HOUR_MS, endStampedRecord, true), 11 * HOUR_MS - 2);
     }
 
     public void testBuildGivenEsqlDatafeedAndFinalBucketEndAfterLatestRecordShouldResumeFromFinalBucketEnd() throws Exception {
         // The job's bucket span is one hour. Same rule as the DSL datafeed: the later of the two end times wins.
         long finalBucketEnd = 21 * HOUR_MS - 1;
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            AGGREGATING_ESQL_QUERY,
-            new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true),
-            finalBucketEnd,
-            21 * HOUR_MS
-        );
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            "FROM logs",
-            new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true),
-            finalBucketEnd,
-            21 * HOUR_MS
-        );
+        assertEsqlLastEndTime(AGGREGATING_ESQL_QUERY, new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd);
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(20 * HOUR_MS, 9 * HOUR_MS, true), finalBucketEnd);
     }
 
     public void testBuildGivenRawEsqlDatafeedAndRestartInsideBucketShouldResumeRightAfterLatestRecord() throws Exception {
         long latestRecord = 9 * HOUR_MS + TimeValue.timeValueMinutes(14).millis() + TimeValue.timeValueSeconds(53).millis();
         // The rows between the bucket start (09:00) and the latest record were already posted and must not be read again.
-        assertEsqlLastEndTimeOnBothBuildPaths(
-            "FROM logs",
-            new RestartTimeInfo(8 * HOUR_MS, latestRecord, true),
-            latestRecord,
-            latestRecord + 1
-        );
+        assertEsqlLastEndTime("FROM logs", new RestartTimeInfo(8 * HOUR_MS, latestRecord, true), latestRecord);
     }
 
     /**
-     * Asserts the resume point the builder computes. On the extractor-factory path it then runs lookback on the built job, over a
-     * real {@link ChunkedDataExtractorFactory}, and asserts the start of the first query the chunked extractor issues.
+     * Asserts the resume point the builder computes. It then runs lookback on the built job and asserts that the first extractor
+     * starts right after that point.
      */
-    private void assertEsqlLastEndTimeOnBothBuildPaths(
-        String esqlQuery,
-        RestartTimeInfo restartTimeInfo,
-        long expectedLastEndTimeMs,
-        long expectedWindowStartMs
-    ) throws Exception {
+    private void assertEsqlLastEndTime(String esqlQuery, RestartTimeInfo restartTimeInfo, long expectedLastEndTimeMs) throws Exception {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
@@ -389,8 +439,6 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         jobBuilder.setCreateTime(new Date());
         DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
         datafeed.setEsqlQuery(esqlQuery);
-        datafeed.setSourceTimeField("@timestamp");
-        datafeed.setGroupingInterval(TimeValue.timeValueHours(1));
         datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
 
         DatafeedConfig datafeedConfig = datafeed.build();
@@ -408,41 +456,29 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             return null;
         }).when(client).execute(same(FlushJobAction.INSTANCE), any(FlushJobAction.Request.class), anyActionListener());
 
-        DataExtractorFactory delegate = mock(DataExtractorFactory.class);
+        DataExtractorFactory esqlFactory = mock(DataExtractorFactory.class);
+        // DESCRIBE reports a bucket interval only for the aggregating query, whose rows are stamped with the bucket start
+        when(esqlFactory.timeBucketMillis()).thenReturn(esqlQuery.equals(AGGREGATING_ESQL_QUERY) ? HOUR_MS : 0L);
         DataExtractor emptySummaryExtractor = mock(DataExtractor.class);
         when(emptySummaryExtractor.getSummary()).thenReturn(new DataExtractor.DataSummary(null, null, 0L));
-        when(delegate.newExtractor(anyLong(), anyLong())).thenReturn(emptySummaryExtractor);
-        DataExtractorFactory chunkedFactory = new ChunkedDataExtractorFactory(datafeedConfig, job, xContentRegistry(), delegate);
+        when(esqlFactory.newExtractor(anyLong(), anyLong())).thenReturn(emptySummaryExtractor);
 
-        for (boolean viaExtractorFactory : new boolean[] { true, false }) {
-            AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
-            ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
-                assertThat(datafeedJob.lastEndTimeMs(), equalTo(expectedLastEndTimeMs));
-                if (viaExtractorFactory) {
-                    // the empty-summary extractor yields no data, which ends the lookback after the first extractor query was issued
-                    expectThrows(
-                        DatafeedJob.EmptyDataCountException.class,
-                        () -> datafeedJob.runLookBack(0L, expectedLastEndTimeMs + 1 + TimeValue.timeValueHours(5).millis())
-                    );
-                }
-                wasHandlerCalled.set(true);
-            });
-            if (viaExtractorFactory) {
-                datafeedJobBuilder.buildWithExtractorFactory(
-                    newDatafeedTask("datafeed1"),
-                    datafeedContext,
-                    chunkedFactory,
-                    datafeedJobHandler
-                );
-            } else {
-                datafeedJobBuilder.build(newDatafeedTask("datafeed1"), datafeedContext, datafeedJobHandler);
-            }
-            assertBusy(() -> assertTrue(wasHandlerCalled.get()));
-        }
-        verify(delegate).newExtractor(eq(expectedWindowStartMs), anyLong());
+        AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
+        ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(datafeedJob -> {
+            assertThat(datafeedJob.lastEndTimeMs(), equalTo(expectedLastEndTimeMs));
+            // the empty-summary extractor yields no data, which ends the lookback after the first extractor query was issued
+            expectThrows(
+                DatafeedJob.EmptyDataCountException.class,
+                () -> datafeedJob.runLookBack(0L, expectedLastEndTimeMs + 1 + TimeValue.timeValueHours(5).millis())
+            );
+            wasHandlerCalled.set(true);
+        });
+        datafeedJobBuilder.buildWithExtractorFactory(newDatafeedTask("datafeed1"), datafeedContext, esqlFactory, datafeedJobHandler);
+        assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+        verify(esqlFactory).newExtractor(eq(expectedLastEndTimeMs + 1), anyLong());
     }
 
-    public void testBuildGivenEsqlDatafeedShouldSucceed() throws Exception {
+    public void testBuildGivenEsqlDescribeFailureShouldPropagateIt() throws Exception {
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         DataDescription.Builder dataDescription = new DataDescription.Builder();
         dataDescription.setTimeField("time");
@@ -451,15 +487,11 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         jobBuilder.setCreateTime(new Date());
         DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
         datafeed.setEsqlQuery("FROM logs");
-        datafeed.setSourceTimeField("@timestamp");
-        datafeed.setGroupingInterval(TimeValue.timeValueHours(1));
         // Delayed-data check for ES|QL is wired separately; keep it off so this test covers routing only.
         datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
 
-        AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
-        ActionListener<DatafeedJob> datafeedJobHandler = ActionTestUtils.assertNoFailureListener(
-            datafeedJob -> { wasHandlerCalled.set(true); }
-        );
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<DatafeedJob> datafeedJobHandler = ActionListener.wrap(datafeedJob -> fail("expected start to fail"), failure::set);
 
         DatafeedContext datafeedContext = new DatafeedContext(
             datafeed.build(),
@@ -468,8 +500,9 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             new DatafeedTimingStats(jobBuilder.getId())
         );
 
-        datafeedJobBuilder.build(newDatafeedTask("datafeed1"), datafeedContext, datafeedJobHandler);
-        assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+        withMissingEsqlSource(() -> datafeedJobBuilder.build(newDatafeedTask("datafeed1"), datafeedContext, datafeedJobHandler));
+        assertBusy(() -> assertThat(failure.get(), notNullValue()));
+        assertThat(failure.get(), instanceOf(IndexNotFoundException.class));
     }
 
     public void testBuildGivenScrollDatafeedAndRestartShouldNotAdvanceLatestRecordTime() throws Exception {
@@ -554,6 +587,19 @@ public class DatafeedJobBuilderTests extends ESTestCase {
 
         buildDatafeedJob(datafeedTask, datafeedContext, datafeedJobHandler);
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
+        // the start API points users at the job audit messages, so the preflight failure must be audited with the real cause
+        verify(auditor).error(
+            eq(jobBuilder.getId()),
+            eq(
+                "Datafeed start validation failed: "
+                    + Messages.getMessage(
+                        Messages.DATAFEED_NEEDS_REMOTE_CLUSTER_SEARCH,
+                        "datafeed1",
+                        "[remotecluster:index-*]",
+                        "test_node"
+                    )
+            )
+        );
     }
 
     public void testCheckRemoteIndicesAreAvailableGivenNullTaskIndicesShouldNotThrow() {
@@ -569,10 +615,7 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             CloudCredentialManager.Noop::new,
             DatafeedSearchTelemetry.NOOP
         );
-        DatafeedConfig datafeed = new DatafeedConfig.Builder("datafeed1", "job1").setEsqlQuery("FROM logs")
-            .setSourceTimeField("@timestamp")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("datafeed1", "job1").setEsqlQuery("FROM logs").build();
 
         datafeedJobBuilder.checkRemoteIndicesAreAvailable(newDatafeedTask("datafeed1", null), datafeed);
     }
@@ -612,10 +655,13 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         datafeedJobBuilder = newBuilder(nonRemoteClusterClientNode());
 
         AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
-        datafeedJobBuilder.build(
-            newDatafeedTask("datafeed1", List.of()),
-            newEsqlContext(),
-            ActionTestUtils.assertNoFailureListener(datafeedJob -> wasHandlerCalled.set(true))
+        withEsqlDescribingDateColumn(
+            "time",
+            () -> datafeedJobBuilder.build(
+                newDatafeedTask("datafeed1", List.of()),
+                newEsqlContext(),
+                ActionTestUtils.assertNoFailureListener(datafeedJob -> wasHandlerCalled.set(true))
+            )
         );
 
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
@@ -625,10 +671,13 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         datafeedJobBuilder = newBuilder(Settings.EMPTY);
 
         AtomicBoolean wasHandlerCalled = new AtomicBoolean(false);
-        datafeedJobBuilder.build(
-            newDatafeedTask("datafeed1", List.of("east:logs-*")),
-            newEsqlContext(),
-            ActionTestUtils.assertNoFailureListener(datafeedJob -> wasHandlerCalled.set(true))
+        withEsqlDescribingDateColumn(
+            "time",
+            () -> datafeedJobBuilder.build(
+                newDatafeedTask("datafeed1", List.of("east:logs-*")),
+                newEsqlContext(),
+                ActionTestUtils.assertNoFailureListener(datafeedJob -> wasHandlerCalled.set(true))
+            )
         );
 
         assertBusy(() -> assertTrue(wasHandlerCalled.get()));
@@ -658,8 +707,6 @@ public class DatafeedJobBuilderTests extends ESTestCase {
         jobBuilder.setCreateTime(new Date());
         DatafeedConfig.Builder datafeed = new DatafeedConfig.Builder("datafeed1", jobBuilder.getId());
         datafeed.setEsqlQuery("FROM east:logs-*");
-        datafeed.setSourceTimeField("@timestamp");
-        datafeed.setGroupingInterval(TimeValue.timeValueHours(1));
         datafeed.setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig());
         return new DatafeedContext(
             datafeed.build(),
@@ -667,6 +714,44 @@ public class DatafeedJobBuilderTests extends ESTestCase {
             new RestartTimeInfo(null, null, true),
             new DatafeedTimingStats(jobBuilder.getId())
         );
+    }
+
+    /** Runs {@code body} with the ES|QL request builder stubbed so that every query is answered by {@code answer}. */
+    @SuppressWarnings("unchecked")
+    private static void withEsqlAnswer(Consumer<ActionListener<EsqlQueryResponse>> answer, Runnable body) {
+        EsqlQueryRequestBuilder<EsqlQueryRequest, EsqlQueryResponse> builder = mock();
+        when(builder.query(any())).thenReturn(builder);
+        when(builder.allowPartialResults(anyBoolean())).thenReturn(builder);
+        doAnswer(invocation -> {
+            answer.accept((ActionListener<EsqlQueryResponse>) invocation.getArgument(0));
+            return null;
+        }).when(builder).execute(any(ActionListener.class));
+        SharedSecrets.setEsqlQueryRequestBuilderAccess(client -> builder);
+        try {
+            body.run();
+        } finally {
+            SharedSecrets.setEsqlQueryRequestBuilderAccess(null);
+        }
+    }
+
+    /** Runs {@code body} with every ES|QL query failing as an index that does not exist yet. */
+    private static void withMissingEsqlSource(Runnable body) {
+        withEsqlAnswer(listener -> listener.onFailure(new IndexNotFoundException("myIndex")), body);
+    }
+
+    /** Runs {@code body} with every ES|QL query answered as a DESCRIBE that reports {@code timeField} as a date column. */
+    @SuppressWarnings("unchecked")
+    private static void withEsqlDescribingDateColumn(String timeField, Runnable body) {
+        ColumnInfo name = mock(ColumnInfo.class);
+        when(name.name()).thenReturn("name");
+        ColumnInfo type = mock(ColumnInfo.class);
+        when(type.name()).thenReturn("type");
+        EsqlResponse response = mock(EsqlResponse.class);
+        doReturn(List.of(name, type)).when(response).columns();
+        when(response.rows()).thenReturn((Iterable<Iterable<Object>>) (Iterable<?>) List.of(List.<Object>of(timeField, "date")));
+        EsqlQueryResponse queryResponse = mock(EsqlQueryResponse.class);
+        when(queryResponse.response()).thenReturn(response);
+        withEsqlAnswer(listener -> listener.onResponse(queryResponse), body);
     }
 
     private static TransportStartDatafeedAction.DatafeedTask newDatafeedTask(String datafeedId) {

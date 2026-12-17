@@ -129,8 +129,16 @@ public class QueryTimeRangeExtractorTests extends ESTestCase {
         assertRange("DATE_TRUNC(1 day, @timestamp) >= \"2024-05-01T00:00:00Z\"", T1, null);
         assertRange("DATE_TRUNC(1 day, @timestamp) > \"2024-05-01T00:00:00Z\"", T1, null);
         assertRange("DATE_TRUNC(1 day, @timestamp) <= \"2024-05-01T00:00:00Z\"", null, endOfT1Day);
-        assertRange("DATE_TRUNC(1 day, @timestamp) < \"2024-05-01T00:00:00Z\"", null, endOfT1Day);
         assertRange("\"2024-05-01T00:00:00Z\" >= DATE_TRUNC(1 day, @timestamp)", null, endOfT1Day);
+        // Before the start of a bucket is before the bucket: a date within it truncates to its start, which does not match.
+        assertRange("DATE_TRUNC(1 day, @timestamp) < \"2024-05-01T00:00:00Z\"", null, T1 - 1);
+        assertRange("\"2024-05-01T00:00:00Z\" > DATE_TRUNC(1 day, @timestamp)", null, T1 - 1);
+        assertRange("DATE_TRUNC(1 day, @timestamp) < TO_DATETIME(\"2024-05-01T00:00:00Z\")", null, T1 - 1);
+        assertRange("DATE_TRUNC(1 day, @timestamp) < TO_DATE_NANOS(\"2024-05-01T00:00:00Z\")", null, T1 - 1);
+        // Not so when the constant is within the bucket, even by a nanosecond: the start of the bucket is before it.
+        assertRange("DATE_TRUNC(1 day, @timestamp) < \"2024-05-01T12:00:00Z\"", null, endOfT1Day);
+        assertRange("DATE_TRUNC(1 day, @timestamp) < \"2024-05-01T00:00:00.000000001Z\"", null, endOfT1Day);
+        assertRange("DATE_TRUNC(1 day, @timestamp) < TO_DATE_NANOS(\"2024-05-01T00:00:00.000000001Z\")", null, endOfT1Day);
         assertRange("\"2024-05-01T00:00:00Z\" <= DATE_TRUNC(1 day, @timestamp)", T1, null);
         // A constant within a bucket: no truncated date equals it, the range just must not be narrower than that.
         assertRange("DATE_TRUNC(1 day, @timestamp) <= \"2024-05-01T12:00:00Z\"", null, endOfT1Day);

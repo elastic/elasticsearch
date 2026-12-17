@@ -41,6 +41,7 @@ import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchShardTask;
+import org.elasticsearch.action.search.SearchTask;
 import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
@@ -80,6 +81,7 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.LeafQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.MatchNoneQueryBuilder;
@@ -99,6 +101,7 @@ import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.settings.InternalOrPrivateSettingsPlugin;
 import org.elasticsearch.inference.VectorType;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.SearchPlugin;
@@ -126,6 +129,7 @@ import org.elasticsearch.search.fetch.ShardFetchRequest;
 import org.elasticsearch.search.fetch.ShardFetchSearchRequest;
 import org.elasticsearch.search.fetch.subphase.FetchFieldsContext;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.search.fetch.subphase.highlight.HighlightBuilder;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.internal.ReaderContext;
@@ -151,6 +155,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rank.feature.RankFeatureShardResult;
 import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -910,6 +915,99 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
     }
 
     /**
+     * The coordinating node takes over the charge that a local shard's fetch made for its hits and adds only what the fetch left out,
+     * so the two must add up to the estimate of the hits. Fields, highlights and inner hits each reach the fetch's charge differently,
+     * and inner hits get their sort values only after it.
+     */
+    public void testFetchChargePlusWhatItLeavesOutIsTheEstimateOfTheHits() throws Exception {
+        IndexService indexService = createIndex(
+            "index",
+            Settings.EMPTY,
+            "body",
+            "type=text",
+            "tag",
+            "type=keyword",
+            "comments",
+            "type=nested"
+        );
+        int docs = between(1, 5);
+        for (int i = 0; i < docs; i++) {
+            XContentBuilder doc = JsonXContent.contentBuilder()
+                .startObject()
+                .field("body", "quick brown fox " + randomAlphaOfLength(between(1, 100)))
+                .field("tag", "tag-" + i)
+                .startArray("comments");
+            int comments = between(1, 3);
+            for (int c = 0; c < comments; c++) {
+                doc.startObject().field("text", randomAlphaOfLength(between(1, 100))).endObject();
+            }
+            prepareIndex("index").setId(Integer.toString(i)).setSource(doc.endArray().endObject()).get();
+        }
+        indicesAdmin().prepareRefresh("index").get();
+        SearchSourceBuilder source = new SearchSourceBuilder().size(docs)
+            .query(
+                QueryBuilders.boolQuery()
+                    .must(QueryBuilders.matchQuery("body", "quick"))
+                    .must(
+                        // Fully qualified because ScoreMode above is the collector one.
+                        QueryBuilders.nestedQuery("comments", QueryBuilders.matchAllQuery(), org.apache.lucene.search.join.ScoreMode.None)
+                            .innerHit(
+                                new InnerHitBuilder().addFetchField("comments.text").addSort(new FieldSortBuilder("comments.text.keyword"))
+                            )
+                    )
+            )
+            .fetchField("tag")
+            .highlighter(new HighlightBuilder().field("body"));
+        // One shard, so the query phase runs the fetch too.
+        ShardSearchRequest request = new ShardSearchRequest(
+            OriginalIndices.NONE,
+            new SearchRequest().allowPartialSearchResults(true).source(source),
+            indexService.getShard(0).shardId(),
+            0,
+            1,
+            AliasFilter.EMPTY,
+            1.0f,
+            -1,
+            null
+        );
+        SearchService service = getInstanceFromNode(SearchService.class);
+        SearchShardTask task = new SearchShardTask(123L, "", "", "", new TaskId("coordinator", 1), emptyMap());
+        AtomicLong charged = new AtomicLong(-1L);
+        AtomicLong notCharged = new AtomicLong();
+        AtomicLong estimated = new AtomicLong();
+        AtomicInteger hitsWithEverything = new AtomicInteger();
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        service.executeQueryPhase(request, task, new ActionListener<>() {
+            @Override
+            public void onResponse(SearchPhaseResult result) {
+                // The shard gives its charge back once this returns.
+                FetchSearchResult fetchResult = result.fetchResult();
+                charged.set(fetchResult.getSearchHitsSizeBytes());
+                for (SearchHit hit : fetchResult.hits().getHits()) {
+                    notCharged.addAndGet(SearchHitRamUsageEstimator.estimateNotChargedByFetch(hit));
+                    estimated.addAndGet(SearchHitRamUsageEstimator.estimate(hit));
+                    if (hit.getDocumentFields().containsKey("tag")
+                        && hit.getHighlightFields().containsKey("body")
+                        && hit.getInnerHits().get("comments").getHits().length > 0
+                        && hit.getInnerHits().get("comments").getAt(0).getSortValues().length > 0) {
+                        hitsWithEverything.incrementAndGet();
+                    }
+                }
+                done.onResponse(null);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                done.onFailure(e);
+            }
+        });
+        done.get();
+        assertThat(hitsWithEverything.get(), equalTo(docs));
+        assertThat(charged.get(), greaterThan(0L));
+        assertThat(charged.get() + notCharged.get(), equalTo(estimated.get()));
+    }
+
+    /**
      * A fetch phase queued behind busy search threads is tracked as its query and accumulates its waiting on the shard.
      */
     public void testFetchPhaseSearchWaiting() throws Exception {
@@ -1033,6 +1131,44 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(searchService.queryScheduler().queries(), equalTo(0));
     }
 
+    /**
+     * The coordination part closes before the listener passed to the search action runs. The node client removes the
+     * search task before its own callback, and that removal closes the part on its own, so this calls the transport
+     * action with a task that is still registered.
+     */
+    public void testCoordinationClosesBeforeTheCallerListener() {
+        createIndex("close-before-listener");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        TransportSearchAction action = getInstanceFromNode(TransportSearchAction.class);
+        TaskManager taskManager = getInstanceFromNode(TransportService.class).getTaskManager();
+        SearchRequest request = new SearchRequest("close-before-listener");
+        request.source(new SearchSourceBuilder().query(QueryBuilders.wrapperQuery("{")));
+        Task task = taskManager.register("transport", TransportSearchAction.NAME, request);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try {
+            action.execute(task, request, ActionListener.wrap(response -> {
+                failure.set(new AssertionError("rewrite failure expected"));
+                done.countDown();
+            }, e -> {
+                try {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(0));
+                    assertThat(e, instanceOf(XContentParseException.class));
+                } catch (AssertionError assertion) {
+                    failure.set(assertion);
+                } finally {
+                    done.countDown();
+                }
+            }));
+            safeAwait(done);
+        } finally {
+            taskManager.unregister(task);
+        }
+        if (failure.get() instanceof Error error) {
+            throw error;
+        }
+    }
+
     public void testMissingIndexReleasesCoordination() {
         SearchService searchService = getInstanceFromNode(SearchService.class);
         expectThrows(IndexNotFoundException.class, () -> client().prepareSearch("no-such-index").get());
@@ -1107,6 +1243,178 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         } finally {
             client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pitId)).actionGet();
         }
+    }
+
+    public void testInFlightQueryLimitRejectsASecondSearch() throws Exception {
+        createIndex("admission-index");
+        prepareIndex("admission-index").setId("1").setSource("field", "value").get();
+        indicesAdmin().prepareRefresh("admission-index").get();
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        setInFlightQueryLimit(1);
+        try {
+            PlainActionFuture<Long> hits = new PlainActionFuture<>();
+            Thread searchThread = new Thread(
+                () -> client().prepareSearch("admission-index")
+                    .setQuery(new FailOnRewriteQueryBuilder())
+                    .execute(hits.map(response -> response.getHits().getTotalHits().value())),
+                "blocking-rewrite-search"
+            );
+            try (var pause = FailOnRewriteQueryBuilder.pauseCoordinatorRewrite()) {
+                searchThread.start();
+                pause.awaitReached();
+                assertThat(searchService.queryScheduler().queries(), equalTo(1));
+                EsRejectedExecutionException rejected = expectThrows(
+                    EsRejectedExecutionException.class,
+                    () -> client().prepareSearch("admission-index").setQuery(QueryBuilders.matchAllQuery()).get()
+                );
+                assertThat(rejected.getMessage(), containsString("in-flight queries [1], limit [1]"));
+                assertThat(rejected.getMessage(), not(containsString("query memory")));
+                assertThat(searchService.queryScheduler().queries(), equalTo(1));
+            } finally {
+                searchThread.join();
+            }
+            assertThat(hits.actionGet(), equalTo(1L));
+            assertBusy(() -> assertThat(searchService.queryScheduler().queries(), equalTo(0)));
+            assertHitCount(client().prepareSearch("admission-index").setQuery(QueryBuilders.matchAllQuery()), 1);
+        } finally {
+            clearInFlightLimits();
+        }
+    }
+
+    public void testSearchUnderAnAdmittedSearchIsNotRejected() {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        String nodeId = getInstanceFromNode(ClusterService.class).localNode().getId();
+        setInFlightQueryLimit(1);
+        try {
+            SearchTask outer = searchTask(1, TaskId.EMPTY_TASK_ID);
+            try (var outerPart = searchService.coordinate(outer)) {
+                SearchTask inner = searchTask(2, new TaskId(nodeId, outer.getId()));
+                try (var innerPart = searchService.coordinate(inner)) {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(2));
+                    assertThat(searchService.queryScheduler().coordinatingQueries(), equalTo(2));
+                }
+                assertThat(searchService.queryScheduler().coordinatingQueries(), equalTo(1));
+                SearchTask unrelated = searchTask(3, TaskId.EMPTY_TASK_ID);
+                expectThrows(EsRejectedExecutionException.class, () -> searchService.coordinate(unrelated));
+                SearchTask remoteChild = searchTask(4, new TaskId("other-node", 9));
+                expectThrows(EsRejectedExecutionException.class, () -> searchService.coordinate(remoteChild));
+                assertThat(searchService.queryScheduler().queries(), equalTo(1));
+            }
+            assertThat(searchService.queryScheduler().queries(), equalTo(0));
+        } finally {
+            clearInFlightLimits();
+        }
+    }
+
+    public void testSearchUnderSearchThroughMsearchIsNotRejected() {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        TaskManager taskManager = getInstanceFromNode(TransportService.class).getTaskManager();
+        String nodeId = getInstanceFromNode(ClusterService.class).localNode().getId();
+        setInFlightQueryLimit(1);
+        Task outer = taskManager.register("transport", "indices:data/read/search", new SearchRequest());
+        SearchRequest msearch = new SearchRequest();
+        msearch.setParentTask(new TaskId(nodeId, outer.getId()));
+        Task middle = taskManager.register("transport", "indices:data/read/msearch", msearch);
+        SearchRequest innerRequest = new SearchRequest();
+        innerRequest.setParentTask(new TaskId(nodeId, middle.getId()));
+        Task inner = taskManager.register("transport", "indices:data/read/search", innerRequest);
+        try {
+            try (var outerPart = searchService.coordinate(outer)) {
+                try (var innerPart = searchService.coordinate(inner)) {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(2));
+                    assertThat(searchService.queryScheduler().coordinatingQueries(), equalTo(2));
+                }
+                assertThat(searchService.queryScheduler().coordinatingQueries(), equalTo(1));
+            }
+        } finally {
+            taskManager.unregister(inner);
+            taskManager.unregister(middle);
+            taskManager.unregister(outer);
+            clearInFlightLimits();
+        }
+    }
+
+    public void testQueryMemoryLimitRejectsANewSearch() {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        int percent = 1;
+        long limit = (long) (JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() * (percent / 100.0d));
+        setQueryMemoryPercent(percent);
+        try {
+            try (var part = searchService.coordinate(searchTask(1, TaskId.EMPTY_TASK_ID))) {
+                part.breaker().addWithoutBreaking(limit);
+                try {
+                    EsRejectedExecutionException rejected = expectThrows(
+                        EsRejectedExecutionException.class,
+                        () -> searchService.coordinate(searchTask(2, TaskId.EMPTY_TASK_ID))
+                    );
+                    assertThat(rejected.getMessage(), containsString("query memory [" + limit + "], limit [" + limit + "]"));
+                    assertThat(rejected.getMessage(), not(containsString("in-flight queries")));
+                    assertThat(searchService.queryScheduler().queries(), equalTo(1));
+                } finally {
+                    part.breaker().addWithoutBreaking(-limit);
+                }
+            }
+            try (var part = searchService.coordinate(searchTask(2, TaskId.EMPTY_TASK_ID))) {
+                assertThat(searchService.queryScheduler().queries(), equalTo(1));
+            }
+        } finally {
+            setQueryMemoryPercent(null);
+        }
+    }
+
+    public void testDataNodeQueryDoesNotCountTowardTheLimit() {
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        setInFlightQueryLimit(1);
+        try {
+            SearchTask owner = searchTask(1, TaskId.EMPTY_TASK_ID);
+            try (var part = searchService.queryPart(new TaskId("remote-coordinator", 7), owner)) {
+                try (var admitted = searchService.coordinate(searchTask(2, TaskId.EMPTY_TASK_ID))) {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(2));
+                    assertThat(searchService.queryScheduler().coordinatingQueries(), equalTo(1));
+                    EsRejectedExecutionException rejected = expectThrows(
+                        EsRejectedExecutionException.class,
+                        () -> searchService.coordinate(searchTask(3, TaskId.EMPTY_TASK_ID))
+                    );
+                    assertThat(rejected.getMessage(), containsString("in-flight queries [1], limit [1]"));
+                    assertThat(rejected.getMessage(), not(containsString("query memory")));
+                }
+            }
+            try (var part = searchService.coordinate(searchTask(3, TaskId.EMPTY_TASK_ID))) {
+                assertThat(searchService.queryScheduler().queries(), equalTo(1));
+            }
+        } finally {
+            clearInFlightLimits();
+        }
+    }
+
+    private static SearchTask searchTask(long id, TaskId parent) {
+        return new SearchTask(id, "transport", "indices:data/read/search", () -> "", parent, Map.of());
+    }
+
+    private void setInFlightQueryLimit(int maxQueries) {
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().put(SearchService.MAX_IN_FLIGHT_QUERIES.getKey(), maxQueries))
+            .get();
+    }
+
+    private void clearInFlightLimits() {
+        client().admin()
+            .cluster()
+            .prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+            .setTransientSettings(Settings.builder().putNull(SearchService.MAX_IN_FLIGHT_QUERIES.getKey()))
+            .get();
+    }
+
+    private void setQueryMemoryPercent(Integer percent) {
+        Settings.Builder settings = Settings.builder();
+        if (percent == null) {
+            settings.putNull(SearchService.MAX_IN_FLIGHT_QUERY_MEMORY.getKey());
+        } else {
+            settings.put(SearchService.MAX_IN_FLIGHT_QUERY_MEMORY.getKey(), percent);
+        }
+        client().admin().cluster().prepareUpdateSettings(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT).setTransientSettings(settings).get();
     }
 
     public void testRankFeaturePhaseUsingClient() {
@@ -2890,6 +3198,71 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         future.actionGet();
         assertThat(searchService.getActiveContexts(), equalTo(1));
         assertTrue(searchService.freeReaderContext(future.actionGet()));
+    }
+
+    public void testRenewPointInTimeReader() throws Exception {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ReaderContext reader = searchService.findReaderContext(id, plainShardRequest(shardId), shardId);
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(2)));
+            assertThat("a renewal never shortens it", reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueDays(365))
+            );
+
+            assertTrue(searchService.markContextAsRelocating(id));
+            assertFalse(
+                "a relocating reader can't be kept",
+                searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5))
+            );
+        } finally {
+            searchService.freeReaderContext(id);
+        }
+        assertFalse("the reader is gone", searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+    }
+
+    /**
+     * A renewal doesn't check who owns a scroll, so it must leave its reader alone.
+     */
+    public void testRenewIgnoresOtherReaders() {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ReaderContext reader = searchService.createOrGetReaderContext(new ShardScrollRequestTest(shardId), null);
+        try {
+            assertNotNull(reader.scrollContext());
+            assertFalse(searchService.renewPointInTimeReader(shardId, reader.id(), TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(1).millis()));
+        } finally {
+            searchService.freeReaderContext(reader.id());
+        }
+    }
+
+    /**
+     * Like a search, a renewal rejects a reader named under another shard.
+     */
+    public void testRenewRejectsReaderOfAnotherShard() throws Exception {
+        createIndex("index");
+        createIndex("other");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ShardId other = new ShardId(resolveIndex("other"), 0);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(other, id, TimeValue.timeValueMinutes(5))
+            );
+            assertThat(e.getMessage(), equalTo("search context id is not valid"));
+        } finally {
+            searchService.freeReaderContext(id);
+        }
     }
 
     public void testFindReaderContextRejectsMismatchedShard() {

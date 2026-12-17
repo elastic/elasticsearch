@@ -13,9 +13,13 @@ import org.elasticsearch.core.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
+import java.util.function.BooleanSupplier;
 
 /**
  * The documents of a fetch request cut into slices that the drivers of the request take as they go, like the drivers of
@@ -29,6 +33,10 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * A driver keeps to the slice after the one it loaded, so it stays in its segment and keeps its readers. When another
  * driver took that slice, it starts on a shard no driver started, then on a segment no driver started, and only then
  * takes any slice that is left.
+ * <p>
+ * A slice is unfinished until the driver that took it asks for the next one, or calls {@link #finished}. The query
+ * scheduler counts the search waiting of a shard only while it has unfinished slices, like for the slices of the query
+ * phase.
  */
 public final class FetchSliceQueue {
     /**
@@ -43,7 +51,7 @@ public final class FetchSliceQueue {
      * alone and nothing writes it, so the page of the slice wraps it without a copy.
      *
      * @param position the place of the slice in request order
-     * @param shard    the slot of the shard in the shard references the pages take
+     * @param shard    the slot of the shard in the shard contexts the pages take their references from
      */
     public record Slice(int position, int shard, int segment, int[] docs) {
         @Override
@@ -54,6 +62,10 @@ public final class FetchSliceQueue {
 
     private final AtomicReferenceArray<Slice> slices;
     private final int docCount;
+    /**
+     * The slices of each shard that are not finished, by {@link Slice#shard}.
+     */
+    private final Map<Integer, AtomicInteger> unfinishedByShard;
     /**
      * The first slice of each shard. A driver without a next slice starts on one of these first, so the drivers spread
      * over the shards.
@@ -77,6 +89,11 @@ public final class FetchSliceQueue {
     ) {
         this.slices = new AtomicReferenceArray<>(slices.toArray(Slice[]::new));
         this.docCount = docCount;
+        Map<Integer, AtomicInteger> unfinishedByShard = new HashMap<>();
+        for (Slice slice : slices) {
+            unfinishedByShard.computeIfAbsent(slice.shard(), shard -> new AtomicInteger()).incrementAndGet();
+        }
+        this.unfinishedByShard = Map.copyOf(unfinishedByShard);
         this.shardHeads.addAll(shardHeads);
         this.segmentHeads.addAll(segmentHeads);
         this.otherSlices.addAll(otherSlices);
@@ -120,16 +137,19 @@ public final class FetchSliceQueue {
 
     /**
      * The next slice for a driver that loaded {@code prev}, or {@code null} once every slice went to a driver. Each slice
-     * goes to one driver only.
+     * goes to one driver only. Finishes {@code prev}.
      *
      * @param prev the slice the driver loaded last, {@code null} for its first
      */
     @Nullable
     public Slice nextSlice(@Nullable Slice prev) {
-        if (prev != null && prev.position() + 1 < slices.length()) {
-            Slice next = slices.getAndSet(prev.position() + 1, null);
-            if (next != null) {
-                return next;
+        if (prev != null) {
+            finished(prev);
+            if (prev.position() + 1 < slices.length()) {
+                Slice next = slices.getAndSet(prev.position() + 1, null);
+                if (next != null) {
+                    return next;
+                }
             }
         }
         Slice slice = take(shardHeads);
@@ -155,6 +175,23 @@ public final class FetchSliceQueue {
             }
         }
         return null;
+    }
+
+    /**
+     * Marks a slice as loaded. {@link #nextSlice} does it for the slice it is passed, so this is for the last slice of a
+     * driver.
+     */
+    public void finished(Slice slice) {
+        int unfinished = unfinishedByShard.get(slice.shard()).decrementAndGet();
+        assert unfinished >= 0 : "finished more slices of shard [" + slice.shard() + "] than it has";
+    }
+
+    /**
+     * Whether a slice of {@code shard} is not finished yet. The supplier does not keep this queue reachable.
+     */
+    public BooleanSupplier hasUnfinishedSlices(int shard) {
+        AtomicInteger unfinished = unfinishedByShard.get(shard);
+        return unfinished == null ? () -> false : () -> unfinished.get() > 0;
     }
 
     public int sliceCount() {

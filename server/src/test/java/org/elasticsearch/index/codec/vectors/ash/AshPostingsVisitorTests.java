@@ -30,95 +30,75 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Sharing of the projected query between the visitors of segments with the same projection matrix, on the float and the
- * integer scoring paths. Segments are searched with the reader's default query bits, so this covers the float path that
- * searches through a segment do not reach.
+ * Sharing of the prepared query between the visitors of segments with the same projection matrix and code layout.
  */
 public class AshPostingsVisitorTests extends ESTestCase {
 
     private static final int ORIGINAL_DIM = 32;
     private static final int N_DIMS = 16;
 
-    private static AshProjectionMatrix randomMatrix() {
-        return new AshProjectionMatrix(
+    private static AshQueryProjection randomProjection() {
+        return AshQueryProjection.quantize(
+            UUID.randomUUID(),
             AshUtils.randomGaussians(random(), ORIGINAL_DIM * N_DIMS),
             ORIGINAL_DIM,
-            N_DIMS,
-            true,
-            UUID.randomUUID(),
-            0
+            N_DIMS
         );
     }
 
-    private static AshPostingsVisitor<?> visitor(
-        AshProjectionMatrix matrix,
+    private static AshPostingsVisitor visitor(
+        AshQueryProjection projection,
         float[] query,
         IndexInput input,
-        int bitsPerDim,
-        int queryBitsPerDim,
+        AshCodeLayout layout,
         CountingQueryTransformCache transforms
     ) throws IOException {
         float[] centroid = new float[ORIGINAL_DIM];
         return AshPostingsVisitor.create(
-            matrix,
+            projection,
             query,
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            bitsPerDim,
-            queryBitsPerDim,
+            layout,
             ord -> centroid,
             transforms
         );
     }
 
-    public void testFloatPathSharesProjectionWhateverTheDocumentBits() throws IOException {
+    public void testSharesPreparedQueryPerMatrixAndLayout() throws IOException {
         try (Directory dir = new ByteBuffersDirectory(); IndexInput input = emptyInput(dir)) {
-            AshProjectionMatrix matrix = randomMatrix();
+            AshQueryProjection projection = randomProjection();
             float[] query = VectorTestUtils.randomFloatVector(ORIGINAL_DIM);
             CountingQueryTransformCache transforms = new CountingQueryTransformCache();
+            AshCodeLayout layout = randomFrom(AshCodeLayout.values());
 
-            AshPostingsVisitor<?> first = visitor(matrix, query, input, 1, 0, transforms);
-            // segments with the same matrix but other document bits project the query the same way
-            AshPostingsVisitor<?> second = visitor(matrix, query, input, 2, 0, transforms);
+            AshPostingsVisitor first = visitor(projection, query, input, layout, transforms);
+            AshPostingsVisitor again = visitor(projection, query, input, layout, transforms);
             assertThat(transforms.computed(), equalTo(1));
-            assertThat(second.scorerQuery, sameInstance(first.scorerQuery));
+            assertThat(again.preparedQuery, sameInstance(first.preparedQuery));
 
-            AshPostingsVisitor<?> other = visitor(randomMatrix(), query, input, 1, 0, transforms);
+            // the prepared query depends on the layout
+            AshCodeLayout otherLayout = randomValueOtherThan(layout, () -> randomFrom(AshCodeLayout.values()));
+            AshPostingsVisitor otherLayoutVisitor = visitor(projection, query, input, otherLayout, transforms);
             assertThat(transforms.computed(), equalTo(2));
-            assertThat(other.scorerQuery, not(sameInstance(first.scorerQuery)));
-        }
-    }
+            assertThat(otherLayoutVisitor.preparedQuery, not(sameInstance(first.preparedQuery)));
 
-    public void testIntegerPathSharesProjectionPerDocumentBits() throws IOException {
-        try (Directory dir = new ByteBuffersDirectory(); IndexInput input = emptyInput(dir)) {
-            AshProjectionMatrix matrix = randomMatrix();
-            float[] query = VectorTestUtils.randomFloatVector(ORIGINAL_DIM);
-            CountingQueryTransformCache transforms = new CountingQueryTransformCache();
-            int queryBits = 4;
-
-            AshPostingsVisitor<?> first = visitor(matrix, query, input, 1, queryBits, transforms);
-            AshPostingsVisitor<?> again = visitor(matrix, query, input, 1, queryBits, transforms);
-            assertThat(transforms.computed(), equalTo(1));
-            assertThat(again.scorerQuery, sameInstance(first.scorerQuery));
-
-            // the quantized query depends on the document bits
-            AshPostingsVisitor<?> otherBits = visitor(matrix, query, input, 2, queryBits, transforms);
-            assertThat(transforms.computed(), equalTo(2));
-            assertThat(otherBits.scorerQuery, not(sameInstance(first.scorerQuery)));
+            AshPostingsVisitor otherMatrix = visitor(randomProjection(), query, input, layout, transforms);
+            assertThat(transforms.computed(), equalTo(3));
+            assertThat(otherMatrix.preparedQuery, not(sameInstance(first.preparedQuery)));
         }
     }
 
     /**
      * A sliced query searches each named slice of a segment without per-slice centroids, such as a flushed one, with its own
-     * sliced visitor: those visitors share the projected query.
+     * sliced visitor: those visitors share the prepared query.
      */
     public void testNamedSlicesOfASegmentShareProjection() throws IOException {
         try (Directory dir = new ByteBuffersDirectory(); IndexInput input = emptyInput(dir)) {
-            AshProjectionMatrix matrix = randomMatrix();
+            AshQueryProjection projection = randomProjection();
             float[] query = VectorTestUtils.randomFloatVector(ORIGINAL_DIM);
-            int bitsPerDim = randomIntBetween(1, 2);
-            int queryBitsPerDim = randomFrom(0, 4);
+            AshCodeLayout layout = randomFrom(AshCodeLayout.values());
             int docs = randomIntBetween(2, 20);
             List<float[]> vectors = new ArrayList<>();
             for (int i = 0; i < docs; i++) {
@@ -129,41 +109,18 @@ public class AshPostingsVisitorTests extends ESTestCase {
             CountingQueryTransformCache transforms = new CountingQueryTransformCache();
 
             int sliceEnd = randomIntBetween(1, docs - 1);
-            AshPostingsVisitor<?> first = slicedVisitor(
-                matrix,
-                query,
-                input,
-                bitsPerDim,
-                queryBitsPerDim,
-                centroid,
-                values,
-                0,
-                sliceEnd,
-                transforms
-            );
-            AshPostingsVisitor<?> second = slicedVisitor(
-                matrix,
-                query,
-                input,
-                bitsPerDim,
-                queryBitsPerDim,
-                centroid,
-                values,
-                sliceEnd,
-                docs,
-                transforms
-            );
+            AshPostingsVisitor first = slicedVisitor(projection, query, input, layout, centroid, values, 0, sliceEnd, transforms);
+            AshPostingsVisitor second = slicedVisitor(projection, query, input, layout, centroid, values, sliceEnd, docs, transforms);
             assertThat(transforms.computed(), equalTo(1));
-            assertThat(second.scorerQuery, sameInstance(first.scorerQuery));
+            assertThat(second.preparedQuery, sameInstance(first.preparedQuery));
         }
     }
 
-    private static AshPostingsVisitor<?> slicedVisitor(
-        AshProjectionMatrix matrix,
+    private static AshPostingsVisitor slicedVisitor(
+        AshQueryProjection projection,
         float[] query,
         IndexInput input,
-        int bitsPerDim,
-        int queryBitsPerDim,
+        AshCodeLayout layout,
         float[] centroid,
         FloatVectorValues values,
         int startDoc,
@@ -171,13 +128,12 @@ public class AshPostingsVisitorTests extends ESTestCase {
         CountingQueryTransformCache transforms
     ) throws IOException {
         return AshPostingsVisitor.createSliced(
-            matrix,
+            projection,
             query,
             VectorSimilarityFunction.EUCLIDEAN,
             input,
             null,
-            bitsPerDim,
-            queryBitsPerDim,
+            layout,
             ord -> centroid,
             values,
             startDoc,

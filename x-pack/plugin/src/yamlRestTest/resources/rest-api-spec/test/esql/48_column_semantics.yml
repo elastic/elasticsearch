@@ -127,6 +127,45 @@ setup:
   - match:    { columns.1._meta.time_zone: UTC }
 
 ---
+"Time buckets whose bound is the bucketed column":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ column_metadata_describe_columns ]
+      reason: "column_metadata reports the DESCRIBE columns in _meta"
+  - do:
+      esql.query:
+        body:
+          query: 'SET column_metadata=true; FROM test_semantics | EVAL start = TO_DATETIME("2026-11-01T00:00:00Z") | STATS c = COUNT(*) BY b = BUCKET(start, 24, start, "2026-11-02T00:00:00Z") | LIMIT 0'
+
+  - match:    { columns.1.name: b }
+  - match:    { columns.1._meta.interval: "1 hour" }
+  - match:    { columns.1._meta.time_zone: UTC }
+
+---
+"DESCRIBE a bucket whose bound is the bucketed column":
+  - requires:
+      test_runner_features: [ capabilities, allowed_warnings_regex ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ describe_interval ]
+      reason: "DESCRIBE reports the interval of date buckets"
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM test_semantics | EVAL start = TO_DATETIME("2026-11-01T00:00:00Z"), end = start + 1 day | STATS c = COUNT(*) BY b = BUCKET(start, 24, start, end) | DESCRIBE | WHERE name == "b" | KEEP name, interval'
+
+  - length: { values: 1 }
+  - match: { values.0: [ "b", "1 hour" ] }
+
+---
 "No field semantics without column_metadata":
   - requires:
       test_runner_features: [ capabilities ]
@@ -253,3 +292,44 @@ setup:
   - match:    { columns.1.name: node }
   - match:    { columns.1._meta.field: host }
   - match:    { columns.1._meta.role: dimension }
+
+---
+"DESCRIBE reports the original types of a conflicting field":
+  - requires:
+      test_runner_features: [ capabilities, allowed_warnings_regex ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ column_metadata_describe_original_types ]
+      reason: "DESCRIBE reports original_types and suggested_cast"
+  - do:
+      indices.create:
+        index: test_conflict_ip
+        body:
+          mappings:
+            properties:
+              client:
+                type: ip
+              host:
+                type: keyword
+  - do:
+      indices.create:
+        index: test_conflict_keyword
+        body:
+          mappings:
+            properties:
+              client:
+                type: keyword
+              host:
+                type: keyword
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM test_conflict_* | DESCRIBE | KEEP name, type, original_types, suggested_cast | SORT name'
+
+  - length: { values: 2 }
+  - match: { values.0: [ "client", "unsupported", [ "ip", "keyword" ], "keyword" ] }
+  - match: { values.1: [ "host", "keyword", null, null ] }

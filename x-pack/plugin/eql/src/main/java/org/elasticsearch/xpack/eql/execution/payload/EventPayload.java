@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.eql.execution.payload;
 
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 
 import java.util.ArrayList;
@@ -19,15 +21,19 @@ public class EventPayload extends AbstractPayload {
 
     private final List<Event> values;
 
-    public EventPayload(SearchResponse response) {
-        super(response.isTimedOut(), response.getTook(), response.getShardFailures());
+    public EventPayload(SearchResponse response, List<ShardSearchFailure> failures) {
+        this(response, failures, false);
+    }
+
+    public EventPayload(SearchResponse response, List<ShardSearchFailure> failures, boolean externalPointInTime) {
+        super(response.isTimedOut(), response.getTook(), failures, externalPointInTime ? List.of() : EqlClusterShards.from(response));
 
         SearchHits hits = response.getHits();
         values = new ArrayList<>(hits.getHits().length);
         for (SearchHit hit : hits) {
             // Event takes refcount ownership of _source via Event(SearchHit) (retain on pooled bytes, wrap otherwise).
             // SearchResponse is still valid here; later EqlSearchResponse / Event release paths drop refs after use.
-            values.add(new Event(hit));
+            values.add(new Event(hit, externalPointInTime));
         }
     }
 

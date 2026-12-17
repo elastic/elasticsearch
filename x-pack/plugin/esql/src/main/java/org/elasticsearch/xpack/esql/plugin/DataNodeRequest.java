@@ -27,6 +27,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -73,6 +74,10 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
      * Data nodes keep reader contexts for the fetch phase, see {@link #readerContextKeepAlive()}.
      */
     static final TransportVersion ESQL_FETCH_CONTEXTS = TransportVersion.fromName("esql_fetch_contexts");
+    /**
+     * A shard can name the reader of the query's snapshot that it reads, see {@link QuerySnapshot}.
+     */
+    static final TransportVersion ESQL_QUERY_SNAPSHOT = TransportVersion.fromName("esql_query_snapshot");
 
     private static final Logger logger = LogManager.getLogger(DataNodeRequest.class);
 
@@ -90,9 +95,9 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
     private final boolean singleNodeOptimizations;
     private final List<ExternalSplit> externalSplits;
     /**
-     * The cluster state version the coordinator planned from. A worker whose applied state is older and that cannot bind a
-     * dataset of the plan is behind the coordinator rather than missing the dataset, and waits for that state. {@code 0}
-     * means unknown (old coordinator).
+     * The cluster state version the coordinator planned from. A current worker executes the read the plan carries and does
+     * not consult it; an older worker that rebinds datasets from its own state uses it to tell a state it has not applied
+     * yet from a missing dataset, and waits. {@code 0} means unknown (old coordinator).
      */
     private final long requiredClusterStateVersion;
     @Nullable
@@ -523,15 +528,34 @@ final class DataNodeRequest extends AbstractTransportRequest implements IndicesR
         );
     }
 
-    public record Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary) implements Writeable {
+    /**
+     * @param readerId the reader of the query's snapshot to read the shard from, or {@code null} to read its latest version
+     */
+    public record Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary, @Nullable ShardSearchContextId readerId)
+        implements
+            Writeable {
+
+        Shard(ShardId shardId, SplitShardCountSummary splitShardCountSummary) {
+            this(shardId, splitShardCountSummary, null);
+        }
+
         Shard(StreamInput in) throws IOException {
-            this(new ShardId(in), new SplitShardCountSummary(in));
+            this(
+                new ShardId(in),
+                new SplitShardCountSummary(in),
+                in.getTransportVersion().supports(ESQL_QUERY_SNAPSHOT) ? in.readOptionalWriteable(ShardSearchContextId::new) : null
+            );
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             shardId.writeTo(out);
             splitShardCountSummary.writeTo(out);
+            if (out.getTransportVersion().supports(ESQL_QUERY_SNAPSHOT)) {
+                out.writeOptionalWriteable(readerId);
+            } else if (readerId != null) {
+                throw new IllegalStateException("can't ask a node on [" + out.getTransportVersion() + "] to read a snapshot");
+            }
         }
     }
 }

@@ -17,12 +17,16 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NotSerializableExceptionWrapper;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -51,9 +55,13 @@ import java.util.Set;
 import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_HOT_NODE_ROLE;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.emptyArray;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests that verify error messages produced during external source distribution
@@ -193,52 +201,144 @@ public class DataNodeComputeHandlerExternalErrorTests extends ESTestCase {
     }
 
     /**
-     * A worker that left after its request was sent is retried on another resolved worker only when it
-     * streamed no pages. Cancellation and circuit breaks are query-wide; a generic I/O error is not a
-     * leave and is not retried. Cluster-state lag is waited out on the worker, not hopped here.
+     * A worker that left after its request was sent is retried on another worker only when it streamed no pages. Cancellation and
+     * circuit breaks are query-wide; a generic I/O error is not a leave and is not retried. Cluster-state lag is waited out on the
+     * worker, not hopped here. Whether another worker exists is not this rule's to say: the walk looks for one.
      */
     public void testDisconnectWithoutPagesReroutesWhenAnotherWorkerRemains() {
         DiscoveryNode node = createNodes(1).get("node-0");
         Exception disconnected = new NodeDisconnectedException(node, "indices:data/read/esql/data");
         Exception wrapped = new RemoteTransportException("worker", disconnected);
 
-        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 0, true, false));
-        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(wrapped, 0, true, false));
-        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeNotConnectedException(node, "gone"), 0, true, false));
-        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeClosedException(node), 0, true, false));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 0, false, true));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(wrapped, 0, false, true));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeNotConnectedException(node, "gone"), 0, false, true));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeClosedException(node), 0, false, true));
         assertFalse(
             "cluster-state lag waits on the worker, it is not a leave hop",
-            DataNodeComputeHandler.shouldRerouteExternalWorker(DataNodeComputeHandler.workerNotReady(""), 0, true, false)
+            DataNodeComputeHandler.shouldRerouteExternalWorker(DataNodeComputeHandler.workerNotReady(""), 0, false, true)
         );
 
         assertFalse(
             "pages already fetched cannot be replayed",
-            DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 1, true, false)
+            DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 1, false, true)
         );
-        assertFalse("last worker has nowhere to go", DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 0, false, false));
-        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new TaskCancelledException("cancelled"), 0, true, false));
+        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new TaskCancelledException("cancelled"), 0, false, true));
         assertFalse(
             DataNodeComputeHandler.shouldRerouteExternalWorker(
                 new CircuitBreakingException("over limit", CircuitBreaker.Durability.TRANSIENT),
+                0,
+                false,
+                true
+            )
+        );
+        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new IOException("boom"), 0, false, true));
+    }
+
+    /**
+     * A worker that was sent an INTO may have written rows, so its splits are not sent elsewhere. One whose open failed was sent
+     * nothing, and they are.
+     */
+    public void testNoRerouteWhenTheWorkerMayHaveWritten() {
+        DiscoveryNode node = createNodes(1).get("node-0");
+        Exception disconnected = new NodeDisconnectedException(node, "indices:data/read/esql/data");
+
+        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 0, true, true));
+        assertTrue(
+            DataNodeComputeHandler.shouldRerouteExternalWorker(
+                new SendRequestTransportException(node, ExchangeService.OPEN_EXCHANGE_ACTION_NAME, disconnected),
                 0,
                 true,
                 false
             )
         );
-        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new IOException("boom"), 0, true, false));
     }
 
-    public void testNoRerouteWhenTheWorkerMayHaveWritten() {
-        Exception disconnected = new NodeDisconnectedException(createNodes(1).get("node-0"), "indices:data/read/esql/data");
+    /**
+     * A failed open is read as the transport delivered it. The worker could not be reached if the open failed to connect, bare or
+     * as the reason it was not sent, and it refused the open if it reports a {@link NodeClosedException}: it shuts down. Either moves
+     * the splits on, with an INTO too, as nothing was sent. A connect failure the worker reports about a third node, a
+     * {@link NodeClosedException} of the coordinator's own, and anything else fail the walk.
+     */
+    public void testFailedOpenIsReadAsTheTransportDeliveredIt() {
+        DiscoveryNode node = createNodes(1).get("node-0");
+        String open = ExchangeService.OPEN_EXCHANGE_ACTION_NAME;
+        Exception notConnected = new NodeNotConnectedException(node, "gone");
 
-        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(disconnected, 0, true, true));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(notConnected, 0, false, false));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeDisconnectedException(node, open), 0, false, false));
+        assertTrue(
+            DataNodeComputeHandler.shouldRerouteExternalWorker(new SendRequestTransportException(node, open, notConnected), 0, false, false)
+        );
+        Exception refused = new RemoteTransportException("worker", new NodeClosedException(node));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(refused, 0, false, false));
+        assertTrue(DataNodeComputeHandler.shouldRerouteExternalWorker(refused, 0, true, false));
+        assertFalse("pages fetched cannot be replayed", DataNodeComputeHandler.shouldRerouteExternalWorker(refused, 1, false, false));
+
+        assertFalse(
+            "a connect failure the worker reports is about another node",
+            DataNodeComputeHandler.shouldRerouteExternalWorker(new RemoteTransportException("worker", notConnected), 0, false, false)
+        );
+        assertFalse(
+            "the coordinator's own closing says nothing about the worker",
+            DataNodeComputeHandler.shouldRerouteExternalWorker(
+                new SendRequestTransportException(node, open, new NodeClosedException(node)),
+                0,
+                false,
+                false
+            )
+        );
+        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new NodeClosedException(node), 0, false, false));
+        assertFalse(
+            DataNodeComputeHandler.shouldRerouteExternalWorker(
+                new RemoteTransportException("worker", new IOException("boom")),
+                0,
+                false,
+                false
+            )
+        );
+        assertFalse(DataNodeComputeHandler.shouldRerouteExternalWorker(new IOException("boom"), 0, false, false));
     }
 
-    public void testRemainingExternalWorkersFailedKeepsTheDisconnect() {
+    /**
+     * Splits that no worker took fail the query with a retryable 503, which keeps the failure of the last worker tried readable.
+     */
+    public void testExternalSplitsNotTakenKeepsTheDisconnect() {
         NodeDisconnectedException disconnected = new NodeDisconnectedException(createNodes(1).get("node-0"), "indices:data/read/esql/data");
-        IllegalStateException failure = DataNodeComputeHandler.remainingExternalWorkersFailed(disconnected);
-        assertThat(failure.getMessage(), containsString("failed after dispatch"));
-        assertThat(failure.getCause(), instanceOf(NodeDisconnectedException.class));
+        ExternalUnavailableException failure = DataNodeComputeHandler.externalSplitsNotTaken(
+            3,
+            TimeValue.timeValueSeconds(10),
+            disconnected
+        );
+        assertThat(failure.status(), equalTo(RestStatus.SERVICE_UNAVAILABLE));
+        assertTrue(ExternalException.hasCondition(failure, ExternalException.Condition.WORKER_NOT_READY));
+        assertThat(failure.getMessage(), containsString("no worker took [3] external splits; waited up to [10s] for one"));
+        assertThat(failure.getSuppressed(), arrayContaining(sameInstance(disconnected)));
+
+        assertThat(DataNodeComputeHandler.externalSplitsNotTaken(1, TimeValue.ZERO, null).getSuppressed(), emptyArray());
+    }
+
+    /**
+     * How a failed wait for a worker becomes the walk's failure: the bound running out is the 503 of splits that no worker took, a
+     * node that stops gives the failure the walk had, and a cancellation stays a cancellation with that failure suppressed.
+     */
+    public void testExternalWaitFailure() {
+        DiscoveryNode node = createNodes(1).get("node-0");
+        NodeDisconnectedException cause = new NodeDisconnectedException(node, "indices:data/read/esql/data");
+        TimeValue bound = TimeValue.timeValueSeconds(5);
+
+        Exception notTaken = DataNodeComputeHandler.externalWaitFailure(DataNodeComputeHandler.workerNotReady("waited"), cause, 2, bound);
+        assertTrue(ExternalException.hasCondition(notTaken, ExternalException.Condition.WORKER_NOT_READY));
+        assertThat(notTaken.getMessage(), containsString("no worker took [2] external splits; waited up to [5s] for one"));
+        assertThat(notTaken.getSuppressed(), arrayContaining(sameInstance(cause)));
+
+        NodeClosedException closed = new NodeClosedException(node);
+        assertThat(DataNodeComputeHandler.externalWaitFailure(closed, cause, 2, bound), sameInstance(cause));
+        assertThat("nothing to give instead", DataNodeComputeHandler.externalWaitFailure(closed, null, 2, bound), sameInstance(closed));
+
+        TaskCancelledException cancelled = new TaskCancelledException("cancelled");
+        assertThat(DataNodeComputeHandler.externalWaitFailure(cancelled, cause, 2, bound), sameInstance(cancelled));
+        assertThat(cancelled.getSuppressed(), arrayContaining(sameInstance(cause)));
     }
 
     private static Exception roundTrip(Exception e) throws IOException {

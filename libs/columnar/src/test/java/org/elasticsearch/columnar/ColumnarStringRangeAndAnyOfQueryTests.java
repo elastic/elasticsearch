@@ -39,6 +39,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Objects;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
@@ -222,7 +223,7 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
         for (int d = 0; d < 200; d++) {
             docs.add(List.of("term-" + (d % 4)));
         }
-        final ScanBudget refuses = searcher -> { throw new IllegalStateException("no room to read a column"); };
+        final ScanBudget refuses = searcher -> (leaf, values) -> { throw new IllegalStateException("no room to read a column"); };
         final boolean singleValued = randomBoolean();
         final List<Query> queries = List.of(
             new ColumnarStringRangeQuery(FIELD, new BytesRef("term-0"), true, new BytesRef("term-3"), true, singleValued, refuses),
@@ -438,7 +439,9 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
     }
 
     public void testAFieldWithoutBinaryDocValuesIsNotScanned() throws IOException {
-        final ScanBudget refusing = searcher -> { throw new AssertionError("a field without binary doc values has nothing to budget"); };
+        final ScanBudget refusing = searcher -> (leaf, values) -> {
+            throw new AssertionError("a field without binary doc values has nothing to budget");
+        };
         try (Directory dir = newDirectory()) {
             final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodecForField("unrelated", ColumnarFieldType.STRING))
                 .setMergePolicy(new LogDocMergePolicy());
@@ -596,7 +599,10 @@ public class ColumnarStringRangeAndAnyOfQueryTests extends ESTestCase {
     }
 
     private static void index(Directory dir, List<List<String>> docs, boolean singleValued) throws IOException {
-        final Codec codec = singleValued ? ColumnarTestUtils.singleValuedStringCodec() : columnarCodec(ColumnarFieldType.STRING);
+        final boolean nulls = docs.stream().anyMatch(slots -> slots != null && slots.stream().anyMatch(Objects::isNull));
+        final Codec codec = singleValued
+            ? ColumnarTestUtils.singleValuedStringCodec()
+            : columnarCodec(ColumnarTestUtils.formatFor(field -> ColumnarFieldType.STRING, nulls));
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(codec).setMergePolicy(new LogDocMergePolicy());
         final FieldType type = columnarBinaryFieldType();
         try (IndexWriter writer = new IndexWriter(dir, iwc)) {

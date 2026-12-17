@@ -7,21 +7,47 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
+import org.elasticsearch.cluster.project.TestProjectResolvers;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestRequest;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParseException;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.telemetry.DirectClient;
+import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
+import org.junit.After;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -32,13 +58,45 @@ import static org.hamcrest.Matchers.sameInstance;
 
 public class RestEsqlStreamQueryActionTests extends ESTestCase {
 
-    private final RestEsqlStreamQueryAction handler = new RestEsqlStreamQueryAction(
-        new EsqlCapabilities.Builder(false).build(),
-        () -> true,
-        null,
-        null,
-        null
-    );
+    private ThreadPool threadPool;
+    private ClusterService clusterService;
+    private RestEsqlStreamQueryAction handler;
+
+    @Before
+    public void setUpHandler() {
+        threadPool = new TestThreadPool(getTestName());
+        clusterService = clusterServiceWith(Settings.EMPTY);
+        handler = handlerOn(clusterService);
+    }
+
+    private ClusterService clusterServiceWith(Settings settings) {
+        Set<Setting<?>> registered = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        registered.add(RestEsqlStreamQueryAction.STREAM_DEFAULT_KEEP_ALIVE_SETTING);
+        registered.add(RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING);
+        return ClusterServiceUtils.createClusterService(threadPool, new ClusterSettings(settings, registered));
+    }
+
+    private static RestEsqlStreamQueryAction handlerOn(ClusterService clusterService) {
+        return handlerOn(clusterService, () -> true);
+    }
+
+    private static RestEsqlStreamQueryAction handlerOn(ClusterService clusterService, BooleanSupplier batchIndexingSupported) {
+        return new RestEsqlStreamQueryAction(
+            new EsqlCapabilities.Builder(false).build(),
+            batchIndexingSupported,
+            null,
+            null,
+            null,
+            clusterService,
+            StreamMetrics.NOOP
+        );
+    }
+
+    @After
+    public void tearDownHandler() {
+        clusterService.close();
+        terminate(threadPool);
+    }
 
     public void testRoute() {
         assertThat(handler.getName(), equalTo("esql_stream_query"));
@@ -59,15 +117,72 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         esqlRequest.columnar(true);
         expectThrows(IllegalArgumentException.class, containsString("columnar"), () -> {
             RestRequest request = requestWithParams(Map.of());
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                null,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
+    }
+
+    public void testStreamQueryCarriesTheClientOfTheRequest() throws Exception {
+        String userAgent = "curl/8.7.1";
+        RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withHeaders(
+            new HashMap<>(Map.of("User-Agent", List.of(userAgent)))
+        ).withContent(new BytesArray("{\"query\": \"FROM idx\"}"), XContentType.JSON).build();
+        AtomicReference<ActionRequest> executed = new AtomicReference<>();
+        NoOpNodeClient client = new NoOpNodeClient(threadPool) {
+            @Override
+            public <Request extends ActionRequest, Response extends ActionResponse> Task executeAndReturnTask(
+                ActionType<Response> action,
+                Request actionRequest,
+                ActionListener<Response> listener
+            ) {
+                executed.set(actionRequest);
+                return new CancellableTask(1, "transport", action.name(), "", TaskId.EMPTY_TASK_ID, Map.of());
+            }
+
+            @Override
+            public String getLocalNodeId() {
+                return "node";
+            }
+        };
+        RestEsqlStreamQueryAction handlerWithProject = new RestEsqlStreamQueryAction(
+            new EsqlCapabilities.Builder(false).build(),
+            () -> true,
+            null,
+            null,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+            clusterService,
+            StreamMetrics.NOOP
+        );
+
+        handlerWithProject.handleRequest(request, new FakeRestChannel(request, true), client);
+
+        assertThat(((EsqlQueryRequest) executed.get()).directClient(), equalTo(DirectClient.CURL));
     }
 
     public void testFormatMustBeNdjson() {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         expectThrows(IllegalArgumentException.class, allOf(containsString("ndjson"), containsString("csv")), () -> {
             RestRequest request = requestWithParams(Map.of("format", "csv"));
-            RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+            RestEsqlStreamQueryAction.streamingChannelConsumer(
+                esqlRequest,
+                StreamOptions.NONE,
+                null,
+                request,
+                null,
+                null,
+                null,
+                null,
+                StreamMetrics.NOOP
+            );
         });
     }
 
@@ -93,7 +208,17 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         EsqlQueryRequest esqlRequest = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         Map<String, String> params = Map.of("allow_partial_results", "" + allowPartial);
         RestRequest request = requestWithParams(params);
-        RestEsqlStreamQueryAction.streamingChannelConsumer(esqlRequest, StreamOptions.NONE, request, null, null, null, null);
+        RestEsqlStreamQueryAction.streamingChannelConsumer(
+            esqlRequest,
+            StreamOptions.NONE,
+            null,
+            request,
+            null,
+            null,
+            null,
+            null,
+            StreamMetrics.NOOP
+        );
         assertThat(esqlRequest.allowPartialResults(), equalTo(allowPartial));
     }
 
@@ -174,6 +299,14 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
         assertThat(parsed.options(), equalTo(new StreamOptions(StreamOptions.Store.NONE, 10, 1024)));
     }
 
+    public void testKeepAliveIsParsed() throws IOException {
+        assertThat(
+            parseStream("{\"query\": \"FROM idx\", \"keep_alive\": \"2h\"}").request().keepAlive(),
+            equalTo(TimeValue.timeValueHours(2))
+        );
+        assertNull(parseStream("{\"query\": \"FROM idx\"}").request().keepAlive());
+    }
+
     public void testStoreIsKeptInTheOptions() throws IOException {
         assertThat(
             parseStream("{\"query\": \"FROM idx\", \"store\": \"none\", \"max_rows\": 10}").options().store(),
@@ -213,13 +346,7 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
 
     public void testStoreIsRejectedWhenBatchIndexingIsNotSupported() {
         assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
-        RestEsqlStreamQueryAction unsupported = new RestEsqlStreamQueryAction(
-            new EsqlCapabilities.Builder(false).build(),
-            () -> false,
-            null,
-            null,
-            null
-        );
+        RestEsqlStreamQueryAction unsupported = handlerOn(clusterService, () -> false);
         StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
         RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(
             new BytesArray("{\"query\": \"FROM idx\", \"store\": \"" + store + "\"}"),
@@ -231,6 +358,60 @@ public class RestEsqlStreamQueryActionTests extends ESTestCase {
             equalTo("[store] set to [" + store + "] requires batch indexing"),
             () -> unsupported.handleRequest(request, new FakeRestChannel(request, true), null)
         );
+    }
+
+    public void testKeepAliveAboveTheMaximumIsRejected() throws IOException {
+        assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
+        Settings settings = Settings.builder().put(RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING.getKey(), "2h").build();
+        try (ClusterService configured = clusterServiceWith(settings)) {
+            RestEsqlStreamQueryAction bounded = handlerOn(configured);
+            StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
+
+            assertNotNull(bounded.prepareRequest(storedRequest(store, "2h"), null));
+            expectThrows(
+                IllegalArgumentException.class,
+                containsString("Keep alive for request (3h) is too large"),
+                () -> bounded.prepareRequest(storedRequest(store, "3h"), null)
+            );
+        }
+    }
+
+    public void testKeepAliveIsNotLimitedByDefault() throws IOException {
+        assumeTrue("the stored modes need the feature flag", EsqlStreamResultsIndexDescriptor.FEATURE_FLAG.isEnabled());
+        StreamOptions.Store store = randomFrom(StreamOptions.Store.OVERFLOW, StreamOptions.Store.ALL);
+        assertNotNull(handler.prepareRequest(storedRequest(store, "30d"), null));
+    }
+
+    public void testDefaultKeepAliveMustNotExceedTheMaximum() {
+        Settings settings = Settings.builder()
+            .put(RestEsqlStreamQueryAction.STREAM_DEFAULT_KEEP_ALIVE_SETTING.getKey(), "2h")
+            .put(RestEsqlStreamQueryAction.STREAM_MAX_KEEP_ALIVE_SETTING.getKey(), "1h")
+            .build();
+        expectThrows(
+            IllegalArgumentException.class,
+            containsString("must not exceed"),
+            () -> RestEsqlStreamQueryAction.STREAM_DEFAULT_KEEP_ALIVE_SETTING.get(settings)
+        );
+    }
+
+    public void testKeepAliveIsRejectedWhenNothingIsStored() {
+        RestRequest request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(
+            new BytesArray("{\"query\": \"FROM idx\", \"keep_alive\": \"2h\"}"),
+            XContentType.JSON
+        ).build();
+
+        expectThrows(
+            IllegalArgumentException.class,
+            equalTo("[keep_alive] requires [store] to be [overflow] or [all]"),
+            () -> handler.handleRequest(request, new FakeRestChannel(request, true), null)
+        );
+    }
+
+    private static RestRequest storedRequest(StreamOptions.Store store, String keepAlive) {
+        return new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withContent(
+            new BytesArray("{\"query\": \"FROM idx\", \"store\": \"" + store + "\", \"keep_alive\": \"" + keepAlive + "\"}"),
+            XContentType.JSON
+        ).build();
     }
 
     public void testUnknownStoreIsRejected() {

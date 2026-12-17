@@ -231,12 +231,13 @@ public class EscfBulkWriterTests extends ESTestCase {
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 for (int i = 0; i < count; i++) {
-                    EscfRowBuffer row = batch.beginRow();
+                    EscfRowBuffer row = builder.beginRow();
                     row.longField("value", first + i);
                     row.finishRow();
-                    batch.commit(0);
+                    builder.commit(0);
                 }
             }
 
@@ -256,13 +257,14 @@ public class EscfBulkWriterTests extends ESTestCase {
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 long[] values = new long[] { id, id + 1 };
                 byte[] packed = SourceBatchEncodeHelper.packFixedArray(SourceValueType.LONG, values, new Object[2], 2);
-                EscfRowBuffer row = batch.beginRow();
+                EscfRowBuffer row = builder.beginRow();
                 row.arrayField("value", SourceValueType.FIXED_ARRAY, packed);
                 row.finishRow();
-                batch.commit(0);
+                builder.commit(0);
             }
 
             @Override
@@ -280,6 +282,23 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(0, ONE_MB));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, 0));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET + 1));
+    }
+
+    public void testBatchIsWrittenByRowOrByColumn() {
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byColumn().column("value").addLong(1L);
+            batch.byColumn().commitRows(1);
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byRow);
+            assertThat(e.getMessage(), equalTo("rows written by row to a batch written by column"));
+            try (EscfBatch built = batch.build()) {
+                assertThat(built.docCount(), equalTo(1));
+            }
+        }
+        try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler)) {
+            batch.byRow();
+            IllegalStateException e = expectThrows(IllegalStateException.class, batch::byColumn);
+            assertThat(e.getMessage(), equalTo("rows written by column to a batch written by row"));
+        }
     }
 
     public void testDefaultPolicyFollowsIndexingPressure() {
@@ -419,7 +438,7 @@ public class EscfBulkWriterTests extends ESTestCase {
         assertThat(contextBytes, greaterThan(0L));
         EscfBulkWriter.Rows rows = page(0, between(1, 100));
         long expected;
-        try (EscfBatchBuilder reference = new EscfBatchBuilder(recycler)) {
+        try (EscfBulkWriter.Batch reference = new EscfBulkWriter.Batch(recycler)) {
             rows.append(reference);
             expected = reference.ramBytesUsed();
         }
@@ -1269,7 +1288,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     throw new IOException("unwritable");
                 }
 
@@ -1296,7 +1315,7 @@ public class EscfBulkWriterTests extends ESTestCase {
                 }
 
                 @Override
-                public void append(EscfBatchBuilder batch) throws IOException {
+                public void append(EscfBulkWriter.Batch batch) throws IOException {
                     rows.append(batch);
                 }
 

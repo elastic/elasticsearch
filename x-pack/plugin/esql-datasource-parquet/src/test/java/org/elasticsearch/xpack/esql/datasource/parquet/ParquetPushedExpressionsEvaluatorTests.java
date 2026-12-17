@@ -69,13 +69,17 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Not
 import org.junit.Before;
 
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.IntPredicate;
+import java.util.stream.IntStream;
 
 /**
  * Tests for the evaluateFilter path in {@link ParquetPushedExpressions}, which evaluates
@@ -2093,6 +2097,184 @@ public class ParquetPushedExpressionsEvaluatorTests extends ESTestCase {
                 assertEquals("automaton should be compiled exactly once after iteration " + i, 1, pushed.automatonCacheSizeForTesting());
             }
         }
+    }
+
+    // ---- IN literal sets are built once per expression and block type, not per batch ----
+
+    public void testInLiteralSetBuiltOnceAcrossBatchesAndSharedWithNot() {
+        Block block = blockFactory.newLongArrayVector(new long[] { 1L, 2L, 3L, 4L, 5L }, 5).asBlock();
+        Map<String, Block> blocks = Map.of("x", block);
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), longLiterals(2L, 4L));
+        Expression not = new Not(Source.EMPTY, in);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in, not));
+        for (int i = 0; i < 3; i++) {
+            assertArrayEquals(
+                new int[] { 1, 3 },
+                pushed.evaluateExpressions(List.of(in), blocks, 5, new WordMask(), null).survivingPositions()
+            );
+            assertArrayEquals(
+                new int[] { 0, 2, 4 },
+                pushed.evaluateExpressions(List.of(not), blocks, 5, new WordMask(), null).survivingPositions()
+            );
+            assertEquals(1, pushed.inLiteralsCacheSizeForTesting());
+            assertEquals(1, pushed.inLiteralSetBuildsForTesting());
+        }
+    }
+
+    public void testInLiteralSetSameResultsOnPlainAndDictionaryPages() {
+        String[] dict = new String[64];
+        List<Expression> items = new ArrayList<>();
+        Set<Integer> wanted = new HashSet<>();
+        for (int i = 0; i < dict.length; i++) {
+            dict[i] = "v" + i;
+            if (i % 3 == 0) {
+                items.add(lit(new BytesRef(dict[i]), DataType.KEYWORD));
+                wanted.add(i);
+            }
+        }
+        for (int i = 0; i < 500; i++) {
+            items.add(lit(new BytesRef("miss" + i), DataType.KEYWORD));
+        }
+        int rows = 4 * dict.length;
+        int[] ordinals = new int[rows];
+        List<Integer> expected = new ArrayList<>();
+        for (int i = 0; i < rows; i++) {
+            ordinals[i] = randomIntBetween(0, dict.length - 1);
+            if (wanted.contains(ordinals[i])) {
+                expected.add(i);
+            }
+        }
+        Expression in = new In(Source.EMPTY, attr("s", DataType.KEYWORD), items);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in));
+        int[] expectedRows = expected.stream().mapToInt(Integer::intValue).toArray();
+        try (OrdinalBytesRefBlock ordinal = ordinalBlock(dict, ordinals, null); var builder = blockFactory.newBytesRefBlockBuilder(rows)) {
+            for (int ord : ordinals) {
+                builder.appendBytesRef(new BytesRef(dict[ord]));
+            }
+            try (Block plain = builder.build()) {
+                Map<Expression, boolean[]> dictCache = new IdentityHashMap<>();
+                for (int i = 0; i < 2; i++) {
+                    assertArrayEquals(expectedRows, survivors(pushed, Map.of("s", plain), rows, null));
+                    assertArrayEquals(expectedRows, survivors(pushed, Map.of("s", ordinal), rows, dictCache));
+                }
+            }
+        }
+        assertEquals(1, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testInLiteralSetPerBlockType() {
+        // The same instance may meet the IN on another block type; each type's set is built once and kept, so
+        // alternating types never rebuild.
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), longLiterals(2L, 4L));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in));
+        Block ints = blockFactory.newIntArrayVector(new int[] { 1, 2, 3, 4 }, 4).asBlock();
+        Block longs = blockFactory.newLongArrayVector(new long[] { 4L, 3L, 2L, 1L }, 4).asBlock();
+        for (int i = 0; i < 2; i++) {
+            assertArrayEquals(new int[] { 1, 3 }, survivors(pushed, Map.of("x", ints), 4, null));
+            assertArrayEquals(new int[] { 0, 2 }, survivors(pushed, Map.of("x", longs), 4, null));
+        }
+        assertEquals(1, pushed.inLiteralsCacheSizeForTesting());
+        assertEquals(2, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testInLiteralSetConcurrentBatches() {
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), longLiterals(2L, 4L));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in));
+        Block ints = blockFactory.newIntArrayVector(new int[] { 1, 2, 3, 4 }, 4).asBlock();
+        Block longs = blockFactory.newLongArrayVector(new long[] { 4L, 3L, 2L, 1L }, 4).asBlock();
+        runInParallel(8, t -> {
+            for (int i = 0; i < 100; i++) {
+                boolean useInts = (t + i) % 2 == 0;
+                int[] actual = survivors(pushed, Map.of("x", useInts ? ints : longs), 4, null);
+                assertArrayEquals(useInts ? new int[] { 1, 3 } : new int[] { 0, 2 }, actual);
+            }
+        });
+        // Racing first uses may build a set more than once, so only the entry count is exact here.
+        assertEquals(1, pushed.inLiteralsCacheSizeForTesting());
+    }
+
+    public void testInLiteralSetAfterAllNullBatch() {
+        // ConstantNullBlock is an IntBlock too: an all-null batch first must not build (and fail on) an int set.
+        Expression in = new In(Source.EMPTY, attr("s", DataType.KEYWORD), List.of(lit(new BytesRef("b"), DataType.KEYWORD)));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in));
+        try (Block nulls = blockFactory.newConstantNullBlock(3); var builder = blockFactory.newBytesRefBlockBuilder(3)) {
+            assertArrayEquals(new int[0], survivors(pushed, Map.of("s", nulls), 3, null));
+            assertEquals(0, pushed.inLiteralSetBuildsForTesting());
+            builder.appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("b")).appendBytesRef(new BytesRef("c"));
+            try (Block block = builder.build()) {
+                assertArrayEquals(new int[] { 1 }, survivors(pushed, Map.of("s", block), 3, null));
+            }
+        }
+        assertEquals(1, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testDeclinedInStaysDeclinedAcrossBatches() {
+        Block block = blockFactory.newLongArrayVector(new long[] { 1L, 2L, 3L }, 3).asBlock();
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), List.of(lit(2L, DataType.LONG), attr("y", DataType.LONG)));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in));
+        for (int i = 0; i < 2; i++) {
+            assertNull(pushed.evaluateFilter(Map.of("x", block), 3, new WordMask()));
+        }
+        assertEquals(1, pushed.inLiteralsCacheSizeForTesting());
+        assertEquals(0, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testMvIntersectsLiteralSetBuiltOnceApartFromIn() {
+        Block block = blockFactory.newLongArrayVector(new long[] { 10L, 20L, 30L }, 3).asBlock();
+        Expression mv = new MvIntersects(Source.EMPTY, attr("x", DataType.LONG), new Literal(Source.EMPTY, List.of(20L), DataType.LONG));
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), longLiterals(10L, 20L));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(mv, in));
+        for (int i = 0; i < 3; i++) {
+            assertArrayEquals(new int[] { 1 }, survivors(pushed, Map.of("x", block), 3, null));
+        }
+        assertEquals(2, pushed.inLiteralsCacheSizeForTesting());
+        assertEquals(2, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testInLiteralSetDoubleAndBoolean() {
+        Expression d = new In(Source.EMPTY, attr("d", DataType.DOUBLE), List.of(lit(1.5, DataType.DOUBLE), lit(-0.0, DataType.DOUBLE)));
+        Expression b = new In(Source.EMPTY, attr("b", DataType.BOOLEAN), List.of(lit(true, DataType.BOOLEAN)));
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(d, b));
+        Map<String, Block> blocks = Map.of(
+            "d",
+            blockFactory.newDoubleArrayVector(new double[] { 1.5, 0.0, -0.0, 2.0 }, 4).asBlock(),
+            "b",
+            blockFactory.newBooleanArrayVector(new boolean[] { true, true, true, false }, 4).asBlock()
+        );
+        for (int i = 0; i < 2; i++) {
+            assertArrayEquals(new int[] { 0, 2 }, survivors(pushed, blocks, 4, null));
+        }
+        assertEquals(2, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    public void testAllNullLiteralsStayDeclinedAcrossBatches() {
+        Block block = blockFactory.newLongArrayVector(new long[] { 1L, 2L, 3L }, 3).asBlock();
+        Expression in = new In(Source.EMPTY, attr("x", DataType.LONG), List.of(lit(null, DataType.LONG)));
+        Expression mv = new MvIntersects(
+            Source.EMPTY,
+            attr("x", DataType.LONG),
+            new Literal(Source.EMPTY, Arrays.asList((Object) null), DataType.LONG)
+        );
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(in, mv));
+        for (int i = 0; i < 2; i++) {
+            assertNull(pushed.evaluateFilter(Map.of("x", block), 3, new WordMask()));
+        }
+        assertEquals(2, pushed.inLiteralsCacheSizeForTesting());
+        assertEquals(0, pushed.inLiteralSetBuildsForTesting());
+    }
+
+    private static List<Expression> longLiterals(long... values) {
+        return Arrays.stream(values).mapToObj(v -> (Expression) lit(v, DataType.LONG)).toList();
+    }
+
+    private static int[] survivors(
+        ParquetPushedExpressions pushed,
+        Map<String, Block> blocks,
+        int rows,
+        @Nullable Map<Expression, boolean[]> dictCache
+    ) {
+        WordMask mask = pushed.evaluateExpressions(pushed.expressions(), blocks, rows, new WordMask(), dictCache);
+        return mask == null ? IntStream.range(0, rows).toArray() : mask.survivingPositions();
     }
 
     public void testWildcardLikeUtf8Bytes() {

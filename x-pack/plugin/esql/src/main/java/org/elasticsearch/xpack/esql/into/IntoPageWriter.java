@@ -34,7 +34,6 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.MapperException;
@@ -703,8 +702,8 @@ public final class IntoPageWriter {
         }
 
         @Override
-        public void append(EscfBatchBuilder batch) {
-            PageToEscfBatch.append(batch, page, columns, types, idColumnPosition, rows);
+        public void append(EscfBulkWriter.Batch batch) {
+            PageToEscfBatch.append(batch.byColumn(), page, columns, types, idColumnPosition, rows);
         }
 
         @Override

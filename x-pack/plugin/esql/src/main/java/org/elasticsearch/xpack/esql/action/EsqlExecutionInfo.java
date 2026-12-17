@@ -29,6 +29,7 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.ToXContentFragment;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshot;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -142,6 +143,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     // Project routing telemetry — coordinator-only, not serialized
     private transient ProjectRoutingRequestInfo projectRoutingInfo;
+    // coordinator only, not serialized
+    private transient volatile QuerySnapshot querySnapshot;
     /**
      * Request-breaker reservation for external-datasource planning. Coordinator-only, like the other transient
      * fields on this class: {@link #writeTo} does not write it and {@link #EsqlExecutionInfo(StreamInput)} does
@@ -382,6 +385,18 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     public DriverCompletionInfo failedWork() {
         DriverCompletionInfo.AtomicAccumulator accumulator = failedWork.get();
         return accumulator == null ? DriverCompletionInfo.EMPTY : accumulator.finish();
+    }
+
+    /**
+     * The snapshot every execution of the query reads, or {@code null} if each reads the latest version of its indices.
+     */
+    @Nullable
+    public QuerySnapshot querySnapshot() {
+        return querySnapshot;
+    }
+
+    public void querySnapshot(QuerySnapshot querySnapshot) {
+        this.querySnapshot = querySnapshot;
     }
 
     /** Sets the cap on the CPU time of the query, in nanoseconds, or {@code -1} for none. Not serialized. */
@@ -810,9 +825,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     /**
      * Fires all registered stop hooks and returns {@code true} if at least one hook reported that it cut a
-     * live unit of work. Callers can use this to decide whether STOP truncated the query (and therefore
-     * the response should be flagged {@code is_partial=true}) or whether STOP merely raced with natural
-     * completion (in which case the response is honestly complete).
+     * live unit of work, in which case STOP truncated the query and the response is {@link #markPartial marked partial};
+     * otherwise STOP merely raced with natural completion (and the response is honestly complete).
      * <p>
      * No wrapping try/catch here: today's hooks are {@code Driver::runStopHooks} which delegates to
      * {@link org.elasticsearch.compute.operator.DriverContext#runStopHooks()}, and that already isolates
@@ -827,6 +841,9 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         }
         if (anyCut) {
             stopCutLiveWork = true;
+            // marked here, as addStopHook does, not by the caller later: the cut driver may complete the query meanwhile.
+            // It still follows the cut, so the window is narrowed, not closed.
+            markPartial();
         }
         // Re-read after the loop: a concurrent {@link #addStopHook} can consume a one-shot
         // transition and set the sticky bit after the snapshot above.

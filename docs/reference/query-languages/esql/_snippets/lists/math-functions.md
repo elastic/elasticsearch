@@ -28,7 +28,7 @@
 * [`CEIL`](../../functions-operators/math-functions/ceil.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/ceil.md
   :::
-* [`COPY_SIGN`](../../functions-operators/math-functions/copy_sign.md) {applies_to}`stack: ga 9.1`
+* [`COPY_SIGN`](../../functions-operators/math-functions/copy_sign.md) {applies_to}`stack: ga 9.1` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/copy_sign.md
   :::
 * [`COS`](../../functions-operators/math-functions/cos.md)
@@ -67,7 +67,7 @@
 * [`ROUND_TO`](../../functions-operators/math-functions/round_to.md) {applies_to}`stack: preview 9.1` {applies_to}`serverless: preview`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/round_to.md
   :::
-* [`SCALB`](../../functions-operators/math-functions/scalb.md) {applies_to}`stack: ga 9.1`
+* [`SCALB`](../../functions-operators/math-functions/scalb.md) {applies_to}`stack: ga 9.1` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/scalb.md
   :::
 * [`SIGNUM`](../../functions-operators/math-functions/signum.md)

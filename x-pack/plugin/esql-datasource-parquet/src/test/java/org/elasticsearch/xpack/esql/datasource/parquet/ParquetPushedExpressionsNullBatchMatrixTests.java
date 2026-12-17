@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -233,7 +234,9 @@ public class ParquetPushedExpressionsNullBatchMatrixTests extends ESTestCase {
         GREATER_THAN_OR_EQUAL,
         IN,
         RANGE,
-        NOT_EQUALS_VIA_NOT;
+        NOT_EQUALS_VIA_NOT,
+        CIDR_MATCH,
+        NOT_CIDR_MATCH_VIA_NOT;
 
         Expression build(Attribute field, Object literal, DataType type) {
             Literal value = new Literal(Source.EMPTY, literal, type);
@@ -255,6 +258,15 @@ public class ParquetPushedExpressionsNullBatchMatrixTests extends ESTestCase {
                     ZoneOffset.UTC
                 );
                 case NOT_EQUALS_VIA_NOT -> new Not(Source.EMPTY, new Equals(Source.EMPTY, field, value, null));
+                case CIDR_MATCH -> new CIDRMatch(
+                    Source.EMPTY,
+                    field,
+                    List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+                );
+                case NOT_CIDR_MATCH_VIA_NOT -> new Not(
+                    Source.EMPTY,
+                    new CIDRMatch(Source.EMPTY, field, List.of(new Literal(Source.EMPTY, new BytesRef("10.0.0.0/8"), DataType.KEYWORD)))
+                );
             };
         }
     }

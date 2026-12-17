@@ -84,6 +84,7 @@ import java.io.InputStream;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Date;
@@ -107,7 +108,11 @@ import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_INDEX_HID
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_REPLICAS;
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_NUMBER_OF_SHARDS;
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_VERSION_CREATED;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.core.IsEqual.equalTo;
@@ -473,6 +478,58 @@ public class AutodetectProcessManagerTests extends ESTestCase {
         manager.vacateOpenJobsOnThisNode();
         assertEquals(0, manager.numberOfOpenJobs());
         verify(autodetectCommunicator).setVacating(true);
+    }
+
+    public void testVacateGivenLimitShouldVacateAtMostLimitJobsAndCallBackForEach() {
+        ExecutorService executorService = mock(ExecutorService.class);
+        doAnswer(invocationOnMock -> {
+            ((Runnable) invocationOnMock.getArguments()[0]).run();
+            return null;
+        }).when(executorService).execute(any(Runnable.class));
+        when(threadPool.executor(anyString())).thenReturn(executorService);
+        AutodetectProcessManager manager = createSpyManager();
+
+        for (int i = 0; i < 3; i++) {
+            String jobId = "job-" + i;
+            doAnswer(invocationOnMock -> {
+                ActionListener<Job> listener = invocationOnMock.getArgument(1);
+                listener.onResponse(createJobDetails(jobId));
+                return null;
+            }).when(jobManager).getJob(eq(jobId), any());
+            JobTask jobTask = mock(JobTask.class);
+            when(jobTask.getJobId()).thenReturn(jobId);
+            when(jobTask.getAllocationId()).thenReturn((long) i);
+            // Mirrors JobTask: triggerVacate succeeds once and isVacating reports it afterwards.
+            AtomicBoolean vacating = new AtomicBoolean();
+            when(jobTask.triggerVacate()).thenAnswer(invocation -> vacating.compareAndSet(false, true));
+            when(jobTask.isVacating()).thenAnswer(invocation -> vacating.get());
+            manager.openJob(jobTask, clusterState, TEST_REQUEST_TIMEOUT, (e, b) -> {});
+            manager.processData(
+                jobTask,
+                analysisRegistry,
+                createInputStream(""),
+                randomFrom(XContentType.values()),
+                mock(DataLoadParams.class),
+                (dataCounts1, e) -> {}
+            );
+        }
+        assertEquals(3, manager.numberOfOpenJobs());
+        assertEquals(3, manager.numberOfJobsNotYetVacating());
+
+        List<String> calledBack = new ArrayList<>();
+        List<String> vacated = manager.vacateOpenJobsOnThisNode(2, calledBack::add);
+        assertThat(vacated, hasSize(2));
+        assertThat(calledBack, equalTo(vacated));
+        assertEquals(1, manager.numberOfOpenJobs());
+        assertEquals(1, manager.numberOfJobsNotYetVacating());
+
+        List<String> vacatedNext = manager.vacateOpenJobsOnThisNode(2, calledBack::add);
+        assertThat(vacatedNext, hasSize(1));
+        assertThat(vacatedNext.get(0), not(in(vacated)));
+        assertEquals(0, manager.numberOfOpenJobs());
+        assertEquals(0, manager.numberOfJobsNotYetVacating());
+        assertThat(manager.vacateOpenJobsOnThisNode(2, calledBack::add), empty());
+        assertThat(calledBack, hasSize(3));
     }
 
     public void testCanCloseClosingJob() throws Exception {

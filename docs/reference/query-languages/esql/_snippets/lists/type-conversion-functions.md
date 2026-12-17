@@ -10,7 +10,7 @@
 * [`TO_CARTESIANSHAPE`](../../functions-operators/type-conversion-functions/to_cartesianshape.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_cartesianshape.md
   :::
-* [`TO_COUNTER`](../../functions-operators/type-conversion-functions/to_counter.md) {applies_to}`stack: ga 9.5`
+* [`TO_COUNTER`](../../functions-operators/type-conversion-functions/to_counter.md) {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_counter.md
   :::
 * [`TO_DATEPERIOD`](../../functions-operators/type-conversion-functions/to_dateperiod.md)
@@ -37,10 +37,10 @@
 * [`TO_DOUBLE_RANGE`](../../functions-operators/type-conversion-functions/to_double_range.md) {applies_to}`stack: preview 9.6.0` {applies_to}`serverless: preview`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_double_range.md
   :::
-* [`TO_EXPONENTIAL_HISTOGRAM`](../../functions-operators/type-conversion-functions/to_exponential_histogram.md) {applies_to}`stack: ga 9.4`
+* [`TO_EXPONENTIAL_HISTOGRAM`](../../functions-operators/type-conversion-functions/to_exponential_histogram.md) {applies_to}`stack: ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_exponential_histogram.md
   :::
-* [`TO_GAUGE`](../../functions-operators/type-conversion-functions/to_gauge.md) {applies_to}`stack: ga 9.5`
+* [`TO_GAUGE`](../../functions-operators/type-conversion-functions/to_gauge.md) {applies_to}`stack: ga 9.5` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_gauge.md
   :::
 * [`TO_GEOHASH`](../../functions-operators/type-conversion-functions/to_geohash.md) {applies_to}`stack: preview` {applies_to}`serverless: preview`
@@ -76,7 +76,7 @@
 * [`TO_STRING`](../../functions-operators/type-conversion-functions/to_string.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_string.md
   :::
-* [`TO_TDIGEST`](../../functions-operators/type-conversion-functions/to_tdigest.md) {applies_to}`stack: preview 9.3, ga 9.4`
+* [`TO_TDIGEST`](../../functions-operators/type-conversion-functions/to_tdigest.md) {applies_to}`stack: preview 9.3, ga 9.4` {applies_to}`serverless: ga`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/to_tdigest.md
   :::
 * [`TO_TEXT`](../../functions-operators/type-conversion-functions/to_text.md) {applies_to}`stack: preview =9.5, ga 9.6+` {applies_to}`serverless: ga`

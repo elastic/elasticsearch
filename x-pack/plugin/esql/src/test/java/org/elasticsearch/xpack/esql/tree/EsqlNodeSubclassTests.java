@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.tree.SourceTests;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -678,6 +679,15 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == EsField.class) {
             return randomEsField(4);
+        }
+        if (argClass == NestedEsField.class) {
+            return new NestedEsField(
+                new EsField(randomAlphaOfLength(5), DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of(
+                    randomAlphaOfLength(5),
+                    new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+                )
+            );
         }
         if (argClass == DatasetField.class) {
             return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));

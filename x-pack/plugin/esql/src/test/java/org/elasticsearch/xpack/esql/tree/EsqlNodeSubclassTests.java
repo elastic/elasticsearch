@@ -52,6 +52,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -677,6 +678,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == EsField.class) {
             return randomEsField(4);
+        }
+        if (argClass == DatasetField.class) {
+            return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));
         }
         if (argClass == EsIndex.class) {
             return randomEsIndex();

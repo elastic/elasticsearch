@@ -1,0 +1,5 @@
+area: Codec
+issues: []
+pr: 170349
+summary: "ColumNAR: align chunks on block windows"
+type: enhancement

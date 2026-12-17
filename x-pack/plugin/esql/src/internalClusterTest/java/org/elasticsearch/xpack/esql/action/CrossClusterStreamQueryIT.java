@@ -9,7 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.Strings;
-import org.elasticsearch.compute.operator.PageStreamPublisher;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -47,17 +47,12 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
             "FROM " + LOCAL_INDEX + "," + REMOTE_CLUSTER_1 + ":" + REMOTE_INDEX + " | KEEP const, v"
         );
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(
-            client(LOCAL_CLUSTER),
-            source,
-            subscriber,
-            true
-        );
+        StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber, true);
 
-        assertThat("nullColumns must be set when dropNullColumns=true", resultStream.nullColumns(), notNullValue());
-        int constIndex = indexOfColumn(resultStream, "const");
+        assertThat("nullColumns must be set when dropNullColumns=true", header.nullColumns(), notNullValue());
+        int constIndex = indexOfColumn(header, "const");
         assertNotEquals("const must be present in the output columns", -1, constIndex);
-        assertFalse("const must not be marked null — it is populated on " + REMOTE_CLUSTER_1, resultStream.nullColumns()[constIndex]);
+        assertFalse("const must not be marked null — it is populated on " + REMOTE_CLUSTER_1, header.nullColumns()[constIndex]);
     }
 
     public void testDropNullColumnsDropsFieldEmptyOnAllClusters() throws Exception {
@@ -66,20 +61,15 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
             "FROM " + LOCAL_INDEX + "," + REMOTE_CLUSTER_1 + ":" + REMOTE_INDEX + " | KEEP const, v"
         );
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(
-            client(LOCAL_CLUSTER),
-            source,
-            subscriber,
-            true
-        );
+        StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber, true);
 
-        assertThat("nullColumns must be set when dropNullColumns=true", resultStream.nullColumns(), notNullValue());
-        int constIndex = indexOfColumn(resultStream, "const");
-        int vIndex = indexOfColumn(resultStream, "v");
+        assertThat("nullColumns must be set when dropNullColumns=true", header.nullColumns(), notNullValue());
+        int constIndex = indexOfColumn(header, "const");
+        int vIndex = indexOfColumn(header, "v");
         assertNotEquals("const must be present in the output columns", -1, constIndex);
         assertNotEquals("v must be present in the output columns", -1, vIndex);
-        assertTrue("const must be marked null — it is empty on all clusters", resultStream.nullColumns()[constIndex]);
-        assertFalse("v must not be marked null — it is populated on all clusters", resultStream.nullColumns()[vIndex]);
+        assertTrue("const must be marked null — it is empty on all clusters", header.nullColumns()[constIndex]);
+        assertFalse("v must not be marked null — it is populated on all clusters", header.nullColumns()[vIndex]);
     }
 
     public void testDropNullColumnsViewOverRemoteIndexKeepsColumn() throws Exception {
@@ -100,17 +90,12 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
 
         EsqlQueryRequest source = EsqlQueryRequest.syncEsqlQueryRequest("FROM " + viewName + " | KEEP const, v");
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(
-            client(LOCAL_CLUSTER),
-            source,
-            subscriber,
-            true
-        );
+        StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber, true);
 
-        assertThat("nullColumns must be set when dropNullColumns=true", resultStream.nullColumns(), notNullValue());
-        int constIndex = indexOfColumn(resultStream, "const");
+        assertThat("nullColumns must be set when dropNullColumns=true", header.nullColumns(), notNullValue());
+        int constIndex = indexOfColumn(header, "const");
         assertNotEquals("const must be present in the output columns", -1, constIndex);
-        assertFalse("const must not be marked null — it is populated on " + REMOTE_CLUSTER_1, resultStream.nullColumns()[constIndex]);
+        assertFalse("const must not be marked null — it is populated on " + REMOTE_CLUSTER_1, header.nullColumns()[constIndex]);
     }
 
     @SuppressWarnings("unchecked")
@@ -121,13 +106,9 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
         source.includeCCSMetadata(true);
 
         StreamQueryTestUtils.CountingStreamSubscriber subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        EsqlStreamQueryAction.ResultStream resultStream = StreamQueryTestUtils.executeStreamRequest(
-            client(LOCAL_CLUSTER),
-            source,
-            subscriber
-        );
+        StreamHeader header = StreamQueryTestUtils.executeStreamRequest(client(LOCAL_CLUSTER), source, subscriber);
 
-        PageStreamPublisher.StreamFooter footer = resultStream.publisher().footer();
+        StreamFooter footer = subscriber.footer;
         assertNotNull("footer must be present after the stream completes", footer);
         assertThat(footer.status(), equalTo(200));
         assertThat("clusters payload must be non-null with include_ccs_metadata=true", footer.clusters(), notNullValue());
@@ -150,9 +131,9 @@ public class CrossClusterStreamQueryIT extends AbstractCrossClusterTestCase {
         assertThat(remoteDetails, hasKey("_shards"));
     }
 
-    private static int indexOfColumn(EsqlStreamQueryAction.ResultStream resultStream, String name) {
-        for (int i = 0; i < resultStream.columns().size(); i++) {
-            if (resultStream.columns().get(i).name().equals(name)) {
+    private static int indexOfColumn(StreamHeader header, String name) {
+        for (int i = 0; i < header.columns().size(); i++) {
+            if (header.columns().get(i).name().equals(name)) {
                 return i;
             }
         }

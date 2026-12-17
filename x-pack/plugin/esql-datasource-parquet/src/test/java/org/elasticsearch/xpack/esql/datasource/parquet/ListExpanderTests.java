@@ -46,6 +46,7 @@ import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 
 public class ListExpanderTests extends ListReadTestCase {
@@ -762,6 +763,51 @@ public class ListExpanderTests extends ListReadTestCase {
         for (int batch : new int[] { 1, between(2, 9), 1000 }) {
             assertEquals(expected, expandFake(Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, defs)), rows, batch));
         }
+    }
+
+    /** Pages of a few entries do not end a batch: it is cut only to end where a row does, and by the end of the row group. */
+    public void testBatchesGoOnOverPages() {
+        int rows = between(50, 200);
+        List<Integer> reps = new ArrayList<>();
+        List<Integer> defs = new ArrayList<>();
+        for (int r = 0; r < rows; r++) {
+            int elements = between(1, 8);
+            for (int e = 0; e < elements; e++) {
+                reps.add(e == 0 ? 0 : 1);
+                defs.add(VALUE);
+            }
+        }
+        int maxEntries = between(40, 100);
+        Map<String, PageReader> pages = Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, defs));
+        Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
+        try (ListExpander expander = expander(plan(), byName, rows, 0, blockFactory)) {
+            int read = 0;
+            while (expander.nextBatch(maxEntries)) {
+                try (Expanded expanded = expander.read(blockFactory)) {
+                    read += expanded.rows().length;
+                    if (read < reps.size()) {
+                        // A row has 8 entries at most, so a row starts that close to the end of a full batch.
+                        assertThat(expanded.rows().length, greaterThan(maxEntries - 8));
+                        assertFalse(expanded.lastRowGoesOn());
+                    }
+                }
+            }
+            assertEquals(reps.size(), read);
+        }
+    }
+
+    /** Damage in a later page of a batch is found as in its first: one child has no element where the other has one. */
+    public void testDamageInALaterPageOfABatchFails() {
+        List<Integer> reps = new ArrayList<>();
+        List<Integer> defs = new ArrayList<>();
+        for (int r = 0; r < 30; r++) {
+            reps.addAll(List.of(0, 1));
+            defs.addAll(List.of(VALUE, VALUE));
+        }
+        List<Integer> damaged = new ArrayList<>(defs);
+        // Pages have 7 entries at most, so this one is not in the first page of either child.
+        damaged.set(between(20, 59), NULL_ELEMENT);
+        assertMalformed("has no element in row [", Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, damaged)), 30, 64);
     }
 
     private static PageReader cutAnywhere(List<Integer> reps, List<Integer> defs) {

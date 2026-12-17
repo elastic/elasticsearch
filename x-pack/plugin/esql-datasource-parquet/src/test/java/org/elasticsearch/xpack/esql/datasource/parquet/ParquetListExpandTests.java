@@ -24,11 +24,13 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.hadoop.metadata.ParquetMetadata;
+import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 import org.apache.parquet.io.SeekableInputStream;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.CheckedBiFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
@@ -103,7 +105,9 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * Expanding a list through {@link ParquetFormatReader#read}: files written here, and every output row compared with expanding
@@ -194,7 +198,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 IllegalStateException.class,
                 () -> reader(X).withPushedFilter(filter).read(storage(file), context(List.of("id", "items.x"), 7))
             );
-            assertEquals("a filter on [" + field + "] cannot be pushed to a read that expands it", refused.getMessage());
+            assertEquals("a filter on [" + field + "] cannot be pushed to a read that expands [items]", refused.getMessage());
         }
     }
 
@@ -687,6 +691,58 @@ public class ParquetListExpandTests extends ESTestCase {
         for (int batchSize : new int[] { 3, 1000 }) {
             assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onId, policy));
             assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onIdAndCode, policy));
+        }
+    }
+
+    /** A dropped row is one error when its list is null or empty, and one for each entry otherwise, a null element included. */
+    public void testErrorsOfDroppedRowsWithoutElements() throws IOException {
+        Elem elem = new Elem(1L, "s");
+        List<List<Elem>> rows = Arrays.asList(
+            List.of(elem, elem),
+            null,
+            List.of(),
+            Arrays.asList(null, elem),
+            List.of(elem, elem, elem),
+            List.of(elem)
+        );
+        byte[] file = write("standard", rows, 20_000, 50, i -> i >= 1 && i <= 3 ? "bad" : "1");
+        List<String> columns = List.of("id", "items.x", "code");
+        // With 1, the row of two entries is charged over two batches.
+        for (int batchSize : new int[] { 1, 1000 }) {
+            assertErrorsExactly(4, 6, policy -> readWithDeclaredCode(reader(X, S), columns, file, batchSize, List.of(idIn(0, 6)), policy));
+        }
+    }
+
+    /** A value outside the list that cannot be converted is handled as in a read that expands nothing, in the other two modes. */
+    public void testBadValueInAnotherColumnIsHandledAsWithoutAnExpansion() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(10, Collections.nCopies(10, new Elem(1L, "s")));
+        byte[] file = write("standard", rows, 20_000, 50, i -> i == 1 || i == 4 || i == 7 ? "bad" : "1");
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("code", DataType.LONG, true)
+        );
+        CheckedBiFunction<FormatReader, List<String>, List<String>, IOException> nulling = (reader, columns) -> drain(
+            ((ParquetFormatReader) reader.withDeclaredTypeColumns(Set.of("code"))).readRange(
+                storage(file),
+                new RangeReadContext(columns, between(3, 40), 0, file.length, schema, ErrorPolicy.PERMISSIVE, warnings::add)
+            )
+        );
+        List<String> plain = nulling.apply(new ParquetFormatReader(blockFactory), List.of("id", "code"));
+        assertEquals(IntStream.range(0, 10).mapToObj(i -> i + "," + (i == 1 || i == 4 || i == 7 ? "null" : "1")).toList(), plain);
+        // Every element is there, and the cell is null on each row of its file row.
+        List<String> repeated = plain.stream().flatMap(row -> Collections.nCopies(10, row).stream()).toList();
+        assertEquals(repeated, nulling.apply(reader(X), List.of("id", "code")));
+        for (FormatReader reader : List.of(new ParquetFormatReader(blockFactory), reader(X))) {
+            Exception e = expectThrows(
+                Exception.class,
+                () -> drain(
+                    ((ParquetFormatReader) reader.withDeclaredTypeColumns(Set.of("code"))).readRange(
+                        storage(file),
+                        new RangeReadContext(List.of("id", "code"), 16, 0, file.length, schema, ErrorPolicy.STRICT, warnings::add)
+                    )
+                )
+            );
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("[code]"));
         }
     }
 
@@ -1261,7 +1317,7 @@ public class ParquetListExpandTests extends ESTestCase {
                     IllegalStateException.class,
                     () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
                 );
-                assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands it", predicate.getMessage());
+                assertEquals("a filter on [" + name + "] cannot be pushed to a read that expands [items]", predicate.getMessage());
             }
         }
 
@@ -1271,7 +1327,7 @@ public class ParquetListExpandTests extends ESTestCase {
             IllegalStateException.class,
             () -> reader(X).withPushedFilter(raw).read(storage(file), context(List.of("id", "items.x"), 4))
         );
-        assertEquals("a filter on [items.list.element.x] cannot be pushed to a read that expands it", onChild.getMessage());
+        assertEquals("a filter on [items.list.element.x] cannot be pushed to a read that expands [items]", onChild.getMessage());
 
         // Wherever the child stands in the filter, and by the name a query uses for it too.
         var child = FilterApi.longColumn("items.list.element.x");
@@ -1296,7 +1352,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 IllegalStateException.class,
                 () -> filtered.read(storage(file), context(List.of("id", "items.x"), 4))
             );
-            assertEquals("a filter on [" + filter.getValue() + "] cannot be pushed to a read that expands it", refused.getMessage());
+            assertEquals("a filter on [" + filter.getValue() + "] cannot be pushed to a read that expands [items]", refused.getMessage());
         }
 
         // The second child is not asked for.
@@ -1308,7 +1364,7 @@ public class ParquetListExpandTests extends ESTestCase {
                     IllegalStateException.class,
                     () -> sorted.read(storage(file), context(List.of("id", "items.x"), 4))
                 );
-                assertEquals("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it", refused.getMessage());
+                assertEquals("a sort's threshold on [" + name + "] cannot be pushed to a read that expands [items]", refused.getMessage());
             }
         }
 
@@ -1359,7 +1415,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 IllegalStateException.class,
                 () -> reader.read(storage(bytes), context(List.of("items.x"), 4))
             );
-            assertEquals("a filter on [items.meta.flag] cannot be pushed to a read that expands it", e.getMessage());
+            assertEquals("a filter on [items.meta.flag] cannot be pushed to a read that expands [items]", e.getMessage());
         }
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
@@ -1451,18 +1507,101 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> columns = List.of("id", "items.x", "items.s");
         int batchSize = 100;
         List<Integer> sizes = new ArrayList<>();
+        List<String> values = new ArrayList<>();
         try (CloseableIterator<Page> pages = reader(X, S).read(storage(file), context(columns, batchSize))) {
             while (pages.hasNext()) {
                 Page page = pages.next();
                 sizes.add(page.getPositionCount());
-                page.releaseBlocks();
+                values.addAll(rowsOf(page));
             }
         }
-        assertEquals(expected(rows, columns, i -> true).size(), sizes.stream().mapToInt(Integer::intValue).sum());
-        assertEquals(expected(rows, columns, i -> true), read(reader(X, S), storage(file), context(columns, batchSize)));
+        assertEquals(expected(rows, columns, i -> true), values);
+        for (int size : sizes) {
+            assertThat(size, lessThanOrEqualTo(batchSize));
+        }
         for (int size : sizes.subList(0, sizes.size() - 1)) {
             // A row has five elements at most, so a row starts that close to the end of a full page.
             assertThat(size, greaterThan(batchSize - 5));
+        }
+    }
+
+    /** A child has the type the expansion was asked with, also when the read schema lists its name with another. */
+    public void testChildKeepsItsTypeWhenTheReadSchemaListsAnother() throws IOException {
+        List<List<Elem>> rows = randomRows(50, true);
+        byte[] file = write("standard", rows, 4, 100, i -> "c" + i);
+        List<String> columns = List.of("id", "items.x");
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("items.x", DataType.KEYWORD, true)
+        );
+        RangeReadContext ctx = new RangeReadContext(columns, 16, 0, file.length, schema, ErrorPolicy.STRICT, warnings::add);
+        List<String> values = new ArrayList<>();
+        try (CloseableIterator<Page> pages = reader(X).readRange(storage(file), ctx)) {
+            while (pages.hasNext()) {
+                Page page = pages.next();
+                assertEquals(ElementType.LONG, page.getBlock(1).elementType());
+                values.addAll(rowsOf(page));
+            }
+        }
+        assertEquals(expected(rows, columns, i -> true), values);
+    }
+
+    /** A second call names the fields to read anew: what only the first call named is refused. */
+    public void testASecondExpansionReplacesTheFirst() throws IOException {
+        List<List<Elem>> rows = randomRows(50, true);
+        byte[] file = write("standard", rows, 4, 100, i -> "c" + i);
+        FormatReader second = reader(X).withExpansion(List.of(elements("items", List.of(S))));
+        assertEquals(expected(rows, List.of("items.s"), i -> true), read(second, storage(file), context(List.of("items.s"), 16)));
+        Exception e = expectThrows(Exception.class, () -> read(second, storage(file), context(List.of("items.x"), 16)));
+        assertThat(
+            ExceptionsHelper.stackTrace(e),
+            containsString("[items.x] is a field of [items], which is expanded, and is not one of the fields to read")
+        );
+    }
+
+    /** A page that does not decompress fails the same way whichever child it is in, and so whichever call first needs it. */
+    public void testPageThatDoesNotDecompressFailsTheSameInEveryChild() throws IOException {
+        codec = CompressionCodecName.GZIP;
+        List<List<Elem>> rows = randomRows(200, false);
+        byte[] file = write("standard", rows, 4, rows.size(), i -> "c" + i);
+        for (String leaf : List.of("x", "s")) {
+            byte[] damaged = file.clone();
+            try (ParquetFileReader reader = openFile(file)) {
+                ColumnChunkMetaData chunk = reader.getRowGroups()
+                    .get(0)
+                    .getColumns()
+                    .stream()
+                    .filter(c -> c.getPath().toDotString().endsWith("." + leaf))
+                    .findFirst()
+                    .orElseThrow();
+                OffsetIndex pages = reader.readOffsetIndex(chunk);
+                int page = pages.getPageCount() / 2;
+                int end = (int) pages.getOffset(page) + pages.getCompressedPageSize(page);
+                // The checksum that ends a gzip stream.
+                for (int i = end - 8; i < end - 4; i++) {
+                    damaged[i] ^= (byte) 0xFF;
+                }
+            }
+            StorageObject storage = storage(damaged);
+            Exception e = expectThrows(
+                Exception.class,
+                () -> read(reader(X, S), storage, context(List.of("id", "items.x", "items.s"), 16))
+            );
+            String where = "in file [" + storage.path().objectName() + "]";
+            assertEquals(leaf, ListDecodingException.class, e.getClass());
+            assertThat(
+                leaf,
+                e.getMessage(),
+                startsWith(
+                    "Failed to expand [items] at row group [1] "
+                        + where
+                        + ": Failed to read Parquet column [items."
+                        + leaf
+                        + "] "
+                        + where
+                        + ": Could not decompress"
+                )
+            );
         }
     }
 
@@ -1487,22 +1626,28 @@ public class ParquetListExpandTests extends ESTestCase {
         List<String> out = new ArrayList<>();
         try (pages) {
             while (pages.hasNext()) {
-                Page page = pages.next();
-                try {
-                    for (int b = 0; b < page.getBlockCount(); b++) {
-                        assertEquals(page.getPositionCount(), page.getBlock(b).getPositionCount());
-                    }
-                    for (int r = 0; r < page.getPositionCount(); r++) {
-                        List<String> values = new ArrayList<>();
-                        for (int b = 0; b < page.getBlockCount(); b++) {
-                            values.add(value(page.getBlock(b), r));
-                        }
-                        out.add(String.join(",", values));
-                    }
-                } finally {
-                    page.releaseBlocks();
-                }
+                out.addAll(rowsOf(pages.next()));
             }
+        }
+        return out;
+    }
+
+    /** The rows of {@code page}, which is released. */
+    private static List<String> rowsOf(Page page) {
+        List<String> out = new ArrayList<>();
+        try {
+            for (int b = 0; b < page.getBlockCount(); b++) {
+                assertEquals(page.getPositionCount(), page.getBlock(b).getPositionCount());
+            }
+            for (int r = 0; r < page.getPositionCount(); r++) {
+                List<String> values = new ArrayList<>();
+                for (int b = 0; b < page.getBlockCount(); b++) {
+                    values.add(value(page.getBlock(b), r));
+                }
+                out.add(String.join(",", values));
+            }
+        } finally {
+            page.releaseBlocks();
         }
         return out;
     }

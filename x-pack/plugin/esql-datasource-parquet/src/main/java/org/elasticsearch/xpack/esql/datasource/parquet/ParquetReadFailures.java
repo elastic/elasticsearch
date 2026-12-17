@@ -39,6 +39,9 @@ final class ParquetReadFailures {
 
     private ParquetReadFailures() {}
 
+    /** A failure whose message already says where in the file it is, which {@link #wrap} gives back as it is. */
+    interface Placed {}
+
     /**
      * Closes {@code releasable} via {@link Releasables#close}, adding any thrown
      * {@link RuntimeException} or {@link Error} as suppressed on {@code cause} rather than
@@ -129,7 +132,7 @@ final class ParquetReadFailures {
         if (cause instanceof IOException || cause instanceof UncheckedIOException) {
             return ExternalFailures.surface(cause, context);
         }
-        if (cause instanceof ListExpansionException complete) {
+        if (cause instanceof Placed && cause instanceof RuntimeException complete) {
             return complete;
         }
         if (cause instanceof IllegalArgumentException iae) {
@@ -144,7 +147,7 @@ final class ParquetReadFailures {
         return ExternalFailures.surface(cause, context);
     }
 
-    private static String detailOf(Throwable t) {
+    static String detailOf(Throwable t) {
         String detail = t.getMessage();
         if (detail == null || detail.isEmpty()) {
             return t.getClass().getSimpleName();

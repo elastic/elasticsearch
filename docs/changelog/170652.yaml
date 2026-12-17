@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170652
+summary: Prune Parquet row groups on CIDR_MATCH dictionaries
+type: enhancement

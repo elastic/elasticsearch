@@ -435,6 +435,22 @@ public class IncludeExcludeTests extends ESTestCase {
         assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW), "[exclude]");
     }
 
+    /**
+     * Lucene parses a run of repeats in a loop but builds its automaton recursively, so this pattern parses on a small
+     * stack and only overflows when the automaton is built.
+     */
+    public void testRegexOverflowingOnlyWhenBuiltIsAClientError() {
+        String regex = "a" + "*".repeat(20_000);
+        IncludeExclude inexcl = new IncludeExclude(regex, null, null, null);
+        assertNull(onSmallStack(inexcl::validateRegex));
+        assertDeepNestingRejected(() -> inexcl.convertToStringFilter(DocValueFormat.RAW), "[include]");
+        assertDeepNestingRejected(() -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW), "[include]");
+        IncludeExclude excl = new IncludeExclude("a", regex, null, null);
+        assertNull(onSmallStack(excl::validateRegex));
+        assertDeepNestingRejected(() -> excl.convertToStringFilter(DocValueFormat.RAW), "[exclude]");
+        assertDeepNestingRejected(() -> excl.convertToOrdinalsFilter(DocValueFormat.RAW), "[exclude]");
+    }
+
     public void testValidateRegexRejectsMalformedPatterns() {
         IncludeExclude.validateRegex(null);
         new IncludeExclude("a.*", "b.*", null, null).validateRegex();
@@ -450,14 +466,25 @@ public class IncludeExcludeTests extends ESTestCase {
 
     public void testTooComplexRegexIsAClientError() {
         // Exponential state blow-up under determinization from a short pattern.
-        IncludeExclude inexcl = new IncludeExclude("(a|b)*a(a|b){30}", null, null, null);
+        String regex = "(a|b)*a(a|b){30}";
+        IncludeExclude inexcl = new IncludeExclude(regex, null, null, null);
+        IncludeExclude excl = new IncludeExclude(null, regex, null, null);
         for (ThrowingRunnable compile : new ThrowingRunnable[] {
             () -> inexcl.convertToStringFilter(DocValueFormat.RAW),
             () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW) }) {
-            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, compile);
-            assertThat(e.getMessage(), containsString("too complex to determinize"));
-            assertThat(e.getCause(), instanceOf(TooComplexToDeterminizeException.class));
+            assertTooComplex(compile, "[include]");
         }
+        for (ThrowingRunnable compile : new ThrowingRunnable[] {
+            () -> excl.convertToStringFilter(DocValueFormat.RAW),
+            () -> excl.convertToOrdinalsFilter(DocValueFormat.RAW) }) {
+            assertTooComplex(compile, "[exclude]");
+        }
+    }
+
+    private static void assertTooComplex(ThrowingRunnable compile, String field) {
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, compile);
+        assertThat(e.getMessage(), containsString("The regex used in the " + field + " of an aggregation is too complex to determinize"));
+        assertThat(e.getCause(), instanceOf(TooComplexToDeterminizeException.class));
     }
 
     private static void assertDeepNestingRejected(Runnable compile, String field) {

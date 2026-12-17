@@ -53,6 +53,8 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
     public static final ParseField EXCLUDE_FIELD = new ParseField("exclude");
     public static final ParseField PARTITION_FIELD = new ParseField("partition");
     public static final ParseField NUM_PARTITIONS_FIELD = new ParseField("num_partitions");
+    // Names both clauses in an error from the final automaton, which is built from both patterns.
+    private static final String INCLUDE_OR_EXCLUDE = "[include] or [exclude]";
     // Needed to add this seed for a deterministic term hashing policy
     // otherwise tests fail to get expected results and worse, shards
     // can disagree on which terms hash to the required partition.
@@ -216,7 +218,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             this.runAutomaton = compile(() -> {
                 Automaton automaton = toAutomaton();
                 return automaton == null ? null : new ByteRunAutomaton(automaton);
-            });
+            }, INCLUDE_OR_EXCLUDE);
             this.valids = parseForDocValues(includeValues, format);
             this.invalids = parseForDocValues(excludeValues, format);
         }
@@ -275,7 +277,7 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             this.compiled = compile(() -> {
                 Automaton automaton = toAutomaton();
                 return automaton == null ? null : new CompiledAutomaton(automaton);
-            });
+            }, INCLUDE_OR_EXCLUDE);
             this.valids = parseForDocValues(includeValues, format);
             this.invalids = parseForDocValues(excludeValues, format);
         }
@@ -536,29 +538,22 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
 
     @Nullable
     private static RegExp parse(@Nullable String regex, ParseField field) {
-        if (regex == null) {
-            return null;
-        }
-        try {
-            return new RegExp(regex);
-        } catch (StackOverflowError e) {
-            throw new IllegalArgumentException(
-                "The regex used in the [" + field.getPreferredName() + "] of an aggregation is too deeply nested"
-            );
-        }
+        return regex == null ? null : compile(() -> new RegExp(regex), "[" + field.getPreferredName() + "]");
     }
 
-    /** Building the automaton recurses as the parser does, and determinizing it can exceed Lucene's work limit. */
-    private static <T> T compile(Supplier<T> automaton) {
+    /** Lucene parses repeats, concatenations and unions in a loop but builds their automaton recursively. */
+    private static Automaton toAutomaton(String regex, ParseField field) {
+        return compile(() -> new RegExp(regex).toAutomaton(), "[" + field.getPreferredName() + "]");
+    }
+
+    /** Parsing and building recurse on the pattern's depth, and determinizing can exceed Lucene's work limit. */
+    private static <T> T compile(Supplier<T> compile, String clause) {
         try {
-            return automaton.get();
+            return compile.get();
         } catch (StackOverflowError e) {
-            throw new IllegalArgumentException("The regex used in the [include] or [exclude] of an aggregation is too deeply nested");
+            throw new IllegalArgumentException("The regex used in the " + clause + " of an aggregation is too deeply nested");
         } catch (TooComplexToDeterminizeException e) {
-            throw new IllegalArgumentException(
-                "The regex used in the [include] or [exclude] of an aggregation is too complex to determinize",
-                e
-            );
+            throw new IllegalArgumentException("The regex used in the " + clause + " of an aggregation is too complex to determinize", e);
         }
     }
 
@@ -568,12 +563,12 @@ public class IncludeExclude implements Writeable, ToXContentFragment {
             return a;
         }
         if (include != null) {
-            a = parse(include, INCLUDE_FIELD).toAutomaton();
+            a = toAutomaton(include, INCLUDE_FIELD);
         } else {
             a = Automata.makeAnyString();
         }
         if (exclude != null) {
-            a = Operations.minus(a, parse(exclude, EXCLUDE_FIELD).toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+            a = Operations.minus(a, toAutomaton(exclude, EXCLUDE_FIELD), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
         }
         return a;
     }

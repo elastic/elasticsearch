@@ -229,9 +229,16 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         }
     }
 
+    public void testExpansionOfNoColumnOrOfTwo() {
+        ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
+        assertSame(receiver, receiver.withExpansion(List.of()));
+        Exception e = expectThrows(IllegalArgumentException.class, () -> receiver.withExpansion(List.of(items(), items())));
+        assertEquals("cannot expand [items, items]: only one column can be expanded", e.getMessage());
+    }
+
     public void testExpansionCopyCarriesTheRequest() throws Exception {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
-        ParquetFormatReader copy = receiver.withExpansion(items());
+        ParquetFormatReader copy = receiver.withExpansion(List.of(items()));
         assertTrue(copy.isExpanded("items"));
         assertFalse(receiver.isExpanded("items"));
         for (String field : List.of("footerBytes", "parsedFooters", "splitRanges", "ioWatermark", "heapBufferPool")) {
@@ -297,7 +304,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
             case "withBlockFactory" -> new Object[] {
                 BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build() };
             case "withSchemaSampleShare" -> new Object[] { 8 };
-            case "withExpansion" -> new Object[] { items() };
+            case "withExpansion" -> new Object[] { List.of(items()) };
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

@@ -173,6 +173,54 @@ public class NestedAnyFullTextIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testMatchOnAFlattenedKeyConvertedToAnotherTypeIsRefused() {
+        createScores();
+        String message =
+            "NESTED_ANY cannot search [items.attrs.score] with [MATCH]: it is a key of a flattened field in [scores_flattened:";
+        for (String query : List.of(
+            "FROM scores_* | WHERE NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id",
+            "FROM scores_* | EVAL h = NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id, h"
+        )) {
+            for (boolean expensive : new boolean[] { true, false }) {
+                allowExpensiveQueries(expensive);
+                Exception e = expectThrows(Exception.class, () -> run(query).close());
+                assertThat(query, e.getMessage(), containsString(message));
+            }
+        }
+    }
+
+    public void testMatchOnAFlattenedKeyOfAKeywordColumnSearchesIt() {
+        assumeTrue(
+            "a key of a flattened field is a column only with the flattened keys feature flag",
+            EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()
+        );
+        createScores();
+        for (boolean expensive : new boolean[] { true, false }) {
+            allowExpensiveQueries(expensive);
+            assertRows(
+                "FROM scores_flattened | WHERE NESTED_ANY(MATCH(items.attrs.score, \"not-a-number\")) | KEEP id",
+                List.of(List.of("f"))
+            );
+        }
+    }
+
+    /** {@code items.attrs.score} is a {@code long} in one index and a key of a {@code flattened} field in the other. */
+    private void createScores() {
+        assertAcked(prepareCreate("scores_long").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"properties": {"score": {"type": "long"}}}}}}}
+            """));
+        assertAcked(prepareCreate("scores_flattened").setMapping("""
+            {"properties": {"id": {"type": "keyword"}, "items": {"type": "nested", "properties": {
+              "attrs": {"type": "flattened"}}}}}
+            """));
+        prepareIndex("scores_long").setId("l").setSource("""
+            {"id": "l", "items": [{"attrs": {"score": 42}}]}""", XContentType.JSON).get();
+        prepareIndex("scores_flattened").setId("f").setSource("""
+            {"id": "f", "items": [{"attrs": {"score": "not-a-number"}}]}""", XContentType.JSON).get();
+        refresh("scores_long", "scores_flattened");
+    }
+
     private void assertSameParents(String condition, String... expected) {
         List<List<Object>> rows = Arrays.stream(expected).map(id -> List.<Object>of(id)).toList();
         for (boolean expensive : new boolean[] { true, false }) {

@@ -18,6 +18,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.compute.data.AggregateMetricDoubleArrayBlock;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder;
 import org.elasticsearch.compute.data.AggregateMetricDoubleBlockBuilder.AggregateMetricDoubleLiteral;
 import org.elasticsearch.compute.data.Block;
@@ -475,6 +476,39 @@ public class PageToEscfBatchTests extends ComputeTestCase {
                 equalTo(List.of(Map.of("c0", sources.get(i))))
             );
         }
+    }
+
+    /**
+     * Each metric is read at the row of the value. A field that is mapped without a metric reads it as a block of nulls only,
+     * which has no values to give an index of, so its index says nothing about where the values of the other metrics are.
+     */
+    public void testAggregateMetricDoubleRowsWithoutAMetricKeepTheirOwnMetrics() throws IOException {
+        Block block;
+        try (
+            DoubleBlock.Builder max = blockFactory().newDoubleBlockBuilder(3);
+            DoubleBlock.Builder sum = blockFactory().newDoubleBlockBuilder(3);
+            IntBlock.Builder count = blockFactory().newIntBlockBuilder(3)
+        ) {
+            max.appendDouble(2.0).appendNull().appendDouble(6.0);
+            sum.appendDouble(3.0).appendDouble(5.0).appendDouble(7.0);
+            count.appendInt(1).appendInt(2).appendInt(3);
+            block = new AggregateMetricDoubleArrayBlock(
+                (DoubleBlock) blockFactory().newConstantNullBlock(3),
+                max.build(),
+                sum.build(),
+                count.build()
+            );
+        }
+        assertThat(
+            rows(List.of(DataType.AGGREGATE_METRIC_DOUBLE), block),
+            equalTo(
+                List.of(
+                    Map.of("c0", Map.of("max", 2.0, "sum", 3.0, "value_count", 1)),
+                    Map.of("c0", Map.of("sum", 5.0, "value_count", 2)),
+                    Map.of("c0", Map.of("max", 6.0, "sum", 7.0, "value_count", 3))
+                )
+            )
+        );
     }
 
     public void testHistogramIsAnObjectOfItsValuesAndCounts() throws IOException {

@@ -28,6 +28,8 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.index.mapper.GeoPointEscfSchema;
+import org.elasticsearch.index.mapper.RangeEscfSchema;
 import org.elasticsearch.sourcebatch.KeyValueWriter;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
@@ -35,6 +37,8 @@ import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.core.aggregatemetric.AggregateMetricDoubleEscfSchema;
+import org.elasticsearch.xpack.core.analytics.mapper.HistogramEscfSchema;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -570,18 +574,21 @@ final class PageToEscfBatch {
     private static ObjectWriter geoPoints(BytesRefBlock block, Scratch scratch) {
         return (index, sink) -> {
             Point point = SpatialCoordinateTypes.GEO.wkbAsPoint(block.getBytesRef(index, scratch.bytes));
-            sink.doubleField("lat", point.getY());
-            sink.doubleField("lon", point.getX());
+            sink.doubleField(GeoPointEscfSchema.LAT_FIELD, point.getY());
+            sink.doubleField(GeoPointEscfSchema.LON_FIELD, point.getX());
         };
     }
 
-    // A range is half-open, so its upper bound goes as lt. An open bound goes as null.
+    // A range is half-open, so its upper bound is excluded. An open bound goes as null.
+    private static final String RANGE_FROM = RangeEscfSchema.lowerField(true);
+    private static final String RANGE_TO = RangeEscfSchema.upperField(false);
+
     private static ObjectWriter dateRanges(LongRangeBlock block) {
         LongBlock from = block.getFromBlock();
         LongBlock to = block.getToBlock();
         return (index, sink) -> {
-            dateBound(sink, "gte", from.getLong(index), Long.MIN_VALUE);
-            dateBound(sink, "lt", to.getLong(index), Long.MAX_VALUE);
+            dateBound(sink, RANGE_FROM, from.getLong(index), Long.MIN_VALUE);
+            dateBound(sink, RANGE_TO, to.getLong(index), Long.MAX_VALUE);
         };
     }
 
@@ -597,8 +604,8 @@ final class PageToEscfBatch {
         DoubleBlock from = block.getDoubleFromBlock();
         DoubleBlock to = block.getDoubleToBlock();
         return (index, sink) -> {
-            doubleBound(sink, "gte", from.getDouble(index), Double.NEGATIVE_INFINITY);
-            doubleBound(sink, "lt", to.getDouble(index), Double.POSITIVE_INFINITY);
+            doubleBound(sink, RANGE_FROM, from.getDouble(index), Double.NEGATIVE_INFINITY);
+            doubleBound(sink, RANGE_TO, to.getDouble(index), Double.POSITIVE_INFINITY);
         };
     }
 
@@ -611,6 +618,11 @@ final class PageToEscfBatch {
     }
 
     private static final Metric[] METRICS = { Metric.MIN, Metric.MAX, Metric.SUM, Metric.COUNT };
+    private static final String[] METRIC_FIELDS = {
+        AggregateMetricDoubleEscfSchema.MIN_FIELD,
+        AggregateMetricDoubleEscfSchema.MAX_FIELD,
+        AggregateMetricDoubleEscfSchema.SUM_FIELD,
+        AggregateMetricDoubleEscfSchema.VALUE_COUNT_FIELD };
 
     /** Writes the metrics that each value has, as {@link EsqlDataTypeConverter#aggregateMetricDoubleBlockToString} shows them. */
     private static void appendAggregateMetricDoubles(
@@ -630,14 +642,16 @@ final class PageToEscfBatch {
                 continue;
             }
             fields.row = firstRow + i;
-            int index = block.getFirstValueIndex(position);
             boolean empty = true;
             for (int m = 0; m < METRICS.length; m++) {
-                if (metrics[m].isNull(index)) {
+                // Each metric is a block of its own: a field that is mapped without one reads it as a block of nulls only, whose
+                // index of a value says nothing about the other metrics, so each block is asked for its own.
+                if (metrics[m].isNull(position)) {
                     continue;
                 }
+                int index = metrics[m].getFirstValueIndex(position);
                 empty = false;
-                EscfColumnBuilder column = fields.field(METRICS[m].getLabel());
+                EscfColumnBuilder column = fields.field(METRIC_FIELDS[m]);
                 if (METRICS[m] == Metric.COUNT) {
                     column.addLong(((IntBlock) metrics[m]).getInt(index));
                 } else {
@@ -700,8 +714,8 @@ final class PageToEscfBatch {
                 addWholeObject(fields.whole(), DataType.HISTOGRAM, new BytesRef(EsqlDataTypeConverter.histogramToString(histogram)));
                 continue;
             }
-            fields.field("values").addDoubleArray(valueBits, buckets);
-            fields.field("counts").addLongArray(counts, buckets);
+            fields.field(HistogramEscfSchema.VALUES_FIELD).addDoubleArray(valueBits, buckets);
+            fields.field(HistogramEscfSchema.COUNTS_FIELD).addLongArray(counts, buckets);
         }
     }
 

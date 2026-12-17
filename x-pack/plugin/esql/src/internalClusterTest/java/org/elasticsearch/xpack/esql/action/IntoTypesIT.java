@@ -207,6 +207,38 @@ public class IntoTypesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /** A field that is mapped without some of the metrics has no values for them, and each row keeps the metrics of its own. */
+    public void testAggregateMetricDoubleWithoutAllItsMetrics() {
+        String source = "metrics-without-min";
+        String mapping = """
+            {
+              "dynamic": "strict",
+              "properties": {
+                "k": { "type": "keyword" },
+                "m": { "type": "aggregate_metric_double", "metrics": [ "sum", "value_count" ], "default_metric": "sum" }
+              }
+            }""";
+        assertAcked(indicesAdmin().prepareCreate(source).setMapping(mapping));
+        for (int i = 1; i <= 5; i++) {
+            String document = Strings.format("{\"k\": \"k%d\", \"m\": {\"sum\": %d.5, \"value_count\": %d}}", i, i * 10, i);
+            client().prepareIndex(source).setSource(document, XContentType.JSON).get();
+        }
+        refresh(source);
+        String destination = "metrics-without-min-destination";
+        assertAcked(
+            indicesAdmin().prepareCreate(destination).setSettings(Settings.builder().put("index.number_of_shards", 1)).setMapping(mapping)
+        );
+        try (EsqlQueryResponse written = run("FROM " + source + " | KEEP k, m | INTO " + destination)) {
+            assertThat(getValuesList(written), equalTo(List.of(Arrays.asList(5L, 5L, 0L, 0L, 0L, null))));
+        }
+        refresh(destination);
+        String read = " | SORT k | KEEP k, m";
+        try (EsqlQueryResponse expected = run("FROM " + source + read); EsqlQueryResponse readBack = run("FROM " + destination + read)) {
+            assertThat(getValuesList(expected).get(4).get(1).toString(), containsString("50.5"));
+            assertThat(getValuesList(readBack), equalTo(getValuesList(expected)));
+        }
+    }
+
     /**
      * The first write adds the fields to the mapping, as objects for the types that are written as objects, and the same query
      * must then be able to write them again.

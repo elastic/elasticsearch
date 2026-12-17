@@ -21,6 +21,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.Template;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
@@ -29,6 +30,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
+import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.shard.ShardId;
@@ -110,6 +112,19 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
         """;
 
+    /**
+     * Index modes a destination is created in, picked at random so that every mode takes the same writes. Time series is left out, as
+     * it needs dimensions and a routing path. The logsdb modes need a {@code @timestamp} in every document, so only a data stream
+     * gets them, and a data stream cannot be in lookup mode.
+     */
+    private static final List<IndexMode> DESTINATION_MODES = List.of(IndexMode.STANDARD, IndexMode.COLUMNAR, IndexMode.LOOKUP);
+    private static final List<IndexMode> DATA_STREAM_MODES = List.of(
+        IndexMode.STANDARD,
+        IndexMode.LOGSDB,
+        IndexMode.COLUMNAR,
+        IndexMode.LOGSDB_COLUMNAR
+    );
+
     @Override
     @SuppressWarnings("unchecked")
     protected Collection<Class<? extends Plugin>> nodePlugins() {
@@ -143,7 +158,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void createDestination() {
         assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         assumeTrue("INTO writes through batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()).setMapping(MAPPING));
     }
 
     public void testTypes() {
@@ -177,7 +192,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-
+                .setSettings(destinationSettings())
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
         assertIntoTarget("ROW k = \"x\"", dateMathDest, 1);
@@ -189,7 +204,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String resolvedDest = IndexNameExpressionResolver.resolveDateMathExpression(dateMathDest);
         assertAcked(
             indicesAdmin().prepareCreate(resolvedDest)
-
+                .setSettings(destinationSettings())
                 .setMapping("{\"properties\":{\"k\":{\"type\":\"keyword\"}}}")
         );
 
@@ -274,7 +289,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     // A runtime field is computed at query time and never indexed, but a strict mapping accepts a value for it, which stays in _source
     public void testColumnNamedAsARuntimeFieldIsKeptInSource() {
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping("""
+        // The columnar modes do not take runtime fields in the mapping
+        Settings.Builder settings = destinationSettings(randomFrom(IndexMode.STANDARD, IndexMode.LOOKUP));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(settings).setMapping("""
             {"dynamic": "strict", "properties": {"k": {"type": "keyword"}}, "runtime": {"rt": {"type": "keyword"}}}"""));
         assertInto("ROW k = \"a\", rt = \"b\"", 1);
         assertSources(DESTINATION, List.of(Map.of("k", "a", "rt", "b")));
@@ -424,7 +441,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testDescribeOutputIsWritten() {
         createSource();
         String describeDestination = "dest-describe";
-        assertAcked(indicesAdmin().prepareCreate(describeDestination).setMapping("""
+        assertAcked(indicesAdmin().prepareCreate(describeDestination).setSettings(destinationSettings()).setMapping("""
             {
               "dynamic": "strict",
               "properties": {
@@ -853,8 +870,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {
         String loose = "dest-into-loose";
+        // The columnar modes ignore [dynamic: false] and map the column
         assertAcked(
-            indicesAdmin().prepareCreate(loose).setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+            indicesAdmin().prepareCreate(loose)
+                .setSettings(destinationSettings(randomFrom(IndexMode.STANDARD, IndexMode.LOOKUP)))
+                .setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
         );
         List<String> values = warningsOf("ROW k = \"x\", extra = 7 | INTO " + loose);
         assertThat(
@@ -882,7 +902,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testMetadataColumnsAreDroppedWithAWarningAndIdNamesTheDocument() throws Exception {
         String dest = "dest-into-metadata";
-        assertAcked(indicesAdmin().prepareCreate(dest).setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
+        assertAcked(
+            indicesAdmin().prepareCreate(dest)
+                .setSettings(destinationSettings())
+                .setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+        );
         List<String> values = warningsOf("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
         assertThat(values, hasItem("INTO dropped metadata column [_score] from the rows it writes"));
 
@@ -950,7 +974,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testRefreshSkipsAClosedNonWriteMemberOfTheDestinationAlias() {
         String older = "dest-into-older";
         String alias = "dest-into-alias";
-        assertAcked(indicesAdmin().prepareCreate(older).setMapping(MAPPING));
+        assertAcked(indicesAdmin().prepareCreate(older).setSettings(destinationSettings()).setMapping(MAPPING));
         assertAcked(
             indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
                 .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(older).alias(alias).writeIndex(false))
@@ -988,10 +1012,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         indexExistingDocument();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            equalTo(
-                "INTO ["
+            // A columnar destination names the document [id] in the conflict, and the other modes by its id
+            matchesPattern(
+                "INTO \\["
                     + DESTINATION
-                    + "] failed: [a]: version conflict, document already exists (current version [1]); "
+                    + "] failed: (\\[a]|id): version conflict, document already exists \\(current version \\[1]\\); "
                     + "to handle documents that already exist, use \"collisions\": \"keep\" or \"collisions\": \"replace\""
             ),
             () -> run(COLLIDING_ROWS + " | INTO " + DESTINATION + " WITH {\"collisions\": \"abort\"}").close()
@@ -1137,11 +1162,26 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 new TransportPutComposableIndexTemplateAction.Request("into-ds-template").indexTemplate(
                     ComposableIndexTemplate.builder()
                         .indexPatterns(List.of(DATA_STREAM_PREFIX + "*"))
+                        .template(Template.builder().settings(destinationSettings(randomFrom(DATA_STREAM_MODES))))
                         .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate())
                         .build()
                 )
             )
         );
+    }
+
+    private Settings.Builder destinationSettings() {
+        return destinationSettings(randomFrom(DESTINATION_MODES));
+    }
+
+    /** The settings of a destination in the given mode. Lookup mode needs a single shard. */
+    private Settings.Builder destinationSettings(IndexMode mode) {
+        logger.info("--> destination index mode [{}]", mode);
+        Settings.Builder settings = Settings.builder().put(IndexSettings.MODE.getKey(), mode.getName());
+        if (mode == IndexMode.LOOKUP) {
+            settings.put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1);
+        }
+        return settings;
     }
 
     private int countDataNodeRequests(Runnable action) {
@@ -1178,7 +1218,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     /** Creates a destination without mappings, which accepts any field. */
     private String createDynamicDestination() {
         String name = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(name));
+        assertAcked(indicesAdmin().prepareCreate(name).setSettings(destinationSettings()));
         return name;
     }
 
@@ -1238,7 +1278,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     private void createDestinationThatRefusesLargeNumbers() {
         assertAcked(indicesAdmin().prepareDelete(DESTINATION));
         assertAcked(
-            indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING.replace("\"k\":", "\"n\": { \"type\": \"integer\" }, \"k\":"))
+            indicesAdmin().prepareCreate(DESTINATION)
+                .setSettings(destinationSettings())
+                .setMapping(MAPPING.replace("\"k\":", "\"n\": { \"type\": \"integer\" }, \"k\":"))
         );
     }
 
@@ -1265,7 +1307,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
         assertAcked(
             indicesAdmin().prepareCreate(pipelineDest)
-                .setSettings(Settings.builder().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
+                .setSettings(destinationSettings().put(IndexSettings.DEFAULT_PIPELINE.getKey(), pipeline))
                 .setMapping("""
                     {
                       "dynamic": "strict",

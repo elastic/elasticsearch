@@ -69,8 +69,10 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregate
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.VarianceOverTime;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Describe;
 import org.elasticsearch.xpack.esql.plan.logical.Drop;
@@ -206,6 +208,7 @@ public class ApproximationSupportTests extends ESTestCase {
 
         // NESTED_EXPAND is behind a feature flag and its expanded columns have no confidence-interval buckets yet.
         NestedExpand.class,
+        DatasetNestedExpand.class,
 
         // These source commands makes no sense for approximation.
         Explain.class,
@@ -226,6 +229,7 @@ public class ApproximationSupportTests extends ESTestCase {
         CompoundOutputEval.class,
         AbstractInSubqueryJoin.class,
         MergePlan.class,
+        AbstractNestedExpand.class,
 
         // INTO writes rows; approximating what it writes makes no sense.
         Into.class,

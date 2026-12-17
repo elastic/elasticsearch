@@ -53,7 +53,7 @@ import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-public class SearchNodeLoadMetricsTests extends ESTestCase {
+public class SearchLoadUtilizationMetricsTests extends ESTestCase {
 
     private static final int[] PERCENTILES = new int[] { 50, 90, 95, 99, 100 };
 
@@ -116,7 +116,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
 
         publish(state, info);
 
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(2));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(2));
         assertUtilization(
             oneCopyNode,
             oneCopy.demand.cpuDemand() / oneCapacity.nodeCompute(),
@@ -132,7 +132,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
 
         for (int percentile : PERCENTILES) {
             final Measurement share = measurementForNode(
-                measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)),
+                measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)),
                 oneCopyNode.id
             );
             assertThat(share.attributes().get("es_node_name"), equalTo(oneCopyNode.name));
@@ -140,13 +140,13 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         }
         final double smallerShare = Math.min(firstCopy.share, secondCopy.share);
         final double largerShare = Math.max(firstCopy.share, secondCopy.share);
-        double previous = measurementForNode(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(50)), twoCopyNode.id)
+        double previous = measurementForNode(measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(50)), twoCopyNode.id)
             .getDouble();
         assertThat(previous, greaterThanOrEqualTo(smallerShare * 0.5));
         assertThat(previous, lessThanOrEqualTo(largerShare * 1.02 + 1e-9));
         for (int percentile : new int[] { 90, 95, 99, 100 }) {
             final double value = measurementForNode(
-                measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)),
+                measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)),
                 twoCopyNode.id
             ).getDouble();
             assertThat(value, greaterThanOrEqualTo(previous));
@@ -188,7 +188,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
 
         publish(state, info);
 
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
         assertUtilization(
             searchNode,
             perCopy.demand.cpuDemand() / nodeCapacity.nodeCompute(),
@@ -196,7 +196,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         );
         for (int percentile : PERCENTILES) {
             assertClose(
-                measurementForNode(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)), searchNode.id)
+                measurementForNode(measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)), searchNode.id)
                     .getDouble(),
                 perCopy.share
             );
@@ -240,7 +240,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
 
         publish(state, info);
 
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
         assertUtilization(
             reportedCapacity,
             reported.demand.cpuDemand() / nodeCapacity.nodeCompute(),
@@ -249,8 +249,10 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         assertAbsent(missingCapacity.id);
         for (int percentile : PERCENTILES) {
             assertClose(
-                measurementForNode(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)), reportedCapacity.id)
-                    .getDouble(),
+                measurementForNode(
+                    measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)),
+                    reportedCapacity.id
+                ).getDouble(),
                 reported.share
             );
         }
@@ -260,7 +262,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
     public void testAskedAgainBeforeTheNextUpdate() {
         final Reading reading = oneMeasuredCopy();
         publish(reading.state(), reading.info());
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
 
         registry.getRecorder().resetCalls();
         registry.getRecorder().collect();
@@ -317,7 +319,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
 
         publish(state, info);
 
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
         assertUtilization(
             source,
             sourceDemand.demand.cpuDemand() / sourceCapacity.nodeCompute(),
@@ -326,7 +328,8 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         assertAbsent(destination.id);
         for (int percentile : PERCENTILES) {
             assertClose(
-                measurementForNode(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)), source.id).getDouble(),
+                measurementForNode(measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)), source.id)
+                    .getDouble(),
                 sourceDemand.share
             );
         }
@@ -342,14 +345,14 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         final ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.lifecycleState()).thenReturn(Lifecycle.State.STARTED);
         when(clusterService.state()).thenAnswer(invocation -> state.get());
-        final SearchNodeLoadMetrics metrics = new SearchNodeLoadMetrics(registry, clusterService);
+        final SearchLoadUtilizationMetrics metrics = new SearchLoadUtilizationMetrics(registry, clusterService);
 
         metrics.onNewInfo(first.info());
         state.set(second.state());
         metrics.onNewInfo(second.info());
         registry.getRecorder().collect();
 
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), hasSize(1));
         assertUtilization(first.node(), first.cpuUtilization(), first.threadUtilization());
         assertAbsent(second.node().id);
     }
@@ -362,7 +365,7 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
         final ClusterService clusterService = mock(ClusterService.class);
         when(clusterService.lifecycleState()).thenReturn(lifecycle);
         when(clusterService.state()).thenReturn(state);
-        final SearchNodeLoadMetrics metrics = new SearchNodeLoadMetrics(registry, clusterService);
+        final SearchLoadUtilizationMetrics metrics = new SearchLoadUtilizationMetrics(registry, clusterService);
         metrics.onNewInfo(info);
         registry.getRecorder().collect();
     }
@@ -396,9 +399,12 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
     }
 
     private void assertUtilization(Node node, double cpu, double threads) {
-        final Measurement cpuMeasurement = measurementForNode(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), node.id);
+        final Measurement cpuMeasurement = measurementForNode(
+            measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME),
+            node.id
+        );
         final Measurement threadMeasurement = measurementForNode(
-            measurements(SearchNodeLoadMetrics.THREAD_UTILIZATION_METRIC_NAME),
+            measurements(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME),
             node.id
         );
         assertThat(cpuMeasurement.getDouble(), equalTo(cpu));
@@ -408,18 +414,21 @@ public class SearchNodeLoadMetricsTests extends ESTestCase {
     }
 
     private void assertAbsent(String nodeId) {
-        assertThat(nodeIds(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
-        assertThat(nodeIds(measurements(SearchNodeLoadMetrics.THREAD_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
+        assertThat(nodeIds(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
+        assertThat(nodeIds(measurements(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME)), not(hasItem(nodeId)));
         for (int percentile : PERCENTILES) {
-            assertThat(nodeIds(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile))), not(hasItem(nodeId)));
+            assertThat(
+                nodeIds(measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile))),
+                not(hasItem(nodeId))
+            );
         }
     }
 
     private void assertNothingRecorded() {
-        assertThat(measurements(SearchNodeLoadMetrics.CPU_UTILIZATION_METRIC_NAME), empty());
-        assertThat(measurements(SearchNodeLoadMetrics.THREAD_UTILIZATION_METRIC_NAME), empty());
+        assertThat(measurements(SearchLoadUtilizationMetrics.CPU_UTILIZATION_METRIC_NAME), empty());
+        assertThat(measurements(SearchLoadUtilizationMetrics.THREAD_UTILIZATION_METRIC_NAME), empty());
         for (int percentile : PERCENTILES) {
-            assertThat(measurements(SearchNodeLoadMetrics.copyShareDistributionMetricName(percentile)), empty());
+            assertThat(measurements(SearchLoadUtilizationMetrics.copyShareDistributionMetricName(percentile)), empty());
         }
     }
 

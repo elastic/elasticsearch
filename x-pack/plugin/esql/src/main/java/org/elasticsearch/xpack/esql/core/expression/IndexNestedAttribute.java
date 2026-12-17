@@ -58,7 +58,10 @@ public final class IndexNestedAttribute extends NestedAttribute {
         return children;
     }
 
-    /** As {@code Analyzer.mappingAsAttributes} gives the columns of an index: by the mapping's keys, widened, with what is unsupported saying so. */
+    /**
+     * As {@code Analyzer.mappingAsAttributes} gives the columns of an index: by the mapping's keys, widened, with what is
+     * unsupported saying so.
+     */
     private void collect(Source source, String prefix, Map<String, EsField> fields, SortedMap<String, List<Attribute>> children) {
         for (Map.Entry<String, EsField> entry : fields.entrySet()) {
             EsField child = entry.getValue();

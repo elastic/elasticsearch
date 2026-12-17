@@ -11,20 +11,26 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.PushdownResult;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.empty;
@@ -44,6 +50,7 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     private final Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
     private final Attribute code = new ReferenceAttribute(Source.EMPTY, "answers.meta.code", DataType.KEYWORD);
     private final Attribute question = new ReferenceAttribute(Source.EMPTY, "question", DataType.KEYWORD);
+    private final Attribute hits = new ReferenceAttribute(Source.EMPTY, "answers.hits", DataType.INTEGER);
 
     public void testExactPredicateIsTakenWithTheFieldsItReads() {
         NestedPredicate predicate = predicate(startsWithC(), type, ttl);
@@ -198,6 +205,62 @@ public class ParquetNestedPushdownTests extends ESTestCase {
             filter.nestedQueries().stream().flatMap(query -> query.fields().stream()).map(ParquetNestedQuery.Field::attribute).toList(),
             equalTo(List.of(type, code))
         );
+    }
+
+    /**
+     * An {@code OR} is one conjunct of the body, but no {@code OR} is fully evaluable by the reader, so the translation is a
+     * recheck and the caller refuses it. The same holds for {@code p1 OR p2 AND p3}, which parses as one {@code OR}.
+     */
+    public void testAnOrInTheBodyIsARecheck() {
+        Expression body = new Or(Source.EMPTY, startsWithC(), codeStartsWithA());
+        Expression predicate = predicate(body, type, code);
+        assertThat(pushdown.canPush(predicate), equalTo(Pushability.RECHECK));
+
+        PushdownResult result = pushdown.pushFilters(List.of(predicate));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(predicate)));
+    }
+
+    /** A predicate under an {@code OR} is no translation target, and the ordinary path cannot convert it, so nothing is taken. */
+    public void testPredicateUnderAnOrIsLeftToTheCaller() {
+        Expression or = new Or(Source.EMPTY, predicate(startsWithC(), type), new Equals(Source.EMPTY, question, keyword("q"), null));
+        assertThat(pushdown.canPush(or), equalTo(Pushability.NO));
+
+        PushdownResult result = pushdown.pushFilters(List.of(or));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(or)));
+    }
+
+    /** An element field of two types reads through a conversion the reader has no bound for, so its conjunct is left out. */
+    public void testConjunctOverAUnionTypedElementFieldIsLeftOut() {
+        Attribute union = new FieldAttribute(
+            Source.EMPTY,
+            "answers.type",
+            new MultiTypeEsField("answers.type", DataType.KEYWORD, false, Map.of(), EsField.TimeSeriesFieldType.NONE, null)
+        );
+        Expression predicate = predicate(new StartsWith(Source.EMPTY, union, keyword("C")), union);
+
+        assertThat(pushdown.canPush(predicate), equalTo(Pushability.NO));
+        PushdownResult result = pushdown.pushFilters(List.of(predicate));
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(predicate)));
+    }
+
+    /**
+     * Only the LIKE family is fully evaluable, so a comparison body is a recheck however well its literal converts. It is the
+     * reason no taken conjunct carries a rewritten literal yet.
+     */
+    public void testAComparisonInTheBodyIsARecheck() {
+        Expression body = new LessThanOrEqual(Source.EMPTY, hits, new Literal(Source.EMPTY, 3_000_000_000L, DataType.LONG), null);
+        Expression predicate = predicate(body, hits);
+        assertThat(pushdown.canPush(predicate), equalTo(Pushability.RECHECK));
+
+        PushdownResult result = pushdown.pushFilters(List.of(predicate));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(predicate)));
     }
 
     private static ParquetPushedExpressions filterOf(PushdownResult result) {

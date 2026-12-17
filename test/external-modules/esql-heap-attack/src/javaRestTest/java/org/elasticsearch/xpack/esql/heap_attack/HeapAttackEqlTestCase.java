@@ -22,6 +22,7 @@ import java.util.Map;
 
 import static org.elasticsearch.test.MapMatcher.assertMap;
 import static org.elasticsearch.test.MapMatcher.matchesMap;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -125,6 +126,17 @@ public abstract class HeapAttackEqlTestCase extends HeapAttackTestCase {
         Map<String, Object> response = responseAsMap(e.getResponse());
         assertThat(response.get("status"), equalTo(429));
         assertTrue("no circuit_breaking_exception for [" + reason + "] in " + response, circuitBroke(response.get("error"), reason));
+    }
+
+    protected static void assertCircuitBrokeVia(ResponseException e, String className) throws IOException {
+        assertMap(
+            responseAsMap(e.getResponse()),
+            matchesMap().entry("status", 429)
+                .entry(
+                    "error",
+                    matchesMap().extraOk().entry("type", "circuit_breaking_exception").entry("stack_trace", containsString(className))
+                )
+        );
     }
 
     // A breaker that trips while EQL searches lands in root_cause or caused_by of a search_phase_execution_exception.

@@ -53,7 +53,7 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
         initEvents(4_000, 4096, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
         String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" WITH {\"size\": 2000}" + STATS_MAX_PAYLOAD_LENGTH;
-        assertCircuitBreaksVia(attempt -> esql(esql, null), CONVERTER);
+        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, null)), CONVERTER);
     }
 
     public void testSequenceSourceCircuitBreaksWhileConverted() throws IOException {
@@ -61,7 +61,7 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
         initEvents(4_000, 4096, 10);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
         String esql = "EQL " + EVENTS_INDEX + " \"" + TEN_STAGES + "\" METADATA _source WITH {\"size\": 2000} | KEEP _source";
-        assertCircuitBreaksVia(attempt -> esql(esql, "columns"), CONVERTER);
+        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, "columns")), CONVERTER);
     }
 
     public void testSparseWideIndexCircuitBreaksWhileConverted() throws IOException {
@@ -69,7 +69,7 @@ public class HeapAttackEqlIT extends HeapAttackEqlTestCase {
         initWide(1, 1_500, docs);
         setRequestBreakerLimit(LOWERED_REQUEST_BREAKER);
         String esql = "EQL " + WIDE_PREFIX + "-0 \"any where true\" WITH {\"size\": " + docs + "}";
-        assertCircuitBreaksVia(attempt -> esql(esql, "columns"), CONVERTER);
+        assertCircuitBrokeVia(expectThrows(ResponseException.class, () -> esql(esql, "columns")), CONVERTER);
     }
 
     public void testWideIndexReturnsEveryField() throws IOException {

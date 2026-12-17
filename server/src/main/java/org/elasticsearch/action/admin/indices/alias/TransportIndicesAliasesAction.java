@@ -265,7 +265,6 @@ public class TransportIndicesAliasesAction extends TransportMasterNodeAction<Ind
         if (finalActions.isEmpty() && false == actions.isEmpty()) {
             throw new AliasesNotFoundException(aliases.toArray(new String[aliases.size()]));
         }
-        request.aliasActions().clear();
         IndicesAliasesClusterStateUpdateRequest updateRequest = new IndicesAliasesClusterStateUpdateRequest(
             request.masterNodeTimeout(),
             request.ackTimeout(),

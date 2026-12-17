@@ -18,8 +18,6 @@ import java.util.Objects;
 
 public record AzureOpenAiCompletionRequestEntity(List<String> messages, @Nullable String user, boolean stream) implements ToXContentObject {
 
-    private static final String NUMBER_OF_RETURNED_CHOICES_FIELD = "n";
-
     private static final String MESSAGES_FIELD = "messages";
 
     private static final String ROLE_FIELD = "role";
@@ -53,8 +51,6 @@ public record AzureOpenAiCompletionRequestEntity(List<String> messages, @Nullabl
         }
 
         builder.endArray();
-
-        builder.field(NUMBER_OF_RETURNED_CHOICES_FIELD, 1);
 
         if (Strings.isNullOrEmpty(user) == false) {
             builder.field(USER_FIELD, user);

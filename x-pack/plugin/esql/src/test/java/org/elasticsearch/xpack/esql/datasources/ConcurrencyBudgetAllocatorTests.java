@@ -249,4 +249,52 @@ public class ConcurrencyBudgetAllocatorTests extends ESTestCase {
         assertTrue(capped.contains(":1/lease#1"));
         assertFalse(capped.contains(longId.toString()));
     }
+
+    public void testCloseIsolatesLeaseCancelFailureAndDeregisters() {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(8);
+        QueryConcurrencyBudget b1 = allocator.register();
+        QueryConcurrencyBudget b2 = allocator.register();
+        assertEquals(4, b1.maxPermits());
+        assertEquals(4, b2.maxPermits());
+
+        RowGroupIo l1 = new RowGroupIo();
+        RowGroupIo l2 = new RowGroupIo();
+        b1.bind(l1);
+        b1.bind(l2);
+        l1.setWake(new Object(), () -> { throw new IllegalStateException("wake failed"); });
+
+        IllegalStateException thrown = expectThrows(IllegalStateException.class, b1::close);
+        assertEquals("wake failed", thrown.getMessage());
+        assertTrue(l1.isCancelled());
+        assertTrue(l2.isCancelled());
+        assertEquals(1, allocator.activeQueryCount());
+        assertEquals(8, b2.maxPermits());
+        b2.close();
+    }
+
+    public void testCloseIsolatesDuplicateWakeExceptionAndCancelsRemainingLeases() {
+        ConcurrencyBudgetAllocator allocator = new ConcurrencyBudgetAllocator(8);
+        QueryConcurrencyBudget b1 = allocator.register();
+        QueryConcurrencyBudget b2 = allocator.register();
+
+        RowGroupIo l1 = new RowGroupIo();
+        RowGroupIo l2 = new RowGroupIo();
+        RowGroupIo l3 = new RowGroupIo();
+        b1.bind(l1);
+        b1.bind(l2);
+        b1.bind(l3);
+
+        IllegalStateException shared = new IllegalStateException("shared wake failure");
+        l1.setWake(new Object(), () -> { throw shared; });
+        l2.setWake(new Object(), () -> { throw shared; });
+
+        IllegalStateException thrown = expectThrows(IllegalStateException.class, b1::close);
+        assertSame(shared, thrown);
+        assertTrue(l1.isCancelled());
+        assertTrue(l2.isCancelled());
+        assertTrue(l3.isCancelled());
+        assertEquals(1, allocator.activeQueryCount());
+        assertEquals(8, b2.maxPermits());
+        b2.close();
+    }
 }

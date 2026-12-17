@@ -32,6 +32,7 @@ import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -793,6 +794,53 @@ public class DictionaryPruningTests extends ESTestCase {
 
     private static DictionaryPage page(byte[] raw, int count, Encoding encoding) {
         return new DictionaryPage(BytesInput.from(raw), raw.length, count, encoding);
+    }
+
+    public void testIpIntervalSetPredicateDictionaryPruning() throws IOException {
+        ColumnChunkMetaData noNulls = binaryChunk("src_ip", 0L);
+        ColumnChunkMetaData withNulls = binaryChunk("src_ip", 2L);
+        BlockMetaData noNullBlock = block(noNulls);
+        BlockMetaData withNullBlock = block(withNulls);
+
+        byte[] target = IpIntervalSetPredicate.extractIpBytes(StringUtils.parseIP("::1"));
+        byte[] excluded2 = IpIntervalSetPredicate.extractIpBytes(StringUtils.parseIP("10.0.0.1"));
+        FilterPredicate eq = FilterApi.userDefined(FilterApi.binaryColumn("src_ip"), IpIntervalSetPredicate.points(target));
+        FilterPredicate notIn = FilterApi.not(
+            FilterApi.userDefined(FilterApi.binaryColumn("src_ip"), IpIntervalSetPredicate.points(new byte[][] { target, excluded2 }))
+        );
+
+        assertEquals(Set.of("src_ip"), DictionaryPruning.columns(eq, noNullBlock));
+        assertEquals(Set.of("src_ip"), DictionaryPruning.columns(notIn, noNullBlock));
+        // Inverted UDP with acceptsNullValue == false must NOT read dictionary when chunk may contain nulls
+        assertEquals(Set.of(), DictionaryPruning.columns(notIn, withNullBlock));
+
+        // Positive UDP drops when dictionary lacks target, keeps when non-canonical alias ("0:0::1") matches
+        assertTrue(DictionaryPruning.canDrop(eq, noNullBlock, store(Map.of("src_ip", () -> binaries("10.0.0.1", "192.168.1.1")))));
+        assertFalse(DictionaryPruning.canDrop(eq, noNullBlock, store(Map.of("src_ip", () -> binaries("0:0::1", "10.0.0.1")))));
+
+        // Inverted NOT IN drops null-free chunk whose dictionary is a subset of excluded set (including aliases)
+        assertTrue(DictionaryPruning.canDrop(notIn, noNullBlock, store(Map.of("src_ip", () -> binaries("0:0::1", "::ffff:10.0.0.1")))));
+        // Must NOT drop when chunk has nulls
+        assertFalse(DictionaryPruning.canDrop(notIn, withNullBlock, store(Map.of("src_ip", () -> binaries("0:0::1", "::ffff:10.0.0.1")))));
+        // Must NOT drop when dictionary has an unparseable value alongside matching ones
+        assertFalse(DictionaryPruning.canDrop(notIn, noNullBlock, store(Map.of("src_ip", () -> binaries("0:0::1", "AWS Internal")))));
+    }
+
+    private static ColumnChunkMetaData binaryChunk(String name, long numNulls) {
+        BinaryStatistics stats = new BinaryStatistics();
+        stats.setNumNulls(numNulls);
+        return chunk(name, PrimitiveType.PrimitiveTypeName.BINARY, stats, PURE, 100L, 1L, 200L);
+    }
+
+    private static DictionaryPage binaries(String... values) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        for (String value : values) {
+            byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+            ByteBuffer len = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(utf8.length);
+            out.writeBytes(len.array());
+            out.writeBytes(utf8);
+        }
+        return page(out.toByteArray(), values.length);
     }
 
     private static RecordingStore store(Map<String, Supplier<DictionaryPage>> pages) {

@@ -80,6 +80,8 @@ describe("CI parts", () => {
   test.each([
     ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/bwc-snapshots.yml"],
     ["bwc", "bwcTestPart", ".buildkite/pipelines/pull-request/later-branch-bwc.yml"],
+    ["bwc", "bwcTestPart", ".buildkite/pipelines/intake.template.yml"],
+    ["bwc", "bwcTestPart", ".buildkite/pipelines/intake.yml"],
     ["bc-upgrade", "bcUpgradeTestPart", ".buildkite/scripts/run-pr-upgrade-tests.sh"],
     ["bc-upgrade", "bcUpgradeTestPart", ".buildkite/scripts/run-bc-upgrade-tests.sh"],
   ])("%s parts: %s in %s runs all of them", (suite, task, file) => {

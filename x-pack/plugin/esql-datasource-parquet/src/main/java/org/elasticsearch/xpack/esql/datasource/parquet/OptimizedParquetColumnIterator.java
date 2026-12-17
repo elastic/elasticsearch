@@ -1915,7 +1915,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     static boolean[] classifyPredicateColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, ParquetPushedExpressions pushed) {
-        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.predicateColumnNames());
+        return markColumns(attributes, columnInfos, pushed == null ? Set.of() : pushed.lateMaterializationColumnNames());
     }
 
     private static boolean[] markColumns(List<DatasetField> attributes, ColumnInfo[] columnInfos, Set<String> names) {
@@ -1935,7 +1935,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private static final int[] EMPTY_INT_ARRAY = new int[0];
 
     static boolean needsCastOrWarn(ColumnInfo info) {
-        return DeclaredTypeCoercions.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
+        return ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null)
             || ParquetColumnDecoding.decodeCanFailOrWarn(info);
     }
 

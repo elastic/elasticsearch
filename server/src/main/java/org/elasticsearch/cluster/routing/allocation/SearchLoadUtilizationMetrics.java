@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * Publishes each search node's reported CPU and thread budget, and how large a share of that
  * capacity each search copy on the node is using.
  * <p>
- * A search node with no search copies is left out. A search node that has not reported its capacity is left out.
+ * A search node with either no search copies or that has not reported its capacity is left out.
  */
 public class SearchLoadUtilizationMetrics {
 
@@ -48,7 +48,7 @@ public class SearchLoadUtilizationMetrics {
 
     public static final String CPU_UTILIZATION_METRIC_NAME = "es.allocator.search_load.utilization.cpu.current";
     public static final String THREAD_UTILIZATION_METRIC_NAME = "es.allocator.search_load.utilization.threads.current";
-    private static final String COPY_SHARE_DISTRIBUTION_METRIC_NAME = "es.allocator.search_load.copy_share.distribution.p%s.current";
+    public static final String COPY_SHARE_DISTRIBUTION_METRIC_NAME = "es.allocator.search_load.copy_share.distribution.p%s.current";
 
     /**
      * A share this small is noise in the histogram, so it is recorded as zero.
@@ -73,7 +73,7 @@ public class SearchLoadUtilizationMetrics {
             lastCopyShareDistribution.set(i, List.of());
             final int percentileIndex = i;
             meterRegistry.registerDoubleAsyncGauge(
-                copyShareDistributionMetricName(trackedPercentiles[i]),
+                Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, trackedPercentiles[i]),
                 "The "
                     + trackedPercentiles[i]
                     + "th percentile of how large a share of this search node's reported capacity each search copy is using."
@@ -104,7 +104,6 @@ public class SearchLoadUtilizationMetrics {
             return;
         }
 
-        // This reading does not ask for an allocation decision, so decision labels are not kept.
         final RoutingAllocation allocation = new ImmutableRoutingAllocation(
             AllocationDeciders.EMPTY,
             clusterService.state(),
@@ -148,13 +147,6 @@ public class SearchLoadUtilizationMetrics {
         for (int i = 0; i < trackedPercentiles.length; i++) {
             lastCopyShareDistribution.set(i, copyShare[i]);
         }
-    }
-
-    /**
-     * The metric name for one percentile of search-copy share on a node.
-     */
-    public static String copyShareDistributionMetricName(int percentile) {
-        return Strings.format(COPY_SHARE_DISTRIBUTION_METRIC_NAME, percentile);
     }
 
     private void recordNode(

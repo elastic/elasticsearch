@@ -45,11 +45,11 @@ dependencies {
   api "com.fasterxml.jackson.module:jackson-module-jaxb-annotations:${versions.jackson}"
 
   // Netty
-  api "io.netty:netty-codec-dns:${versions.netty}"
-  api "io.netty:netty-codec-http2:${versions.netty}"
-  api "io.netty:netty-codec-socks:${versions.netty}"
-  api "io.netty:netty-handler-proxy:${versions.netty}"
-  api "io.netty:netty-resolver-dns:${versions.netty}"
+  api libs.netty.codec.dns
+  api libs.netty.codec.http2
+  api libs.netty.codec.socks
+  api libs.netty.handler.proxy
+  api libs.netty.resolver.dns
 
   // Reactor
   api "io.projectreactor.netty:reactor-netty-core:${versions.azureReactorNetty}"

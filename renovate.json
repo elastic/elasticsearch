@@ -182,6 +182,18 @@
       "additionalBranchPrefix": "catalog-major-"
     },
     {
+      "description": "Netty family (pilot): all io.netty artifacts in the catalog share one version. Capped below 4.2 (4.2 is a separate upgrade to be done manually). One PR per update type and branch.",
+      "matchFileNames": [
+        "gradle/libs.versions.toml"
+      ],
+      "matchPackageNames": [
+        "/^io\\.netty:/"
+      ],
+      "allowedVersions": "<4.2",
+      "groupName": "netty",
+      "enabled": true
+    },
+    {
       "description": "Catalog minor updates are disabled on release branches. Must stay the last catalog rules so family rules cannot re-enable these updates.",
       "matchFileNames": [
         "gradle/libs.versions.toml"

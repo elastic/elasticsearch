@@ -30,13 +30,11 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasource.parquet.ChildPageReader.DefinitionLevels;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -49,18 +47,6 @@ import static org.hamcrest.Matchers.lessThan;
 
 /** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
 public class ChildPageReaderTests extends ListReadTestCase {
-
-    /** For a test that does not look at which entries have no element. */
-    private static final DefinitionLevels IGNORED = new DefinitionLevels() {
-        @Override
-        public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {}
-
-        @Override
-        public void readChunk(int levels) {}
-
-        @Override
-        public void append(int word, long entries) {}
-    };
 
     /** The file of the worked example: the entries of {@code qty}, and what each of them is. */
     public void testOneEntryPerElementAndPerEmptyList() throws IOException {
@@ -180,7 +166,15 @@ public class ChildPageReaderTests extends ListReadTestCase {
         ColumnDescriptor tags = plan(file).reference().descriptor();
         assertEquals(2, tags.getMaxRepetitionLevel());
         List<Boolean> rowStarts = onRowGroup(file.data(), rowGroup -> {
-            ChildPageReader pages = new ChildPageReader(rowGroup.getPageReader(tags), tags, "items.tags", FILE, 2, breaker, IGNORED);
+            ChildPageReader pages = new ChildPageReader(
+                rowGroup.getPageReader(tags),
+                tags,
+                "items.tags",
+                FILE,
+                2,
+                breaker,
+                MissingElements.of(plan(file), breaker)
+            );
             try (pages) {
                 while (pages.allPagesRead() == false) {
                     pages.readPage();
@@ -272,7 +266,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         ColumnDescriptor leaf = schema.getColumns().get(0);
         assertEquals(3, leaf.getMaxRepetitionLevel());
         DataPage page = v1(reps(0, 3, 2, 1, 3, 0), 2, defs(3, 3, 3, 3, 3, 3), 0);
-        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, "a.b", FILE, 2, breaker, IGNORED)) {
+        try (ChildPageReader pages = new ChildPageReader(pages(page), leaf, "a.b", FILE, 2, breaker, MissingElements.of(plan(), breaker))) {
             pages.readPage();
             assertEquals(4, pages.rowStarts().size());
             assertTrue(pages.rowStarts().get(0));
@@ -320,7 +314,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
             assertTrue(page.getFirstRowIndex().isPresent());
             try (
-                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", IGNORED);
+                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", MissingElements.of(plan(), breaker));
                 PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add)
             ) {
                 values.skipRows(3);
@@ -442,7 +436,14 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         int size = page.getUncompressedSize();
         DataPage bitPacked = new DataPageV1(page.getBytes(), 1, size, statistics(), repetition, definition, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", IGNORED)) {
+        try (
+            ChildPageReader x = childPages(
+                pages(bitPacked),
+                plan().reference().descriptor(),
+                "items.x",
+                MissingElements.of(plan(), breaker)
+            )
+        ) {
             assertEquals(
                 "Failed to read the levels of [items.x] in ["
                     + FILE
@@ -461,7 +462,9 @@ public class ChildPageReaderTests extends ListReadTestCase {
         int[] defs = new int[16];
         Arrays.fill(defs, VALUE);
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
-            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", IGNORED)) {
+            try (
+                ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))
+            ) {
                 assertEquals(
                     "Failed to read the levels of [items.x] in [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
@@ -489,12 +492,46 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /** A page that says it has more entries than can be counted is refused before any of them is read. */
+    public void testPageWithMoreEntriesThanCanBeKeptIsRefused() {
+        DataPageV2 first = levelsPage(64);
+        DataPageV2 small = levelsPage(8);
+        DataPageV2 huge = DataPageV2.uncompressed(
+            small.getRowCount(),
+            small.getNullCount(),
+            Integer.MAX_VALUE - 10,
+            small.getRepetitionLevels(),
+            small.getDefinitionLevels(),
+            small.getDataEncoding(),
+            small.getData(),
+            small.getStatistics()
+        );
+        try (
+            ChildPageReader x = childPages(
+                pages(first, huge),
+                plan().reference().descriptor(),
+                "items.x",
+                MissingElements.of(plan(), breaker)
+            )
+        ) {
+            assertNotNull(x.readPage());
+            assertEquals(
+                "Failed to read the levels of [items.x] in ["
+                    + FILE
+                    + "]: the page has ["
+                    + (Integer.MAX_VALUE - 10)
+                    + "] entries after [64] that are not read yet",
+                expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+            );
+        }
+    }
+
     /** The decoder of the levels keeps a copy of a packed run, so the longest levels of a page so far are charged until it closes. */
     public void testLevelsAreCharged() {
         DataPageV2 first = levelsPage(64);
         DataPageV2 longer = levelsPage(512);
         DataPageV2 shorter = levelsPage(8);
-        long most = longer.getRepetitionLevels().size();
+        long most = longer.getRepetitionLevels().size() + longer.getDefinitionLevels().size();
         assertThat(most, greaterThan(first.getRepetitionLevels().size()));
         assertThat(shorter.getRepetitionLevels().size(), lessThan(first.getRepetitionLevels().size()));
         long[] charged = new long[1];
@@ -509,10 +546,11 @@ public class ChildPageReaderTests extends ListReadTestCase {
         };
         ColumnDescriptor x = plan().reference().descriptor();
         PageReader pages = pages(first, longer, shorter);
-        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, 1, counting, IGNORED)) {
+        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, 1, counting, MissingElements.of(plan(), counting))) {
             assertNotNull(reader.readPage());
-            assertEquals(first.getRepetitionLevels().size(), charged[0]);
-            long base = counting.getUsed() - first.getRepetitionLevels().size();
+            long firstLevels = first.getRepetitionLevels().size() + first.getDefinitionLevels().size();
+            assertEquals(firstLevels, charged[0]);
+            long base = counting.getUsed() - firstLevels;
             assertNotNull(reader.readPage());
             assertEquals(most, charged[0]);
             assertNotNull(reader.readPage());
@@ -584,7 +622,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
             }
         };
         DataPage page = new DataPageV1(BytesInput.from(broken, 8), 1, 8, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", IGNORED)) {
+        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
             Exception e = expectThrows(Exception.class, x::readPage);
             assertThat(e.getMessage(), containsString("Failed to read the levels of [items.x] in [" + FILE + "]"));
         }
@@ -594,7 +632,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return ExpansionPlan.resolve(file.schema(), request(read), FILE).plan();
     }
 
-    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, DefinitionLevels levels) {
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, MissingElements levels) {
         return new ChildPageReader(pages, leaf, name, FILE, 1, breaker, levels);
     }
 
@@ -605,7 +643,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         String name = "items." + child.name();
         return onRowGroup(file.data(), rowGroup -> {
             List<Object> out = new ArrayList<>();
-            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, IGNORED);
+            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, MissingElements.of(plan(file, child), breaker));
             try (pages; PageColumnReader values = PageColumnReader.ofListChild(pages, leaf, info, name, null, warnings::add)) {
                 for (int count = values.positionsLeftInPage(); count > 0; count = values.positionsLeftInPage()) {
                     try (Block block = values.readBatch(count, blockFactory)) {
@@ -645,7 +683,6 @@ public class ChildPageReaderTests extends ListReadTestCase {
                         out.add(String.join(" ", marks));
                     }
                     pages.drop(taken);
-                    missing.drop(taken);
                 }
                 return out;
             }

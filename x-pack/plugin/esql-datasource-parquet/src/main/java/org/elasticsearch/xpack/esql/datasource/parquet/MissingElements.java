@@ -12,142 +12,82 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 import java.nio.ByteBuffer;
+import java.util.stream.IntStream;
 
 /**
- * Which entries of a list have no element: those of a null list, an empty list and a null element, as one leaf of the
- * element says it. A {@link ChildPageReader} fills this from the leaf's definition levels, page by page. Every leaf says the
- * same in a file that is not damaged.
+ * What one leaf below a list says, entry by entry, of the fields the leaves of the list share: the list and its element.
+ * For each definition level up to the one from which an entry is an element, it keeps which entries are below it. So an
+ * entry of a null list, of an empty list and of a null element are told apart, and two leaves can be compared: every leaf
+ * says the same in a file that is not damaged. A {@link ChildPageReader} fills this from the leaf's definition levels, in
+ * one pass over each page, and owns it.
  */
-final class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
+final class MissingElements implements Releasable {
 
-    private final int elementDefLevel;
-    private final ChildPageReader.Levels noElement;
-    private final EntryBits missing;
-    /** The entries of a null or empty list, when they are told apart from those of a null element. */
-    private final ListsWithoutEntries lists;
+    private final ChildPageReader.Levels levels;
+    /** For the definition level {@code i + 1}, the entries below it. */
+    private final EntryBits[] below;
+    private final int listLevel;
 
-    private MissingElements(int elementDefLevel, ListsWithoutEntries lists, CircuitBreaker breaker) {
-        this.elementDefLevel = elementDefLevel;
-        this.noElement = new ChildPageReader.Levels("definition", breaker);
-        this.missing = new EntryBits(breaker);
-        this.lists = lists;
+    private MissingElements(int elementDefLevel, int listLevel, CircuitBreaker breaker) {
+        this.levels = new ChildPageReader.Levels("definition", IntStream.rangeClosed(1, elementDefLevel).toArray(), breaker);
+        this.below = new EntryBits[elementDefLevel];
+        for (int i = 0; i < below.length; i++) {
+            below[i] = new EntryBits(breaker);
+        }
+        this.listLevel = listLevel;
     }
 
-    /** For a leaf that is only compared with another. */
     static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
-        return new MissingElements(plan.elementDefLevel(), ListsWithoutEntries.NOT_KEPT, breaker);
+        // A null element is one level below an element; without null elements an entry without one has no list.
+        int listLevel = plan.innermost().elementOptional() ? plan.elementDefLevel() - 1 : plan.elementDefLevel();
+        return new MissingElements(plan.elementDefLevel(), listLevel, breaker);
     }
 
-    /** For the leaf that says where the lists are, which also keeps the entries of a null or empty list. */
-    static MissingElements withLists(ExpansionPlan plan, CircuitBreaker breaker) {
-        // Without null elements, an entry without an element is one of a null or empty list.
-        ListsWithoutEntries lists = plan.innermost().elementOptional()
-            ? new ListsWithoutEntries.Kept(plan.elementDefLevel() - 1, breaker)
-            : ListsWithoutEntries.NOT_KEPT;
-        return new MissingElements(plan.elementDefLevel(), lists, breaker);
+    void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
+        levels.init(definitionLevels, maxDefLevel, lengthPrefixed);
     }
 
-    /** Which entries are of a null or empty list. Only after {@link #withLists}. */
+    void readChunk(int count) {
+        levels.read(count);
+    }
+
+    /** Takes the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
+    void append(int word, long entries) {
+        for (int i = 0; i < below.length; i++) {
+            below[i].appendSelected(levels.word(i, word), entries);
+        }
+    }
+
+    /** Which entries are of a null or empty list. */
     EntryBits withoutList() {
-        return lists.orElse(missing);
+        return below[listLevel - 1];
     }
 
-    @Override
-    public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
-        noElement.init(definitionLevels, maxDefLevel, elementDefLevel, lengthPrefixed);
-        lists.startPage(definitionLevels, maxDefLevel, lengthPrefixed);
-    }
-
-    @Override
-    public void readChunk(int levels) {
-        noElement.read(levels);
-        lists.readChunk(levels);
-    }
-
-    @Override
-    public void append(int word, long entries) {
-        missing.appendSelected(noElement.word(word), entries);
-        lists.append(word, entries);
-    }
-
+    /** Whether {@code entry} has no element. */
     boolean isMissing(int entry) {
-        return missing.get(entry);
+        return below[below.length - 1].get(entry);
     }
 
-    /** The first of {@code count} entries that {@code other} does not say the same of, or a number from {@code count} on. */
+    /**
+     * The first of {@code count} entries that {@code other} does not say the same of, at any level, or a number from
+     * {@code count} on.
+     */
     int firstDifference(MissingElements other, int count) {
-        return missing.firstDifference(other.missing, count);
+        int first = count;
+        for (int i = 0; i < below.length; i++) {
+            first = Math.min(first, below[i].firstDifference(other.below[i], count));
+        }
+        return first;
     }
 
     void drop(int count) {
-        missing.drop(count);
-        lists.drop(count);
+        for (EntryBits bits : below) {
+            bits.drop(count);
+        }
     }
 
     @Override
     public void close() {
-        Releasables.close(missing, noElement, lists);
-    }
-
-    /** The entries below the level of the repeated field: a null or empty list has one, and its row has no other. */
-    private static class ListsWithoutEntries implements Releasable {
-        static final ListsWithoutEntries NOT_KEPT = new ListsWithoutEntries();
-
-        void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {}
-
-        void readChunk(int levels) {}
-
-        void append(int word, long entries) {}
-
-        void drop(int count) {}
-
-        EntryBits orElse(EntryBits missing) {
-            return missing;
-        }
-
-        @Override
-        public void close() {}
-
-        static final class Kept extends ListsWithoutEntries {
-            private final int listDefLevel;
-            private final ChildPageReader.Levels noList;
-            private final EntryBits without;
-
-            Kept(int listDefLevel, CircuitBreaker breaker) {
-                this.listDefLevel = listDefLevel;
-                this.noList = new ChildPageReader.Levels("definition", breaker);
-                this.without = new EntryBits(breaker);
-            }
-
-            @Override
-            void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
-                noList.init(definitionLevels, maxDefLevel, listDefLevel, lengthPrefixed);
-            }
-
-            @Override
-            void readChunk(int levels) {
-                noList.read(levels);
-            }
-
-            @Override
-            void append(int word, long entries) {
-                without.appendSelected(noList.word(word), entries);
-            }
-
-            @Override
-            void drop(int count) {
-                without.drop(count);
-            }
-
-            @Override
-            EntryBits orElse(EntryBits missing) {
-                return without;
-            }
-
-            @Override
-            public void close() {
-                Releasables.close(without, noList);
-            }
-        }
+        Releasables.close(Releasables.wrap(below), levels);
     }
 }

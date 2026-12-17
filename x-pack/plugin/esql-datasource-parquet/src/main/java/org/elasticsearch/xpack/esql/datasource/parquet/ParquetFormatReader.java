@@ -4800,7 +4800,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return result;
     }
 
-    private MessageType buildProjectedSchema(
+    private static MessageType buildProjectedSchema(
         MessageType fullSchema,
         List<DatasetField> projectedAttributes,
         @Nullable ExpansionPlan expansionPlan

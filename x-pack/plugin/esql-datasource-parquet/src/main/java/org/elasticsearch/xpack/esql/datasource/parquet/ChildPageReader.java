@@ -44,14 +44,14 @@ final class ChildPageReader implements PageReader, Releasable {
     private long levelsRead;
 
     private final EntryBits rowStarts;
-    private final DefinitionLevels definitionLevels;
+    private final MissingElements missing;
 
     private final Levels rows;
     private final Entries entries;
 
     /**
-     * @param listDepth        how many lists the list whose entries are the positions is in, itself included
-     * @param definitionLevels gets the definition levels of each page that is read
+     * @param listDepth how many lists the list whose entries are the positions is in, itself included
+     * @param missing   what the definition levels of each page say of the list and its element; closed with this
      */
     ChildPageReader(
         PageReader pages,
@@ -60,7 +60,7 @@ final class ChildPageReader implements PageReader, Releasable {
         String fileLocation,
         int listDepth,
         CircuitBreaker breaker,
-        DefinitionLevels definitionLevels
+        MissingElements missing
     ) {
         assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
         this.pages = pages;
@@ -69,9 +69,11 @@ final class ChildPageReader implements PageReader, Releasable {
         this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
-        this.definitionLevels = definitionLevels;
-        this.rows = new Levels("repetition", breaker);
-        this.entries = descriptor.getMaxRepetitionLevel() > listDepth ? new EntriesAroundAnInnerList(listDepth, breaker) : new Entries();
+        this.missing = missing;
+        // A level above the list's depth continues a list inside its element, and is no entry of the list.
+        boolean innerList = descriptor.getMaxRepetitionLevel() > listDepth;
+        this.rows = new Levels("repetition", innerList ? new int[] { 1, listDepth + 1 } : new int[] { 1 }, breaker);
+        this.entries = innerList ? Entries.AROUND_AN_INNER_LIST : Entries.ALL;
     }
 
     /** Which of the entries read and not yet dropped start a row. */
@@ -83,8 +85,14 @@ final class ChildPageReader implements PageReader, Releasable {
         return levelsRead >= totalLevels;
     }
 
+    /** What the leaf says of the list and its element at the entries read and not yet dropped. */
+    MissingElements missing() {
+        return missing;
+    }
+
     void drop(int count) {
         rowStarts.drop(count);
+        missing.drop(count);
     }
 
     @Override
@@ -163,20 +171,22 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     private void readLevels(int count, ByteBuffer repetitionLevels, ByteBuffer definitions, boolean lengthPrefixed) {
-        int maxRep = descriptor.getMaxRepetitionLevel();
-        rows.init(repetitionLevels, maxRep, 1, lengthPrefixed);
-        entries.startPage(repetitionLevels, maxRep, lengthPrefixed);
-        definitionLevels.startPage(definitions, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
+        if ((long) rowStarts.size() + count > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException(
+                "the page has [" + count + "] entries after [" + rowStarts.size() + "] that are not read yet"
+            );
+        }
+        rows.init(repetitionLevels, descriptor.getMaxRepetitionLevel(), lengthPrefixed);
+        missing.startPage(definitions, descriptor.getMaxDefinitionLevel(), lengthPrefixed);
         for (int left = count; left > 0; left -= CHUNK) {
             int chunk = Math.min(CHUNK, left);
             rows.read(chunk);
-            entries.readChunk(chunk);
-            definitionLevels.readChunk(chunk);
+            missing.readChunk(chunk);
             for (int w = 0, at = 0; at < chunk; w++, at += 64) {
                 int bits = Math.min(64, chunk - at);
-                long entry = entries.word(w, bits);
-                rowStarts.appendSelected(rows.word(w), entry);
-                definitionLevels.append(w, entry);
+                long entry = entries.word(rows, w, bits);
+                rowStarts.appendSelected(rows.word(0, w), entry);
+                missing.append(w, entry);
             }
         }
         levelsRead += count;
@@ -184,90 +194,58 @@ final class ChildPageReader implements PageReader, Releasable {
 
     @Override
     public void close() {
-        Releasables.close(rowStarts, rows, entries);
+        Releasables.close(rowStarts, rows, missing);
     }
 
-    /** What is made of the definition levels, which are read in step with the repetition levels. */
-    interface DefinitionLevels {
-
-        void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed);
-
-        void readChunk(int levels);
-
-        /** Takes the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
-        void append(int word, long entries);
-    }
-
-    /** Which levels are entries of the list: all of them. */
-    private static class Entries implements Releasable {
-
-        void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {}
-
-        void readChunk(int levels) {}
+    /** Which levels of a page are entries of the list. */
+    private enum Entries {
+        ALL {
+            @Override
+            long word(Levels repetition, int index, int count) {
+                return -1L >>> -count;
+            }
+        },
+        /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
+        AROUND_AN_INNER_LIST {
+            @Override
+            long word(Levels repetition, int index, int count) {
+                return repetition.word(1, index);
+            }
+        };
 
         /** The {@code index}th 64 levels of the chunk, of which it has {@code count}. */
-        long word(int index, int count) {
-            return -1L >>> -count;
-        }
-
-        @Override
-        public void close() {}
-    }
-
-    /** A level above the list's depth continues a list inside its element, and is no entry of the list. */
-    private static final class EntriesAroundAnInnerList extends Entries {
-        private final Levels levels;
-        /** A repetition level below this one starts an entry of the list. */
-        private final int startsBelow;
-
-        EntriesAroundAnInnerList(int listDepth, CircuitBreaker breaker) {
-            this.levels = new Levels("repetition", breaker);
-            this.startsBelow = listDepth + 1;
-        }
-
-        @Override
-        void startPage(ByteBuffer repetitionLevels, int maxRepLevel, boolean lengthPrefixed) {
-            levels.init(repetitionLevels, maxRepLevel, startsBelow, lengthPrefixed);
-        }
-
-        @Override
-        void readChunk(int count) {
-            levels.read(count);
-        }
-
-        @Override
-        long word(int index, int count) {
-            return levels.word(index);
-        }
-
-        @Override
-        public void close() {
-            levels.close();
-        }
+        abstract long word(Levels repetition, int index, int count);
     }
 
     /**
-     * A run over one page's levels that marks the ones below a threshold. The decoder copies a run of packed levels before
-     * unpacking it and keeps the copy for the next page, so the levels of the largest page so far are charged until this closes.
+     * A run over one page's levels that marks, in one pass, the ones below each of its thresholds. The decoder copies a run of
+     * packed levels before unpacking it and keeps the copy for the next page, so the levels of the largest page so far are
+     * charged until this closes.
      */
     static final class Levels implements Releasable {
         private static final String LABEL = "parquet list levels";
 
         private final DefinitionLevelDecoder decoder = new DefinitionLevelDecoder();
-        private final WordMask mask = new WordMask();
+        private final int[] thresholds;
+        private final WordMask[] masks;
         private final String kind;
         private final CircuitBreaker breaker;
         private long charged;
 
         /** @param kind {@code repetition} or {@code definition}, to say which levels a page has wrong */
-        Levels(String kind, CircuitBreaker breaker) {
+        Levels(String kind, int[] thresholds, CircuitBreaker breaker) {
             this.kind = kind;
+            this.thresholds = thresholds;
+            this.masks = new WordMask[thresholds.length];
+            for (int i = 0; i < masks.length; i++) {
+                masks[i] = new WordMask();
+            }
             this.breaker = breaker;
         }
 
-        void init(ByteBuffer levels, int maxLevel, int threshold, boolean lengthPrefixed) {
+        void init(ByteBuffer levels, int maxLevel, boolean lengthPrefixed) {
             try {
-                decoder.init(levels, maxLevel, threshold, lengthPrefixed);
+                decoder.init(levels, maxLevel, lengthPrefixed);
             } catch (IllegalArgumentException e) {
                 throw wrongLevels(e);
             }
@@ -285,9 +263,11 @@ final class ChildPageReader implements PageReader, Releasable {
         }
 
         void read(int count) {
-            mask.reset(count);
+            for (WordMask mask : masks) {
+                mask.reset(count);
+            }
             try {
-                decoder.readBatch(count, mask, 0);
+                decoder.readBelow(count, thresholds, masks);
             } catch (IllegalArgumentException e) {
                 throw wrongLevels(e);
             }
@@ -297,9 +277,9 @@ final class ChildPageReader implements PageReader, Releasable {
             return new IllegalArgumentException(kind + " levels: " + e.getMessage(), e);
         }
 
-        /** The {@code index}th 64 of the levels last read, as bits that are set for the ones below the threshold. */
-        long word(int index) {
-            return mask.wordAt(index);
+        /** The {@code index}th 64 of the levels last read, as bits that are set for the ones below the {@code threshold}th. */
+        long word(int threshold, int index) {
+            return masks[threshold].wordAt(index);
         }
     }
 }

@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
@@ -142,6 +143,64 @@ public class HoistProjectsTests extends AbstractLogicalPlanOptimizerTests {
 
         Eval temporaryNames = as(join.left(), Eval.class);
         assertThat(Expressions.names(temporaryNames.fields()), contains(startsWith("$$first_name")));
+    }
+
+    public void testInnerHashJoinOverProjectIsHoisted() {
+        Attribute key = getFieldAttribute("key", DataType.KEYWORD);
+        Attribute extra = getFieldAttribute("extra", DataType.KEYWORD);
+        Attribute info = getFieldAttribute("info", DataType.KEYWORD);
+        EsRelation leftRelation = new EsRelation(EMPTY, "data", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of(key, extra));
+        EsRelation rightRelation = new EsRelation(EMPTY, "lookup", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of(key, info));
+        Project leftProject = new Project(EMPTY, leftRelation, List.of(key));
+        HashJoin hashJoin = new HashJoin(
+            EMPTY,
+            leftProject,
+            rightRelation,
+            List.of(key),
+            List.of(key),
+            List.of(info),
+            HashJoin.Kind.ESQL_INNER_JOIN
+        );
+
+        LogicalPlan plan = hoistedOnce(hashJoin, HashJoin.class);
+
+        HashJoin hoisted = plan.collect(HashJoin.class).getFirst();
+        as(hoisted.left(), EsRelation.class);
+        assertThat(hoisted.leftFields(), contains(key));
+        assertThat(new HoistProjects().local().apply(hashJoin), equalTo(plan));
+    }
+
+    public void testInnerHashJoinOverRenamedKeyIsHoisted() {
+        Attribute lang = getFieldAttribute("languages", DataType.KEYWORD);
+        Attribute rightKey = getFieldAttribute("language_code", DataType.KEYWORD);
+        Attribute info = getFieldAttribute("language_name", DataType.KEYWORD);
+        EsRelation leftRelation = new EsRelation(EMPTY, "data", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of(lang));
+        EsRelation rightRelation = new EsRelation(
+            EMPTY,
+            "lookup",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            List.of(rightKey, info)
+        );
+        Alias renamedKey = new Alias(EMPTY, "language_code", lang);
+        Project leftProject = new Project(EMPTY, leftRelation, List.of(renamedKey));
+        HashJoin hashJoin = new HashJoin(
+            EMPTY,
+            leftProject,
+            rightRelation,
+            List.of(renamedKey.toAttribute()),
+            List.of(rightKey),
+            List.of(info),
+            HashJoin.Kind.ESQL_INNER_JOIN
+        );
+
+        LogicalPlan plan = hoistedOnce(hashJoin, HashJoin.class);
+
+        HashJoin hoisted = plan.collect(HashJoin.class).getFirst();
+        as(hoisted.left(), EsRelation.class);
+        assertThat(hoisted.leftFields(), contains(lang));
     }
 
     /**

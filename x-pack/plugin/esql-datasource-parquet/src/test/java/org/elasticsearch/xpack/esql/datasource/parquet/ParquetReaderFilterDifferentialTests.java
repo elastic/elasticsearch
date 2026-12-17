@@ -64,8 +64,6 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSetting
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
-import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -108,7 +106,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.math.BigInteger;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -2424,15 +2421,16 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
 
     /**
      * <b>Guard test</b> for the physical type matrix of declared {@code ip} columns:
-     * {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, {@code BINARY DECIMAL}, {@code LIST<string>},
-     * and bare {@code repeated BINARY}.
+     * raw {@code FIXED_LEN_BYTE_ARRAY(16)}, {@code UUID}, raw {@code FIXED_LEN_BYTE_ARRAY(4)},
+     * unannotated {@code BINARY} text, {@code BINARY DECIMAL}, {@code LIST<string>}, and bare
+     * {@code repeated BINARY}.
      *
      * <p>Scenario: each physical representation is read with declared {@code DataType.IP} under
      * {@link ErrorPolicy#PERMISSIVE}. Asserts that the pushed path matches the unpushed path and
      * fixed expected ID sets for {@code ==}, {@code IN}, and {@code IS NULL}. An ungated
-     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} either mis-prunes ASCII-in-FLBA16,
-     * falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/{@code BINARY DECIMAL},
-     * or throws / drops rows on repeated/list columns.
+     * {@code BINARY}/{@code FLBA} predicate pushed for {@code IP} mis-prunes raw binary or text
+     * encodings, falsely prunes {@code IS NULL} via {@code nullCount == 0} on {@code UUID}/
+     * {@code BINARY DECIMAL}, or throws / drops rows on repeated/list columns.
      */
     public void testDeclaredIpPhysicalTypeMatrixGuard() throws IOException {
         List<Expression> uncoercibleFilters = List.of(
@@ -2454,12 +2452,13 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                 ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip")),
                 3,
                 (i, g) -> {
-                    String[] vals = { "2001:0db8:0:0::1", "2001:0db8:0:0::2", "not-an-ip-16byte" };
-                    byte[] bytes = vals[i].getBytes(StandardCharsets.US_ASCII);
-                    assertEquals(16, bytes.length);
-                    g.add("src_ip", Binary.fromConstantByteArray(bytes));
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("fe80::ff").bytes));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("::ffff:192.168.1.1").bytes));
+                    }
                 },
-                List.of(eq(SRC_IP, "2001:db8::1", DataType.IP), in(SRC_IP, DataType.IP, "2001:db8::1", "2001:db8::2"), isNull(SRC_IP)),
+                List.of(eq(SRC_IP, "fe80::ff", DataType.IP), in(SRC_IP, DataType.IP, "fe80::ff", "192.168.1.1"), isNull(SRC_IP)),
                 List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
             ),
             new PhysicalIpCase(
@@ -2470,15 +2469,41 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
                         .as(LogicalTypeAnnotation.uuidType())
                         .named("src_ip")
                 ),
-                2,
+                3,
                 (i, g) -> {
-                    byte[] uuidBytes = new byte[16];
-                    uuidBytes[0] = (byte) (i + 1);
-                    uuidBytes[15] = (byte) (0x10 + i);
-                    g.add("src_ip", Binary.fromConstantByteArray(uuidBytes));
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("fe80::1").bytes));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(StringUtils.parseIP("::ffff:10.0.0.1").bytes));
+                    }
                 },
-                uncoercibleFilters,
-                uncoercibleExpected
+                List.of(eq(SRC_IP, "fe80::1", DataType.IP), in(SRC_IP, DataType.IP, "fe80::1", "10.0.0.1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
+            ),
+            new PhysicalIpCase(
+                "FIXED_LEN_BYTE_ARRAY(4)",
+                ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY).length(4).named("src_ip")),
+                3,
+                (i, g) -> {
+                    if (i == 0) {
+                        g.add("src_ip", Binary.fromConstantByteArray(new byte[] { 10, 0, 0, 1 }));
+                    } else if (i == 1) {
+                        g.add("src_ip", Binary.fromConstantByteArray(new byte[] { (byte) 192, (byte) 168, 1, 1 }));
+                    }
+                },
+                List.of(eq(SRC_IP, "10.0.0.1", DataType.IP), in(SRC_IP, DataType.IP, "10.0.0.1", "192.168.1.1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(0L, 1L), Set.of(2L))
+            ),
+            new PhysicalIpCase(
+                "BINARY_UNANNOTATED_TEXT",
+                ipSchema(Types.optional(PrimitiveType.PrimitiveTypeName.BINARY).named("src_ip")),
+                5,
+                (i, g) -> {
+                    String[] vals = { "1::1", "2001:0db8:0:0::1", "10.0.0.1", "2001:db8::1", "not-an-ip" };
+                    g.add("src_ip", Binary.fromString(vals[i]));
+                },
+                List.of(eq(SRC_IP, "1::1", DataType.IP), in(SRC_IP, DataType.IP, "10.0.0.1", "2001:db8::1"), isNull(SRC_IP)),
+                List.of(Set.of(0L), Set.of(1L, 2L, 3L), Set.of(4L))
             ),
             new PhysicalIpCase(
                 "BINARY_DECIMAL",
@@ -2652,7 +2677,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
             "PYARROW_DICT"
         );
 
-        // Verify PR3 dictionary pruning actually drops row group 1 on the real PyArrow fixture
+        // Verify dictionary pruning actually drops row group 1 on the real PyArrow fixture
         assertIpPruningCounters(parquetBytes, eq(SRC_IP, "2001:db8::1", DataType.IP), List.of(2L), 2L, 1L, 0L);
     }
 
@@ -3373,7 +3398,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     /**
-     * <b>Guard test (P3-8)</b> comparing the baseline non-pruning reader path
+     * <b>Guard test</b> comparing the baseline non-pruning reader path
      * ({@code new ParquetFormatReader(blockFactory, false)}) against the pruning path
      * ({@code new ParquetFormatReader(blockFactory, true)}) and pure-Java oracle across clean and
      * dirty multi-row-group dictionary datasets, including {@code NOT IN}, {@code !=}, nulls, and
@@ -3402,7 +3427,7 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
     }
 
     /**
-     * <b>Guard test</b> for additional query shapes under PR3: {@code NOT(IS NOT NULL)} on the
+     * <b>Guard test</b> for additional query shapes on declared {@code ip}: {@code NOT(IS NOT NULL)} on the
      * 1-row unparseable guard, {@code OR} with keyword arm, {@code NOT(AND(ip == x, LIKE))},
      * {@code LIMIT}-style early drain, and {@code mv_*} on both flat {@code BINARY} and
      * {@code LIST<string>}.
@@ -3910,138 +3935,128 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
 
         Settings noFooterCache = Settings.builder().put(ExternalSourceCacheSettings.FOOTER_CACHE_SIZE.getKey(), "1b").build();
-        ExecutorService pool = Executors.newFixedThreadPool(2);
-        try {
-            // 1. Standalone IP predicate, no TopN: no ColumnIndex read and page_index_used == false
-            RangeRecordingStorageObject standaloneStorage = new RangeRecordingStorageObject(parquetBytes, pool);
-            ParquetReaderCounters standaloneCounters = runPlainIpQuery(
-                noFooterCache,
-                standaloneStorage,
-                eq(SRC_IP, "10.0.0.1", DataType.IP),
-                IP_ONLY_READ_SCHEMA,
-                FormatReader.NO_LIMIT,
-                List.of(150L)
-            );
-            assertFalse("Standalone IP UDP must not mark page_index_used", standaloneCounters.snapshot().pageIndexUsed());
-            assertEquals(
-                "Standalone IP UDP must not read src_ip ColumnIndex",
-                0L,
-                standaloneStorage.overlapBytes(ipCi.getOffset(), ipCi.getLength())
-            );
+        // 1. Standalone IP predicate, no TopN: no ColumnIndex read and page_index_used == false
+        var standaloneStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        ParquetReaderCounters standaloneCounters = runPlainIpQuery(
+            noFooterCache,
+            standaloneStorage,
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            IP_ONLY_READ_SCHEMA,
+            FormatReader.NO_LIMIT,
+            List.of(150L)
+        );
+        assertFalse("Standalone IP UDP must not mark page_index_used", standaloneCounters.snapshot().pageIndexUsed());
+        assertEquals(
+            "Standalone IP UDP must not read src_ip ColumnIndex",
+            0L,
+            nonFooterOverlapBytes(standaloneStorage, ipCi.getOffset(), ipCi.getLength())
+        );
 
-            // 2. Standalone IP predicate with projection-only column + LIMIT: keeps payload OffsetIndex, skips src_ip ColumnIndex
-            RangeRecordingStorageObject lateMatStorage = new RangeRecordingStorageObject(parquetBytes, pool);
-            List<Attribute> withPayloadSchema = List.of(ID, SRC_IP, new ReferenceAttribute(Source.EMPTY, "payload", DataType.KEYWORD));
-            ParquetReaderCounters lateMatCounters = runPlainIpQuery(
-                noFooterCache,
-                lateMatStorage,
-                eq(SRC_IP, "10.0.0.1", DataType.IP),
-                withPayloadSchema,
-                1,
-                List.of(150L)
-            );
-            assertFalse(lateMatCounters.snapshot().pageIndexUsed());
-            assertEquals(0L, lateMatStorage.overlapBytes(ipCi.getOffset(), ipCi.getLength()));
-            assertTrue(
-                "Late-materialization clipping must retain projection-only OffsetIndex",
-                lateMatStorage.overlapBytes(payloadOi.getOffset(), payloadOi.getLength()) > 0
-            );
+        // 2. Standalone IP predicate with projection-only column + LIMIT: keeps payload OffsetIndex, skips src_ip ColumnIndex
+        var lateMatStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        List<Attribute> withPayloadSchema = List.of(ID, SRC_IP, new ReferenceAttribute(Source.EMPTY, "payload", DataType.KEYWORD));
+        ParquetReaderCounters lateMatCounters = runPlainIpQuery(
+            noFooterCache,
+            lateMatStorage,
+            eq(SRC_IP, "10.0.0.1", DataType.IP),
+            withPayloadSchema,
+            1,
+            List.of(150L)
+        );
+        assertFalse(lateMatCounters.snapshot().pageIndexUsed());
+        assertEquals(0L, nonFooterOverlapBytes(lateMatStorage, ipCi.getOffset(), ipCi.getLength()));
+        assertTrue(
+            "Late-materialization clipping must retain projection-only OffsetIndex",
+            nonFooterOverlapBytes(lateMatStorage, payloadOi.getOffset(), payloadOi.getLength()) > 0
+        );
 
-            // 3. Compounded AND with useful sibling id == 150: preserves id ColumnIndex and page_index_used == true
-            RangeRecordingStorageObject andStorage = new RangeRecordingStorageObject(parquetBytes, pool);
-            ParquetReaderCounters andCounters = runPlainIpQuery(
-                noFooterCache,
-                andStorage,
-                new And(Source.EMPTY, eq(SRC_IP, "10.0.0.1", DataType.IP), eq(ID, 150L, DataType.LONG)),
-                IP_ONLY_READ_SCHEMA,
-                FormatReader.NO_LIMIT,
-                List.of(150L)
-            );
-            assertTrue("Useful AND sibling must mark page_index_used", andCounters.snapshot().pageIndexUsed());
-            assertTrue("Useful AND sibling id must read its ColumnIndex", andStorage.overlapBytes(idCi.getOffset(), idCi.getLength()) > 0);
-            ParquetFormatReader.IndexColumnPaths andPaths = ParquetFormatReader.computeIndexColumnPaths(
-                true,
-                ColumnIndexRowRangesComputer.pageRangeColumns(
-                    org.apache.parquet.filter2.predicate.FilterApi.and(
-                        org.apache.parquet.filter2.predicate.FilterApi.userDefined(
-                            org.apache.parquet.filter2.predicate.FilterApi.binaryColumn("src_ip"),
-                            IpIntervalSetPredicate.points(new byte[16])
-                        ),
-                        org.apache.parquet.filter2.predicate.FilterApi.eq(
-                            org.apache.parquet.filter2.predicate.FilterApi.longColumn("id"),
-                            150L
-                        )
-                    )
-                ),
-                true,
-                Set.of("src_ip", "id"),
-                null,
-                schema,
-                FormatReader.NO_LIMIT
-            );
-            assertEquals(Set.of("id"), andPaths.columnIndexPaths());
+        // 3. Compounded AND with useful sibling id == 150: preserves id ColumnIndex and page_index_used == true
+        var andStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        ParquetReaderCounters andCounters = runPlainIpQuery(
+            noFooterCache,
+            andStorage,
+            new And(Source.EMPTY, eq(SRC_IP, "10.0.0.1", DataType.IP), eq(ID, 150L, DataType.LONG)),
+            IP_ONLY_READ_SCHEMA,
+            FormatReader.NO_LIMIT,
+            List.of(150L)
+        );
+        assertTrue("Useful AND sibling must mark page_index_used", andCounters.snapshot().pageIndexUsed());
+        assertTrue(
+            "Useful AND sibling id must read its ColumnIndex",
+            nonFooterOverlapBytes(andStorage, idCi.getOffset(), idCi.getLength()) > 0
+        );
 
-            // 4. Standalone IP predicate with dynamic TopN threshold on id: preserves id ColumnIndex, skips src_ip ColumnIndex
-            RangeRecordingStorageObject topNStorage = new RangeRecordingStorageObject(parquetBytes, pool);
-            SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
-            channel.offer(200L);
-            try (DynamicThreshold threshold = new DynamicThreshold("id", ElementType.LONG, true, false, channel)) {
-                ParquetFormatReader topNReader = (ParquetFormatReader) new ParquetFormatReader(noFooterCache, blockFactory)
-                    .withDynamicThreshold(threshold)
-                    .withDeclaredTypeColumns(Set.of("src_ip"));
-                FilterPushdownSupport.PushdownResult topNPush = new ParquetFilterPushdownSupport().pushFilters(
-                    List.of(eq(SRC_IP, "10.0.0.1", DataType.IP))
-                );
-                topNReader = topNReader.withPushedFilter(topNPush.pushedFilter());
-                ParquetReaderCounters topNCounters = (ParquetReaderCounters) topNReader.newReadCounters();
-                FormatReadContext topNCtx = FormatReadContext.builder()
-                    .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
-                    .errorPolicy(ErrorPolicy.STRICT)
-                    .informationalWarningSink(w -> {})
-                    .batchSize(READ_BATCH_SIZE)
-                    .readCounters(topNCounters)
-                    .build();
-                List<Long> topNIds = new ArrayList<>();
-                try (CloseableIterator<Page> iter = topNReader.read(topNStorage, topNCtx)) {
-                    while (iter.hasNext()) {
-                        Page page = iter.next();
-                        try {
-                            LongBlock idBlock = (LongBlock) page.getBlock(0);
-                            for (int i = 0; i < page.getPositionCount(); i++) {
-                                topNIds.add(idBlock.getLong(i));
-                            }
-                        } finally {
-                            page.releaseBlocks();
+        // 4. Standalone IP predicate with dynamic TopN threshold on id: preserves id ColumnIndex, skips src_ip ColumnIndex
+        var topNStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
+        channel.offer(200L);
+        try (DynamicThreshold threshold = new DynamicThreshold("id", ElementType.LONG, true, false, channel)) {
+            ParquetFormatReader topNReader = (ParquetFormatReader) new ParquetFormatReader(noFooterCache, blockFactory)
+                .withDynamicThreshold(threshold)
+                .withDeclaredTypeColumns(Set.of("src_ip"));
+            FilterPushdownSupport.PushdownResult topNPush = new ParquetFilterPushdownSupport().pushFilters(
+                List.of(eq(SRC_IP, "10.0.0.1", DataType.IP))
+            );
+            topNReader = topNReader.withPushedFilter(topNPush.pushedFilter());
+            ParquetReaderCounters topNCounters = (ParquetReaderCounters) topNReader.newReadCounters();
+            FormatReadContext topNCtx = FormatReadContext.builder()
+                .readSchema(ExternalSchema.fieldsOf(IP_ONLY_READ_SCHEMA))
+                .errorPolicy(ErrorPolicy.STRICT)
+                .informationalWarningSink(w -> {})
+                .batchSize(READ_BATCH_SIZE)
+                .readCounters(topNCounters)
+                .build();
+            List<Long> topNIds = new ArrayList<>();
+            try (CloseableIterator<Page> iter = topNReader.read(topNStorage, topNCtx)) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    try {
+                        LongBlock idBlock = (LongBlock) page.getBlock(0);
+                        for (int i = 0; i < page.getPositionCount(); i++) {
+                            topNIds.add(idBlock.getLong(i));
                         }
+                    } finally {
+                        page.releaseBlocks();
                     }
                 }
-                assertEquals(List.of(150L), topNIds);
-                assertFalse(topNCounters.snapshot().pageIndexUsed());
-                assertTrue(
-                    "Dynamic TopN must retain threshold column ColumnIndex",
-                    topNStorage.overlapBytes(idCi.getOffset(), idCi.getLength()) > 0
-                );
             }
-
-            // 5. Standalone CIDR_MATCH predicate, no TopN: no ColumnIndex read and page_index_used == false
-            RangeRecordingStorageObject cidrStorage = new RangeRecordingStorageObject(parquetBytes, pool);
-            ParquetReaderCounters cidrCounters = runPlainIpQuery(
-                noFooterCache,
-                cidrStorage,
-                cidrMatch(SRC_IP, "10.0.0.0/24"),
-                IP_ONLY_READ_SCHEMA,
-                FormatReader.NO_LIMIT,
-                List.of(150L)
+            assertEquals(List.of(150L), topNIds);
+            assertFalse(topNCounters.snapshot().pageIndexUsed());
+            assertTrue(
+                "Dynamic TopN must retain threshold column ColumnIndex",
+                nonFooterOverlapBytes(topNStorage, idCi.getOffset(), idCi.getLength()) > 0
             );
-            assertFalse("Standalone CIDR_MATCH UDP must not mark page_index_used", cidrCounters.snapshot().pageIndexUsed());
-            assertEquals(
-                "Standalone CIDR_MATCH UDP must not read src_ip ColumnIndex",
-                0L,
-                cidrStorage.overlapBytes(ipCi.getOffset(), ipCi.getLength())
-            );
-        } finally {
-            pool.shutdownNow();
         }
+
+        // 5. Standalone CIDR_MATCH predicate, no TopN: no ColumnIndex read and page_index_used == false
+        var cidrStorage = new ParquetLimitIoClipTests.RecordingStorageObject(parquetBytes);
+        ParquetReaderCounters cidrCounters = runPlainIpQuery(
+            noFooterCache,
+            cidrStorage,
+            cidrMatch(SRC_IP, "10.0.0.0/24"),
+            IP_ONLY_READ_SCHEMA,
+            FormatReader.NO_LIMIT,
+            List.of(150L)
+        );
+        assertFalse("Standalone CIDR_MATCH UDP must not mark page_index_used", cidrCounters.snapshot().pageIndexUsed());
+        assertEquals(
+            "Standalone CIDR_MATCH UDP must not read src_ip ColumnIndex",
+            0L,
+            nonFooterOverlapBytes(cidrStorage, ipCi.getOffset(), ipCi.getLength())
+        );
+    }
+
+    private static long nonFooterOverlapBytes(ParquetLimitIoClipTests.RecordingStorageObject storage, long offset, long length) {
+        long fileLength = storage.length();
+        long end = offset + length;
+        long total = 0L;
+        for (long[] range : storage.gets) {
+            // Exclude the footer tail prefetch ending at EOF so overlap reflects metadata/data reads only.
+            if (range[0] + range[1] < fileLength) {
+                total += Math.max(0L, Math.min(range[0] + range[1], end) - Math.max(range[0], offset));
+            }
+        }
+        return total;
     }
 
     private ParquetReaderCounters runPlainIpQuery(
@@ -4083,104 +4098,5 @@ public class ParquetReaderFilterDifferentialTests extends ESTestCase {
         }
         assertEquals(expectedIds, actualIds);
         return counters;
-    }
-
-    private static final class RangeRecordingStorageObject extends AbstractTestStorageObject {
-        private final byte[] data;
-        private final Executor asyncExecutor;
-        final List<long[]> ranges = new CopyOnWriteArrayList<>();
-
-        RangeRecordingStorageObject(byte[] data, Executor asyncExecutor) {
-            this.data = data;
-            this.asyncExecutor = asyncExecutor;
-        }
-
-        @Override
-        public String version() {
-            return "v1";
-        }
-
-        @Override
-        public InputStream newStream() {
-            return new ByteArrayInputStream(data);
-        }
-
-        @Override
-        public InputStream newStream(long position, long length) {
-            recordRange(position, length);
-            return new ByteArrayInputStream(data, (int) position, (int) Math.min(length, data.length - position));
-        }
-
-        @Override
-        public boolean supportsNativeAsync() {
-            return asyncExecutor != null;
-        }
-
-        @Override
-        public void readBytesAsync(
-            long position,
-            long length,
-            DirectBufferFactory factory,
-            Executor executor,
-            ActionListener<DirectReadBuffer> listener
-        ) {
-            recordRange(position, length);
-            DirectReadBuffer drb;
-            try {
-                drb = factory.allocateWritableWindow((int) length);
-            } catch (Exception e) {
-                listener.onFailure(e);
-                return;
-            }
-            asyncExecutor.execute(() -> {
-                try {
-                    ByteBuffer buf = drb.buffer();
-                    buf.put(data, (int) position, (int) Math.min(length, data.length - position));
-                    buf.flip();
-                    listener.onResponse(drb);
-                } catch (Exception e) {
-                    drb.close();
-                    listener.onFailure(e);
-                }
-            });
-        }
-
-        @Override
-        public long length() {
-            return data.length;
-        }
-
-        @Override
-        public Instant lastModified() {
-            return Instant.EPOCH;
-        }
-
-        @Override
-        public boolean exists() {
-            return true;
-        }
-
-        @Override
-        public StoragePath path() {
-            return StoragePath.of("memory://plain_indexed_ip.parquet");
-        }
-
-        private void recordRange(long position, long length) {
-            // Exclude the footer tail prefetch ending at EOF so overlapBytes observes metadata/data reads only.
-            if (position + length < data.length) {
-                ranges.add(new long[] { position, length });
-            }
-        }
-
-        long overlapBytes(long offset, long length) {
-            long end = offset + length;
-            long total = 0L;
-            for (long[] range : ranges) {
-                long rStart = range[0];
-                long rEnd = rStart + range[1];
-                total += Math.max(0L, Math.min(rEnd, end) - Math.max(rStart, offset));
-            }
-            return total;
-        }
     }
 }

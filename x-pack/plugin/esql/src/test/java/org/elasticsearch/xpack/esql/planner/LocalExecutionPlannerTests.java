@@ -267,6 +267,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
@@ -1953,7 +1954,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             PlannerSettings.DEFAULTS.aggregationPartitioningMemoryThreshold(),
             PlannerSettings.DEFAULTS.tsInfoSampleMinRows(),
             PlannerSettings.DEFAULTS.tsInfoSampleLimitMultiplier(),
-            PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold()
+            PlannerSettings.DEFAULTS.tsInfoPartialEmitThreshold(),
+            PlannerSettings.DEFAULTS.wideRowPageSize()
         );
         LocalExecutionPlanner.LocalExecutionPlan plan = planner().plan(
             "test",
@@ -2205,10 +2207,65 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private Matcher<Integer> maxPageSizeMatcher(boolean estimatedRowSizeIsHuge, int estimatedRowSize) {
+        int byTarget = SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize;
+        long byJumbo = PlannerSettings.DEFAULTS.valuesLoadingJumboSize().getBytes() / estimatedRowSize;
+        int floor = (int) Math.min(PlannerSettings.DEFAULTS.wideRowPageSize(), byJumbo);
         if (estimatedRowSizeIsHuge) {
-            return equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE);
+            // Huge rows get no more than MIN_TARGET_PAGE_SIZE rows from the target size alone
+            return equalTo(Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor));
         }
-        return equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize);
+        return equalTo(Math.max(byTarget, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, floor)));
+    }
+
+    public void testSourcePageSizeNarrowRows() {
+        int estimatedRowSize = between(1, SourceOperator.TARGET_PAGE_SIZE / 256);
+        assertThat(
+            LocalExecutionPlanner.sourcePageSize(estimatedRowSize, ByteSizeValue.ofMb(between(1, 100)).getBytes(), 256),
+            equalTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize)
+        );
+    }
+
+    public void testSourcePageSizeWideRowsUseFloor() {
+        // 385 keyword fields at 50 bytes each
+        int estimatedRowSize = 385 * 50;
+        assertThat(LocalExecutionPlanner.sourcePageSize(estimatedRowSize, ByteSizeValue.ofMb(8).getBytes(), 256), equalTo(256));
+    }
+
+    public void testSourcePageSizeWideRowsCappedByJumbo() {
+        int estimatedRowSize = 385 * 50;
+        long jumboBytes = ByteSizeValue.ofMb(1).getBytes();
+        assertThat(LocalExecutionPlanner.sourcePageSize(estimatedRowSize, jumboBytes, 256), equalTo((int) (jumboBytes / estimatedRowSize)));
+    }
+
+    public void testSourcePageSizeVeryWideRowsUseMinTarget() {
+        int estimatedRowSize = between(ByteSizeValue.ofMb(1).bytesAsInt(), Integer.MAX_VALUE);
+        assertThat(
+            LocalExecutionPlanner.sourcePageSize(estimatedRowSize, ByteSizeValue.ofMb(1).getBytes(), 256),
+            equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
+        );
+    }
+
+    public void testSourcePageSizeFloorDisabled() {
+        int estimatedRowSize = between(SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE, Integer.MAX_VALUE);
+        assertThat(
+            LocalExecutionPlanner.sourcePageSize(estimatedRowSize, Long.MAX_VALUE, between(0, SourceOperator.MIN_TARGET_PAGE_SIZE)),
+            equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE)
+        );
+    }
+
+    public void testSourcePageSizeNeverBelowTarget() {
+        int estimatedRowSize = between(1, Integer.MAX_VALUE);
+        int wideRowPageSize = between(0, 10_000);
+        long jumboBytes = randomLongBetween(0, ByteSizeValue.ofGb(1).getBytes());
+        int pageSize = LocalExecutionPlanner.sourcePageSize(estimatedRowSize, jumboBytes, wideRowPageSize);
+        assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
+        assertThat(pageSize, greaterThanOrEqualTo(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize));
+        assertThat(
+            pageSize,
+            lessThanOrEqualTo(
+                Math.max(SourceOperator.TARGET_PAGE_SIZE / estimatedRowSize, Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize))
+            )
+        );
     }
 
     /**
@@ -3175,6 +3232,40 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(coordinator, sameInstance(DocVectorEncoder.detached()));
         DocVectorEncoder dataNode = docEncoder(planner(null, true, null, neverCalled), topN);
         assertThat(dataNode.refCounteds(), sameInstance(ConstantShardContextIndexedByShardId.INSTANCE));
+    }
+
+    /**
+     * {@link PlannerSettings#WIDE_ROW_PAGE_SIZE} applies only to the Lucene source. TopN output keeps the target page size.
+     */
+    public void testTopNOutputIgnoresWideRowPageSize() throws IOException {
+        Attribute doc = new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD);
+        FieldAttribute ts = new FieldAttribute(
+            Source.EMPTY,
+            "ts",
+            new EsField("ts", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        // Wide enough to get MIN_TARGET_PAGE_SIZE rows by target size, narrow enough that the jumbo size allows more
+        int estimatedRowSize = between(SourceOperator.TARGET_PAGE_SIZE / SourceOperator.MIN_TARGET_PAGE_SIZE, 20_000);
+        PhysicalPlan topN = new TopNExec(
+            Source.EMPTY,
+            new ExchangeSourceExec(Source.EMPTY, List.of(doc, ts), false),
+            List.of(new Order(Source.EMPTY, ts, Order.OrderDirection.ASC, Order.NullsPosition.LAST)),
+            new Literal(Source.EMPTY, 10, DataType.INTEGER),
+            estimatedRowSize
+        );
+        Supplier<ExchangeSource> neverCalled = () -> { throw new AssertionError("planning doesn't open the exchange"); };
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner(null, true, null, neverCalled).plan(
+            "test",
+            FoldContext.small(),
+            PlannerSettings.DEFAULTS.wideRowPageSize(between(SourceOperator.MIN_TARGET_PAGE_SIZE + 1, 10_000)),
+            topN,
+            ConstantShardContextIndexedByShardId.INSTANCE,
+            false
+        );
+        TopNOperator.TopNOperatorFactory topNFactory = (TopNOperator.TopNOperatorFactory) plan.driverFactories.get(0)
+            .driverSupplier()
+            .physicalOperation().intermediateOperatorFactories.get(0);
+        assertThat(topNFactory.maxPageRows(), equalTo(SourceOperator.MIN_TARGET_PAGE_SIZE));
     }
 
     private static DocVectorEncoder docEncoder(LocalExecutionPlanner planner, PhysicalPlan topN) {

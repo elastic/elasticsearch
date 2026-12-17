@@ -113,7 +113,7 @@ public class StatelessPrimaryRelocationMetricsCollector {
         );
         relocationFinalFlushIndexBufferSizeMetric = meterRegistry.registerLongHistogram(
             RELOCATION_FINAL_FLUSH_INDEX_BUFFER_SIZE_METRIC_IN_BYTES,
-            "IndexWriter buffer size when the permits were acquired, i.e. what the flush after acquiring permits had to write",
+            "IndexWriter buffer plus version map size when the permits were acquired, i.e. what the flush after acquiring permits had to write",
             "bytes"
         );
         relocationUploadWaitDurationMetric = meterRegistry.registerDoubleHistogram(

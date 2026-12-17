@@ -30,6 +30,7 @@ import org.apache.lucene.util.IOUtils;
 import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
+import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.MembershipFilterRegion;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
@@ -57,6 +58,8 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     private final IndexInput navigation;
     private final IndexInput skipIndex;
     private final ColumnInputs inputs;
+    /** What this segment remembers of the queries run on its string columns; goes when the segment's reader does. */
+    private final BlockPredicateCache predicateCache;
     private final Map<Integer, Column> columns = new HashMap<>();
     private boolean closed = false;
 
@@ -68,6 +71,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
 
     ColumNARDocValuesProducer(SegmentReadState state) throws IOException {
         this.maxDoc = state.segmentInfo.maxDoc();
+        this.predicateCache = BlockPredicateCache.createDefault(maxDoc);
 
         String metaName = IndexFileNames.segmentFileName(
             state.segmentInfo.name,
@@ -204,7 +208,7 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         IOSupplier<StringColumnReader> prefetchColumn = metadata.numDocsWithField() == 0
             ? null
             : () -> StringColumnReader.open(metadata, inputs.cloneInputs(), skipIndex);
-        return new ColumnarStringBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn);
+        return new ColumnarStringBinaryDocValues(reader, reader.iterator(), singleValued, prefetchColumn, predicateCache);
     }
 
     private BinaryDocValues numericBinary(NumericColumnMetadata metadata) throws IOException {
@@ -282,6 +286,10 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
             return;
         }
         closed = true;
+        if (predicateCache != null) {
+            // What it holds was charged to the node, and goes back with the segment.
+            predicateCache.close();
+        }
         IOUtils.close(data, addressing, lengths, navigation, skipIndex);
     }
 }

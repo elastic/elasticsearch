@@ -53,6 +53,8 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     /** The bounds of the ordinals by interval, or null where the column has none. */
     private final NumericColumnMetadata.Skipper ordinalSkipperMeta;
     private final IndexInput skipIndex;
+    /** The Bloom filters of the escaped values, or null where the column has none. */
+    private final PlainSkipKind.Reader escapeFilters;
     /** Set when any value escaped the dictionary: their bytes, and where each one's is. */
     private final ValueStream.Reader escapes;
     private final LongValues escapeRanks;
@@ -86,6 +88,9 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         this.ordinals = new NumericColumnReader(column.ordinals(), inputs);
         this.ordinalSkipperMeta = column.ordinals().skipper();
         this.skipIndex = skipIndex;
+        this.escapeFilters = column.escapeFilters() == null || column.ordinals().skipper() == null
+            ? null
+            : PlainSkipKind.forId(column.escapeFilters().kind()).newReader(column.escapeFilters(), column.escapes().numValues(), skipIndex);
         this.dictionarySize = column.dictionarySize();
         this.escapeOrdinal = column.escapeOrdinal();
         if (column.hasEscapes()) {
@@ -476,7 +481,9 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             SlotBlocks.of(ordinals),
             windowRanges(lowOrdinal, highOrdinal, escapeOrdinal, escapesCanMatch)
         );
-        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L));
+        // Only an exact term can be told from the escapes by a filter; a prefix can be carried by any escape.
+        final PlainSkipQuery escapeQuery = exact != null ? PlainSkipQuery.term(exact) : PlainSkipQuery.prefix(prefix);
+        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L, escapesCanMatch, escapeQuery));
         if (escapesCanMatch == false) {
             return settledBy(candidates);
         }
@@ -653,13 +660,31 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
      * {@code lowOrdinal} to {@code highOrdinal}, both included. A column with no bounds walks every document.
      */
     private ColumnIterator presenceForOrdinalRange(long lowOrdinal, long highOrdinal) throws IOException {
+        return presenceForOrdinalRange(lowOrdinal, highOrdinal, false, null);
+    }
+
+    /**
+     * As {@link #presenceForOrdinalRange(long, long)}, and when {@code escapesCanMatch} the documents of an interval
+     * whose escapes may be a match as well: by the Bloom filters when {@code escapeQuery} holds terms, and the filters can
+     * tell.
+     */
+    private ColumnIterator presenceForOrdinalRange(long lowOrdinal, long highOrdinal, boolean escapesCanMatch, PlainSkipQuery escapeQuery)
+        throws IOException {
         final ColumnIterator presence = iterator();
         if (ordinalSkipperMeta == null) {
             return presence;
         }
-        assert escapeCount == 0 : "a column with escapes has no ordinal skip index";
         final DocValuesSkipper skipper = SkipIndexCodec.forId(ordinalSkipperMeta.codecId()).reader(ordinalSkipperMeta, skipIndex);
-        return new OrdinalRangePresence(presence, skipper, lowOrdinal, highOrdinal);
+        return new OrdinalRangePresence(
+            presence,
+            skipper,
+            lowOrdinal,
+            highOrdinal,
+            escapesCanMatch,
+            escapeOrdinal,
+            escapeFilters,
+            escapeQuery
+        );
     }
 
     @Override
@@ -679,7 +704,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             SlotBlocks.of(ordinals),
             windowRanges(lowOrdinal, highOrdinal, escapeOrdinal, escapesCanMatch)
         );
-        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L));
+        final Slots candidates = slotsHeld(window, presenceForOrdinalRange(lowOrdinal, highOrdinal - 1L, escapesCanMatch, null));
         if (escapesCanMatch == false) {
             return settledBy(candidates);
         }
@@ -762,7 +787,12 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
                 );
             }
         }
-        final ColumnIterator presence = iterator();
+        // Bounded by the ordinals the terms name; an empty range when none does, so only an escape can be a match.
+        final long lowOrdinal = matching.cardinality() == 0 ? 0L : matching.nextSetBit(0);
+        final long highOrdinal = matching.cardinality() == 0 ? -1L : matching.prevSetBit(end - 1);
+        final PlainSkipQuery escapeQuery = PlainSkipQuery.anyOf(terms);
+        // Without escapes that can match, the ordinals are read in blocks over every document, as before.
+        final ColumnIterator presence = escapesCanMatch ? presenceForOrdinalRange(lowOrdinal, highOrdinal, true, escapeQuery) : iterator();
         final BytesRef value = new BytesRef();
         final OrdinalBlockMask mask = new OrdinalBlockMask(matching, escapesCanMatch);
         final SlotFold fold = new SlotFold();

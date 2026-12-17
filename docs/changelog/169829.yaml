@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169829
+summary: Wait for cross-cluster exchanges on a draining node
+type: enhancement

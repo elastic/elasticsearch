@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169867
+pr: 170508
+summary: Mark a stopped query partial before cutting it
+type: bug

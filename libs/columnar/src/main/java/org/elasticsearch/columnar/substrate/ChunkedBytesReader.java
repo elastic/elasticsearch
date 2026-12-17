@@ -246,6 +246,14 @@ public final class ChunkedBytesReader {
         }
     }
 
+    /** Whether the {@code length} bytes at {@code offset} lie in one chunk, so reading them decompresses no other. */
+    public boolean inOneChunk(long offset, int length) {
+        if (length == 0 || codec.isIdentity()) {
+            return true;
+        }
+        return offset + length <= starts.get(chunkContaining(offset) + 1);
+    }
+
     /** The chunk holding {@code offset}, by binary search over the chunk starts. */
     private long chunkContaining(long offset) {
         if (cachedChunk >= 0 && offset >= cachedStart && offset < cachedStart + cachedLength) {

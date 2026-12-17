@@ -2142,6 +2142,8 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     ///
     /// Note that `RESHARD_SPLIT` recoveries are currently not supported (support will be added via elasticsearch-team#2801).
     ///
+    /// Every accepted request also notifies [IndexEventListener#onRecoveryCancellationRequested].
+    ///
     /// @throws IndexShardNotRecoveringException if the shard is not in `CREATED` or `RECOVERING` state
     /// @throws IllegalStateException if the ongoing recovery is not of a supported type
     public void requestRecoveryCancellation() {
@@ -2157,6 +2159,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 );
             }
         }
+        indexEventListener.onRecoveryCancellationRequested(this);
     }
 
     /// Returns whether a cancellation has been requested via [#requestRecoveryCancellation].
@@ -5312,6 +5315,15 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     @Deprecated
     public void waitForSegmentGeneration(long segmentGeneration, ActionListener<Long> listener) {
         waitForPrimaryTermAndGeneration(getOperationPrimaryTerm(), segmentGeneration, listener);
+    }
+
+    /// Notifies listeners waiting on [#waitForEngineOrClosedShard(ActionListener)] once an unpromotable shard's engine
+    /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
+    public void notifyEngineOpenedForUnpromotableRecovery() {
+        assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
+        assert withEngineOrNull(Objects::nonNull) || state == IndexShardState.CLOSED
+            : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
+        checkAndCallWaitForEngineOrClosedShardListeners();
     }
 
     private void checkAndCallWaitForEngineOrClosedShardListeners() {

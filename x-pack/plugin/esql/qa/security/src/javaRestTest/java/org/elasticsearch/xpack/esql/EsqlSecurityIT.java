@@ -32,6 +32,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.datasources.EsqlDataSourcesCapabilities;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.ClassRule;
@@ -1043,6 +1044,45 @@ public class EsqlSecurityIT extends ESRestTestCase {
         Map<String, Object> respMap = entityAsMap(resp);
         assertThat(respMap.get("columns"), equalTo(List.of(Map.of("name", "sum", "type", "double"))));
         assertThat(respMap.get("values"), equalTo(List.of(List.of(10.0))));
+    }
+
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's document level security.
+     */
+    public void testDocumentLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("user3", "from index | inline stats total = sum(value) | stats rows = count(*), total = max(total)");
+        assertOK(resp);
+        assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 10.0))));
+    }
+
+    /**
+     * Both executions of an INLINE STATS read the snapshot under the user's field level security.
+     */
+    public void testFieldLevelSecurityWithInlineStats() throws Exception {
+        Response resp = runESQLCommand("fls_user", "from index | inline stats m = max(value) | sort value | limit 1");
+        assertOK(resp);
+        Map<String, Object> respMap = entityAsMap(resp);
+        @SuppressWarnings("unchecked")
+        List<String> columns = ((List<Map<String, Object>>) respMap.get("columns")).stream().map(c -> (String) c.get("name")).toList();
+        assertThat(columns, hasItem("m"));
+        assertThat(columns, not(hasItem("org")));
+    }
+
+    /**
+     * A user with privileges on an alias only can't open a point in time on its index, so a query that needs a snapshot fails.
+     * Without the snapshot, it reads through the alias.
+     */
+    public void testAliasOnlyPrivilegesWithInlineStats() throws Exception {
+        String query = "from first-alias | inline stats total = sum(value) | stats rows = count(*), total = max(total)";
+        if (EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled()) {
+            ResponseException e = expectThrows(ResponseException.class, () -> runESQLCommand("alias_user1", query));
+            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(HttpStatus.SC_FORBIDDEN));
+            assertThat(e.getMessage(), containsString("indices:data/read/open_point_in_time"));
+        } else {
+            Response resp = runESQLCommand("alias_user1", query);
+            assertOK(resp);
+            assertThat(entityAsMap(resp).get("values"), equalTo(List.of(List.of(1, 31.0))));
+        }
     }
 
     public void testDocumentLevelSecurityFromStar() throws Exception {

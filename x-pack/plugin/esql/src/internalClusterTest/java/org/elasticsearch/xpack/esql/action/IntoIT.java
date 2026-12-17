@@ -54,6 +54,8 @@ import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -72,6 +74,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResp
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
@@ -370,65 +373,118 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertThat(dataNodeRequests, equalTo(0));
     }
 
-    /**
-     * Approximation runs a query on a sample of its rows and returns estimates. A query with INTO is not approximated, like any
-     * query with a command that approximation does not support: it runs on every row with a warning, and what it writes is exact.
-     * That holds whether the query asks for approximation or the cluster does by default.
-     */
-    public void testApproximationDoesNotApplyToInto() {
-        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
-        // 200,000 rows of 1 in four groups, of which approximation reads 10,000: a group's sum is 50,000, and its estimate differs
-        String source = "src-into-large";
-        int groups = 4;
-        long rowsPerGroup = 50_000;
-        assertAcked(indicesAdmin().prepareCreate(source).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
+    private static final String LARGE_SOURCE = "src-into-large";
+    private static final int LARGE_GROUPS = 4;
+    private static final long LARGE_ROWS_PER_GROUP = 50_000;
+    /** Approximation reads 10,000 of the 200,000 rows of {@link #LARGE_SOURCE}. */
+    private static final String SAMPLE_ROWS = "\"rows\": 10000";
+    private static final double SAMPLE_PROBABILITY = 10_000.0 / (LARGE_GROUPS * LARGE_ROWS_PER_GROUP);
+    private static final String LARGE_SUMS = "FROM " + LARGE_SOURCE + " | STATS l = SUM(l) BY k";
+
+    /** 200,000 rows of 1 in four groups, so that the sum of a group is 50,000 and an estimate of it is close to that. */
+    private void createLargeSource() {
+        assertAcked(indicesAdmin().prepareCreate(LARGE_SOURCE).setSettings(indexSettings(between(1, 3), 0)).setMapping(MAPPING));
         for (int batch = 0; batch < 10; batch++) {
             var bulk = client().prepareBulk();
-            for (int i = 0; i < groups * rowsPerGroup / 10; i++) {
-                bulk.add(client().prepareIndex(source).setSource("k", "g" + i % groups, "l", 1));
+            for (int i = 0; i < LARGE_GROUPS * LARGE_ROWS_PER_GROUP / 10; i++) {
+                bulk.add(client().prepareIndex(LARGE_SOURCE).setSource("k", "g" + i % LARGE_GROUPS, "l", 1));
             }
             assertFalse(bulk.get().hasFailures());
         }
-        refresh(source);
-        String approximation = "{\"rows\": 10000}";
-        String query = "FROM " + source + " | STATS l = SUM(l) BY k";
-        List<List<Object>> exact = List.of(
-            List.of("g0", rowsPerGroup),
-            List.of("g1", rowsPerGroup),
-            List.of("g2", rowsPerGroup),
-            List.of("g3", rowsPerGroup)
-        );
+        refresh(LARGE_SOURCE);
+    }
 
-        // Without INTO the query is approximated, and returns estimates with their confidence intervals
-        try (EsqlQueryResponse estimates = run("SET approximation=" + approximation + "; " + query + " | SORT k")) {
+    /** Asserts that {@code destination} holds an estimate of the sum of each group of {@link #LARGE_SOURCE}, and not the sums. */
+    private void assertEstimatesWritten(String destination) {
+        refresh(destination);
+        try (EsqlQueryResponse written = run("FROM " + destination + " | KEEP k, l | SORT k")) {
+            List<List<Object>> rows = getValuesList(written);
+            assertThat(rows.stream().map(List::getFirst).toList(), equalTo(List.of("g0", "g1", "g2", "g3")));
+            List<Long> estimates = rows.stream().map(row -> (Long) row.get(1)).toList();
+            // Ten standard deviations of the estimate of a count from a sample
+            double tolerance = 10 * Math.sqrt(LARGE_ROWS_PER_GROUP * (1 - SAMPLE_PROBABILITY) / SAMPLE_PROBABILITY);
+            for (long estimate : estimates) {
+                assertThat((double) estimate, closeTo(LARGE_ROWS_PER_GROUP, tolerance));
+            }
+            assertThat("the sums are estimates", estimates, not(equalTo(Collections.nCopies(LARGE_GROUPS, LARGE_ROWS_PER_GROUP))));
+        }
+    }
+
+    private static List<String> columnNames(EsqlQueryResponse response) {
+        return response.columns().stream().map(ColumnInfoImpl::name).toList();
+    }
+
+    /**
+     * Approximation runs a query on a sample of its rows and returns estimates, with their confidence intervals. It applies to a
+     * query whatever its rows are sent to: INTO writes what the query would return, which is then the estimates and their
+     * confidence intervals.
+     */
+    public void testApproximatedRowsAreWritten() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createLargeSource();
+        String query = "SET approximation={" + SAMPLE_ROWS + "}; " + LARGE_SUMS;
+        List<String> returned;
+        try (EsqlQueryResponse estimates = run(query)) {
             assertThat(estimates.approximationApplied(), equalTo(true));
-            assertThat(estimates.columns().stream().map(ColumnInfoImpl::name).toList(), hasItem("_approximation_confidence_interval(l)"));
-            assertThat(getValuesList(estimates).stream().map(row -> List.of(row.get(1), row.get(0))).toList(), not(equalTo(exact)));
+            returned = columnNames(estimates);
+            assertThat(returned, hasItem("_approximation_confidence_interval(l)"));
         }
 
-        // The destination is strict, so it also shows that no confidence interval is written
-        String notApproximated = "approximation not supported: query with [INTO " + DESTINATION + "] cannot be approximated";
-        Written written = write("SET approximation=" + approximation + "; " + query + " | INTO " + DESTINATION);
-        assertThat(written.approximationApplied, equalTo(false));
-        assertThat(written.warnings, hasItem(endsWith(notApproximated)));
-        assertThat(written.stats, equalTo(List.of((long) groups, (long) groups, 0L, 0L, 0L)));
-        assertReadBack("KEEP k, l | SORT k", exact);
+        String destination = createDynamicDestination();
+        Written written = write(query + " | INTO " + destination);
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.warnings, not(hasItem(containsString("approximation not supported"))));
+        assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
+        assertEstimatesWritten(destination);
+        try (EsqlQueryResponse readBack = run("FROM " + destination)) {
+            // A dynamic destination may map a string with a keyword sub-field, which is not a column of the query
+            Set<String> columns = new HashSet<>(columnNames(readBack));
+            columns.remove("k.keyword");
+            assertThat("every column that the query returns is written", columns, equalTo(Set.copyOf(returned)));
+        }
+    }
 
-        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
-        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setSettings(destinationSettings()).setMapping(MAPPING));
-        updateClusterSettings(Settings.builder().put("esql.query.settings.approximation", approximation));
+    /** The default of the cluster applies to a query with INTO as to any other. */
+    public void testApproximationByDefaultAppliesToInto() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createLargeSource();
+        String destination = createDynamicDestination();
+        updateClusterSettings(Settings.builder().put("esql.query.settings.approximation", "{" + SAMPLE_ROWS + "}"));
         try {
-            written = write(query + " | INTO " + DESTINATION);
-            assertThat(written.approximationApplied, equalTo(false));
-            assertThat(written.warnings, hasItem(endsWith(notApproximated)));
-            assertThat(written.stats, equalTo(List.of((long) groups, (long) groups, 0L, 0L, 0L)));
-            assertReadBack("KEEP k, l | SORT k", exact);
+            Written written = write(LARGE_SUMS + " | INTO " + destination);
+            assertThat(written.approximationApplied, equalTo(true));
+            assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
+            assertEstimatesWritten(destination);
         } finally {
             updateClusterSettings(Settings.builder().putNull("esql.query.settings.approximation"));
         }
     }
 
-    /** A query that approximation does not support for another reason than its INTO says that reason, and is written as well. */
+    /**
+     * The destination is checked against the columns of the query, and the confidence intervals are added to them after that. So a
+     * destination that only maps the columns of the query, and is strict, takes the estimates of a query without confidence
+     * intervals, and refuses the rows of one with them when they are written.
+     */
+    public void testConfidenceIntervalsAndAStrictDestination() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createLargeSource();
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> run("SET approximation={" + SAMPLE_ROWS + "}; " + LARGE_SUMS + " | INTO " + DESTINATION).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(e.getMessage(), containsString("dynamic introduction of [_approximation_confidence_interval(l)]"));
+        assertReadBack(List.of());
+
+        Written written = write(
+            "SET approximation={" + SAMPLE_ROWS + ", \"confidence_level\": null}; " + LARGE_SUMS + " | INTO " + DESTINATION
+        );
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
+        assertEstimatesWritten(DESTINATION);
+    }
+
+    /** A query that cannot be approximated runs on every row, with a warning that says why, and its rows are written. */
     public void testQueryThatCannotBeApproximatedIsWritten() {
         assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
         createSource();

@@ -5245,6 +5245,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
+         * A full-text function over a child of {@code NESTED_EXPAND} searches, and scores, the child documents with the mapping of the
+         * field, as it does inside {@code NESTED_ANY}. Nodes without this reject it, so a mixed cluster must not run tests of the
+         * new behavior.
+         */
+        NESTED_EXPAND_CHILD_SEARCH(EsqlPlugin.NESTED_FEATURE_FLAG),
+
+        /**
          * {@code NESTED_EXPAND} repeats a runtime field named under its nested path on each child row, and {@code NESTED_ANY}
          * rejects it.
          */
@@ -5258,7 +5265,7 @@ public class EsqlCapabilities {
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
-         * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
+         * per row and a last line (with {@code complete}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.
          * Also covers the body fields {@code max_rows} and {@code max_bytes}, which end the response early, and
          * {@code store}, of which only {@code none} is accepted.
@@ -5343,9 +5350,9 @@ public class EsqlCapabilities {
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
-         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         * for "no filter on this".
          */
-        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+        PARAM_ANY_VALUE,
 
         /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
@@ -5475,6 +5482,15 @@ public class EsqlCapabilities {
          * The usage information for ESQL has a {@code direct_clients} section. It does not count queries sent by Kibana.
          */
         USAGE_DIRECT_CLIENTS,
+
+        /**
+         * A filter on {@code METADATA _score} ({@code ==}, {@code !=} or {@code IN}) was pushed to Lucene as a query on a
+         * nonexistent {@code _score} field, so the pushed query never reflected the actual scores. A sort on a metadata
+         * field other than {@code _score}, next to a pushable {@code EVAL} alias such as {@code ST_DISTANCE}, was pushed as a
+         * score sort, which could drop rows when combined with a {@code LIMIT}.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/160616">#160616</a>.
+         */
+        FIX_SCORE_FILTER_PUSHDOWN,
 
         /**
          * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with

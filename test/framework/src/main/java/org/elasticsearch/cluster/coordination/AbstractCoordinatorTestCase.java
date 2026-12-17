@@ -414,6 +414,17 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         private boolean hasDataOnlyDemotedNode;
 
         private void rebootNode(ClusterNode clusterNode, UnaryOperator<ClusterNode> restart) {
+            stopNode(clusterNode);
+            clusterNodes.replaceAll(cn -> cn == clusterNode ? restart.apply(cn) : cn);
+        }
+
+        void removeNode(ClusterNode clusterNode) {
+            stopNode(clusterNode);
+            clusterNode.disconnect();
+            assertTrue(clusterNodes.remove(clusterNode));
+        }
+
+        private void stopNode(ClusterNode clusterNode) {
             clusterNode.close();
             clusterNodes.forEach(cn -> deterministicTaskQueue.scheduleNow(cn.onNode(new Runnable() {
                 @Override
@@ -426,7 +437,6 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                     return "disconnect from " + clusterNode.getLocalNode() + " after shutdown";
                 }
             })));
-            clusterNodes.replaceAll(cn -> cn == clusterNode ? restart.apply(cn) : cn);
         }
 
         /**
@@ -2271,6 +2281,8 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
         @Nullable // if using real disk persistence, in which case nodeEnvironment != null
         private final InMemoryPersistedState inMemoryPersistedState;
 
+        private boolean markedStateAsCommitted;
+
         MockPersistedState(DiscoveryNode localNode, BooleanSupplier disruptStorage, ThreadPool threadPool) {
             this.localNode = localNode;
             this.disruptStorage = disruptStorage;
@@ -2416,7 +2428,7 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                 // down, so this extra failure possibility is ok.
                 return new SimulatedPersistence(
                     loadedState,
-                    MockGatewayMetaState.newAsyncPersistedState(loadedState, asyncWriteExecutor(threadPool))
+                    MockGatewayMetaState.newDataOnlyPersistedState(loadedState, asyncWriteExecutor(threadPool))
                 );
             } else {
                 return new SimulatedPersistence(
@@ -2543,11 +2555,15 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
 
         @Override
         public void markLastAcceptedStateAsCommitted() {
-            if (localNode.isMasterNode() || localNode.canContainData()) {
+            if (localNode.isMasterNode() || (localNode.canContainData() && markedStateAsCommitted == false)) {
+                possiblyFail("before marking as committed last-accepted state");
+            }
+            if (localNode.isMasterNode()) {
                 CoordinationState.PersistedState.super.markLastAcceptedStateAsCommitted();
             } else {
                 delegate.markLastAcceptedStateAsCommitted();
             }
+            markedStateAsCommitted = true;
         }
 
         @Override

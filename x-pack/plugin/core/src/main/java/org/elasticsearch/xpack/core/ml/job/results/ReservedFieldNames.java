@@ -210,7 +210,6 @@ public final class ReservedFieldNames {
         Result.TIMESTAMP.getPreferredName(),
         Result.IS_INTERIM.getPreferredName(),
         Result.EVENT.getPreferredName(),
-        Result.INGESTED.getPreferredName(),
 
         TimingStats.BUCKET_COUNT.getPreferredName(),
         TimingStats.MIN_BUCKET_PROCESSING_TIME_MS.getPreferredName(),
@@ -249,6 +248,11 @@ public final class ReservedFieldNames {
      */
     public static boolean isValidFieldName(String fieldName) {
         String[] segments = DOT_PATTERN.split(fieldName);
+        if (segments.length > 1 && Result.EVENT.getPreferredName().equals(segments[0])) {
+            // "event" is the ECS namespace and is shared with user data (event.dataset, event.module, ...).
+            // Only the ML-owned event.ingested subtree is reserved; the bare name "event" is handled below.
+            return Result.INGESTED.getPreferredName().equals(segments[1]) == false;
+        }
         return RESERVED_RESULT_FIELD_NAMES.contains(segments[0]) == false;
     }
 

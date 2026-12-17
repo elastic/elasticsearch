@@ -9,6 +9,9 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperatorStatus;
+import org.elasticsearch.compute.operator.DriverProfile;
+import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -20,6 +23,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * A runtime field is defined at the root of the mapping, so one named under a nested field is a column of the parent documents in
@@ -103,6 +107,45 @@ public class NestedExpandRuntimeFieldIT extends AbstractEsqlIntegTestCase {
             "FROM rt | NESTED_EXPAND items | SORT items.qty DESC | LIMIT 1 | KEEP items.qty, items.calc",
             List.of(List.of(2L, List.of(3L, 4L)))
         );
+    }
+
+    public void testRuntimeFieldIsReadOncePerParent() {
+        requireNestedExpand();
+        createTwoParents();
+        assertRuntimeFieldReadOncePerParent("FROM rt | NESTED_EXPAND items | KEEP id, items.qty, items.calc", 4);
+    }
+
+    public void testRuntimeFieldIsReadOncePerParentAfterAFilterOnTheChildren() {
+        requireNestedExpand();
+        createTwoParents();
+        assertRuntimeFieldReadOncePerParent("FROM rt | NESTED_EXPAND items | WHERE items.qty > 0 | KEEP id, items.qty, items.calc", 4);
+    }
+
+    private void createTwoParents() {
+        createIndex("rt", RUNTIME_FROM_SOURCE, randomBoolean());
+        client().prepareIndex("rt")
+            .setId("2")
+            .setSource(DOC.replace("\"a\"", "\"b\""), XContentType.JSON)
+            .setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE)
+            .get();
+    }
+
+    private void assertRuntimeFieldReadOncePerParent(String query, int rows) {
+        EsqlQueryRequest request = EsqlQueryRequest.syncEsqlQueryRequest(query);
+        request.profile(true);
+        try (EsqlQueryResponse response = run(request)) {
+            assertThat(getValuesList(response), hasSize(rows));
+            long rowsRead = 0;
+            for (DriverProfile driver : response.profile().drivers()) {
+                for (OperatorStatus operator : driver.operators()) {
+                    if (operator.operator().contains("items.calc")
+                        && operator.status() instanceof ValuesSourceReaderOperatorStatus status) {
+                        rowsRead += status.rowsReceived();
+                    }
+                }
+            }
+            assertThat(query, rowsRead, equalTo(2L));
+        }
     }
 
     public void testRuntimeFieldIsAColumnOfAQueryWithNestedAny() {

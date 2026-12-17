@@ -1503,6 +1503,7 @@ public class AzureOpenAiServiceTests extends InferenceServiceTestCase {
                                       ]
                                   },
                                   "entra_id": {
+                                      "authentication_method": "entra_id",
                                       "description": "You must provide exactly one of API key, Entra ID, or OAuth2 client secret.",
                                       "label": "Entra ID",
                                       "required": false,

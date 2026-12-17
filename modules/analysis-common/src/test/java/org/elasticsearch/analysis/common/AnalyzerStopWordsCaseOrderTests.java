@@ -11,19 +11,18 @@ package org.elasticsearch.analysis.common;
 
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
-import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.analysis.AnalysisTestsHelper;
-import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.ESTokenStreamTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import static org.apache.lucene.tests.analysis.BaseTokenStreamTestCase.assertAnalyzesTo;
 import static org.hamcrest.Matchers.empty;
-import static org.hamcrest.Matchers.not;
 
 /**
  * Pins the assumption behind the analyzer-side stop-word sharing keys: a built-in analyzer lowercases before it stops, so the case
@@ -32,7 +31,7 @@ import static org.hamcrest.Matchers.not;
  * only while this holds. If a Lucene upgrade reorders a chain, this test fails and the key needs to tell the two apart, as
  * {@code Analysis.stableStopWords(CharArraySet, CharArraySet, boolean)} does for the {@code stop} token filter.
  */
-public class AnalyzerStopWordsCaseOrderTests extends ESTestCase {
+public class AnalyzerStopWordsCaseOrderTests extends ESTokenStreamTestCase {
 
     /** Analyzers with no stop-word setting. */
     private static final Set<String> NO_STOP_WORDS = Set.of("keyword", "simple", "whitespace");
@@ -55,7 +54,7 @@ public class AnalyzerStopWordsCaseOrderTests extends ESTestCase {
                 .put("index.analysis.analyzer.a.stopwords_case", false)
                 .build();
             Analyzer analyzer = AnalysisTestsHelper.createTestAnalysisFromSettings(settings, plugin).indexAnalyzers.get("a");
-            if (tokens(analyzer, "Foo").isEmpty()) {
+            if (hasToken(analyzer, "Foo") == false) {
                 failures.add(type);
             }
         }
@@ -74,20 +73,16 @@ public class AnalyzerStopWordsCaseOrderTests extends ESTestCase {
         Analyzer analyzer = AnalysisTestsHelper.createTestAnalysisFromSettings(settings, new CommonAnalysisPlugin()).indexAnalyzers.get(
             "a"
         );
-        assertThat(tokens(analyzer, "Foo"), empty());
-        assertThat(tokens(analyzer, "Bar"), not(empty()));
+        assertAnalyzesTo(analyzer, "Foo", new String[0]);
+        assertAnalyzesTo(analyzer, "Bar", new String[] { "bar" });
     }
 
-    private static List<String> tokens(Analyzer analyzer, String text) throws IOException {
-        List<String> out = new ArrayList<>();
+    private static boolean hasToken(Analyzer analyzer, String text) throws IOException {
         try (TokenStream ts = analyzer.tokenStream("f", text)) {
-            CharTermAttribute term = ts.addAttribute(CharTermAttribute.class);
             ts.reset();
-            while (ts.incrementToken()) {
-                out.add(term.toString());
-            }
+            boolean found = ts.incrementToken();
             ts.end();
+            return found;
         }
-        return out;
     }
 }

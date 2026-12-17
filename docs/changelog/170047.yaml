@@ -1,0 +1,11 @@
+area: ES|QL
+issues:
+ - 170018
+ - 170022
+ - 170020
+ - 170026
+ - 170024
+ - 170028
+pr: 170047
+summary: Do not load a nested name as unmapped
+type: bug

@@ -179,7 +179,6 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
      * shards they read too.
      */
     public void testFetchTasksChargeTheShardsTheyRead() throws Exception {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         QueryPragmas fetchPhase = new QueryPragmas(Settings.builder().put(QueryPragmas.FETCH_PHASE.getKey(), true).build());
         assertDataNodeTasksChargeTheShardsTheyRead(
             () -> syncEsqlQueryRequest("FROM read METADATA _source | SORT v DESC | LIMIT 10 | KEEP v, _source").acceptedPragmaRisks(true)
@@ -299,6 +298,21 @@ public class EsqlSearchLoadIT extends AbstractExternalDataSourceIT {
         writeParquet(dir.resolve("a.parquet"), 1_000, 128);
         String dataset = registerDataset("parquet_coord_load", StoragePath.fileUri(dir) + "/*.parquet", Map.of());
         assertCoordinatorExternalQueryReportsSearchLoad(dataNode, coordinator, "FROM " + dataset + " | LIMIT 100");
+    }
+
+    /**
+     * A coordinator-only external query with a heavy reduce ({@code STATS ... BY} or {@code SORT ... | LIMIT}
+     * on a single file that stays {@code LOCAL}) runs on coordinator {@code "single"} with {@code CoordinatorLoad}
+     * for drivers and parallel workers, still reporting positive search/CPU load while leaving the data node at 0.
+     */
+    public void testExternalCsvReduceOnCoordinatorReportsSearchLoad() throws Exception {
+        String dataNode = internalCluster().startNode();
+        String coordinator = internalCluster().startCoordinatingOnlyNode(Settings.EMPTY);
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("a.csv"), csvRows(1_000));
+        String dataset = registerDataset("csv_coord_reduce_load", StoragePath.fileUri(dir) + "/*.csv", Map.of("format", "csv"));
+        String query = randomFrom("FROM " + dataset + " | STATS c = COUNT(*) BY k", "FROM " + dataset + " | SORT v DESC | LIMIT 100");
+        assertCoordinatorExternalQueryReportsSearchLoad(dataNode, coordinator, query);
     }
 
     public void testExternalParquetStatsPushdownLeavesSearchLoadZero() throws Exception {

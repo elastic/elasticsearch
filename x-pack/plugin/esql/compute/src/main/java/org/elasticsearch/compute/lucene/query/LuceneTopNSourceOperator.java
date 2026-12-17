@@ -15,6 +15,7 @@ import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FilterLeafCollector;
 import org.apache.lucene.search.FilterScorable;
 import org.apache.lucene.search.LeafCollector;
+import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
@@ -463,7 +464,10 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             if (collector == null || collector.shardContext().index() != scorer.shardContext().index()) {
                 Releasables.close(collector);
                 collector = null;
-                collector = newCollector(scorer.shardContext());
+                collector = newCollector(
+                    scorer.shardContext(),
+                    LuceneSourceOperator.Factory.unwrapQuery(scorer.weight().getQuery()) instanceof MatchAllDocsQuery
+                );
             }
             collector.collect(scorer);
 
@@ -493,11 +497,19 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         return emit();
     }
 
-    private TopNCollector newCollector(ShardContext shardContext) throws IOException {
+    private TopNCollector newCollector(ShardContext shardContext, boolean matchesAllDocs) throws IOException {
         if (collectorKind.batched(shardContext, sorts, needsScore)) {
             return new BatchedTopNCollector(shardContext, driverContext, sorts, limit, sharedBound);
         }
-        return new LuceneTopNCollector(shardContext, perShardCollectorProvider, limit, sorts.size(), needsScore, sharedBound);
+        return new LuceneTopNCollector(
+            shardContext,
+            perShardCollectorProvider,
+            limit,
+            sorts.size(),
+            needsScore,
+            matchesAllDocs,
+            sharedBound
+        );
     }
 
     private boolean isEmitting() {
@@ -811,7 +823,14 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
          *                    collector remembers it when it can
          */
         PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom) throws IOException {
-            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts);
+            return newPerShardCollector(context, shareBottom, false);
+        }
+
+        /**
+         * @param matchesAllDocs whether the query matches every document, which lets the sort read only the end of a segment
+         */
+        PerShardCollector newPerShardCollector(ShardContext context, boolean shareBottom, boolean matchesAllDocs) throws IOException {
+            Optional<SortAndFormats> sortAndFormats = context.buildSort(this.sorts, matchesAllDocs);
             if (sortAndFormats.isEmpty()) {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }

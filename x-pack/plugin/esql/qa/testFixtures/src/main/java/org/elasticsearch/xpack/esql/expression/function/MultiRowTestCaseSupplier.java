@@ -740,21 +740,6 @@ public final class MultiRowTestCaseSupplier {
         }
     }
 
-    public static List<TypedDataSupplier> tsidCases(int minRows, int maxRows) {
-        List<TypedDataSupplier> cases = new ArrayList<>();
-
-        addSuppliers(
-            cases,
-            minRows,
-            maxRows,
-            "_tsid",
-            DataType.TSID_DATA_TYPE,
-            () -> EsqlTestUtils.randomLiteral(DataType.TSID_DATA_TYPE).value()
-        );
-
-        return cases;
-    }
-
     public static List<TypedDataSupplier> aggregateMetricDoubleCases(int minRows, int maxRows, double min, double max) {
         List<TypedDataSupplier> cases = new ArrayList<>();
 

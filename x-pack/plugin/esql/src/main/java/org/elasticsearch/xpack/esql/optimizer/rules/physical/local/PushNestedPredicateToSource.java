@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Queries;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
@@ -158,16 +159,27 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
 
     private record QueryableField(FieldAttribute.FieldName name, DataType type) {}
 
+    /**
+     * Whether the shards can run {@code conjunct} as read: the fields a full-text function searches must be searchable, which
+     * Lucene does with the mapping's own analyzers, and any other field it reads must be comparable as read.
+     */
     private static boolean queryable(Expression conjunct, SearchStats stats, Map<QueryableField, Boolean> queryableFields) {
-        return conjunct.references()
-            .stream()
-            .allMatch(
-                attribute -> attribute instanceof FieldAttribute field
-                    && queryableFields.computeIfAbsent(
-                        new QueryableField(new FieldAttribute.FieldName(field.name()), field.dataType()),
-                        key -> stats.nestedFieldIsQueryable(key.name(), key.type())
-                    )
-            );
+        boolean[] searchable = { true };
+        conjunct.forEachDown(SingleFieldFullTextFunction.class, function -> {
+            searchable[0] &= function.field() instanceof FieldAttribute field
+                && stats.nestedFieldIsSearchableAs(new FieldAttribute.FieldName(field.name()), field.dataType());
+        });
+        Expression others = conjunct.transformDown(SingleFieldFullTextFunction.class, function -> Literal.TRUE);
+        return searchable[0]
+            && others.references()
+                .stream()
+                .allMatch(
+                    attribute -> attribute instanceof FieldAttribute field
+                        && queryableFields.computeIfAbsent(
+                            new QueryableField(new FieldAttribute.FieldName(field.name()), field.dataType()),
+                            key -> stats.nestedFieldIsQueryable(key.name(), key.type())
+                        )
+                );
     }
 
     static PhysicalPlan withQuery(PhysicalPlan plan, List<QueryBuilder> queries) {

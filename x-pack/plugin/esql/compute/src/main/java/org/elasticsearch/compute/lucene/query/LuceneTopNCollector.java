@@ -74,6 +74,7 @@ final class LuceneTopNCollector implements TopNCollector {
         int limit,
         int sortKeys,
         boolean needsScore,
+        boolean matchesAllDocs,
         @Nullable SharedBound shared
     ) throws IOException {
         this.shardContext = shardContext;
@@ -82,7 +83,7 @@ final class LuceneTopNCollector implements TopNCollector {
         this.needsScore = needsScore;
         this.shared = shared;
         this.boundResolution = shared == null ? null : resolution(shardContext, shared.field());
-        this.collector = provider.newPerShardCollector(shardContext, boundResolution != null);
+        this.collector = provider.newPerShardCollector(shardContext, boundResolution != null, matchesAllDocs);
         this.skipShard = cannotBeatBound();
     }
 

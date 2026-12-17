@@ -402,17 +402,33 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     indexSettings
                 );
                 if (resolution == null) {
-                    throw new AssertionError(
+                    batchRefused(
+                        scenario,
                         "Batch ["
                             + scenario.name()
                             + "]: ShardBatchMapper.resolveMappers refused this mapping and schema, so production would fall back to the "
                             + "row path for it; test data must only include batches the batch path accepts. "
                             + describeRefusal(mappingLookup, indexSettings, escfBatch)
                     );
+                    return;
                 }
                 // Map the batch exactly as production does: the metadata mappers before and after the field mappers, the group mappers
                 // and the nested children. resolveMappers has already refused the batch if any of them cannot take part.
-                ShardBatchMapper.mapInto(ctx, escfBatch, resolution);
+                try {
+                    ShardBatchMapper.mapInto(ctx, escfBatch, resolution);
+                } catch (IOException | RuntimeException e) {
+                    // ShardBatchMapper.mapColumnBatch falls back to the row path on any exception and logs each as a warning, but a
+                    // mapper refuses a batch on purpose only with these two; any other exception is a crash, so it fails the test
+                    boolean refusal = e instanceof UnsupportedOperationException || e instanceof IllegalArgumentException;
+                    if (mapperExceptionIsFallback() == false || refusal == false) {
+                        throw e;
+                    }
+                    batchRefused(
+                        scenario,
+                        "Batch [" + scenario.name() + "]: a mapper threw, so production would fall back to the row path: " + e
+                    );
+                    return;
+                }
 
                 // Apply engine values to the backing byte arrays before reading via either cursor path.
                 final MappedColumns mc = ctx.columns();
@@ -454,7 +470,24 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     } else {
                         sourceToParse = new SourceToParse(doc.id(), sourceBytesArray[i], XContentType.JSON, doc.routing());
                     }
-                    final ParsedDocument pd = mapperService.documentMapper().parse(sourceToParse);
+                    final ParsedDocument pd;
+                    try {
+                        pd = mapperService.documentMapper().parse(sourceToParse);
+                    } catch (RuntimeException e) {
+                        // the batch path mapped this batch without refusing it or throwing, so the two paths disagree on this document
+                        throw new AssertionError(
+                            "Batch ["
+                                + scenario.name()
+                                + "] doc["
+                                + i
+                                + "] id=["
+                                + doc.id()
+                                + "] source="
+                                + doc.source()
+                                + ": the batch path accepted this document but the row path rejected it",
+                            e
+                        );
+                    }
                     if (rowPathReference) {
                         useJsonSourceSize(pd, sourceBytesArray[i].length());
                     }
@@ -475,7 +508,15 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     assertBlocksEqual(
                         xcBlocks.get(i),
                         actualBlock(blockCursor, indexVersionCreated),
-                        "Batch [" + scenario.name() + "] doc[" + i + "] id=[" + docs.get(i).id() + "]: x-content vs block cursor"
+                        "Batch ["
+                            + scenario.name()
+                            + "] doc["
+                            + i
+                            + "] id=["
+                            + docs.get(i).id()
+                            + "] source="
+                            + docs.get(i).source()
+                            + ": x-content vs block cursor"
                     );
                 }
 
@@ -501,7 +542,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             + i
                             + "] id=["
                             + docs.get(i).id()
-                            + "]: x-content vs column-batch field sets differ"
+                            + "] source="
+                            + docs.get(i).source()
+                            + ": x-content vs column-batch field sets differ"
                     );
                 }
 
@@ -535,6 +578,25 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 new MappingMetadata(documentMapper).sourceAsMap(),
                 mapperService.getIndexSettings().sourceKeepMode()
             );
+    }
+
+    /**
+     * Called when {@code ShardBatchMapper.resolveMappers} refuses a scenario, or a mapper throws while mapping it and
+     * {@link #mapperExceptionIsFallback()} is true, so production would fall back to the row path for it. Fails by default, since
+     * hand-written scenarios must only include batches the batch path accepts. A subclass that generates its scenarios can override
+     * this to skip the refused ones instead.
+     */
+    protected void batchRefused(Batch scenario, String message) {
+        throw new AssertionError(message);
+    }
+
+    /**
+     * Whether an {@link UnsupportedOperationException} or {@link IllegalArgumentException} thrown by a mapper is reported through
+     * {@link #batchRefused} like a refusal, as production treats it, instead of propagating to the test. Any other exception is a crash and
+     * always propagates. False by default so tests that expect a specific exception keep seeing it.
+     */
+    protected boolean mapperExceptionIsFallback() {
+        return false;
     }
 
     // Encodes sources as partition 0 of an encoder that also gets otherShardSources, in partition 1. The partitions share one schema,

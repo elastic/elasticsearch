@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.operator.CpuTracker;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
+import org.elasticsearch.core.CheckedSupplier;
 
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -20,7 +21,9 @@ import java.util.function.LongSupplier;
  * <p>
  * {@link #meteredCpu(ActionListener)} carries metering across async boundaries: the completion is measured on
  * whichever thread completes the listener. {@link #finish()} adds the calling thread's open measurement and freezes
- * the total, so nothing that runs after it is counted, even inside a measurement that is still open.
+ * the initial planning window, so execution or waiting that continues inside an open measurement is excluded; any
+ * explicit synchronous planning work that runs afterwards (such as post-substitution optimization) must use
+ * {@link #meterPostFinish(CheckedSupplier)} to fold its own thread CPU delta into the frozen total.
  * <p>
  * Code that holds the query's tracker calls it directly. Code that does not hold it inherits it from the calling thread with
  * {@link #inheritMeteredCpu} and {@link #checkpointCurrentThread}, which only works for hand-offs through listeners the
@@ -37,7 +40,8 @@ public final class PlanningCpuTracker extends CpuTracker {
     public static final PlanningCpuTracker UNMETERED = new PlanningCpuTracker(() -> -1);
 
     /**
-     * The total frozen by the first {@link #finish()}, or {@code NOT_FINISHED} before it. A commit that read
+     * The total frozen by the initial {@link #finish()} (plus any explicit synchronous additions recorded afterwards
+     * via {@link #meterPostFinish}), or {@code NOT_FINISHED} before {@link #finish()} runs. A commit that read
      * {@code NOT_FINISHED} just before {@link #finish()} can still land in the running sum afterwards, so later reads
      * report this value rather than the sum.
      */
@@ -51,7 +55,7 @@ public final class PlanningCpuTracker extends CpuTracker {
      * Visible for testing. {@code cpuClock} must return the calling thread's CPU time in nanoseconds, or a
      * negative value when thread CPU time is unsupported.
      */
-    PlanningCpuTracker(LongSupplier cpuClock) {
+    public PlanningCpuTracker(LongSupplier cpuClock) {
         super(cpuClock);
     }
 
@@ -91,10 +95,12 @@ public final class PlanningCpuTracker extends CpuTracker {
     }
 
     /**
-     * Planning end. Adds this thread's open measurement, freezes the total and returns it. Later measurements add
-     * nothing, so execution that continues on this thread inside the same measurement is not counted. Idempotent: later
-     * calls return the total the first call froze. {@link #UNMETERED} always returns 0 and is never frozen, because it
-     * is shared by every caller that has no tracker.
+     * End of the initial planning window. Adds this thread's open measurement, freezes the initial total, and returns
+     * it. Later open measurements and async listener completions add nothing, so execution that continues on this thread
+     * inside the same measurement is not counted; explicit late planning work may still add its own synchronous CPU
+     * delta via {@link #meterPostFinish}. Idempotent: later calls return the frozen total including any post-finish
+     * additions. {@link #UNMETERED} always returns 0 and is never frozen, because it is shared by every caller that
+     * has no tracker.
      */
     public long finish() {
         if (this == UNMETERED) {
@@ -105,7 +111,37 @@ public final class PlanningCpuTracker extends CpuTracker {
         return finishedCpuNanos.get();
     }
 
-    /** The total so far, or the frozen total once {@link #finish()} has run. */
+    /**
+     * Meters a synchronous planning step that runs after {@link #finish()} froze the main planning window
+     * (such as post-substitution logical optimization) and folds its thread CPU time into the frozen total,
+     * without reopening the tracker to subplan execution or async wait. If {@link #finish()} has not run yet,
+     * delegates to {@link #meteredCpu(CheckedSupplier)}.
+     */
+    public <T, E extends Exception> T meterPostFinish(CheckedSupplier<T, E> work) throws E {
+        if (this == UNMETERED) {
+            return work.get();
+        }
+        if (finishedCpuNanos.get() == NOT_FINISHED) {
+            return meteredCpu(work);
+        }
+        long startCpuNanos = currentCpuNanos();
+        try {
+            return work.get();
+        } finally {
+            if (startCpuNanos >= 0) {
+                long endCpuNanos = currentCpuNanos();
+                if (endCpuNanos > startCpuNanos) {
+                    long delta = endCpuNanos - startCpuNanos;
+                    finishedCpuNanos.updateAndGet(current -> current == NOT_FINISHED ? current : current + delta);
+                }
+            }
+        }
+    }
+
+    /**
+     * The total so far, or the frozen total (including any {@link #meterPostFinish} additions) once {@link #finish()}
+     * has run.
+     */
     @Override
     public long cpuNanos() {
         long finishedNanos = finishedCpuNanos.get();

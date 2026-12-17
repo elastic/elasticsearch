@@ -14,15 +14,16 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.OriginalIndices;
+import org.elasticsearch.action.search.SearchType;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
@@ -30,7 +31,9 @@ import org.elasticsearch.common.component.Lifecycle;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -55,14 +58,18 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceSelection;
+import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.internal.AliasFilter;
+import org.elasticsearch.search.internal.ReaderContext;
 import org.elasticsearch.search.internal.SearchContext;
+import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
@@ -97,6 +104,7 @@ import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.ExternalReadEstimate;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.PlanConcurrencyCalculator;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -149,6 +157,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #awaitFirstClusterState}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
     private final AtomicReference<TimeValue> shardRoutingWaitTimeout = new AtomicReference<>();
+    private final AtomicBoolean dataNodeAdmissionEnabled = new AtomicBoolean();
+    private final AtomicReference<TimeValue> dataNodeAdmissionTimeout = new AtomicReference<>();
     private final ShardResolutionMetrics shardResolutionMetrics;
 
     DataNodeComputeHandler(
@@ -177,7 +187,57 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(ExternalSourceSettings.WORKER_READY_TIMEOUT, workerReadyTimeout::set);
         clusterService.getClusterSettings().initializeAndWatch(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT, shardRoutingWaitTimeout::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_ENABLED, dataNodeAdmissionEnabled::set);
+        clusterService.getClusterSettings()
+            .initializeAndWatchIfRegistered(ExternalSourceSettings.ADMISSION_DATA_NODE_TIMEOUT, dataNodeAdmissionTimeout::set);
         transportService.registerRequestHandler(ComputeService.DATA_ACTION_NAME, searchExecutor, DataNodeRequest::new, this);
+    }
+
+    /**
+     * The reader {@code readerId} if this node holds it, or {@code null} if it has to reopen it.
+     */
+    @Nullable
+    private ReaderContext heldReader(ShardSearchContextId readerId, ShardSearchRequest request) {
+        try {
+            return searchService.findReaderContext(readerId, request, request.shardId());
+        } catch (SearchContextMissingException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The request for a shard's reader in the query's snapshot.
+     */
+    private static ShardSearchRequest snapshotShardRequest(
+        DataNodeRequest.Shard shard,
+        AliasFilter aliasFilter,
+        String clusterAlias,
+        Configuration configuration
+    ) {
+        return new ShardSearchRequest(
+            OriginalIndices.NONE,
+            shard.shardId(),
+            -1,
+            -1,
+            SearchType.QUERY_THEN_FETCH,
+            null,
+            null,
+            aliasFilter,
+            1.0f,
+            true,
+            null,
+            configuration.absoluteStartedTimeInMillis(),
+            clusterAlias,
+            shard.readerId(),
+            null,
+            SequenceNumbers.UNASSIGNED_SEQ_NO,
+            SearchService.NO_TIMEOUT,
+            false,
+            shard.splitShardCountSummary(),
+            null,
+            true
+        );
     }
 
     void startComputeOnDataNodes(
@@ -192,10 +252,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         ExchangeSourceHandler exchangeSource,
         // Non-null when documents leave the data nodes: each data node keeps the fetch contexts of the rows that left it
         @Nullable FetchContextTracker fetchContexts,
+        // Non-null when the query reads a snapshot: the readers it holds on this cluster
+        @Nullable SnapshotReaders snapshot,
         Runnable runOnTaskFailure,
         Consumer<DriverCompletionInfo> onFailureUsage,
         ActionListener<ComputeResponse> outListener
     ) {
+        assert snapshot == null || fetchContexts == null : "the fetch phase doesn't read snapshots";
         // the keep-alive of _search, like a scroll
         final TimeValue readerContextKeepAlive = fetchContexts == null
             ? null
@@ -212,6 +275,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             originalIndices,
             PlannerUtils.canMatchFilter(flags, configuration, clusterService.state().getMinTransportVersion(), dataNodePlan),
             PlannerUtils.sliceSelection(dataNodePlan),
+            snapshot,
             clusterAlias,
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
@@ -1830,13 +1894,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             QueryLoad load,
             ActionListener<IndexedByShardId<ComputeSearchContext>> listener
         ) {
-            final List<Tuple<IndexShard, SplitShardCountSummary>> targetShards = new ArrayList<>();
+            final List<Tuple<IndexShard, DataNodeRequest.Shard>> targetShards = new ArrayList<>();
             for (DataNodeRequest.Shard shard : shards) {
                 try {
                     var indexShard = searchService.getIndicesService()
                         .indexServiceSafe(shard.shardId().getIndex())
                         .getShard(shard.shardId().id());
-                    targetShards.add(new Tuple<>(indexShard, shard.splitShardCountSummary()));
+                    targetShards.add(new Tuple<>(indexShard, shard));
                 } catch (Exception e) {
                     if (addShardLevelFailure(shard.shardId(), e) == false) {
                         listener.onFailure(e);
@@ -1849,19 +1913,45 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 // that completed the previous batch runs it
                 TaskLoadAttribution.retarget(load.charging(shardsLoad(shards)), System.nanoTime());
                 var newContexts = new ArrayList<SearchContext>();
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     SearchContext context = null;
                     IndexShard indexShard = targetShard.v1();
+                    ShardSearchContextId readerId = targetShard.v2().readerId();
                     try {
                         var aliasFilter = aliasFilters.getOrDefault(indexShard.shardId().getIndex(), AliasFilter.EMPTY);
-                        var shardRequest = new ShardSearchRequest(
-                            indexShard.shardId(),
-                            configuration.absoluteStartedTimeInMillis(),
-                            aliasFilter,
-                            clusterAlias,
-                            targetShard.v2()
-                        );
-                        if (fetchContexts != null) {
+                        var shardRequest = readerId == null
+                            ? new ShardSearchRequest(
+                                indexShard.shardId(),
+                                configuration.absoluteStartedTimeInMillis(),
+                                aliasFilter,
+                                clusterAlias,
+                                targetShard.v2().splitShardCountSummary()
+                            )
+                            : snapshotShardRequest(targetShard.v2(), aliasFilter, clusterAlias, configuration);
+                        if (readerId != null) {
+                            // the reader of the query's snapshot, which its owner keeps alive
+                            // a reader this copy reopens is freed after this read: the snapshot only closes the ones it holds
+                            ReaderContext held = heldReader(readerId, shardRequest);
+                            boolean reopened = held == null;
+                            ReaderContext readerContext = reopened
+                                ? searchService.createOrGetReaderContext(shardRequest, parentTask)
+                                : held;
+                            Releasable free = reopened || readerContext.singleSession()
+                                ? () -> searchService.freeReaderContext(readerContext.id())
+                                : () -> {};
+                            try {
+                                context = searchService.createSearchContext(
+                                    readerContext,
+                                    shardRequest,
+                                    SearchService.NO_TIMEOUT,
+                                    searchService.queryPart(request.queryId(), parentTask)
+                                );
+                            } catch (Exception e) {
+                                free.close();
+                                throw e;
+                            }
+                            context.addReleasable(free);
+                        } else if (fetchContexts != null) {
                             // a registered context that the fetch phase can find again after the response
                             context = fetchContexts.open(shardRequest, searchService.queryPart(request.queryId(), parentTask));
                         } else {
@@ -1896,7 +1986,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     doAcquire.run();
                 }
             })) {
-                for (Tuple<IndexShard, SplitShardCountSummary> targetShard : targetShards) {
+                for (Tuple<IndexShard, DataNodeRequest.Shard> targetShard : targetShards) {
                     final Releasable ref = refs.acquire();
                     targetShard.v1().ensureShardSearchActive(await -> {
                         try (ref) {
@@ -2576,6 +2666,182 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             return;
         }
 
+        final long estimatedBytes = dataNodeAdmissionEnabled.get()
+            && configuration.explainOnly() == false
+            && searchService.queryScheduler().hasMemoryLimit()
+                ? ExternalReadEstimate.of(planWithSplits, configuration.pragmas(), clusterService.getSettings())
+                : 0L;
+        if (estimatedBytes <= 0L) {
+            startExternalCompute(
+                request,
+                task,
+                listener,
+                planTimeProfile,
+                sessionId,
+                externalSink,
+                sinkExec,
+                configuration,
+                flags,
+                plannerSettings,
+                planWithSplits,
+                null
+            );
+            return;
+        }
+
+        final var admitResult = new SubscribableListener<QueryScheduler.QueryPart>();
+        final Scheduler.Cancellable admitHandle = searchService.queryScheduler()
+            .admitAsync(queryId(request, task), task, estimatedBytes, dataNodeAdmissionTimeout.get(), admitResult);
+        subscribeAdmitWithSinkFinish(
+            externalSink,
+            admitHandle,
+            admitResult,
+            searchExecutor,
+            threadPool.getThreadContext(),
+            task,
+            ActionListener.wrap(
+                admittedPart -> startExternalCompute(
+                    request,
+                    task,
+                    listener,
+                    planTimeProfile,
+                    sessionId,
+                    externalSink,
+                    sinkExec,
+                    configuration,
+                    flags,
+                    plannerSettings,
+                    planWithSplits,
+                    admittedPart
+                ),
+                e -> failWithoutStarting(request, listener, e)
+            ),
+            () -> {
+                exchangeService.finishSinkHandler(sessionId, null);
+                listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()));
+            },
+            e -> failWithoutStarting(request, listener, e)
+        );
+    }
+
+    /**
+     * Subscribes to both {@code admitResult} and {@code externalSink} completion while waiting for memory admission.
+     * A graceful exchange finish (such as async STOP or an already-satisfied downstream LIMIT) aborts the wait and
+     * runs {@code onGracefulFinish} with no rows instead of waiting for the admission timeout and failing with 429.
+     */
+    static void subscribeAdmitWithSinkFinish(
+        ExchangeSinkHandler externalSink,
+        Scheduler.Cancellable admitHandle,
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Runnable onGracefulFinish,
+        Consumer<Exception> onFailed
+    ) {
+        final AtomicBoolean computeStarted = new AtomicBoolean();
+        externalSink.addCompletionListener(ActionListener.wrap(ignored -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }, e -> {
+            if (computeStarted.get() == false) {
+                admitHandle.cancel();
+            }
+        }));
+        subscribeAdmitListener(admitResult, searchExecutor, threadContext, task, ActionListener.wrap(admittedPart -> {
+            computeStarted.set(true);
+            if (externalSink.isFinishedGracefully()) {
+                admittedPart.close();
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            if (failure != null) {
+                admittedPart.close();
+                onFailed.accept(failure);
+                return;
+            }
+            onAdmitted.onResponse(admittedPart);
+        }, onFailed::accept), e -> {
+            if (task.isCancelled()) {
+                onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                return;
+            }
+            if (externalSink.isFinishedGracefully()) {
+                onGracefulFinish.run();
+                return;
+            }
+            Exception failure = externalSink.failure();
+            onFailed.accept(failure != null ? failure : e);
+        });
+    }
+
+    /**
+     * Subscribes to {@code admitResult} so inline grants run on the caller's search thread while
+     * queued grants restore {@code threadContext} and fork onto {@code searchExecutor}.
+     */
+    static void subscribeAdmitListener(
+        SubscribableListener<QueryScheduler.QueryPart> admitResult,
+        Executor searchExecutor,
+        ThreadContext threadContext,
+        CancellableTask task,
+        ActionListener<QueryScheduler.QueryPart> onAdmitted,
+        Consumer<Exception> onFailed
+    ) {
+        // Inline grants run on the caller's search thread; queued grants run on a releasing thread and must fork.
+        if (admitResult.isDone()) {
+            admitResult.addListener(ActionListener.wrap(admittedPart -> {
+                if (task.isCancelled()) {
+                    admittedPart.close();
+                    onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                    return;
+                }
+                onAdmitted.onResponse(admittedPart);
+            }, onFailed::accept));
+            return;
+        }
+        admitResult.addListener(ActionListener.wrap(admittedPart -> {
+            try {
+                searchExecutor.execute(threadContext.preserveContext(new AbstractRunnable() {
+                    @Override
+                    protected void doRun() {
+                        if (task.isCancelled()) {
+                            admittedPart.close();
+                            onFailed.accept(new TaskCancelledException(task.getReasonCancelled()));
+                            return;
+                        }
+                        onAdmitted.onResponse(admittedPart);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        admittedPart.close();
+                        onFailed.accept(e);
+                    }
+                }));
+            } catch (Exception e) {
+                admittedPart.close();
+                onFailed.accept(e);
+            }
+        }, onFailed::accept), EsExecutors.DIRECT_EXECUTOR_SERVICE, threadContext);
+    }
+
+    private void startExternalCompute(
+        DataNodeRequest request,
+        CancellableTask task,
+        ActionListener<DataNodeComputeResponse> listener,
+        PlanTimeProfile planTimeProfile,
+        String sessionId,
+        ExchangeSinkHandler externalSink,
+        ExchangeSinkExec sinkExec,
+        Configuration configuration,
+        EsqlFlags flags,
+        PlannerSettings plannerSettings,
+        PhysicalPlan planWithSplits,
+        @Nullable QueryScheduler.QueryPart admittedPart
+    ) {
         final ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
         try (
             ComputeListener computeListener = new ComputeListener(
@@ -2611,7 +2877,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     planWithSplits,
                     plannerSettings,
                     LocalPhysicalOptimization.DISABLED,
+                    List.of(),
                     planTimeProfile,
+                    admittedPart,
                     new ComputeCompletionListener() {
                         @Override
                         public void onResponse(DriverCompletionInfo resp) {
@@ -2642,6 +2910,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
                 parentListener.onResponse(null);
             } catch (Exception e) {
+                if (admittedPart != null) {
+                    admittedPart.close();
+                }
                 LOGGER.warn(
                     "failed to start external source compute on data node [{}], session [{}]",
                     transportService.getLocalNode().getName(),
@@ -2652,6 +2923,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 driverCompletionListener.onFailure(e);
                 parentListener.onFailure(e);
             }
+        } catch (Throwable t) {
+            // Close admittedPart if ComputeListener setup or an Error exits before runCompute takes ownership; close() is idempotent.
+            if (admittedPart != null) {
+                admittedPart.close();
+            }
+            throw t;
         }
     }
 

@@ -15,6 +15,8 @@ import org.elasticsearch.columnar.ColumnarFieldTypeSelector;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -25,6 +27,30 @@ import org.elasticsearch.index.IndexVersions;
  * version. The per-field decision of which fields use the codec is made by the caller.
  */
 public final class ColumnarDocValuesFormatSelector {
+
+    /**
+     * Documents in a block window of an index written with the ColumNAR codec, a power of two. Columns end their
+     * chunks where a window starts, so a reader working through one window decompresses only its chunks.
+     */
+    public static final Setting<Integer> BLOCK_WINDOW_SIZE_SETTING = Setting.intSetting(
+        "index.columnar.block_window_size",
+        ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE,
+        ColumNARDocValuesFormat.MIN_BLOCK_WINDOW_SIZE,
+        value -> {
+            if (value > ColumNARDocValuesFormat.MAX_BLOCK_WINDOW_SIZE || Integer.bitCount(value) != 1) {
+                throw new IllegalArgumentException(
+                    "[index.columnar.block_window_size] must be a power of two no larger than ["
+                        + ColumNARDocValuesFormat.MAX_BLOCK_WINDOW_SIZE
+                        + "], got ["
+                        + value
+                        + "]"
+                );
+            }
+        },
+        Property.IndexScope,
+        Property.Final,
+        Property.ServerlessPublic
+    );
 
     private ColumnarDocValuesFormatSelector() {}
 
@@ -57,7 +83,8 @@ public final class ColumnarDocValuesFormatSelector {
             fieldTypes,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             stringOptions,
-            writeVersion(indexSettings.getIndexVersionCreated())
+            writeVersion(indexSettings.getIndexVersionCreated()),
+            indexSettings.getValue(BLOCK_WINDOW_SIZE_SETTING)
         );
     }
 

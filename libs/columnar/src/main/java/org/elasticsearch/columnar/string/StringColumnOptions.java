@@ -31,10 +31,10 @@ import org.elasticsearch.columnar.substrate.ChunkCodec;
  * @param enablePlainSkipIndex whether a plain column expected in order writes the separators of its compressed
  *                     chunks, which a query uses to skip chunks
  * @param adaptivePlainSkip how any other plain column records the bounds of the values each compressed chunk owns,
- *                     where those bounds rule chunks out
+ *                     which a range or prefix query uses to skip chunks. A column with separators does not record them
  * @param membershipBitsPerValue bits a plain column spends per value on a Bloom filter of each compressed chunk, which a
  *                     term query uses to skip chunks that cannot hold the term; zero writes none. A column with separators
- *                     or bounds does not write one, as a column has one skip region
+ *                     does not write one. The bounds of the chunks are a region of their own, so a column may have both
  */
 public record StringColumnOptions(
     DictionaryPolicy dictionary,

@@ -34,12 +34,13 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(randomFrom(128, 256, 512), randomFrom(1024, 4096));
             withColumn(docSlots, adaptive(sizes), (metadata, reader) -> {
-                assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+                assertEquals(ChunkRangeSkip.ID, chunkRangesOf(metadata).kind());
                 assertFalse(reader.valuesSorted());
                 StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 30);
             });
             withColumn(docSlots, adaptive(sizes).withAdaptivePlainSkipIndex(false), (metadata, reader) -> {
                 assertNull(skipperOf(metadata));
+                assertNull(chunkRangesOf(metadata));
                 StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 30);
             });
         }
@@ -50,16 +51,22 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         final BytesRef[][] docSlots = clustered(pool, false, false);
         final BytesRef term = docSlots[between(0, docSlots.length - 1)][0];
         final NavigableSet<BytesRef> terms = new TreeSet<>(List.of(term));
-        final long[] rangeSeeks = new long[2];
-        final long[] prefixSeeks = new long[2];
-        final long[] termSeeks = new long[2];
-        final long[] anyOfSeeks = new long[2];
-        for (int arm = 0; arm < 2; arm++) {
+        final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(128, 1024);
+        // Written with no region, with the bounds of the chunks, and with the bounds and the filters of the chunks.
+        final StringColumnOptions[] arms = {
+            adaptive(sizes).withAdaptivePlainSkipIndex(false),
+            adaptive(sizes),
+            adaptive(sizes).withMembershipFilter(10) };
+        final long[] termSeeks = new long[arms.length];
+        final long[] anyOfSeeks = new long[arms.length];
+        final long[] rangeSeeks = new long[arms.length];
+        final long[] prefixSeeks = new long[arms.length];
+        for (int arm = 0; arm < arms.length; arm++) {
             final Counter counter = new Counter();
             final int index = arm;
             withColumnAndSkipIndex(
                 docSlots,
-                adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withAdaptivePlainSkipIndex(arm == 0),
+                arms[arm],
                 directory -> new SeekCountingDirectory(directory, counter),
                 (metadata, reader, skip) -> {
                     long before = counter.get();
@@ -86,10 +93,14 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                 }
             );
         }
-        assertThat("range", rangeSeeks[1], greaterThan(rangeSeeks[0]));
-        assertThat("prefix", prefixSeeks[1], greaterThan(prefixSeeks[0]));
-        assertThat("the bounds do not serve a term", termSeeks[0] * 5, greaterThanOrEqualTo(termSeeks[1] * 4));
-        assertThat("the bounds do not serve a term set", anyOfSeeks[0] * 5, greaterThanOrEqualTo(anyOfSeeks[1] * 4));
+        assertThat("the bounds rule out chunks of a range", rangeSeeks[0], greaterThan(rangeSeeks[1]));
+        assertThat("the bounds rule out chunks of a prefix", prefixSeeks[0], greaterThan(prefixSeeks[1]));
+        assertThat("the bounds do not serve a term", termSeeks[1] * 5, greaterThanOrEqualTo(termSeeks[0] * 4));
+        assertThat("the bounds do not serve a term set", anyOfSeeks[1] * 5, greaterThanOrEqualTo(anyOfSeeks[0] * 4));
+        assertThat("the filters rule out chunks of a term", termSeeks[0], greaterThan(termSeeks[2]));
+        assertThat("the filters rule out chunks of a term set", anyOfSeeks[0], greaterThan(anyOfSeeks[2]));
+        assertThat("the bounds still serve a range beside the filters", rangeSeeks[0], greaterThan(rangeSeeks[2]));
+        assertThat("the bounds still serve a prefix beside the filters", prefixSeeks[0], greaterThan(prefixSeeks[2]));
     }
 
     public void testAnAnyOfThatNoChunkCanBeRuledOutForMatchesItsValues() throws IOException {
@@ -97,7 +108,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
         final NavigableSet<BytesRef> terms = new TreeSet<>(Arrays.asList(pool));
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
-            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            assertEquals(ChunkRangeSkip.ID, chunkRangesOf(metadata).kind());
             assertEquals(StringMatchOracle.expected(docSlots, terms::contains), StringMatchOracle.matched(reader.matchAnyOf(terms, terms)));
         });
     }
@@ -106,7 +117,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = clustered(pool, randomBoolean(), randomBoolean());
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)), (metadata, reader) -> {
-            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            assertEquals(ChunkRangeSkip.ID, chunkRangesOf(metadata).kind());
             for (int round = 0; round < 10; round++) {
                 final BytesRef term = randomFrom(pool);
                 assertAdvances(StringMatchOracle.expected(docSlots, term::equals), reader.matchTerm(term));
@@ -143,12 +154,13 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
     }
 
-    public void testAColumnAskingForBoundsAndFiltersGetsTheBounds() throws IOException {
+    public void testAColumnAskingForBoundsAndFiltersKeepsBothRegions() throws IOException {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = clustered(pool, false, false);
         final StringColumnOptions options = adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withMembershipFilter(10);
         withColumn(docSlots, options, (metadata, reader) -> {
-            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            assertEquals(BloomSkip.ID, skipperOf(metadata).kind());
+            assertEquals(ChunkRangeSkip.ID, chunkRangesOf(metadata).kind());
             StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
         });
     }
@@ -160,7 +172,7 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
             docSlots[doc] = new BytesRef[] { randomFrom(pool) };
         }
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 4096)), (metadata, reader) -> {
-            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            assertEquals(ChunkRangeSkip.ID, chunkRangesOf(metadata).kind());
             StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
         });
     }
@@ -194,6 +206,10 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
     private static StringColumnMetadata.Plain.Skipper skipperOf(StringColumnMetadata metadata) {
         return ((StringColumnMetadata.Plain) metadata).skipper();
+    }
+
+    private static StringColumnMetadata.Plain.Skipper chunkRangesOf(StringColumnMetadata metadata) {
+        return ((StringColumnMetadata.Plain) metadata).chunkRanges();
     }
 
     private static BytesRef[] pool() {

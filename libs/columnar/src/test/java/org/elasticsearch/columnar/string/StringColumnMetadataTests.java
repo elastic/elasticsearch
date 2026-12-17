@@ -309,7 +309,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testAChunkRangeSkipperRoundTrips() throws IOException {
+    public void testTheBoundsOfChunksRoundTripBesideTheRegionThatServesTerms() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (metadata, reader) -> {
             final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(
@@ -318,10 +318,34 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 between(1, docValues.length),
                 randomLongBetween(0, 1L << 30)
             );
-            final StringColumnMetadata with = plainOf(metadata).withSkipper(ranges);
-            final StringColumnMetadata read = roundTrip(with, docValues.length);
-            assertEquals(ranges, plainOf(read).skipper());
-            assertSameSummary(metadata.summary(), read.summary());
+            final StringColumnMetadata.Plain.Skipper filters = new StringColumnMetadata.Plain.Skipper(
+                BloomSkip.ID,
+                randomLongBetween(0, 1L << 40),
+                between(1, docValues.length),
+                randomLongBetween(0, 1L << 30)
+            );
+            for (StringColumnMetadata.Plain.Skipper first : new StringColumnMetadata.Plain.Skipper[] { null, filters }) {
+                final StringColumnMetadata with = plainOf(metadata).withSkipper(first).withChunkRanges(ranges);
+                final StringColumnMetadata read = roundTrip(with, docValues.length);
+                assertEquals(first, plainOf(read).skipper());
+                assertEquals(ranges, plainOf(read).chunkRanges());
+                assertSameSummary(metadata.summary(), read.summary());
+            }
+        });
+    }
+
+    public void testTheSlotOfTheBoundsOfChunksHoldsNothingElse() throws IOException {
+        final BytesRef[] docValues = uniqueValues(between(50, 400));
+        withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
+            final StringColumnMetadata with = plainOf(column).withChunkRanges(
+                new StringColumnMetadata.Plain.Skipper(randomFrom(SortedSeparatorsSkip.ID, BloomSkip.ID), 0, 1, 1)
+            );
+            final byte[] current = written(with, FormatVersion.CURRENT);
+            final CorruptIndexException e = expectThrows(
+                CorruptIndexException.class,
+                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.CURRENT)
+            );
+            assertThat(e.getMessage(), containsString("the bounds of the chunks of a plain column have the skip kind"));
         });
     }
 
@@ -330,7 +354,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         withColumn(singleValued(docValues), NO_SUMMARY, (column, reader) -> {
             final int entries = randomFrom(0, -1, docValues.length + 1);
             final StringColumnMetadata with = plainOf(column).withSkipper(
-                new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, entries, 1)
+                new StringColumnMetadata.Plain.Skipper(BloomSkip.ID, 0, entries, 1)
             );
             final byte[] current = written(with, FormatVersion.CURRENT);
             final CorruptIndexException e = expectThrows(
@@ -344,21 +368,17 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
     public void testAnOlderLayoutHoldsNoChunkRanges() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
-            final StringColumnMetadata with = plainOf(metadata).withSkipper(
+            final StringColumnMetadata with = plainOf(metadata).withChunkRanges(
                 new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1)
             );
             final FormatVersion older = randomFrom(
                 FormatVersion.VERSION_SKIP_INDEX_PLAIN,
                 FormatVersion.VERSION_VALUES_LENGTH,
-                FormatVersion.VERSION_NO_NULL_SLOTS
+                FormatVersion.VERSION_NO_NULL_SLOTS,
+                FormatVersion.VERSION_MEMBERSHIP_FILTER
             );
             expectThrows(IllegalStateException.class, () -> written(with, older));
-            final byte[] current = written(with, FormatVersion.CURRENT);
-            final CorruptIndexException e = expectThrows(
-                CorruptIndexException.class,
-                () -> StringColumnMetadata.readFrom(new ByteArrayDataInput(current), docValues.length, FormatVersion.VERSION_NO_NULL_SLOTS)
-            );
-            assertThat(e.getMessage(), containsString("cannot hold the plain skip kind"));
+            assertEquals(plainOf(with).chunkRanges(), plainOf(roundTrip(with, docValues.length)).chunkRanges());
         });
     }
 

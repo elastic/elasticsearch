@@ -170,8 +170,11 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
-     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file; null for a
-     *                     column that records none
+     * @param skipper      where the skip region that serves terms and order is in the skip-index file: the separators
+     *                     of a column in term order, or the Bloom filters of its chunks; null for a column that records
+     *                     none
+     * @param chunkRanges  where the bounds of the values each chunk owns are in the skip-index file, which serve range
+     *                     and prefix queries; null for a column that records none
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -186,6 +189,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         boolean valuesSorted,
         boolean valuesWorthNaming,
         Skipper skipper,
+        Skipper chunkRanges,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -262,6 +266,26 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 valuesSorted,
                 valuesWorthNaming,
                 skipper,
+                chunkRanges,
+                summary
+            );
+        }
+
+        public Plain withChunkRanges(Skipper chunkRanges) {
+            return new Plain(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                values,
+                valuesSorted,
+                valuesWorthNaming,
+                skipper,
+                chunkRanges,
                 summary
             );
         }
@@ -286,6 +310,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 valuesSorted,
                 valuesWorthNaming,
                 skipper,
+                chunkRanges,
                 summary
             );
         }
@@ -306,6 +331,17 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 }
             } else if (skipper != null) {
                 throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
+            }
+            if (formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)) {
+                if (chunkRanges == null) {
+                    out.writeByte(Skipper.NONE);
+                } else {
+                    chunkRanges.writeTo(out);
+                }
+            } else if (chunkRanges != null) {
+                throw new IllegalStateException(
+                    "format version [" + formatVersion.version() + "] cannot hold the bounds of the chunks of a plain column"
+                );
             }
         }
     }
@@ -466,6 +502,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             valuesSorted,
             valuesWorthNaming,
             null,
+            null,
             null
         );
     }
@@ -529,6 +566,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 plain.values().addSpans(spans);
                 if (plain.skipper() != null) {
                     spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
+                }
+                if (plain.chunkRanges() != null) {
+                    spans.add(DiskSpans.File.SKIP, plain.chunkRanges().dataOffset(), plain.chunkRanges().regionLength());
                 }
             }
             case Dictionary dictionary -> {
@@ -623,6 +663,15 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
                     ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
                     : null;
+                final Plain.Skipper chunkRanges = formatVersion.onOrAfter(FormatVersion.VERSION_PLAIN_CHUNK_RANGES)
+                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
+                    : null;
+                if (chunkRanges != null && chunkRanges.kind() != ChunkRangeSkip.ID) {
+                    throw new CorruptIndexException(
+                        "the bounds of the chunks of a plain column have the skip kind [" + chunkRanges.kind() + "]",
+                        in
+                    );
+                }
                 yield plain(
                     iterator,
                     numDocsWithField,
@@ -635,7 +684,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     values,
                     valuesSorted,
                     valuesWorthNaming
-                ).withSkipper(skipper);
+                ).withSkipper(skipper).withChunkRanges(chunkRanges);
             }
             case DICTIONARY -> {
                 final int dictionarySize = in.readVInt();

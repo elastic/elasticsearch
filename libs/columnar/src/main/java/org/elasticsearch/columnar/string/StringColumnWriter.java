@@ -214,8 +214,10 @@ public final class StringColumnWriter {
         final StringColumnValues values = cursors.get();
         // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
         final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
+        final boolean chunkRanges = options.enableAdaptivePlainSkipIndex() && options.enablePlainSkipIndex() == false && valuesFitAChunk;
         final PlainWritePlan plan = PlainWritePlan.of(
-            plainSkipKind(options, valuesFitAChunk),
+            plainSkipKind(options),
+            chunkRanges,
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -240,10 +242,8 @@ public final class StringColumnWriter {
         );
         long nulls = 0;
         long valueAddress = 0;
-        final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? plan.skipKind().newWriter(directory, context, outputs.data().getName(), numValues)
-            : null;
-        final StringColumnMetadata.Plain.Skipper skipper;
+        final PlainSkipWriters bounds = PlainSkipWriters.open(plan, options, directory, context, outputs.data().getName(), numValues);
+        final PlainSkipWriters.Regions regions;
         boolean finished = false;
         try {
             if (plan.streamsValues()) {
@@ -339,7 +339,7 @@ public final class StringColumnWriter {
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            skipper = bounds == null ? null : bounds.finish(skipIndex);
+            regions = bounds == null ? new PlainSkipWriters.Regions(null, null) : bounds.finish(skipIndex);
             finished = true;
         } finally {
             if (finished == false) {
@@ -377,7 +377,7 @@ public final class StringColumnWriter {
                 written,
                 sorted,
                 valuesWorthNaming
-            ).withSkipper(skipper),
+            ).withSkipper(regions.skipper()).withChunkRanges(regions.chunkRanges()),
             vocabulary,
             summaryPolicy,
             numValues - numNullSlots,
@@ -388,16 +388,13 @@ public final class StringColumnWriter {
     }
 
     /**
-     * The kind a plain column's skip region is written with, or null for none. A column has one region, so a column that
-     * asks for more than one gets the first of: the separators of a column in term order, the bounds of the chunks of
-     * any other column, and the filters of its chunks, which serve a term query on any column.
+     * The kind of the skip region of a plain column that serves terms and order, or null for none. A column that asks
+     * for the separators of a column in term order gets them, and no filters; any other gets the filters of its chunks if it
+     * asks for them. The bounds of the chunks, which serve range and prefix queries, are a region of their own.
      */
-    private static PlainSkipKind plainSkipKind(StringColumnOptions options, boolean valuesFitAChunk) {
+    private static PlainSkipKind plainSkipKind(StringColumnOptions options) {
         if (options.enablePlainSkipIndex()) {
             return PlainSkipKind.forWriting();
-        }
-        if (options.enableAdaptivePlainSkipIndex() && valuesFitAChunk) {
-            return ChunkRangeSkip.forWriting(options.adaptivePlainSkip().boundBytes());
         }
         return options.membershipBitsPerValue() > 0 ? BloomSkip.forWriting(options.membershipBitsPerValue()) : null;
     }

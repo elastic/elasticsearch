@@ -177,25 +177,6 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(List.of(), warnings);
     }
 
-    /** The file source configures each file's reader after the expansion is set, so every later setting has to keep it. */
-    public void testLaterSettingsKeepTheExpansion() throws IOException {
-        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(new Elem(1L, "a"), null, new Elem(2L, "b")));
-        byte[] file = write("standard", rows, 5, 5, i -> "c");
-        List<String> perRow = List.of("c,1", "c,null", "c,2");
-        List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
-        ParquetFormatReader base = reader(X);
-        Expression all = new GreaterThanOrEqual(Source.EMPTY, id(), new Literal(Source.EMPTY, 0, DataType.INTEGER), null);
-        // Each of these makes a copy; a setting that returned the same reader would show nothing.
-        FormatReader pruning = base.withPruningConditions(List.of(all));
-        assertNotSame(base, pruning);
-        FormatReader declared = pruning.withDeclaredTypeColumns(Set.of("code"));
-        assertNotSame(pruning, declared);
-        FormatReader reader = declared.withReadConfig("config")
-            .withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build());
-        assertNotSame(declared, reader);
-        assertEquals(expected, read(reader, storage(file), context(List.of("code", "items.x"), 7)));
-    }
-
     /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
     public void testChildMissingFromTheFile() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { "
@@ -244,6 +225,11 @@ public class ParquetListExpandTests extends ESTestCase {
         FormatReadContext strict = contextBuilder(columns, 5).errorPolicy(ErrorPolicy.STRICT).build();
         Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
+        // A child that is asked for and not projected is not read, so its values cannot fail the read.
+        FormatReadContext count = contextBuilder(List.of(), 5).errorPolicy(ErrorPolicy.STRICT).build();
+        assertEquals(Collections.nCopies(4, ""), read(reader, storage(file), count));
+        FormatReadContext other = contextBuilder(List.of("items.s"), 5).errorPolicy(ErrorPolicy.STRICT).build();
+        assertEquals(List.of("a", "b", "c", "d"), read(reader, storage(file), other));
     }
 
     /** A column outside the list that is itself multivalued, and one inside the struct that holds the list. */
@@ -375,7 +361,10 @@ public class ParquetListExpandTests extends ESTestCase {
                 );
                 Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
-                assertThat(e.getMessage(), containsString("Failed to expand [items] at row group [" + (start == 0 ? 2 : 1) + "] in file ["));
+                assertThat(
+                    e.getMessage(),
+                    containsString("Failed to expand [items] at row group [" + (start == 0 ? 2 : 1) + "] in file [")
+                );
                 // The row is counted in the file; the row group among those this read covers, as for a list column.
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("row group [" + (start == 0 ? 2 : 1) + "]: "));
             }
@@ -476,7 +465,15 @@ public class ParquetListExpandTests extends ESTestCase {
                 base.withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
             ),
             Map.entry("ioWatermark", base.withIoWatermark(ParquetIoWatermark.forHeap())),
-            Map.entry("heapBufferPool", base.withHeapBufferPool(PoolingHeapByteBufferAllocator.forHeap()))
+            Map.entry("heapBufferPool", base.withHeapBufferPool(PoolingHeapByteBufferAllocator.forHeap())),
+            // What the file source sets on each file's reader after the expansion, one on top of the other.
+            Map.entry(
+                "inTheFileSourcesOrder",
+                base.withPruningConditions(List.of(all))
+                    .withDeclaredTypeColumns(Set.of("code"))
+                    .withReadConfig("config")
+                    .withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build())
+            )
         );
         for (Map.Entry<String, FormatReader> copy : copies.entrySet()) {
             assertEquals(copy.getKey(), expected, read(copy.getValue(), storage(file), context(columns, 6)));

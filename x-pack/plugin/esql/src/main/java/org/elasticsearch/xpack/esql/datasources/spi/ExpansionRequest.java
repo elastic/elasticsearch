@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -45,6 +46,16 @@ public final class ExpansionRequest {
             children.put(name, child.withName(name));
         });
         return new ExpansionRequest(list.name(), children);
+    }
+
+    /**
+     * This request with only the children that {@code names} has: what a read of those columns decodes. The list is still
+     * expanded when none is left.
+     */
+    public ExpansionRequest reading(Collection<String> names) {
+        SortedMap<String, DatasetField> read = new TreeMap<>(children);
+        read.keySet().retainAll(names);
+        return new ExpansionRequest(column, read);
     }
 
     /** The list's name. */

@@ -1058,7 +1058,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         );
     }
 
-    /** Only the optimized iterator expands; a read that would use the baseline one is refused. */
+    /**
+     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read that expands
+     * together with a pushed filter or a sort's threshold, a row limit or {@code skip_row}, and one whose projection names
+     * the list or a field of its element that is not among the children to read.
+     */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
         if (columns.isEmpty() && expansion == null) {
@@ -3508,7 +3512,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             if (expansion != null) {
                 checkExpansion(useOptimized, projectedColumns, rowLimit, errorPolicy);
                 String fileLocation = safeObjectName(object.path());
-                resolvedExpansion = ExpansionPlan.resolve(parquetSchema, expansion, fileLocation);
+                // Only the children that are projected are decoded: one that is asked for and not read cannot fail the read.
+                resolvedExpansion = ExpansionPlan.resolve(parquetSchema, expansion.reading(projectedColumns), fileLocation);
                 resolvedExpansion.nullReasons().forEach(reason -> logger.warn("In [{}], {}", fileLocation, reason));
             }
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);

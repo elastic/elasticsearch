@@ -844,9 +844,15 @@ public class ReservedRolesStoreTests extends ESTestCase {
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/delete", request, authentication), is(true));
         assertThat(kibanaRole.cluster().check("cluster:admin/xpack/enrich/stats", request, authentication), is(true));
 
-        // On-prem usage store
-        assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/write", request, authentication));
+        // On-prem usage store: the totals are a cluster action, the write an index action on the store's index, and only that action
         assertTrue(kibanaRole.cluster().check("cluster:admin/xpack/metering/usage/totals", request, authentication));
+        assertFalse(kibanaRole.cluster().check("indices:data/write/metering/usage", request, authentication));
+        IndexAbstraction usageIndex = mockIndexAbstraction(".metering-usage");
+        assertTrue(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportIndexAction.NAME).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportSearchAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher(TransportDeleteIndexAction.TYPE.name()).test(usageIndex));
+        assertFalse(kibanaRole.indices().allowedIndicesMatcher("indices:data/write/metering/usage").test(mockIndexAbstraction("other")));
 
         // Project Routing
         assertTrue(kibanaRole.cluster().check("cluster:admin/project_routing/delete", request, authentication));

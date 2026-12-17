@@ -22,7 +22,6 @@ import org.elasticsearch.core.Releasables;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 
 /**
  * The pages of one leaf below a list, as pages of a flat column with one position per list entry, so that
@@ -49,8 +48,6 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows;
     private final Entries entries;
-    /** Pages whose levels are read and that the decoder has not asked for yet. */
-    private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
 
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
     ChildPageReader(
@@ -103,26 +100,8 @@ final class ChildPageReader implements PageReader, Releasable {
         return totalLevels;
     }
 
-    /**
-     * Takes the levels out of the next page and keeps the page for {@link #readPage}, so that the entries of more than one
-     * page are known before their values are decoded; {@code false} after the last page.
-     */
-    boolean readAhead() {
-        DataPage page = nextPage();
-        if (page == null) {
-            return false;
-        }
-        ahead.add(page);
-        return true;
-    }
-
     @Override
     public DataPage readPage() {
-        DataPage page = ahead.poll();
-        return page != null ? page : nextPage();
-    }
-
-    private DataPage nextPage() {
         DataPage page = pages.readPage();
         if (page == null) {
             assert allPagesRead() : "[" + name + "] has [" + levelsRead + "] of [" + totalLevels + "] entries";

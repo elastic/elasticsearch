@@ -201,6 +201,9 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
         );
 
         registerDatasets();
+        if (canStoreSecrets()) {
+            registerCredentialedDataset();
+        }
 
         ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
@@ -306,7 +309,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
      * reconciles files that order their columns differently and disagree on which are nullable. Each is read through an old
      * and a current coordinator with round-robin distribution, so each version writes the schema and the other reads it.
      */
-    public void testDatasetSchemaAcrossVersions() throws Exception {
+    public void testDatasetSchemaAcrossVersions() throws IOException {
         registerDatasets();
         ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
@@ -435,7 +438,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
      * Round-robin distribution sends the scan to every old node, so the old nodes really do receive the plan. Once every node
      * is on 9.6.0 or later the filter applies.
      */
-    public void testRequestFilterOnDatasetAcrossVersions() throws Exception {
+    public void testRequestFilterOnDatasetAcrossVersions() throws IOException {
         registerDatasets();
         ObjectPath nodesInfo = ObjectPath.createFromResponse(adminClient().performRequest(new Request("GET", "/_nodes")));
         List<EsqlDataSourceMixedClusterTestSupport.Node> oldNodes = EsqlDataSourceMixedClusterTestSupport.nodesForCoordinator(
@@ -524,28 +527,9 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
         return new FilteredResult(body, ids, response.getWarnings());
     }
 
-    private static void registerDatasets() throws Exception {
+    private static void registerDatasets() throws IOException {
         DatasetRegistry.ensureDataSource(client(), DATA_SOURCE, "s3", Map.of("endpoint", s3Fixture.getAddress(), "auth", "anonymous"));
         DatasetRegistry.ensureDataset(client(), PROJECTION_DATASET, DATA_SOURCE, s3Glob(PROJECTION_PREFIX), null);
-        if (canStoreSecrets()) {
-            // the key is created shortly after the master has checked that every node can persist it
-            assertBusy(() -> {
-                try {
-                    DatasetRegistry.ensureDataSource(
-                        client(),
-                        CREDENTIALED_DATA_SOURCE,
-                        "s3",
-                        Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
-                    );
-                } catch (ResponseException e) {
-                    if (e.getResponse().getStatusLine().getStatusCode() != RestStatus.SERVICE_UNAVAILABLE.getStatus()) {
-                        throw e;
-                    }
-                    throw new AssertionError(e);
-                }
-            }, 30, TimeUnit.SECONDS);
-            DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(CREDENTIALED_PREFIX), null);
-        }
         DatasetRegistry.ensureDataset(client(), DISTRIBUTED_AGGREGATE_DATASET, DATA_SOURCE, s3Glob(AGGREGATE_PREFIX), null);
         DatasetRegistry.ensureDataset(
             client(),
@@ -568,6 +552,26 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             {"partition_detection": "hive"}""");
         DatasetRegistry.ensureDataset(client(), UNION_DATASET, DATA_SOURCE, "s3://" + BUCKET + "/" + UNION_PREFIX + "/*.ndjson", """
             {"schema_resolution": "union_by_name"}""");
+    }
+
+    private static void registerCredentialedDataset() throws Exception {
+        // the key is created shortly after the master has checked that every node can persist it
+        assertBusy(() -> {
+            try {
+                DatasetRegistry.ensureDataSource(
+                    client(),
+                    CREDENTIALED_DATA_SOURCE,
+                    "s3",
+                    Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
+                );
+            } catch (ResponseException e) {
+                if (e.getResponse().getStatusLine().getStatusCode() != RestStatus.SERVICE_UNAVAILABLE.getStatus()) {
+                    throw e;
+                }
+                throw new AssertionError(e);
+            }
+        }, 30, TimeUnit.SECONDS);
+        DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(CREDENTIALED_PREFIX), null);
     }
 
     /**

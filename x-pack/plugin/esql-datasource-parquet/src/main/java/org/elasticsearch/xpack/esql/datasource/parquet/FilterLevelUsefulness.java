@@ -103,6 +103,135 @@ final class FilterLevelUsefulness {
         }
     }
 
+    /**
+     * Returns {@code true} when {@code rewrittenPredicate} (already passed through
+     * {@link org.apache.parquet.filter2.predicate.LogicalInverseRewriter#rewrite}) has exactly
+     * one Bloom-useful leaf in {@code rowGroup}, and that leaf is {@code Eq(columnPath, value)}
+     * on an {@code AND}-conjunctive path. Reuses {@link Visitor}'s statistics, constant-page, and
+     * bloom checks so selective probing does not decline when another Bloom column is already
+     * decided by row-group statistics.
+     */
+    static boolean isSingleMatchingBloomLeaf(
+        @Nullable FilterPredicate rewrittenPredicate,
+        BlockMetaData rowGroup,
+        ColumnPath columnPath,
+        long value
+    ) {
+        if (rewrittenPredicate == null) {
+            return false;
+        }
+        return rewrittenPredicate.accept(new SingleBloomLeafVisitor(new Visitor(rowGroup), columnPath, value)) == 1;
+    }
+
+    private static final class SingleBloomLeafVisitor implements FilterPredicate.Visitor<Integer> {
+
+        private final Visitor bloomUseful;
+        private final ColumnPath targetColumn;
+        private final long targetValue;
+        private boolean inOr;
+
+        private SingleBloomLeafVisitor(Visitor bloomUseful, ColumnPath targetColumn, long targetValue) {
+            this.bloomUseful = bloomUseful;
+            this.targetColumn = targetColumn;
+            this.targetValue = targetValue;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.Eq<T> eq) {
+            if (bloomUseful.visit(eq) == false) {
+                return 0;
+            }
+            if (inOr == false
+                && eq.getColumn().getColumnPath().equals(targetColumn)
+                && eq.getValue() instanceof Long l
+                && l == targetValue) {
+                return 1;
+            }
+            return 2;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.NotEq<T> notEq) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.Lt<T> lt) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.LtEq<T> ltEq) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.Gt<T> gt) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.GtEq<T> gtEq) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.In<T> in) {
+            return bloomUseful.visit(in) ? 2 : 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.NotIn<T> notIn) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>> Integer visit(Operators.Contains<T> contains) {
+            return 0;
+        }
+
+        @Override
+        public Integer visit(Operators.And and) {
+            int left = and.getLeft().accept(this);
+            if (left >= 2) {
+                return left;
+            }
+            return left + and.getRight().accept(this);
+        }
+
+        @Override
+        public Integer visit(Operators.Or or) {
+            boolean prev = inOr;
+            inOr = true;
+            try {
+                int left = or.getLeft().accept(this);
+                if (left >= 2) {
+                    return left;
+                }
+                return left + or.getRight().accept(this);
+            } finally {
+                inOr = prev;
+            }
+        }
+
+        @Override
+        public Integer visit(Operators.Not not) {
+            // LogicalInverseRewriter has already pushed Not past Eq/In/And/Or; remaining Not wrappers
+            // (e.g. Not(Contains)) cannot use Bloom filters.
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Integer visit(Operators.UserDefined<T, U> ud) {
+            return 0;
+        }
+
+        @Override
+        public <T extends Comparable<T>, U extends UserDefinedPredicate<T>> Integer visit(Operators.LogicalNotUserDefined<T, U> ud) {
+            return 0;
+        }
+    }
+
     /** Bloom only. Dictionary usefulness is {@link DictionaryPruning#columns}. */
     private static final class Visitor implements FilterPredicate.Visitor<Boolean> {
 

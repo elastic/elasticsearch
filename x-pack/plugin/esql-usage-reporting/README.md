@@ -47,6 +47,21 @@ or `ssl.keystore.path`), the node still starts and logs one ERROR listing the pr
 not start for a reporting reason is worse than a node that does not report. Snapshot builds also accept an `http` url, for tests.
 An invalid value of a setting that only tests change (for example a period that does not divide an hour) fails the startup.
 
+## The record
+
+The records have the shape of the ones that the Serverless collector sends for the same kind of usage:
+
+- `id` is `<usage type>:<key>:<deployment id>:<drain time to the second>`, for example
+  `es_esql_external_sources_cpu:<node id>:<deployment id>:2026-12-14T17:10:00Z`. The key is the node id; exempt usage (`report_exempt`, off)
+  appends its outcome to the key (`<node id>_failed`). The same drain always gives the same ids, so a retry is a duplicate for the Usage
+  API. Two drains of one node are at least a second apart, because the id has the time to the second.
+- `usage_timestamp` is the drain time, the end of the period; `creation_timestamp` is when the record was built.
+- `usage.period_seconds` is the configured `period`, whatever window the drain really covers.
+- `usage.metadata` has the CPU components that are not zero, in nanoseconds, and the real window of the record: `period_start` (ISO) and
+  `window_seconds`. The first drain after a start, a delayed one and the final one on shutdown cover a shorter or longer window than the
+  period.
+- Usage of the last minutes of a day or month is attributed to the next one, at most one period, as on Serverless.
+
 ## Settings
 
 All node scoped and not dynamic. Names and defaults are tentative.
@@ -55,7 +70,7 @@ All node scoped and not dynamic. Names and defaults are tentative.
 |---|---|---|
 | `enabled` | `false` | master switch |
 | `url` | none | Usage API endpoint, required when enabled; filtered from the settings output |
-| `period` | `5m` | reporting interval, must divide one hour; also the `period_seconds` of each record |
+| `period` | `5m` | reporting interval, must divide one hour; also the `period_seconds` of each record, whatever window the drain really covers |
 | `batch_size` | `100` | records per request, 1 to 1000 |
 | `request_timeout` | `30s` | timeout of one request |
 | `pending_max` | `1000` | bound of the records built but not yet accepted |
@@ -73,8 +88,8 @@ format is under "Logs").
 |---|---|---|
 | Reporting failing | `usage-reporting reporting-failing:` (WARN, once, at the third whole cycle in a row that fails; ends with `reporting-recovered:`, INFO); `refusal-started:` (WARN, the Usage API answers 401 or 403; ends with `refusal-cleared:`); `batch-held:` (WARN, the Usage API answers something that does not say the batch was written, or rejects a whole batch; ends with `batch-held-cleared:`); `cycle-error:` (WARN, a stage of the cycle threw, with `stage` drain or publish) | `errors.total`, `request.duration.histogram`, `cycles.total` with result `failed` |
 | Reporting stalled | the **absence** of `usage-reporting summary:` for a node that is up: one INFO line per hour per enabled node, so no line for more than two hours. Also `summary` with `records_sent="0"` while `records_pending` is not 0; and, as ERROR, `schedule-failed:` (the next cycle could not be scheduled, nothing is reported until the node restarts), `inactive:` (enabled but incomplete, failed to start, or loaded on a stateless node, where it must never run: nothing is reported) and `identity-incomplete:` | no increase of `records.sent.total` or of `cycles.total` with result `ok` while records are pending |
-| Pending records growing | `summary` fields `records_pending` and `oldest_pending_age_ms` (the age of the start of the window of the oldest pending record, so a healthy record is already one period old when it is built: alert above a few periods) | `records.pending.current`, `records.pending.oldest_age_millis.current` |
-| Records dropped | `usage-reporting records-dropped:` (ERROR, reason `bound`, `conflict` or `invalid`) and `usage-reporting usage-lost:` (ERROR, reason `build_failed`, `store_failure`, `shutdown_pending`, `flush_timeout` or `flush_interrupted`): usage that will never be reported, one line per event with the number of records, their quantity, the window they cover and their ids; also `summary` field `records_dropped` | `records.dropped.total` (it counts records: `usage-lost` with `build_failed` is not in it) |
+| Pending records growing | `summary` fields `records_pending` and `oldest_pending_age_ms` (the age of the drain time of the oldest pending record, about 0 for a healthy one: alert above a few periods) | `records.pending.current`, `records.pending.oldest_age_millis.current` |
+| Records dropped | `usage-reporting records-dropped:` (ERROR, reason `bound`, `conflict` or `invalid`) and `usage-reporting usage-lost:` (ERROR, reason `build_failed`, `store_failure`, `shutdown_pending`, `flush_timeout` or `flush_interrupted`): usage that will never be reported, one line per event with the number of records, their quantity, the nominal window they cover (the end is the record timestamp, the start one `period` before; the real window of a short or late drain is in the record metadata) and their ids; also `summary` field `records_dropped` | `records.dropped.total` (it counts records: `usage-lost` with `build_failed` is not in it) |
 | Reconciliation gap | `summary` fields `usage_recorded_ms` (cumulative, since the node started, what the queries recorded) and `usage_sent_ms` (cumulative, what the Usage API accepted): the first is above the second by what is pending, what was lost, the part of a millisecond that each drain drops and what has been recorded since the last drain, so a gap that keeps growing is a gap to explain | `usage.cpu.nanos.total` against `usage.sent.millis.total` |
 
 `refusal-started`, `batch-held` and `reporting-failing` are written once when the problem starts, not at every cycle, so a rule that
@@ -141,7 +156,7 @@ conditions are those of the "Monitoring" table; the log lines carry the same inf
 | `usage.sent.millis.total` | counter, ms | `es_usage_outcome`: `success`, `failed`, `cancelled` | quantity of the accepted records, by the outcome of the queries behind them | Reconciliation gap |
 | `records.dropped.total` | counter | `es_usage_reason`: `bound`, `invalid`, `conflict`, `store_failure` | records lost for good; the same loss is logged at ERROR as `records-dropped` (reason `store_failure`: `usage-lost`), with the ids | Records dropped |
 | `records.pending.current` | gauge | none | records built and not yet accepted | Pending records growing |
-| `records.pending.oldest_age_millis.current` | gauge, ms | none | age of the start of the window of the oldest pending record, 0 if none. The start of the window, not the drain, so a healthy record is already one period old when it is built: alert above a few periods | Pending records growing |
+| `records.pending.oldest_age_millis.current` | gauge, ms | none | age of the drain time (the `usage_timestamp`) of the oldest pending record, 0 if none; about 0 for a healthy record: alert above a few periods | Pending records growing |
 | `usage.cpu.nanos.total` | asynchronous counter, ns | `es_usage_outcome` | CPU time recorded by the queries of this node since it started (not reset by a drain); compare with the delivered quantity | Reconciliation gap |
 
 `records.dropped.total` counts records, so a drain whose records could not be built (`usage-lost`, with the window) and the records

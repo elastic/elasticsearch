@@ -169,6 +169,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -1471,12 +1472,13 @@ public class LocalExecutionPlanner {
     }
 
     /**
-     * Whether the reader can compare a Top-N threshold on {@code columnName} with the file's own values. It cannot when
-     * {@code ColumnMapping} casts the column above the reader (e.g. DATETIME widened to DATE_NANOS), since the bounds are then
-     * in different units, nor for a field of an expanded list, which is not a column of the file.
+     * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
+     * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
+     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
+     * {@code items}, is not a column of the file at all.
      */
     static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
-        return externalSource.isBelowExpandedList(columnName) == false
+        return externalSource.isBelowExpandedColumns(columnName) == false
             && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
@@ -2723,12 +2725,12 @@ public class LocalExecutionPlanner {
         // have run.
         Federation.ensureEnabled(settings);
 
-        if (externalSource.expandedList() != null) {
-            // No reader is told of the list, so the scan would return one row per file row. Three things below this point
-            // still take the scan's columns for columns of the file, and have to learn of the list before this goes: the
-            // pruning conditions given to the reader, the row counts a read reports for the per-file statistics cache, and
-            // the read of no columns at all, which a scan narrowed to no field of the list becomes.
-            throw new IllegalStateException("cannot read a scan that expands [" + externalSource.expandedList().name() + "]");
+        if (externalSource.expandedColumns().isEmpty() == false) {
+            // No reader learns of the columns to expand yet. Read anyway, the scan would return one row per file row
+            // instead of one row per element.
+            throw new IllegalStateException(
+                "cannot read a scan that expands " + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+            );
         }
 
         Layout.Builder layout = new Layout.Builder();

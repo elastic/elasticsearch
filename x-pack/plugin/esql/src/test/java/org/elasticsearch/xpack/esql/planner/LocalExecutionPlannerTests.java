@@ -262,6 +262,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -498,11 +499,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(captured.get().sliceQueue().totalSlices(), equalTo(1));
     }
 
-    private static final DatasetField ITEMS = DatasetField.list(
-        "items",
-        true,
-        DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-    );
+    private static final DatasetField ITEMS = itemsWithQty(DataType.LONG);
 
     private static ExternalSourceExec scanThatExpandsItems() {
         List<Attribute> attributes = List.of(
@@ -510,11 +507,11 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
         );
         return new ExternalSourceExec(Source.EMPTY, "s3://test-bucket/f.parquet", "file", attributes, Map.of(), Map.of(), 10)
-            .withExpandedList(ITEMS);
+            .withExpandedColumns(List.of(ITEMS));
     }
 
-    /** Until a reader is told of the list, the scan must not run: it would return one row per file row. */
-    public void testScanThatExpandsAListIsNotRun() throws IOException {
+    /** No reader learns of the columns to expand yet, so the planner refuses the scan rather than read one row per file row. */
+    public void testScanThatExpandsAColumnIsNotRun() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(
             new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
@@ -534,11 +531,11 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(captured.get(), nullValue());
     }
 
-    public void testNoThresholdOnAFieldOfAnExpandedList() {
+    public void testNoThresholdOnAFieldOfAnExpandedColumn() {
         ExternalSourceExec scan = scanThatExpandsItems();
         assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));
         assertFalse(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "items.qty"));
-        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedList(null), "items.qty"));
+        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedColumns(List.of()), "items.qty"));
 
         ExternalSourceExec renamed = scan.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
         assertFalse("the file's name for it", LocalExecutionPlanner.thresholdMatchesFileColumn(renamed, "amount"));

@@ -23,7 +23,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
-import org.elasticsearch.xpack.esql.datasources.ExpandedListFields;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -78,8 +78,8 @@ import java.util.Set;
  *       needs to read; in the distributed path the data node reads the files via the serialized
  *       {@code splits}. {@code pagedListing} is the serialized stand-in for the coordinator-only
  *       continuation: if it is true and the continuation is missing, the receiver fails closed.
- *       {@code declaredReadSpec} and {@code pruningConditions} belong here too. So does {@code expandedList}, but it has
- *       no wire format yet, and {@link #writeTo} refuses a scan that has one.</li>
+ *       {@code declaredReadSpec} and {@code pruningConditions} belong here too. So does {@code expandedColumns}, but it has
+ *       no wire format yet, and {@link #writeTo} refuses a scan that has any.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
  *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
  *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
@@ -187,15 +187,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final boolean pagedListing;
     private final PruningConditions pruningConditions;
     /**
-     * The list this scan expands, or {@code null} when it expands none. A reader that expands must return one row per
-     * element, and one row with nulls for a file row whose list is empty or missing, so a file's row count is not the
-     * number of rows it gives but is never more than it. A limit pushed into the scan is safe whichever rows the reader
-     * counts for it. The row budget of split discovery counts file rows, and relies on that. It has the list's full name
-     * in the file and only the element fields to read, which are columns of the scan named {@code <list>.<path>} by their
-     * name in the file. {@link #writeTo} refuses a scan that has one.
+     * The columns this scan expands, each a list of structs, in the order given to the reader; empty when it expands none.
+     * A reader that expands returns one row per element, and one row with nulls for a file row whose list is empty or
+     * missing, so a file's row count is not the number of rows it gives. Where bad rows are skipped it can be more or
+     * fewer. Each has its full name in the file and only the element fields to read, which are columns of the scan named
+     * {@code <column>.<path>} by their name in the file. {@link #writeTo} refuses a scan that has any.
      */
-    @Nullable
-    private final DatasetField expandedList;
+    private final List<DatasetField> expandedColumns;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -327,7 +325,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             null,
             false,
             PruningConditions.EMPTY,
-            null
+            List.of()
         );
     }
 
@@ -464,7 +462,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             null,
             false,
             PruningConditions.EMPTY,
-            null
+            List.of()
         );
     }
 
@@ -491,7 +489,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         @Nullable ListingContinuation listingContinuation,
         boolean pagedListing,
         PruningConditions pruningConditions,
-        @Nullable DatasetField expandedList
+        List<DatasetField> expandedColumns
     ) {
         super(source);
         if (sourcePath == null) {
@@ -524,11 +522,11 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.listingContinuation = listingContinuation;
         this.pagedListing = pagedListing || listingContinuation != null;
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
-        this.expandedList = expandedList;
-        ExpandedListFields.check(expandedList, attributes, this.declaredReadSpec.renames());
-        ExpandedListFields.checkNoneBelow(expandedList, this.pushedExpressions, this.declaredReadSpec.renames());
-        if (expandedList != null && matchInitialPage != null) {
-            throw new IllegalStateException("a scan that expands [" + expandedList.name() + "] cannot answer from file statistics");
+        this.expandedColumns = List.copyOf(expandedColumns);
+        ExpandedColumns.check(this.expandedColumns, attributes, this.declaredReadSpec.renames());
+        ExpandedColumns.checkNoneBelow(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
+        if (this.expandedColumns.isEmpty() == false && matchInitialPage != null) {
+            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
         }
     }
 
@@ -636,16 +634,16 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             null,
             pagedListing,
             pruningConditions,
-            null
+            List.of()
         );
         return exec;
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        if (expandedList != null) {
+        if (expandedColumns.isEmpty() == false) {
             // The receiver would return one row per file row.
-            throw new IllegalStateException("a scan that expands [" + expandedList.name() + "] cannot be sent to another node");
+            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot be sent to another node");
         }
         Source.EMPTY.writeTo(out);
         out.writeString(sourcePath);
@@ -874,7 +872,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -923,7 +921,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -956,7 +954,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -989,7 +987,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1036,7 +1034,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing || newPagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1070,7 +1068,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             newListingContinuation,
             pagedListing || newListingContinuation != null,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1098,7 +1096,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1126,7 +1124,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1154,7 +1152,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1194,7 +1192,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            ExpandedListFields.narrowTo(expandedList, newAttributes, declaredReadSpec.renames())
+            ExpandedColumns.narrowTo(expandedColumns, newAttributes, declaredReadSpec.renames())
         );
     }
 
@@ -1225,7 +1223,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1269,7 +1267,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1317,7 +1315,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1351,7 +1349,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1392,7 +1390,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1430,30 +1428,28 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             next,
-            expandedList
+            expandedColumns
         );
     }
 
-    /** The list this scan expands into one row per element, or {@code null}. See the field Javadoc. */
-    @Nullable
-    public DatasetField expandedList() {
-        return expandedList;
+    /** The columns this scan expands into one row per element, never {@code null}. See the field Javadoc. */
+    public List<DatasetField> expandedColumns() {
+        return expandedColumns;
+    }
+
+    private List<String> expandedColumnNames() {
+        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 
     /**
-     * Whether the column's name in the file is below the {@link #expandedList()}, so that it must not be used as a column of
-     * the file. See {@link ExpandedListFields#isBelow}.
+     * Whether the column's name in the file is below one of the {@link #expandedColumns()}, so that it must not be used as a
+     * column of the file. See {@link ExpandedColumns#isBelow}.
      */
-    public boolean isBelowExpandedList(String columnName) {
-        return ExpandedListFields.isBelow(expandedList, columnName, declaredReadSpec.renames());
+    public boolean isBelowExpandedColumns(String columnName) {
+        return ExpandedColumns.isBelow(expandedColumns, columnName, declaredReadSpec.renames());
     }
 
-    /** Whether {@code expression} reads a field of the list this scan expands, which the reader cannot filter on. */
-    public boolean referencesBelowExpandedList(Expression expression) {
-        return ExpandedListFields.referencesBelow(expandedList, expression, declaredReadSpec.renames());
-    }
-
-    public ExternalSourceExec withExpandedList(@Nullable DatasetField newExpandedList) {
+    public ExternalSourceExec withExpandedColumns(List<DatasetField> newExpandedColumns) {
         return new ExternalSourceExec(
             source(),
             sourcePath,
@@ -1477,7 +1473,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            newExpandedList
+            newExpandedColumns
         );
     }
 
@@ -1512,7 +1508,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             listingContinuation,
             pagedListing,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1545,26 +1541,11 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // by matchInitialPage; adding a 16th arg would either bloat NodeInfo or leak planner state into
         // datasources.spi.DeclaredReadSpec) and preserved via the closure's withPruningConditions(...),
         // matching listingContinuation. PruningConditions stays opaque to Expression/Attribute traversals.
-        // expandedList: excluded and preserved in the same way.
+        // expandedColumns: excluded and preserved in the same way, narrowed to the rebuilt attributes as withAttributes does.
         return NodeInfo.create(
             this,
-            (
-                src,
-                path,
-                type,
-                attrs,
-                cfg,
-                meta,
-                filter,
-                exprs,
-                limit,
-                size,
-                files,
-                schemas,
-                splitList,
-                ds,
-                spec,
-                page) -> new ExternalSourceExec(
+            (src, path, type, attrs, cfg, meta, filter, exprs, limit, size, files, schemas, splitList, ds, spec, page) -> {
+                ExternalSourceExec rebuilt = new ExternalSourceExec(
                     src,
                     path,
                     type,
@@ -1581,9 +1562,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
                     ds,
                     spec,
                     page
-                ).withListingContinuation(listingContinuation)
-                    .withPruningConditions(pruningConditions.conditions())
-                    .withExpandedList(expandedList),
+                ).withListingContinuation(listingContinuation).withPruningConditions(pruningConditions.conditions());
+                return rebuilt.withExpandedColumns(ExpandedColumns.narrowTo(expandedColumns, attrs, rebuilt.declaredReadSpec().renames()));
+            },
             sourcePath,
             sourceType,
             attributes,
@@ -1624,7 +1605,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             declaredReadSpec,
             matchInitialPage,
             pruningConditions,
-            expandedList
+            expandedColumns
         );
     }
 
@@ -1660,7 +1641,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && listingContinuation == other.listingContinuation
             && pagedListing == other.pagedListing
             && Objects.equals(pruningConditions, other.pruningConditions)
-            && Objects.equals(expandedList, other.expandedList);
+            && Objects.equals(expandedColumns, other.expandedColumns);
     }
 
     @Override
@@ -1710,8 +1691,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         if (pruningConditions.isEmpty() == false) {
             sb.append("[pruning=").append(mapper.opaque(pruningConditions.toString())).append("]");
         }
-        if (expandedList != null) {
-            sb.append("[expand=").append(mapper.column(expandedList.name())).append("]");
+        for (DatasetField expanded : expandedColumns) {
+            sb.append("[expand=").append(mapper.column(expanded.name())).append("]");
         }
         NodeUtils.toString(sb, attributes, format, mapper);
     }

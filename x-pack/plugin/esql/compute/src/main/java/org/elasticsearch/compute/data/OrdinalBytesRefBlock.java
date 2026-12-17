@@ -23,6 +23,9 @@ import java.io.IOException;
  * frequently repeated
  */
 public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implements BytesRefBlock {
+    /** Positions counted between density checks in {@link #isDense(IntBlock, int[], int)}. */
+    private static final int DENSITY_CHUNK = 256;
+
     private final IntBlock ordinals;
     private final BytesRefVector bytes;
 
@@ -60,6 +63,29 @@ public final class OrdinalBytesRefBlock extends AbstractBlockRefCounted implemen
 
     public static boolean isDense(long totalPositions, long dictionarySize) {
         return totalPositions >= 10 && totalPositions >= dictionarySize * 2L;
+    }
+
+    /**
+     * Whether the values at {@code positions} of {@code ordinals} are dense over a dictionary of {@code dictionarySize}
+     * entries, as {@link #isDense()} is for a whole block: a null gives a dictionary nothing to work on, and a position can
+     * hold several values. Counted in chunks, so that the loop has no exit branch and still stops once the selection is
+     * dense.
+     */
+    public static boolean isDense(IntBlock ordinals, int[] positions, int dictionarySize) {
+        if (ordinals.asVector() != null) {
+            return isDense(positions.length, dictionarySize);
+        }
+        long values = 0;
+        for (int start = 0; start < positions.length; start += DENSITY_CHUNK) {
+            int end = Math.min(start + DENSITY_CHUNK, positions.length);
+            for (int i = start; i < end; i++) {
+                values += ordinals.getValueCount(positions[i]);
+            }
+            if (isDense(values, dictionarySize)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public IntBlock getOrdinalsBlock() {

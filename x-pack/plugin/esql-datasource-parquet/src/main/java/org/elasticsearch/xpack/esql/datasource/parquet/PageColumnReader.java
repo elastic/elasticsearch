@@ -36,7 +36,6 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
-import org.elasticsearch.xpack.esql.datasources.spi.RowRepeater;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 
 import java.io.IOException;
@@ -485,7 +484,7 @@ final class PageColumnReader implements Releasable {
             // newConstantBytesRefBlockWith deep-copies the value, so the block holds no dictionary ref.
             return blockFactory.newConstantBytesRefBlockWith(dictionary.getBytesRef(constantOrdinal, new BytesRef()), positions.length);
         }
-        if (RowRepeater.usesDensely(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
+        if (OrdinalBytesRefBlock.isDense(sourceOrdinals, positions, dictionary.getPositionCount()) == false) {
             return source.filter(false, positions);
         }
         IntBlock ordinals = sourceOrdinals.filter(false, positions);

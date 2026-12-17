@@ -20,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -44,6 +45,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -63,7 +65,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingHint;
-import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -783,26 +784,11 @@ public class ExternalSourceResolver {
      *        spec resolving as a reading query. See {@link SchemaDiscoveryPathExtractor#specsReadingNoRows}.
      * @param folderRanges per-spec folder-range predicates, built from the TEMPORAL extract before
      *        {@code projectListingHints} drops {@code @timestamp}. A spec absent from the map gets grain INs only.
-     */
-    public void resolve(
-        List<ExternalSourceSpec> specs,
-        @Nullable Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        @Nullable Map<String, DatasetMapping> declaredMappings,
-        @Nullable Set<ExternalSourceSpec> specsRequiringStats,
-        @Nullable Set<ExternalSourceSpec> specsReadingNoRows,
-        @Nullable Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
-        ActionListener<ExternalSourceResolution> listener
-    ) {
-        resolve(specs, filterHints, declaredMappings, specsRequiringStats, specsReadingNoRows, folderRanges, false, listener);
-    }
-
-    /**
-     * Resolves external sources for a query.
-     *
      * @param externalPagedReducers whether {@code external_paged_reducers} is enabled for the query, allowing Phase 1
-     *        to keep its listing prefix-bounded for {@code EAGER_STATS} when the format reader is registered and not
-     *        range-aware (subject to schema mode, file order, and dropping the bound if path-derived partition columns
-     *        are detected); Phase 2 may still enumerate eagerly based on query distribution, partition walks, or listing shape.
+     *        to keep its listing prefix-bounded for {@code EAGER_STATS} when the format reader is registered and does
+     *        not support footer-stats aggregate pushdown (subject to schema mode, file order, partition config, and
+     *        dropping the bound if path-derived partition columns are detected); Phase 2 may still enumerate eagerly
+     *        based on query distribution, partition walks, or listing shape.
      */
     public void resolve(
         List<ExternalSourceSpec> specs,
@@ -2329,17 +2315,19 @@ public class ExternalSourceResolver {
         );
     }
 
-    /**
-     * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
-     * {@code EAGER_STATS} query and the truncated sample detects any path-derived partition columns
-     * (declared or inferred), drops the bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED}
-     * so partition detection sees every path; the discarded sample's planning memory is refunded first.
-     */
     @FunctionalInterface
     private interface ListingAttempt {
         void run(ListingExtents extents, PlanningMemory memory, ActionListener<FileList> listener);
     }
 
+    /**
+     * Lists a multi-file source via cache or direct expansion. When a prefix bound is active on an
+     * {@code EAGER_STATS} query and a complete unbounded listing is already cached, backs off to
+     * {@link ListingExtents#UNBOUNDED} so warm dataset-aggregate cache hits stay intact; otherwise, if
+     * the truncated sample detects any path-derived partition columns (declared or inferred), drops the
+     * bound and re-lists eagerly with {@link ListingExtents#UNBOUNDED} so partition detection sees every
+     * path; the discarded sample's planning memory is refunded first.
+     */
     private void listMultiFileAsync(
         String path,
         StoragePath storagePath,
@@ -2377,12 +2365,24 @@ public class ExternalSourceResolver {
             attempt.run(extents, planningMemory(), listener);
             return;
         }
+        if (cacheable
+            && listingService.hasCachedUnboundedListing(
+                path,
+                storagePath,
+                provider,
+                storageIdentity,
+                secretIdentity,
+                hints,
+                config,
+                folderRange
+            )) {
+            attempt.run(ListingExtents.UNBOUNDED, planningMemory(), listener);
+            return;
+        }
         ExternalPlanningReservation.Run sampleRun = planningReservation != null ? planningReservation.openRun() : null;
         ActionListener<FileList> sampleListener = ActionListener.wrap(listing -> {
             if (listing.isTruncated() && hasPartitionColumns(listing)) {
-                if (sampleRun != null) {
-                    sampleRun.close();
-                }
+                Releasables.close(sampleRun);
                 attempt.run(ListingExtents.UNBOUNDED, planningMemory(), listener);
                 return;
             }
@@ -2391,16 +2391,10 @@ public class ExternalSourceResolver {
             }
             listener.onResponse(listing);
         }, e -> {
-            if (sampleRun != null) {
-                sampleRun.close();
-            }
+            Releasables.close(sampleRun);
             listener.onFailure(e);
         });
-        try {
-            attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), sampleListener);
-        } catch (Exception e) {
-            sampleListener.onFailure(e);
-        }
+        ActionListener.run(sampleListener, l -> attempt.run(extents, sampleRun != null ? sampleRun : planningMemory(), l));
     }
 
     private static boolean hasPartitionColumns(FileList listing) {
@@ -2418,9 +2412,11 @@ public class ExternalSourceResolver {
      *
      * <p>Three things must hold. The mode's schema must not span every file, so a prefix of the listing
      * can answer it. Either the query must not want dataset-wide statistics (which fold every file), or
-     * {@code external_paged_reducers} is enabled for a registered non-range-aware reader (which bounds Phase 1 so
-     * Phase 2 can page, though Phase 2 may still list eagerly depending on distribution, partition walks, or listing
-     * shape, and Phase 1 itself drops the bound when the truncated sample detects any path-derived partition columns). And the
+     * {@code external_paged_reducers} is enabled for a registered reader without footer-stats aggregate pushdown
+     * (which bounds Phase 1 so Phase 2 can page, though Phase 2 may still list eagerly depending on distribution,
+     * partition walks, or listing shape, and Phase 1 itself starts {@code UNBOUNDED} when {@code partition_types}
+     * or {@code TEMPLATE} partitioning is configured, or drops the bound when the truncated sample detects any
+     * path-derived partition columns). And the
      * dataset must not have chosen its own file order: a prefix is a prefix in provider order, and any other order
      * makes the listing something other than the whole glob's front, which would move the file {@code FIRST_FILE_WINS}
      * reads. Filters still reach the expander and narrow which keys are kept; this prefix bound still applies, so a
@@ -2438,10 +2434,18 @@ public class ExternalSourceResolver {
             return ListingExtents.UNBOUNDED;
         }
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
-        // external_paged_reducers is enabled and the format reader is not range-aware (e.g. CSV/NDJSON/TSV),
-        // in which case Phase 2 pages the full listing instead of holding it from Phase 1.
-        if (demand.requiresStats() && canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
-            return ListingExtents.UNBOUNDED;
+        // external_paged_reducers is enabled and the format reader lacks footer-stats pushdown (e.g. CSV/NDJSON/TSV),
+        // in which case Phase 2 pages the full listing instead of holding it from Phase 1. Skip the throwaway
+        // sample when partition_types or TEMPLATE partitioning is explicitly configured, since Phase 1 would
+        // re-list UNBOUNDED anyway once partitions are seen.
+        if (demand.requiresStats()) {
+            if (canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
+                return ListingExtents.UNBOUNDED;
+            }
+            PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            if (partitionConfig.declaredTypes().isEmpty() == false || partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE) {
+                return ListingExtents.UNBOUNDED;
+            }
         }
         if (FileOrderConfig.forListing(config).equals(FileOrderConfig.DEFAULT) == false) {
             return ListingExtents.UNBOUNDED;
@@ -2451,11 +2455,15 @@ public class ExternalSourceResolver {
     }
 
     private boolean canPageEagerStatsInPhase2(@Nullable String formatName, boolean externalPagedReducers) {
-        if (externalPagedReducers == false || formatName == null || dataSourceModule == null) {
+        if (externalPagedReducers == false || formatName == null) {
             return false;
         }
         FormatReader reader = dataSourceModule.formatReaderRegistry().findByName(formatName);
-        return reader != null && (reader instanceof RangeAwareFormatReader) == false;
+        if (reader == null) {
+            return false;
+        }
+        AggregatePushdownSupport support = reader.aggregatePushdownSupport();
+        return support == AggregatePushdownSupport.UNSUPPORTED || support.appliesImplicitNullsForAbsentColumn() == false;
     }
 
     /**

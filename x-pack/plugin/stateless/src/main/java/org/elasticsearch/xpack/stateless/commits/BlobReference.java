@@ -142,7 +142,7 @@ final class BlobReference extends AbstractRefCounted {
         this.trackedGenerationalFiles = Set.copyOf(trackedGenerationalFiles);
         searchNodesRef = new AtomicReference<>(searchNodes);
         if (blob instanceof MergeBlob) {
-            assert assertMergeBlobEnabled();
+            assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
             this.firstReferencingBcc = new SetOnce<>();
         } else {
             // already set, so that it cannot be set for a blob that is not a merge blob
@@ -166,19 +166,14 @@ final class BlobReference extends AbstractRefCounted {
         assert invariant();
     }
 
-    /**
-     * Checks that the code handling merge blobs is only used for a merge blob, and only when merge blobs are enabled.
-     *
-     * @return always {@code true}, so that it can be used in an {@code assert} statement
-     */
-    private boolean assertMergeBlobEnabled() {
+    private boolean assertMergeBlobsEnabledAndBlobIsMergeBlob() {
         assert MERGE_BLOBS_ENABLED : "merge blobs are not enabled but got " + blob;
         assert blob instanceof MergeBlob : "expected a merge blob but got " + blob;
         return true;
     }
 
     /**
-     * Checks the invariants of the blob reference. It only checks properties that hold at any time, even while other threads
+     * Checks the invariants of the blob reference. It only checks properties that hold at all times, even while other threads
      * concurrently change the state of the blob reference (each check reads a single field), and that do not depend on the
      * reference count, as it can be called after the blob reference is released.
      *
@@ -187,7 +182,7 @@ final class BlobReference extends AbstractRefCounted {
     private boolean invariant() {
         switch (blob) {
             case MergeBlob mergeBlob -> {
-                assert assertMergeBlobEnabled();
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
                 // a merge blob does not reference any other blob and has no commits nor generational files of its own
                 assert includedCommitGenerations.isEmpty() : this;
                 assert trackedGenerationalFiles.isEmpty() : this;
@@ -219,7 +214,7 @@ final class BlobReference extends AbstractRefCounted {
         return switch (blob) {
             case BccBlob bccBlob -> bccBlob.termAndGeneration();
             case MergeBlob mergeBlob -> {
-                assert assertMergeBlobEnabled();
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
                 final var exception = new IllegalStateException("merge blob [" + mergeBlob + "] has no generation");
                 assert false : exception;
                 throw exception;
@@ -247,7 +242,7 @@ final class BlobReference extends AbstractRefCounted {
         return switch (blob) {
             case BccBlob bccBlob -> bccBlob.termAndGeneration();
             case MergeBlob ignored -> {
-                assert assertMergeBlobEnabled();
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
                 final var firstBcc = firstReferencingBcc.get();
                 yield firstBcc == null ? null : firstBcc.termAndGeneration();
             }
@@ -275,10 +270,11 @@ final class BlobReference extends AbstractRefCounted {
     /**
      * Records the first BCC that references this merge blob. It is called once, when the blob reference of that BCC is created.
      *
-     * @throws SetOnce.AlreadySetException if a BCC was already recorded, or if the blob is not a merge blob
+     * @throws SetOnce.AlreadySetException if a BCC was already recorded, or an assertion if they're enabled and the blob is not a
+     *                                     merge blob
      */
     void setFirstReferencingBcc(BccBlob bccBlob) {
-        assert assertMergeBlobEnabled();
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
         firstReferencingBcc.set(bccBlob);
         assert invariant();
     }
@@ -292,7 +288,7 @@ final class BlobReference extends AbstractRefCounted {
      * {@link #releaseUncommittedMergeBlob()}.
      */
     void releaseSearchNodes(Set<String> searchNodes) {
-        assert assertMergeBlobEnabled();
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
         updateSearchNodes(searchNodes, Sets::difference);
     }
 
@@ -301,12 +297,11 @@ final class BlobReference extends AbstractRefCounted {
      * only be called for a merge blob that no BCC references (anymore), such as the blob of an aborted merge.
      */
     void releaseUncommittedMergeBlob() {
-        assert assertMergeBlobEnabled();
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
         assert firstReferencingBcc.get() == null : this;
         removeAllLocalCommitsRefs();
         closedLocalReaders();
-        // No commit references an uncommitted merge blob, so search shards cannot read it whichever nodes are still registered
-        // (for instance while a prefetch request is in flight): there is nothing to wait for before releasing the external readers.
+        // No commit references an uncommitted merge blob, so search shards cannot read it regardless of which nodes are still registered
         if (searchNodesRef.getAndSet(null) != null) {
             decRef();
         }
@@ -398,7 +393,7 @@ final class BlobReference extends AbstractRefCounted {
         final var primaryTermAndGenerationForUpload = getPrimaryTermAndGenerationForUpload();
         if (primaryTermAndGenerationForUpload == null) {
             // A merge blob that no BCC references yet is in no commit: a commit notification must neither retain nor release it
-            assert assertMergeBlobEnabled();
+            assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
             return;
         }
         if (remainingSearchNodes != null && remainingSearchNodes.isEmpty()

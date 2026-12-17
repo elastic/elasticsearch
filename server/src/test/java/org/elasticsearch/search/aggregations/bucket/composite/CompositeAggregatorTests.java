@@ -1476,6 +1476,76 @@ public class CompositeAggregatorTests extends AggregatorTestCase {
         );
     }
 
+    private static List<Map<String, List<Object>>> missingOrderDataset() {
+        return List.of(
+            createDocument("keyword", "a", "long", 1L, "double", 1d),
+            createDocument("keyword", "c", "long", 3L, "double", 3d),
+            createDocument("keyword", "e", "long", 5L, "double", 5d),
+            createDocument("price", 7)
+        );
+    }
+
+    private void assertMissingOrderPage(TermsValuesSourceBuilder source, Object after, String... expectedKeys) throws IOException {
+        testSearchCase(
+            List.of(Queries.ALL_DOCS_INSTANCE),
+            missingOrderDataset(),
+            () -> new CompositeAggregationBuilder("name", List.of(source)).aggregateAfter(createAfterKey("x", after)),
+            (InternalComposite result) -> assertEquals(
+                List.of(expectedKeys),
+                result.getBuckets().stream().map(InternalComposite.InternalBucket::getKeyAsString).toList()
+            )
+        );
+    }
+
+    public void testMissingLastAfterExistingKeyKeepsMissingBucket() throws Exception {
+        for (String field : List.of("keyword", "long", "double")) {
+            Object after = field.equals("keyword") ? "a" : field.equals("long") ? (Object) 1L : (Object) 1d;
+            String three = field.equals("double") ? "3.0" : field.equals("long") ? "3" : "c";
+            String five = field.equals("double") ? "5.0" : field.equals("long") ? "5" : "e";
+            assertMissingOrderPage(
+                new TermsValuesSourceBuilder("x").field(field).missingBucket(true).missingOrder(MissingOrder.LAST),
+                after,
+                "{x=" + three + "}",
+                "{x=" + five + "}",
+                "{x=null}"
+            );
+        }
+        assertMissingOrderPage(
+            new TermsValuesSourceBuilder("x").field("keyword").missingBucket(true).missingOrder(MissingOrder.LAST),
+            "c",
+            "{x=e}",
+            "{x=null}"
+        );
+    }
+
+    public void testMissingOrderAfterKeyAbsentFromIndex() throws Exception {
+        assertMissingOrderPage(
+            new TermsValuesSourceBuilder("x").field("keyword").missingBucket(true).missingOrder(MissingOrder.LAST),
+            "b",
+            "{x=c}",
+            "{x=e}",
+            "{x=null}"
+        );
+        assertMissingOrderPage(
+            new TermsValuesSourceBuilder("x").field("keyword").missingBucket(true).missingOrder(MissingOrder.LAST),
+            "d",
+            "{x=e}",
+            "{x=null}"
+        );
+        assertMissingOrderPage(
+            new TermsValuesSourceBuilder("x").field("keyword").order(SortOrder.DESC).missingBucket(true).missingOrder(MissingOrder.FIRST),
+            "b",
+            "{x=a}"
+        );
+        assertMissingOrderPage(
+            new TermsValuesSourceBuilder("x").field("keyword").order(SortOrder.DESC).missingBucket(true).missingOrder(MissingOrder.FIRST),
+            "d",
+            "{x=c}",
+            "{x=a}"
+        );
+        assertMissingOrderPage(new TermsValuesSourceBuilder("x").field("keyword").missingBucket(true), "b", "{x=c}", "{x=e}");
+    }
+
     public void testMissingTermBucket() throws Exception {
         List<Map<String, List<Object>>> dataset = Arrays.asList(
             createDocument("const", 1, "keyword", "a"),

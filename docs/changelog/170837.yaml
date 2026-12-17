@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170837
+summary: Run `NESTED_ANY` over a Parquet dataset's list of structs
+type: enhancement

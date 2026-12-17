@@ -294,7 +294,7 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
             @Override
             public void onTimeout(TimeValue timeout) {
-                mappingUpdateListener.onFailure(new MapperException("timed out while waiting for a dynamic mapping update"));
+                mappingUpdateListener.onFailure(new MappingUpdateTimeoutException());
             }
         }, clusterState -> {
             var index = primary.shardId().getIndex();
@@ -594,14 +594,15 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
         final long initialMappingVersion = mapperService.mappingVersion();
         final String resultId = result.getId();
         try {
-            final MappingLookup mappings = mapperService.mappingLookup();
+            // every decision about the update is made from the same snapshot of the mappings
+            final DocumentMapper existing = mapperService.documentMapper();
+            final MappingLookup mappings = existing == null ? MappingLookup.EMPTY : existing.mappers();
             if (result.getRequiredDynamicMappingUpdate().isStaleUpdate(mappings)) {
                 context.resetForNoopMappingUpdateRetry(mappings);
                 return true;
             }
-            if (mapperService.validateDynamicMappingUpdate(result.getRequiredMappingUpdate())) {
-                // make sure we use the latest mappings
-                context.resetForNoopMappingUpdateRetry(mapperService.mappingLookup());
+            if (existing != null && mapperService.validateDynamicMappingUpdate(existing, result.getRequiredMappingUpdate())) {
+                context.resetForNoopMappingUpdateRetry(mappings);
                 return true;
             }
         } catch (Exception e) {
@@ -629,9 +630,8 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
                     @Override
                     public void onFailure(Exception e) {
-                        if (e instanceof MapperException) {
-                            // the wait only fails with a MapperException when it times out, which means that
-                            // the master accepted the update without the mapping version changing. It is
+                        if (e instanceof MappingUpdateTimeoutException) {
+                            // The master accepted the update without the mapping version changing. It is
                             // possible that this is due to the DocumentParser incorrectly sending an update
                             // when it should have marked it as a no-op, so we log it for later inspection.
                             logger.warn(
@@ -642,6 +642,9 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
                                     mappingUpdate
                                 )
                             );
+                            // The item fails with a plain MapperException, as it always has: a subclass that is
+                            // not registered for the transport is sent as a NotSerializableExceptionWrapper.
+                            e = new MapperException(e.getMessage());
                         }
                         context.failOnMappingUpdate(e);
                     }
@@ -672,6 +675,17 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
             }));
         }
         return false;
+    }
+
+    /**
+     * Marks the failure of the wait for a mapping update that the master has accepted. It only
+     * tells the primary that it timed out, so that it can say so in its log. It is never sent
+     * anywhere: the item that fails because of it gets a plain {@link MapperException}.
+     */
+    static final class MappingUpdateTimeoutException extends MapperException {
+        MappingUpdateTimeoutException() {
+            super("timed out while waiting for a dynamic mapping update");
+        }
     }
 
     /**

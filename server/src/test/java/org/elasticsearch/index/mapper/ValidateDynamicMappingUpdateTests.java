@@ -42,9 +42,9 @@ public class ValidateDynamicMappingUpdateTests extends MapperServiceTestCase {
 
         assertFalse(mapperService.isStrictDynamicUpdateValidation());
         // not merged, so a conflict is not found, and nothing is known about whether the update changes the mappings
-        assertFalse(mapperService.validateDynamicMappingUpdate(CONFLICT));
-        assertFalse(mapperService.validateDynamicMappingUpdate(MAPPED_FIELD_AGAIN));
-        assertFalse(mapperService.validateDynamicMappingUpdate(NEW_FIELD));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), CONFLICT));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), MAPPED_FIELD_AGAIN));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), NEW_FIELD));
     }
 
     public void testValidatedInFullAfterARejection() throws IOException {
@@ -53,9 +53,12 @@ public class ValidateDynamicMappingUpdateTests extends MapperServiceTestCase {
         mapperService.onDynamicMappingUpdateRejected();
 
         assertTrue(mapperService.isStrictDynamicUpdateValidation());
-        expectThrows(IllegalArgumentException.class, () -> mapperService.validateDynamicMappingUpdate(CONFLICT));
-        assertTrue(mapperService.validateDynamicMappingUpdate(MAPPED_FIELD_AGAIN));
-        assertFalse(mapperService.validateDynamicMappingUpdate(NEW_FIELD));
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), CONFLICT)
+        );
+        assertTrue(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), MAPPED_FIELD_AGAIN));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), NEW_FIELD));
     }
 
     public void testValidationDoesNotChangeTheMappings() throws IOException {
@@ -63,7 +66,7 @@ public class ValidateDynamicMappingUpdateTests extends MapperServiceTestCase {
         MappingLookup before = mapperService.mappingLookup();
         mapperService.onDynamicMappingUpdateRejected();
 
-        assertFalse(mapperService.validateDynamicMappingUpdate(NEW_FIELD));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), NEW_FIELD));
 
         assertSame(before, mapperService.mappingLookup());
         assertNull(mapperService.fieldType("fresh"));
@@ -76,6 +79,6 @@ public class ValidateDynamicMappingUpdateTests extends MapperServiceTestCase {
         mapperService.onDynamicMappingUpdateAccepted();
 
         assertFalse(mapperService.isStrictDynamicUpdateValidation());
-        assertFalse(mapperService.validateDynamicMappingUpdate(CONFLICT));
+        assertFalse(mapperService.validateDynamicMappingUpdate(mapperService.documentMapper(), CONFLICT));
     }
 }

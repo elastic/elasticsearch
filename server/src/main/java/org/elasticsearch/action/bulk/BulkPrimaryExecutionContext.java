@@ -295,17 +295,15 @@ class BulkPrimaryExecutionContext {
         assert assertInvariants(ItemProcessingState.TRANSLATED);
         final MappingLookup.CacheKey mappingsKey = mappings.cacheKey();
         if (staleMappingUpdateRetryForMappings == mappingsKey) {
-            // this should never happen, if we end up here, there's probably a bug
-            // seems like we're in a live lock/infinite loop here
-            // we've already re-tried and are about to retry again
-            // as no state has changed in the meantime (the mappings are still the same),
-            // we can't expect another retry would yield a different result
-            // a possible cause:
-            // maybe we added more dynamic mappers in DocumentParserContext.getDynamicMapper than possible according to the field limit
-            // the additional fields are then ignored by the mapping merge and the process repeats
-            // this is only found while dynamic updates are validated in full, which is the case while the master is rejecting updates.
-            // Otherwise such an update is sent to the master, which acknowledges it without publishing a new mapping version, so the
-            // item waits for a mapping version change that never comes and fails with a timeout instead
+            // This should never happen: if we end up here, there is probably a bug.
+            // It seems that we are in a livelock/infinite loop: we have already retried, and are about to retry again.
+            // As no state has changed in the meantime (the mappings are still the same),
+            // we cannot expect another retry to yield a different result.
+            // A possible cause is that we added more dynamic mappers in DocumentParserContext.getDynamicMapper than the field limit allows.
+            // The additional fields are then ignored by the mapping merge, and the process repeats.
+            // This is only found while dynamic updates are validated in full, which is the case while the master is rejecting updates.
+            // Otherwise, such an update is sent to the master, which acknowledges it without publishing a new mapping version.
+            // The item then waits for a mapping version change that never comes, and fails with a timeout instead.
             String message = "On retry, this indexing request resulted in another noop mapping update. "
                 + "Failing the indexing operation to prevent an infinite retry loop.";
             assert false : message;

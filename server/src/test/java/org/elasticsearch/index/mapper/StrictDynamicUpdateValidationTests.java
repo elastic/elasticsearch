@@ -9,51 +9,38 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
-
-import java.util.concurrent.atomic.AtomicLong;
 
 public class StrictDynamicUpdateValidationTests extends ESTestCase {
 
-    private final AtomicLong nanos = new AtomicLong(randomLongBetween(-1_000_000_000L, 1_000_000_000L));
-    private final TimeValue window = TimeValue.timeValueSeconds(60);
-    private final StrictDynamicUpdateValidation validation = new StrictDynamicUpdateValidation(nanos::get, window);
+    private final StrictDynamicUpdateValidation validation = new StrictDynamicUpdateValidation();
 
     public void testOffByDefault() {
         assertFalse(validation.isEnabled());
     }
 
-    public void testOnAfterARejectionForTheLengthOfTheWindow() {
+    public void testOnAfterARejection() {
         validation.onRejected();
 
         assertTrue(validation.isEnabled());
-        nanos.addAndGet(window.nanos() - 1);
-        assertTrue(validation.isEnabled());
-        nanos.addAndGet(1);
-        assertFalse(validation.isEnabled());
     }
 
-    public void testOffForGoodOnceTheWindowHasPassed() {
-        validation.onRejected();
-        nanos.addAndGet(window.nanos());
-
-        assertFalse(validation.isEnabled());
-        assertFalse(validation.isEnabled());
-    }
-
-    public void testRejectionAfterTheWindowHasPassedSwitchesItOnAgain() {
-        validation.onRejected();
-        nanos.addAndGet(window.nanos());
-        assertFalse(validation.isEnabled());
-
+    public void testStaysOnUntilAnUpdateIsAccepted() {
         validation.onRejected();
 
-        assertTrue(validation.isEnabled());
+        for (int i = between(2, 10); i > 0; i--) {
+            // further rejections change nothing, and nothing but an acceptance switches it off
+            if (randomBoolean()) {
+                validation.onRejected();
+            }
+            assertTrue(validation.isEnabled());
+        }
     }
 
     public void testOffAfterAnAcceptance() {
         validation.onRejected();
+        validation.onRejected();
+
         validation.onAccepted();
 
         assertFalse(validation.isEnabled());
@@ -62,17 +49,6 @@ public class StrictDynamicUpdateValidationTests extends ESTestCase {
     public void testAnAcceptanceWithoutARejectionChangesNothing() {
         validation.onAccepted();
 
-        assertFalse(validation.isEnabled());
-    }
-
-    public void testAnotherRejectionExtendsTheWindow() {
-        validation.onRejected();
-        nanos.addAndGet(window.nanos() / 2);
-        validation.onRejected();
-        nanos.addAndGet(window.nanos() / 2 + 1);
-
-        assertTrue(validation.isEnabled());
-        nanos.addAndGet(window.nanos() / 2);
         assertFalse(validation.isEnabled());
     }
 

@@ -9,10 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.core.TimeValue;
-
-import java.util.function.LongSupplier;
-
 /**
  * Controls whether the primaries of an index validate dynamic mapping updates
  * in full before sending them to the master.
@@ -20,46 +16,31 @@ import java.util.function.LongSupplier;
  * Full validation merges the update into re-serialized mappings, which can be
  * expensive when the mappings contain many fields. This is therefore off by
  * default, and only enabled once the master has rejected an update from this
- * primary. Strict checking is disabled again after 60 seconds, or after a
- * subsequent dynamic update has been successfully accepted.
+ * primary. Strict checking is disabled again once a subsequent dynamic update
+ * has been successfully accepted by the master.
  */
 final class StrictDynamicUpdateValidation {
 
-    static final TimeValue DEFAULT_WINDOW = TimeValue.timeValueSeconds(60);
-
-    private final LongSupplier relativeTimeInNanos;
-    private final long windowInNanos;
-    // End of the full validation window, or null if full validation is disabled
-    private volatile Long deadlineInNanos;
-
-    StrictDynamicUpdateValidation() {
-        this(System::nanoTime, DEFAULT_WINDOW);
-    }
-
-    StrictDynamicUpdateValidation(LongSupplier relativeTimeInNanos, TimeValue window) {
-        this.relativeTimeInNanos = relativeTimeInNanos;
-        this.windowInNanos = window.nanos();
-    }
+    private volatile boolean enabled;
 
     /**
      * Whether updates are to be validated in full.
      */
     boolean isEnabled() {
-        final Long deadline = deadlineInNanos;
-        return deadline != null && relativeTimeInNanos.getAsLong() - deadline < 0;
+        return enabled;
     }
 
     /**
-     * The master rejected an update, so the full validation is on from now for the length of the window.
+     * The master rejected an update, so full validation is on until the master accepts one.
      */
     void onRejected() {
-        deadlineInNanos = relativeTimeInNanos.getAsLong() + windowInNanos;
+        enabled = true;
     }
 
     /**
-     * The master accepted an update, so the updates are fine again and the full validation is off.
+     * The master accepted an update, so updates are fine again and full validation is off.
      */
     void onAccepted() {
-        deadlineInNanos = null;
+        enabled = false;
     }
 }

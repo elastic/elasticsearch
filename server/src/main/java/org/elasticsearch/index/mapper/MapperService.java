@@ -613,15 +613,15 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
      * that can't be applied fails on the primary.
      * <p>
      * The full serialization check is expensive on large mappings, so we only do this while
-     * the master is rejecting updates (see {@link StrictDynamicUpdateValidation}.
+     * the master is rejecting updates (see {@link StrictDynamicUpdateValidation}).
      *
-     * @param update the serialized update
+     * @param existing the mapper that the update was checked for staleness against
+     * @param update   the serialized update
      * @return {@code true} if the update was merged and leaves the mappings unchanged
      * @throws RuntimeException if the update can't be applied
      */
-    public boolean validateDynamicMappingUpdate(CompressedXContent update) {
-        final DocumentMapper existing = documentMapper();
-        if (existing == null || strictDynamicUpdateValidation.isEnabled() == false) {
+    public boolean validateDynamicMappingUpdate(DocumentMapper existing, CompressedXContent update) {
+        if (strictDynamicUpdateValidation.isEnabled() == false) {
             return false;
         }
         final MergeReason reason = MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT;

@@ -106,7 +106,6 @@ public class CategorizeTextAggregatorFactory extends AggregatorFactory {
             factories,
             context,
             parent,
-            fieldType.name(),
             fieldType,
             bucketCountThresholds,
             similarityThreshold,

@@ -194,12 +194,12 @@ public final class LongBitmap implements BitmapValues {
      * materialising the rest. Buckets holding negative values are always kept, so
      * {@link #hasNegativeValues()} reports them whatever the range.
      * <p>
-     * Whatever the range, every bucket is checked for: a known cookie, a container count from 0 to
-     * 65,536, a run count of at least one in every run container, and bytes for every container its
-     * headers declare, with nothing left over. Like the library's own reader, it does not check
-     * container contents: that values are sorted and unique, that a bitmap container's bits match
-     * its declared cardinality, or that runs do not overlap. Such contents can match differently, or
-     * fail, on shards that keep the bucket.
+     * Whatever the range, the bucket count must not be negative, and every bucket is checked for: a
+     * known cookie, a container count from 0 to 65,536, a run count of at least one in every run
+     * container, and bytes for every container its headers declare, with nothing left over. Like the
+     * library's own reader, it does not check container contents: that values are sorted and unique,
+     * that a bitmap container's bits match its declared cardinality, or that runs do not overlap. Such
+     * contents can match differently, or fail, on shards that keep the bucket.
      *
      * @throws IOException if the bytes are truncated or are not a valid serialized bitmap
      * @throws IllegalArgumentException if a valid bitmap is followed by trailing bytes
@@ -209,6 +209,9 @@ public final class LongBitmap implements BitmapValues {
         SortedMap<Integer, RoaringBitmap> bucketsByHigh = newBuckets();
         try {
             long bucketCount = buffer.getLong();
+            if (bucketCount < 0) {
+                throw new IOException("invalid bucket count " + bucketCount);
+            }
             // As lenient as Roaring64NavigableMap: keys may arrive in any order, and a repeated key replaces
             // the bucket read before it.
             for (long i = 0; i < bucketCount; i++) {

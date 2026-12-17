@@ -144,6 +144,9 @@ public class LongBitmapTests extends ESTestCase {
                     for (int v = 0; v < 1000; v++) {
                         bucket.remove((int) (start + randomIntBetween(0, 5_000)));
                     }
+                    // Adding a range makes run containers; dense buckets should hold array and bitmap containers.
+                    bucket.removeRunCompression();
+                    assertNoRunContainers(bucket);
                 }
                 case 2 -> {
                     long start = randomLongBetween(0, 0xFFFFFFFFL - 200_000);
@@ -255,8 +258,8 @@ public class LongBitmapTests extends ESTestCase {
         layouts.add(runBitmap(3));
         layouts.add(runBitmap(4));
         layouts.add(runBitmap(9));
-        layouts.add(RoaringBitmap.bitmapOfRange(0, 4096));
-        layouts.add(RoaringBitmap.bitmapOfRange(0, 4097));
+        layouts.add(containerOfCardinality(4096, false));
+        layouts.add(containerOfCardinality(4097, true));
         RoaringBitmap scattered = new RoaringBitmap();
         for (int key = 0; key < 6; key++) {
             scattered.add(((long) key << 16) + 1, ((long) key << 16) + 3);
@@ -270,6 +273,29 @@ public class LongBitmapTests extends ESTestCase {
         }
     }
 
+    /**
+     * One container of {@code cardinality} values, added one at a time: {@code bitmapOfRange} would
+     * build a run container whatever the cardinality.
+     */
+    private static RoaringBitmap containerOfCardinality(int cardinality, boolean expectBitmapContainer) {
+        RoaringBitmap bitmap = new RoaringBitmap();
+        for (int value = 0; value < cardinality; value++) {
+            bitmap.add(value);
+        }
+        ContainerPointer pointer = bitmap.getContainerPointer();
+        assertThat(pointer.isBitmapContainer(), equalTo(expectBitmapContainer));
+        assertFalse(pointer.isRunContainer());
+        pointer.advance();
+        assertNull(pointer.getContainer());
+        return bitmap;
+    }
+
+    private static void assertNoRunContainers(RoaringBitmap bitmap) {
+        for (ContainerPointer pointer = bitmap.getContainerPointer(); pointer.getContainer() != null; pointer.advance()) {
+            assertFalse(pointer.isRunContainer());
+        }
+    }
+
     private static RoaringBitmap runBitmap(int containers) {
         RoaringBitmap bitmap = new RoaringBitmap();
         for (int key = 0; key < containers; key++) {
@@ -277,6 +303,17 @@ public class LongBitmapTests extends ESTestCase {
         }
         assertTrue(bitmap.runOptimize());
         return bitmap;
+    }
+
+    /** A negative bucket count would otherwise skip the loop and decode as an empty bitmap. */
+    public void testNegativeBucketCountRejected() {
+        byte[] bytes = ByteBuffer.allocate(Long.BYTES)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(randomLongBetween(Long.MIN_VALUE, -1))
+            .array();
+        IOException full = expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes));
+        assertThat(full.getMessage(), containsString("invalid bucket count"));
+        expectThrows(IOException.class, () -> LongBitmap.deserializePortable(bytes, 1, 1));
     }
 
     public void testRangedDecodeRejectsBadCookieInSkippedBucket() throws IOException {

@@ -59,7 +59,8 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
     /// Creates the source of the blob of a segment, which starts with the reference of the caller. The blob has the files of the segment,
     /// which are laid out by increasing length, and is named after the id of the segment.
     ///
-    /// @param segment                           the segment, whose files are complete and are read from its directory
+    /// @param segment                           the segment, whose files are complete and are read from its directory. The files must exist
+    ///                                          when this is called, also if the merge is already aborted
     /// @param timestampFieldValueRange          the range of the values of the timestamp field in the segment, to store in the header, or
     ///                                          `null` if the segment has none
     /// @param useInternalFilesReplicatedContent whether to replicate in the blob the bytes that are read when the files are opened

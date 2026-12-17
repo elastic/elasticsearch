@@ -12,8 +12,11 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.search.SearchService;
+import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.kql.KqlPlugin;
 import org.junit.Before;
 
@@ -161,6 +164,39 @@ public class ScoreFunctionIT extends AbstractEsqlIntegTestCase {
             assertColumnTypes(resp.columns(), List.of("integer", "double"));
             // id > 1 is false for the row with id 1, so the conjunction does not add the score of the searches in it
             assertValues(resp.values(), List.of(List.of(1, 0.0), List.of(6, 1.1248724162578583)));
+        }
+    }
+
+    /**
+     * The {@code LENGTH} keeps the filter out of Lucene, so the filter is scored in compute. Without expensive queries the
+     * {@code NESTED_ANY} cannot be a nested Lucene query either, so it is evaluated per row by reading the children, which needs the
+     * planner settings. The scorer of the {@code AND} evaluates it too, so it needs the same planner settings as the filter.
+     */
+    public void testScoredFilterWithNestedAnyInsideAnd() {
+        assumeTrue("NESTED_ANY needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        assertAcked(prepareCreate("nested_scores").setSettings(Settings.builder().put("index.number_of_shards", 1)).setMapping("""
+            {"properties": {"id": {"type": "integer"}, "content": {"type": "text"},
+              "items": {"type": "nested", "properties": {"qty": {"type": "integer"}}}}}
+            """));
+        prepareIndex("nested_scores").setId("1").setSource("""
+            {"id": 1, "content": "This is a brown fox", "items": [{"qty": 1}, {"qty": 2}]}""", XContentType.JSON).get();
+        prepareIndex("nested_scores").setId("2").setSource("""
+            {"id": 2, "content": "This is a brown fox", "items": [{"qty": 1}]}""", XContentType.JSON).get();
+        refresh("nested_scores");
+
+        var query = """
+            FROM nested_scores METADATA _score
+            | WHERE (match(content, "fox") AND NESTED_ANY(items.qty > 1)) OR LENGTH(content) > 1000
+            | KEEP id, _score
+            | SORT id
+            """;
+
+        updateClusterSettings(Settings.builder().put(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey(), false));
+        try (var resp = run(query)) {
+            assertColumnNames(resp.columns(), List.of("id", "_score"));
+            assertValues(resp.values(), List.of(List.of(1, 0.18232156336307526)));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(SearchService.ALLOW_EXPENSIVE_QUERIES.getKey()));
         }
     }
 

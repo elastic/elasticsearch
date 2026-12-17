@@ -3057,7 +3057,8 @@ public class LocalExecutionPlanner {
                         context.foldCtx(),
                         filterOperation.layout,
                         context.shardContexts,
-                        context.analysisRegistry()
+                        context.analysisRegistry(),
+                        context.plannerSettings
                     )
                 ),
                 scoreBlock

@@ -2,5 +2,5 @@ area: ES|QL
 issues:
  - 162918
 pr: 170417
-summary: Add AND scores only for true rows
+summary: Fix the score of an `AND` that is false or null for a row, which added the scores of its searches to rows that an `OR` keeps through its other side and to `SCORE()`
 type: bug

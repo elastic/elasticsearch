@@ -30,6 +30,8 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.AbstractRuntime
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.score.ScoreMapper;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 import static org.hamcrest.Matchers.equalTo;
 
 /**
@@ -94,6 +96,28 @@ public class AndScorerTests extends AbstractRuntimeSearchEvaluatorTests {
     public void testReleasesMemoryWhenTheTruthValueFails() {
         And and = and(runtimeMatch("quick"), runtimeMatch("fox"));
         expectFailure(and);
+    }
+
+    /**
+     * When the evaluator of the truth value of the conjunction cannot be created, such as on a circuit breaker trip, the
+     * evaluators that the sides already created are closed.
+     */
+    public void testClosesTheSidesWhenTheTruthValueEvaluatorCannotBeCreated() {
+        And and = and(runtimeMatch("quick"), runtimeMatch("fox"));
+        AtomicInteger created = new AtomicInteger();
+        AtomicInteger closed = new AtomicInteger();
+        EvaluatorMapper.ToEvaluator toEvaluator = new FixedToEvaluator() {
+            @Override
+            public ExpressionEvaluator.Factory apply(Expression expression) {
+                return expression == and ? CANNOT_BE_CREATED : countingField(created, closed);
+            }
+        };
+
+        ExpressionEvaluator.Factory factory = ScoreMapper.toScorer(and, EmptyIndexedByShardId.instance(), toEvaluator);
+        DriverContext context = driverContext();
+        expectThrows(CircuitBreakingException.class, () -> factory.get(context));
+        assertTrue("the sides created their evaluators", created.get() > 0);
+        assertEquals(created.get(), closed.get());
     }
 
     /** Scores {@code and} over a page whose evaluation of the truth value of {@code and} trips the circuit breaker. */
@@ -180,6 +204,36 @@ public class AndScorerTests extends AbstractRuntimeSearchEvaluatorTests {
     private static final ExpressionEvaluator.Factory TRUTH_AT_1 = channel(1);
 
     /** An evaluator that trips the circuit breaker. */
+                                                       /** A factory that trips the circuit breaker when it is asked for an evaluator. */
+    private static final ExpressionEvaluator.Factory CANNOT_BE_CREATED = context -> {
+        throw new CircuitBreakingException("create", CircuitBreaker.Durability.TRANSIENT);
+    };
+
+    /** The text of the searched field, counting the evaluators of it that are created and closed. */
+    private static ExpressionEvaluator.Factory countingField(AtomicInteger created, AtomicInteger closed) {
+        return context -> {
+            created.incrementAndGet();
+            return new ExpressionEvaluator() {
+                @Override
+                public Block eval(Page page) {
+                    Block block = page.getBlock(0);
+                    block.incRef();
+                    return block;
+                }
+
+                @Override
+                public long baseRamBytesUsed() {
+                    return 0;
+                }
+
+                @Override
+                public void close() {
+                    closed.incrementAndGet();
+                }
+            };
+        };
+    }
+
     private static final ExpressionEvaluator.Factory FAILING = context -> new ExpressionEvaluator() {
         @Override
         public Block eval(Page page) {

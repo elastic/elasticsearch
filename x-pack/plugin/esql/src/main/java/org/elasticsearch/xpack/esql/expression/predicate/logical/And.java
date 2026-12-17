@@ -83,7 +83,19 @@ public class And extends BinaryLogic implements Negatable<BinaryLogic>, Reproduc
     public ExpressionEvaluator.Factory toScorer(ToScorer toScorer) {
         ExpressionEvaluator.Factory scores = super.toScorer(toScorer);
         ExpressionEvaluator.Factory matches = toScorer.toEvaluator().apply(this);
-        return context -> new AndScorer(context, scores.get(context), matches.get(context));
+        return context -> {
+            ExpressionEvaluator scoresEvaluator = scores.get(context);
+            boolean success = false;
+            try {
+                AndScorer scorer = new AndScorer(context, scoresEvaluator, matches.get(context));
+                success = true;
+                return scorer;
+            } finally {
+                if (success == false) {
+                    Releasables.closeExpectNoException(scoresEvaluator);
+                }
+            }
+        };
     }
 
     /**

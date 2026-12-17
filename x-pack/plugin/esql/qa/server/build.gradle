@@ -117,3 +117,15 @@ dependencies {
   compressedFixtureGenerator "com.github.luben:zstd-jni:${versions.zstdJni}"
   compressedFixtureGenerator "org.apache.commons:commons-compress:${versions.esql_commons_compress}"
 }
+
+// Runtime classpaths of the generators run by the elasticsearch.esql-qa-fixtures plugin: the generator classes plus
+// their dependencies. QA projects resolve these instead of reaching into this project's source sets and configurations.
+['compressedFixtureGenerator', 'parquetFixtureGenerator'].each { generator ->
+  def sourceSet = sourceSets.named(generator)
+  configurations.consumable("${generator}Elements") {
+    extendsFrom configurations.named(generator).get()
+    outgoing.artifact(tasks.named(sourceSet.get().compileJavaTaskName).flatMap { it.destinationDirectory }) {
+      type = 'directory'
+    }
+  }
+}

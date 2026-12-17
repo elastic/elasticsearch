@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 169617
-summary: Fix first-page over-allocation in `BytesRefArray` that inflated ES|QL sub-plan memory accounting for `text` columns
-type: bug

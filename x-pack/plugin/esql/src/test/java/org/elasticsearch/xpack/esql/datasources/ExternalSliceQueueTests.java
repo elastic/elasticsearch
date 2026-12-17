@@ -10,11 +10,16 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -25,18 +30,23 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 public class ExternalSliceQueueTests extends ESTestCase {
 
@@ -324,19 +334,10 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
     public void testPrefetchStartsAfterRefillOfNonFinalPage() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"));
-        AtomicInteger lists = new AtomicInteger();
-        AtomicInteger plans = new AtomicInteger();
-        queue.setRefill((cont, cancelled, listener) -> {
-            lists.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2"));
-        });
-        queue.setPrefetch((cont, cancelled, listener) -> {
+        AtomicInteger lists = new AtomicInteger(), plans = wireRefillAndPlan(queue, lists);
+        setPrefetch(queue, (cont, cancelled, listener) -> {
             lists.incrementAndGet();
             listener.onResponse(prefetched("tok-3"));
-        });
-        queue.setPlanPage((page, cont, cancelled, listener) -> {
-            plans.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/c.csv", page.resume() == null ? null : page.resume().token()));
         });
         assertNotNull(queue.nextSplit());
         assertTrue(queue.refill(() -> false).isDone());
@@ -348,7 +349,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
     public void testNoPrefetchWithoutRefill() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"));
-        queue.setPrefetch((cont, cancelled, listener) -> fail("LIMIT 10 must not prefetch page 2"));
+        setPrefetch(queue, (cont, cancelled, listener) -> fail("LIMIT 10 must not prefetch page 2"));
         queue.setPlanPage((page, cont, cancelled, listener) -> fail("LIMIT 10 must not plan a prefetch"));
         assertNotNull(queue.nextSplit());
         assertFalse(queue.hasPrefetchedPage());
@@ -357,26 +358,9 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
     public void testDropPrefetchDoesNotPlan() throws Exception {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        AtomicInteger plans = new AtomicInteger();
-        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2")));
-        queue.setPrefetch((cont, cancelled, listener) -> {
-            started.countDown();
-            new Thread(() -> {
-                try {
-                    assertTrue(release.await(10, TimeUnit.SECONDS));
-                    listener.onResponse(prefetched("tok-3"));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    listener.onFailure(e);
-                }
-            }).start();
-        });
-        queue.setPlanPage((page, cont, cancelled, listener) -> {
-            plans.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/c.csv", null));
-        });
+        CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicInteger plans = wireRefillAndPlan(queue);
+        setLatchedPrefetch(queue, started, release, cont -> prefetched("tok-3"), null, null);
         assertTrue(queue.refill(() -> false).isDone());
         assertTrue(started.await(10, TimeUnit.SECONDS));
         assertTrue(queue.isPrefetchInFlight());
@@ -387,21 +371,156 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(0, plans.get());
     }
 
+    public void testThrowingPublisherStillCleansUpReservationsFanOutWaiterAndLeases() throws Exception {
+        for (Throwable failure : new Throwable[] { new RuntimeException("boom"), new AssertionError("boom") }) {
+            // (a) Landed dropPrefetch() and (c) close() with held page leases clean reservations, fanOut, and leases.
+            for (boolean directClose : new boolean[] { false, true }) {
+                AtomicInteger res = new AtomicInteger(), fanOut = new AtomicInteger(), pageLease = new AtomicInteger();
+                ExternalSliceQueue q = throwingPublisherQueue(failure, res, fanOut, pageLease);
+                setPrefetch(q, (cont, cancelled, listener) -> listener.onResponse(prefetchedWithRes("tok-3", cont.resume(), res)));
+                assertTrue(q.refill(() -> false).isDone());
+                assertTrue(q.hasPrefetchedPage());
+                if (failure instanceof Error) {
+                    expectThrows(AssertionError.class, directClose ? q::close : q::dropPrefetch);
+                } else if (directClose) {
+                    q.close();
+                } else {
+                    q.dropPrefetch();
+                }
+                assertEquals(1, res.get());
+                assertEquals(1, fanOut.get());
+                if (directClose) {
+                    assertEquals(1, pageLease.get());
+                    assertEquals(0, q.residentFiles());
+                }
+            }
+
+            // (b) In-flight startPrefetch() completion after stop cleans listingReservation and settles waiter outside lock.
+            AtomicInteger resB = new AtomicInteger(), fanOutB = new AtomicInteger();
+            CountDownLatch startedB = new CountDownLatch(1), releaseB = new CountDownLatch(1);
+            AtomicReference<Throwable> uncaughtB = new AtomicReference<>();
+            AtomicReference<Thread> threadB = new AtomicReference<>();
+            ExternalSliceQueue qB = throwingPublisherQueue(failure, resB, fanOutB, new AtomicInteger());
+            setLatchedPrefetch(qB, startedB, releaseB, cont -> prefetchedWithRes("tok-3", cont.resume(), resB), threadB, uncaughtB);
+            assertTrue(qB.refill(() -> false).isDone());
+            assertTrue(startedB.await(10, TimeUnit.SECONDS));
+            assertNotNull(qB.nextSplit());
+            SubscribableListener<Void> waiterB = qB.refill(() -> false);
+            assertFalse(waiterB.isDone());
+            qB.dropPrefetch();
+            assertTrue(waiterB.isDone());
+            assertEquals("dropPrefetch must close fanOut", 1, fanOutB.get());
+            releaseB.countDown();
+            threadB.get().join(10_000);
+            assertFalse("in-flight prefetch listener must settle without publishing after drop", qB.isPrefetchInFlight());
+            assertEquals("in-flight completion must refund listingReservation", 1, resB.get());
+            assertNull("late callback after drop must discard without calling publisher", uncaughtB.get());
+        }
+    }
+
+    public void testSkipPlanAbandonmentPublisherErrorSettlesJoinedRefillOutsideLock() throws Exception {
+        AtomicInteger res = new AtomicInteger();
+        AtomicBoolean skipPlan = new AtomicBoolean(false);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        queue.setSkipPlan(skipPlan::get);
+        queue.setPrefetchPublisher(page -> { throw new AssertionError("boom"); });
+        CountDownLatch releasePrefetch = new CountDownLatch(1), inConsumeBeforeLock = new CountDownLatch(1), releaseConsume =
+            new CountDownLatch(1);
+        AtomicReference<Throwable> prefetchError = new AtomicReference<>();
+        AtomicReference<Thread> prefetchThread = new AtomicReference<>();
+        wireRefillAndPlan(queue);
+        setLatchedPrefetch(
+            queue,
+            null,
+            releasePrefetch,
+            cont -> prefetchedWithRes("tok-3", cont.resume(), res),
+            prefetchThread,
+            prefetchError
+        );
+
+        assertTrue(queue.refill(() -> false).isDone());
+        assertNotNull(queue.nextSplit());
+        SubscribableListener<Void> r1 = queue.refill(() -> {
+            inConsumeBeforeLock.countDown();
+            try {
+                assertTrue(releaseConsume.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return false;
+        });
+        assertFalse(r1.isDone());
+
+        // Refill 3 joins r1; listener must settle outside queue lock even if abandonment publisher throws AssertionError.
+        SubscribableListener<Void> r2 = queue.refill(() -> false);
+        assertSame(r1, r2);
+        CountDownLatch joinedListenerDone = new CountDownLatch(1);
+        AtomicBoolean sawLockHeldInListener = new AtomicBoolean(true), otherThreadCheckedLock = new AtomicBoolean(false);
+        r2.addListener(ActionListener.wrap(v -> {
+            sawLockHeldInListener.set(queue.holdsLockForTest());
+            Thread probe = new Thread(() -> otherThreadCheckedLock.set(queue.isRefillInFlight() || true));
+            probe.start();
+            try {
+                probe.join(5_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            joinedListenerDone.countDown();
+        }, e -> joinedListenerDone.countDown()));
+
+        releasePrefetch.countDown();
+        assertTrue(inConsumeBeforeLock.await(10, TimeUnit.SECONDS));
+        skipPlan.set(true);
+        releaseConsume.countDown();
+        prefetchThread.get().join(10_000);
+
+        assertThat(prefetchError.get(), org.hamcrest.Matchers.instanceOf(AssertionError.class));
+        assertEquals("abandoned page lease must refund on publisher Error", 1, res.get());
+        assertTrue("joined refill listener must settle instead of stranding", r1.isDone());
+        assertTrue(joinedListenerDone.await(10, TimeUnit.SECONDS));
+        assertFalse("joined refill listener must settle outside ExternalSliceQueue.lock", sawLockHeldInListener.get());
+        assertTrue("another thread must be able to acquire lock during listener callback", otherThreadCheckedLock.get());
+    }
+
+    public void testNonAbandonRefillPathsPlanAndNullAbandonmentCompletesListener() throws Exception {
+        for (boolean abandonNull : new boolean[] { false, true }) {
+            ExternalSliceQueue q = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+            AtomicInteger plans = wireRefillAndPlan(q), published = new AtomicInteger();
+            q.setSkipPlan(() -> false);
+            q.setPrefetchPublisher(page -> published.incrementAndGet());
+            CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1);
+            AtomicReference<Thread> prefetchThread = new AtomicReference<>();
+            setLatchedPrefetch(q, started, release, cont -> prefetched("tok-3"), prefetchThread, null);
+            assertTrue(q.refill(() -> false).isDone());
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            assertNotNull(q.nextSplit());
+            SubscribableListener<Void> waiter = q.refill(() -> false);
+            assertFalse("waiter must not complete before slot settles", waiter.isDone());
+            if (abandonNull) {
+                q.dropPrefetch();
+                assertTrue("null-page abandonment must still complete listener", waiter.isDone());
+                release.countDown();
+                prefetchThread.get().join(10_000);
+                assertFalse(q.isPrefetchInFlight());
+                assertEquals(0, plans.get());
+                assertEquals("late callback after drop must discard without publishing", 0, published.get());
+            } else {
+                release.countDown();
+                prefetchThread.get().join(10_000);
+                assertBusy(() -> assertTrue(waiter.isDone()));
+                assertEquals("non-abandon onPrefetchSlotDone->consumePrefetch must plan", 1, plans.get());
+                assertEquals(0, published.get());
+                assertEquals("s3://bucket/c.csv", ((FileSplit) q.nextSplit()).path().toString());
+            }
+        }
+    }
+
     public void testConsumePrefetchPlansWithoutRelisting() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
-        AtomicInteger lists = new AtomicInteger();
-        AtomicInteger plans = new AtomicInteger();
-        queue.setRefill((cont, cancelled, listener) -> {
-            lists.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2"));
-        });
-        queue.setPrefetch((cont, cancelled, listener) -> {
+        AtomicInteger lists = new AtomicInteger(), plans = wireRefillAndPlan(queue, lists);
+        setPrefetch(queue, (cont, cancelled, listener) -> {
             lists.incrementAndGet();
             listener.onResponse(prefetched("tok-3"));
-        });
-        queue.setPlanPage((page, cont, cancelled, listener) -> {
-            plans.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/c.csv", null));
         });
         assertTrue(queue.refill(() -> false).isDone());
         assertEquals(2, lists.get());
@@ -416,30 +535,9 @@ public class ExternalSliceQueueTests extends ESTestCase {
 
     public void testWaiterDropPrefetchDoesNotPlan() throws Exception {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
-        CountDownLatch started = new CountDownLatch(1);
-        CountDownLatch release = new CountDownLatch(1);
-        AtomicInteger plans = new AtomicInteger();
-        AtomicInteger refillLists = new AtomicInteger();
-        queue.setRefill((cont, cancelled, listener) -> {
-            refillLists.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2"));
-        });
-        queue.setPrefetch((cont, cancelled, listener) -> {
-            started.countDown();
-            new Thread(() -> {
-                try {
-                    assertTrue(release.await(10, TimeUnit.SECONDS));
-                    listener.onResponse(prefetched("tok-3"));
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    listener.onFailure(e);
-                }
-            }).start();
-        });
-        queue.setPlanPage((page, cont, cancelled, listener) -> {
-            plans.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/c.csv", null));
-        });
+        CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicInteger refillLists = new AtomicInteger(), plans = wireRefillAndPlan(queue, refillLists);
+        setLatchedPrefetch(queue, started, release, cont -> prefetched("tok-3"), null, null);
         assertTrue(queue.refill(() -> false).isDone());
         assertTrue(started.await(10, TimeUnit.SECONDS));
         assertNotNull(queue.nextSplit());
@@ -452,17 +550,42 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals("drop must not fall back to another LIST", 1, refillLists.get());
     }
 
+    public void testRegisterPrefetchCancelAbortsOnCloseAndCompletesJoinedWaiter() throws Exception {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        AtomicInteger cancelCalls = new AtomicInteger(), published = new AtomicInteger();
+        AtomicReference<Releasable> registrationRef = new AtomicReference<>();
+        CountDownLatch started = new CountDownLatch(1);
+        wireRefillAndPlan(queue);
+        queue.setPrefetchPublisher(page -> published.incrementAndGet());
+        queue.setPrefetch((cont, abortBeforeList, listener) -> {
+            registrationRef.set(queue.registerPrefetchCancel(cancelCalls::incrementAndGet));
+            started.countDown();
+        });
+
+        assertTrue(queue.refill(() -> false).isDone());
+        assertTrue(started.await(10, TimeUnit.SECONDS));
+        assertNotNull(queue.nextSplit());
+        SubscribableListener<Void> waiter = queue.refill(() -> false);
+        assertFalse("joined waiter must wait for in-flight prefetch", waiter.isDone());
+
+        queue.close();
+        assertEquals("close must invoke registered prefetch cancel hook", 1, cancelCalls.get());
+        assertTrue("joined waiter must complete on close without hanging", waiter.isDone());
+        assertEquals("close with no landed page must publish nothing", 0, published.get());
+        registrationRef.get().close();
+
+        // Registering after close must invoke immediately outside the queue lock.
+        AtomicBoolean immediateCancel = new AtomicBoolean(false);
+        queue.registerPrefetchCancel(() -> immediateCancel.set(true)).close();
+        assertTrue(immediateCancel.get());
+    }
+
     public void testSkipPlanDoesNotPlanPrefetch() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
         AtomicBoolean skip = new AtomicBoolean(false);
-        AtomicInteger plans = new AtomicInteger();
+        AtomicInteger plans = wireRefillAndPlan(queue);
         queue.setSkipPlan(skip::get);
-        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2")));
-        queue.setPrefetch((cont, cancelled, listener) -> listener.onResponse(prefetched("tok-3")));
-        queue.setPlanPage((page, cont, cancelled, listener) -> {
-            plans.incrementAndGet();
-            listener.onResponse(pageOf("s3://bucket/c.csv", null));
-        });
+        setPrefetch(queue, (cont, cancelled, listener) -> listener.onResponse(prefetched("tok-3")));
         assertTrue(queue.refill(() -> false).isDone());
         assertNotNull(queue.nextSplit());
         skip.set(true);
@@ -479,7 +602,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             refillLists.incrementAndGet();
             listener.onResponse(pageOf("s3://bucket/page-" + refillLists.get() + ".csv", "tok-" + (refillLists.get() + 1)));
         });
-        queue.setPrefetch((cont, cancelled, listener) -> listener.onFailure(new RuntimeException("prefetch list failed")));
+        setPrefetch(queue, (cont, cancelled, listener) -> listener.onFailure(new RuntimeException("prefetch list failed")));
         queue.setPlanPage((page, cont, cancelled, listener) -> {
             plans.incrementAndGet();
             listener.onResponse(pageOf("s3://bucket/planned.csv", null));
@@ -495,7 +618,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
     public void testLastPageDoesNotPrefetch() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
         queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));
-        queue.setPrefetch((cont, cancelled, listener) -> fail("last page must not prefetch"));
+        setPrefetch(queue, (cont, cancelled, listener) -> fail("last page must not prefetch"));
         queue.setPlanPage((page, cont, cancelled, listener) -> fail("last page must not plan a prefetch"));
         assertTrue(queue.refill(() -> false).isDone());
         assertFalse(queue.isPrefetchInFlight());
@@ -509,8 +632,9 @@ public class ExternalSliceQueueTests extends ESTestCase {
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         AtomicBoolean cancelled = new AtomicBoolean(false);
+        queue.setCancelled(cancelled::get);
         queue.setRefill((cont, cancelledNow, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2")));
-        queue.setPrefetch((cont, cancelledNow, listener) -> {
+        setPrefetch(queue, (cont, cancelledNow, listener) -> {
             started.countDown();
             new Thread(() -> {
                 try {
@@ -562,7 +686,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             loads.incrementAndGet();
             listener.onResponse(pageOf("s3://bucket/c.csv", null));
         });
-        queue.setPrefetch((cont, cancelled, listener) -> fail("low-water must not prefetch"));
+        setPrefetch(queue, (cont, cancelled, listener) -> fail("low-water must not prefetch"));
         assertNotNull(queue.nextSplit());
         assertEquals("pending at watermark starts one refill", 1, loads.get());
         assertNotNull(queue.nextSplit());
@@ -607,7 +731,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             loads.incrementAndGet();
             listener.onResponse(pageOf("s3://bucket/c.csv", "tok-2"));
         });
-        queue.setPrefetch((cont, cancelled, listener) -> {
+        setPrefetch(queue, (cont, cancelled, listener) -> {
             prefetches.incrementAndGet();
             listener.onResponse(prefetched("tok-3"));
         });
@@ -636,7 +760,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             0
         );
         AtomicInteger prefetches = new AtomicInteger();
-        queue.setPrefetch((cont, cancelled, listener) -> {
+        setPrefetch(queue, (cont, cancelled, listener) -> {
             prefetches.incrementAndGet();
             listener.onResponse(prefetched("tok-2", "tok-1"));
         });
@@ -664,7 +788,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             0
         );
         AtomicBoolean sawCancel = new AtomicBoolean();
-        queue.setPrefetch((cont, isCancelled, listener) -> {
+        setPrefetch(queue, (cont, isCancelled, listener) -> {
             sawCancel.set(isCancelled.getAsBoolean());
             listener.onResponse(prefetched("tok-2", "tok-1"));
         });
@@ -679,7 +803,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
             loads.incrementAndGet();
             listener.onResponse(pageOf("s3://bucket/b.csv", null));
         });
-        queue.setPrefetch((cont, cancelled, listener) -> fail("low-water must not prefetch"));
+        setPrefetch(queue, (cont, cancelled, listener) -> fail("low-water must not prefetch"));
         assertNotNull(queue.nextSplit());
         assertEquals(1, loads.get());
         assertNotNull(queue.nextSplit());
@@ -1136,6 +1260,37 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(1, closedOnFailure.get());
     }
 
+    public void testFanOutHandleClosedOnTransitionOffFanOut() {
+        AtomicInteger closedOnTailTransition = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            fanOutContinuation(1, closedOnTailTransition::incrementAndGet),
+            0,
+            0
+        );
+        AtomicInteger refillCalls = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (refillCalls.getAndIncrement() == 0) {
+                listener.onResponse(pageOf("s3://bucket/b.csv", "tok-tail"));
+            } else {
+                listener.onResponse(pageOf("s3://bucket/c.csv", null));
+            }
+        });
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals("fanOut must close as soon as continuation transitions off fanOut", 1, closedOnTailTransition.get());
+        assertTrue(queue.needsRefill() || queue.remaining() > 0);
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals(1, closedOnTailTransition.get());
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+        queue.close();
+        assertEquals(1, closedOnTailTransition.get());
+    }
+
     public void testAppendedPagesRecordRefillScanStats() {
         ExternalPlanningIo io = new ExternalPlanningIo();
         SplitDiscoveryContext seed = new SplitDiscoveryContext(
@@ -1284,6 +1439,14 @@ public class ExternalSliceQueueTests extends ESTestCase {
     }
 
     private static ListingContinuation continuation(String token) {
+        return continuation(token, null);
+    }
+
+    private static ListingContinuation continuation(String token, @Nullable Releasable fanOut) {
+        return continuation(token, fanOut, null);
+    }
+
+    private static ListingContinuation continuation(String token, @Nullable Releasable fanOut, @Nullable Releasable firstLease) {
         SplitDiscoveryContext seed = new SplitDiscoveryContext(
             new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
             FileList.EMPTY,
@@ -1291,7 +1454,12 @@ public class ExternalSliceQueueTests extends ESTestCase {
             PartitionMetadata.EMPTY,
             List.of()
         ).withPagedListing(true);
-        return new ListingContinuation(seed, new ListingResume(token, 0, 0));
+        return new ListingContinuation(
+            seed,
+            new ListingResume(token, 0, 0, fanOut == null ? ListingResume.NO_SLOT : 0, fanOut),
+            null,
+            firstLease
+        );
     }
 
     private static SplitDiscoveryResult pageOf(String path, String nextToken) {
@@ -1302,6 +1470,104 @@ public class ExternalSliceQueueTests extends ESTestCase {
         FileSplit split = fileSplit(path);
         SplitDiscoveryResult result = new SplitDiscoveryResult(List.of(split), 1, false, 0L, null, null, List.of(warnings));
         return nextToken == null ? result : result.withResume(new ListingResume(nextToken, 1, 1));
+    }
+
+    @FunctionalInterface
+    private interface SimplePrefetch {
+        void load(
+            ListingContinuation continuation,
+            BooleanSupplier abortBeforeList,
+            ActionListener<ExternalSliceQueue.PrefetchedPage> listener
+        );
+    }
+
+    private static AtomicInteger wireRefillAndPlan(ExternalSliceQueue queue) {
+        return wireRefillAndPlan(queue, null);
+    }
+
+    private static AtomicInteger wireRefillAndPlan(ExternalSliceQueue queue, @Nullable AtomicInteger lists) {
+        AtomicInteger plans = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (lists != null) {
+                lists.incrementAndGet();
+            }
+            listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2"));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            plans.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/c.csv", null));
+        });
+        return plans;
+    }
+
+    private static void setPrefetch(ExternalSliceQueue queue, SimplePrefetch prefetch) {
+        queue.setPrefetch((cont, abortBeforeList, listener) -> prefetch.load(cont, abortBeforeList, listener));
+    }
+
+    private static void setLatchedPrefetch(
+        ExternalSliceQueue queue,
+        CountDownLatch started,
+        CountDownLatch release,
+        Function<ListingContinuation, ExternalSliceQueue.PrefetchedPage> pageFn,
+        AtomicReference<Thread> threadRef,
+        AtomicReference<Throwable> errorOut
+    ) {
+        setPrefetch(queue, (cont, cancelled, listener) -> {
+            if (started != null) {
+                started.countDown();
+            }
+            Thread t = new Thread(() -> {
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                    listener.onResponse(pageFn.apply(cont));
+                } catch (Throwable err) {
+                    if (errorOut != null) {
+                        errorOut.set(err);
+                    } else if (err instanceof Exception ex) {
+                        listener.onFailure(ex);
+                    }
+                }
+            });
+            if (threadRef != null) {
+                threadRef.set(t);
+            }
+            t.start();
+        });
+    }
+
+    private static ExternalSliceQueue throwingPublisherQueue(
+        Throwable failure,
+        AtomicInteger res,
+        AtomicInteger fanOut,
+        AtomicInteger pageLease
+    ) {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1", fanOut::incrementAndGet));
+        queue.setPrefetchPublisher(page -> {
+            assertFalse("publisher must run outside ExternalSliceQueue.lock", queue.holdsLockForTest());
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw (Error) failure;
+        });
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                pageOf("s3://bucket/b.csv", "tok-2").withPlanningReservation(pageLease::incrementAndGet)
+            )
+        );
+        queue.setPlanPage((page, cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/c.csv", null)));
+        return queue;
+    }
+
+    private static ExternalSliceQueue.PrefetchedPage prefetchedWithRes(String nextToken, ListingResume listedFrom, AtomicInteger res) {
+        return new ExternalSliceQueue.PrefetchedPage(
+            FileList.EMPTY,
+            new ListingResume(nextToken, 2, 2),
+            List.of(),
+            listedFrom,
+            res::incrementAndGet,
+            null,
+            null
+        );
     }
 
     private static ExternalSliceQueue.PrefetchedPage prefetched(String nextToken) {
@@ -1322,5 +1588,219 @@ public class ExternalSliceQueueTests extends ESTestCase {
         builder.addColumn(column, 0L, min, max, 8L);
         SplitStats stats = builder.build();
         return FileSplit.withSplitStats("test", StoragePath.of(path), 0, 1024, "parquet", Map.of(), Map.of(), null, stats);
+    }
+
+    public void testThrowingAbortHookStillCleansUpReservationsFanOutAndJoinedWaiter() throws Exception {
+        for (Throwable failure : new Throwable[] { new RuntimeException("abort boom"), new AssertionError("abort assert boom") }) {
+            // 1. dropPrefetch() via close(): leave split unclaimed so page lease is held until close().
+            AtomicInteger closeFanOut = new AtomicInteger(), closePageLease = new AtomicInteger();
+            ExternalSliceQueue closeQueue = abortHookQueue(failure, closeFanOut, closePageLease);
+            closeQueue.setRefill((cont, cancelled, listener) -> fail("joined refill must wait on prefetch"));
+            closeQueue.kickPrefetch();
+            PlainActionFuture<Void> closeWaiter = new PlainActionFuture<>();
+            closeQueue.refill(() -> false).addListener(closeWaiter);
+            assertFalse(closeWaiter.isDone());
+            assertEquals("page lease must still be held before close", 0, closePageLease.get());
+
+            runExpectingAbortFailure(failure, closeQueue::close);
+            assertEquals("close must close fanOut even if abort hook throws", 1, closeFanOut.get());
+            assertEquals("close must refund page lease even if abort hook throws", 1, closePageLease.get());
+            assertTrue("close must settle joined refill waiter even if abort hook throws", closeWaiter.isDone());
+            assertNull(closeWaiter.actionGet(1, TimeUnit.SECONDS));
+
+            // 2. failRefill(): must refund page leases, close fanOut, fail prefetch waiter and fail refill listener.
+            AtomicInteger failFanOut = new AtomicInteger(), failPageLease = new AtomicInteger();
+            ExternalSliceQueue failQueue = abortHookQueue(failure, failFanOut, failPageLease);
+            IOException refillError = new IOException("refill failed");
+            AtomicReference<ActionListener<SplitDiscoveryResult>> refillCallback = new AtomicReference<>();
+            failQueue.setRefill((cont, cancelled, listener) -> {
+                failQueue.registerPrefetchCancel(throwingAbortHook(failure));
+                refillCallback.set(listener);
+            });
+            PlainActionFuture<Void> failListener = new PlainActionFuture<>();
+            failQueue.refill(() -> false).addListener(failListener);
+            assertNotNull(refillCallback.get());
+
+            runExpectingAbortFailure(failure, () -> refillCallback.get().onFailure(refillError));
+            assertEquals("failRefill must close fanOut even if abort hook throws", 1, failFanOut.get());
+            assertEquals("failRefill must refund page lease even if abort hook throws", 1, failPageLease.get());
+            assertTrue("failRefill must fail refill listener even if abort hook throws", failListener.isDone());
+            UncategorizedExecutionException seen = expectThrows(
+                UncategorizedExecutionException.class,
+                () -> failListener.actionGet(1, TimeUnit.SECONDS)
+            );
+            assertSame(refillError, seen.getCause().getCause());
+        }
+    }
+
+    public void testClosingAfterPrefetchFallbackBindsCancellationAndSucceeds() throws Exception {
+        ExternalSliceQueue loadQueue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
+        CountDownLatch prefetchStarted = new CountDownLatch(1);
+        CountDownLatch releasePrefetch = new CountDownLatch(1);
+        BlockingQueue<Runnable> queuedTasks = new LinkedBlockingQueue<>();
+        AtomicInteger loadsStartedAfterClose = new AtomicInteger();
+        AtomicBoolean loadSawClosed = new AtomicBoolean();
+        loadQueue.setRefill((cont, cancelled, listener) -> {
+            if (cancelled.getAsBoolean()) {
+                listener.onFailure(new TaskCancelledException("cancelled"));
+                return;
+            }
+            queuedTasks.add(() -> {
+                loadSawClosed.set(cancelled.getAsBoolean());
+                if (cancelled.getAsBoolean()) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                    return;
+                }
+                loadsStartedAfterClose.incrementAndGet();
+                listener.onResponse(pageOf("s3://bucket/post-close.csv", null));
+            });
+        });
+        setPrefetch(loadQueue, (cont, cancelled, listener) -> {
+            prefetchStarted.countDown();
+            new Thread(() -> {
+                try {
+                    assertTrue(releasePrefetch.await(10, TimeUnit.SECONDS));
+                    listener.onFailure(new CircuitBreakingException("test", 2, 1, CircuitBreaker.Durability.TRANSIENT));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    listener.onFailure(e);
+                }
+            }).start();
+        });
+        loadQueue.setPlanPage((page, cont, cancelled, listener) -> fail("aborted prefetch must not plan"));
+        loadQueue.kickPrefetch();
+        assertTrue(prefetchStarted.await(10, TimeUnit.SECONDS));
+
+        PlainActionFuture<Void> loadFuture = new PlainActionFuture<>();
+        loadQueue.refill(() -> false).addListener(loadFuture);
+        releasePrefetch.countDown();
+        Runnable queuedLoad = queuedTasks.poll(10, TimeUnit.SECONDS);
+        assertNotNull(queuedLoad);
+        loadQueue.close();
+        queuedLoad.run();
+        loadFuture.actionGet(10, TimeUnit.SECONDS);
+        assertTrue("queued refill cancellation must observe queue.close()", loadSawClosed.get());
+        assertEquals("closed queue must not execute LIST", 0, loadsStartedAfterClose.get());
+    }
+
+    public void testClosingBeforePrefetchPlanBindsCancellationAndSucceeds() throws Exception {
+        ExternalSliceQueue planQueue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
+        BlockingQueue<Runnable> queuedPlans = new LinkedBlockingQueue<>();
+        AtomicInteger plansStartedAfterClose = new AtomicInteger();
+        AtomicBoolean planSawClosed = new AtomicBoolean();
+        planQueue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", "tok-2")));
+        setPrefetch(planQueue, (cont, cancelled, listener) -> listener.onResponse(prefetched("tok-3")));
+        planQueue.setPlanPage((page, cont, cancelled, listener) -> queuedPlans.add(() -> {
+            planSawClosed.set(cancelled.getAsBoolean());
+            if (cancelled.getAsBoolean()) {
+                listener.onFailure(new TaskCancelledException("cancelled"));
+                return;
+            }
+            plansStartedAfterClose.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/c.csv", null));
+        }));
+        assertTrue(planQueue.refill(() -> false).isDone());
+        assertTrue(planQueue.hasPrefetchedPage());
+        assertNotNull(planQueue.nextSplit());
+
+        PlainActionFuture<Void> planFuture = new PlainActionFuture<>();
+        planQueue.refill(() -> false).addListener(planFuture);
+        Runnable queuedPlan = queuedPlans.poll(10, TimeUnit.SECONDS);
+        assertNotNull(queuedPlan);
+        planQueue.close();
+        queuedPlan.run();
+        planFuture.actionGet(10, TimeUnit.SECONDS);
+        assertTrue("queued detached page planning cancellation must observe queue.close()", planSawClosed.get());
+        assertEquals("closed queue must not plan detached page", 0, plansStartedAfterClose.get());
+    }
+
+    public void testDetachedPrefetchThrowingListingReleaseSettlesRefillListener() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
+        AtomicInteger leaseCloseCount = new AtomicInteger();
+        Releasable throwingLease = () -> {
+            leaseCloseCount.incrementAndGet();
+            throw new RuntimeException("lease close boom");
+        };
+        ExternalSliceQueue.PrefetchedPage prefetchedPage = new ExternalSliceQueue.PrefetchedPage(
+            FileList.EMPTY,
+            new ListingResume("tok-2", 2, 2),
+            List.of(),
+            continuation("tok-1").resume(),
+            throwingLease,
+            null,
+            null
+        );
+        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/a.csv", "tok-1")));
+        setPrefetch(queue, (cont, cancelled, listener) -> listener.onResponse(prefetchedPage));
+        queue.setPlanPage((page, cont, cancelled, listener) -> { throw new IllegalStateException("plan entry boom"); });
+        assertTrue(queue.refill(() -> false).isDone());
+        assertTrue(queue.hasPrefetchedPage());
+        assertNotNull(queue.nextSplit());
+
+        SubscribableListener<Void> refill = queue.refill(() -> false);
+        assertTrue("refill listener must settle when detached prefetch release throws", refill.isDone());
+        assertFalse("inFlight must clear after detached prefetch failure", queue.isRefillInFlight());
+        assertEquals("listing lease must close once", 1, leaseCloseCount.get());
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        refill.addListener(future);
+        IllegalStateException seen = expectThrows(IllegalStateException.class, () -> future.actionGet(1, TimeUnit.SECONDS));
+        assertEquals("plan entry boom", seen.getMessage());
+        assertEquals(1, seen.getSuppressed().length);
+        assertEquals("lease close boom", seen.getSuppressed()[0].getMessage());
+        queue.close();
+    }
+
+    public void testClosedDemandRefillWithCancelledSeedFailsWithTaskCancelled() throws Exception {
+        AtomicBoolean seedCancelled = new AtomicBoolean(false);
+        ListingContinuation base = continuation("tok-1");
+        ListingContinuation seeded = new ListingContinuation(
+            base.seed().withLive(seedCancelled::get, PlanningMemory.NONE),
+            base.resume(),
+            base.planningIo(),
+            base.planningReservation(),
+            base.reducing()
+        );
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), seeded, 1, 0);
+        AtomicReference<ActionListener<SplitDiscoveryResult>> pendingListener = new AtomicReference<>();
+        queue.setRefill((cont, cancelled, listener) -> pendingListener.set(listener));
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(refillFuture);
+        ActionListener<SplitDiscoveryResult> listener = pendingListener.get();
+        assertNotNull(listener);
+
+        seedCancelled.set(true);
+        queue.close();
+        listener.onFailure(new TaskCancelledException("seed cancelled"));
+
+        expectThrows(TaskCancelledException.class, () -> refillFuture.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    private static ExternalSliceQueue abortHookQueue(Throwable failure, AtomicInteger fanOut, AtomicInteger pageLease) {
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv")),
+            continuation("tok-1", fanOut::incrementAndGet, pageLease::incrementAndGet),
+            1,
+            0
+        );
+        setPrefetch(queue, (cont, cancelled, listener) -> queue.registerPrefetchCancel(throwingAbortHook(failure)));
+        return queue;
+    }
+
+    private static Releasable throwingAbortHook(Throwable failure) {
+        return () -> {
+            if (failure instanceof RuntimeException re) {
+                throw re;
+            }
+            throw (AssertionError) failure;
+        };
+    }
+
+    private static void runExpectingAbortFailure(Throwable failure, Runnable action) {
+        if (failure instanceof RuntimeException) {
+            action.run();
+        } else {
+            assertSame(failure, expectThrows(AssertionError.class, action::run));
+        }
     }
 }

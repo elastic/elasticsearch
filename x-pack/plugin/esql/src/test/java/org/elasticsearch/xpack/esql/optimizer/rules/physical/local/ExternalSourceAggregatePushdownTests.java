@@ -543,6 +543,16 @@ public class ExternalSourceAggregatePushdownTests extends ESTestCase {
         );
     }
 
+    /** An unsupported column reads as null in every row, also from a file whose statistics count values for it. */
+    public void testCountOfAnUnsupportedColumnIgnoresTheStatistics() {
+        SplitStats stats = SplitStats.of(statsMetadata(100L, AGE.name(), 0L));
+        boolean implicitNulls = randomBoolean();
+        Count typed = new Count(Source.EMPTY, AGE);
+        Count unsupported = new Count(Source.EMPTY, referenceAttribute(AGE.name(), DataType.UNSUPPORTED));
+        assertEquals(100L, ExternalSourceAggregatePushdown.resolveFromStats(typed, stats, implicitNulls, Set.of()));
+        assertEquals(0L, ExternalSourceAggregatePushdown.resolveFromStats(unsupported, stats, implicitNulls, Set.of()));
+    }
+
     public void testCountOfPartitionColumnSafeMisses() {
         // ITEM 3 (H4, elastic/elasticsearch#150920): a Hive partition column lives in the directory path, absent
         // from every file's column stats, so columnNullCount returns rowCount -> COUNT(p) would serve

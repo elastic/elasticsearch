@@ -481,6 +481,11 @@ public class SearchEngine extends Engine {
         return sharedCommitReaders.size();
     }
 
+    /// visible for testing
+    int getSegmentGenerationListenersCount() {
+        return segmentGenerationListeners.size();
+    }
+
     // Reserve bytes for a non-refresh reader (engine open, PIT relocation) using the no-break path so the caller's
     // open never fails on budget pressure. The returned Reservation must be paired with registerReaderHeapRelease
     // so the close listener decrements both the ledger and the breaker.
@@ -674,19 +679,21 @@ public class SearchEngine extends Engine {
             listener.onResponse(null);
             return;
         }
-        long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
-        commitPrefetcher.maybePrefetchLatestCommit(
-            newCommitNotification,
-            timeSinceLastSearcherWasAcquiredInMillis,
-            listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
-                // We don't want to prevent the new commit notification to make progress
-                logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
-                l.onResponse(null);
-            })
-        );
-
-        // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
-        store.decRef();
+        try {
+            long timeSinceLastSearcherWasAcquiredInMillis = getMillisSinceLastSearcherAcquired();
+            commitPrefetcher.maybePrefetchLatestCommit(
+                newCommitNotification,
+                timeSinceLastSearcherWasAcquiredInMillis,
+                listener.<PrefetchResult>map(ignored -> null).delegateResponse((l, e) -> {
+                    // We don't want to prevent the new commit notification to make progress
+                    logger.warn(() -> "Unable to prefetch commit for notification " + newCommitNotification, e);
+                    l.onResponse(null);
+                })
+            );
+        } finally {
+            // We're just interested in ensuring that the store is not closing, we don't need to hold a reference while the prefetch runs
+            store.decRef();
+        }
     }
 
     private void processCommitNotifications() {
@@ -1084,7 +1091,6 @@ public class SearchEngine extends Engine {
                 // is hooked into store closure, so we don't want to race with it!
                 closedShardService.onShardClose(shardId, getAcquiredPrimaryTermAndGenerations());
                 IOUtils.close(this::failSegmentGenerationListeners, readerManager, relocatedPITReaderTracker, store::decRef);
-                assert segmentGenerationListeners.isEmpty() : segmentGenerationListeners;
             } catch (Exception ex) {
                 logger.warn("failed to close reader", ex);
             } finally {

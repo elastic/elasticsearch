@@ -55,14 +55,6 @@ import java.util.stream.Stream;
  */
 public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
 
-    private static final List<Predicate<ShardRouting>> PRIORITY_REMOVE_CLAUSES = Stream.<Predicate<ShardRouting>>of(
-        shardRouting -> shardRouting.isPromotableToPrimary() == false,
-        Predicates.always()
-    )
-        .flatMap(
-            p1 -> Stream.<Predicate<ShardRouting>>of(ShardRouting::unassigned, ShardRouting::initializing, Predicates.always()).map(p1::and)
-        )
-        .toList();
     private final Index index;
     private final ShardShuffler shuffler;
 
@@ -689,8 +681,37 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
             return this;
         }
 
+        /**
+         * Removes one replica of every shard, see {@link #removeReplica(Predicate)}.
+         */
         public Builder removeReplica() {
+            return removeReplica(Predicates.never());
+        }
+
+        /**
+         * Removes one replica of every shard: an unassigned one first, then an initializing one, then one on a leaving node or
+         * moving to one, then any. Replicas that cannot be promoted to primary go before the others.
+         *
+         * @param leaving whether a node is leaving the cluster
+         */
+        public Builder removeReplica(Predicate<String> leaving) {
             assert shards != null;
+            final Predicate<ShardRouting> onLeavingNode = shardRouting -> (shardRouting.assignedToNode()
+                && leaving.test(shardRouting.currentNodeId()))
+                || (shardRouting.relocating() && leaving.test(shardRouting.relocatingNodeId()));
+            final List<Predicate<ShardRouting>> removeClauses = Stream.<Predicate<ShardRouting>>of(
+                shardRouting -> shardRouting.isPromotableToPrimary() == false,
+                Predicates.always()
+            )
+                .flatMap(
+                    p1 -> Stream.<Predicate<ShardRouting>>of(
+                        ShardRouting::unassigned,
+                        ShardRouting::initializing,
+                        onLeavingNode,
+                        Predicates.always()
+                    ).map(p1::and)
+                )
+                .toList();
             for (int shardId = 0; shardId < shards.length; shardId++) {
                 IndexShardRoutingTable.Builder found = shards[shardId];
                 assert found != null;
@@ -706,7 +727,7 @@ public class IndexRoutingTable implements SimpleDiffable<IndexRoutingTable> {
                     builder.addShard(shardRouting);
                 }
 
-                findAndRemove: for (Predicate<ShardRouting> removeClause : PRIORITY_REMOVE_CLAUSES) {
+                findAndRemove: for (Predicate<ShardRouting> removeClause : removeClauses) {
                     for (int copy = 0; copy < indexShard.size(); copy++) {
                         ShardRouting shardRouting = indexShard.shard(copy);
                         if (shardRouting.primary() == false && removeClause.test(shardRouting)) {

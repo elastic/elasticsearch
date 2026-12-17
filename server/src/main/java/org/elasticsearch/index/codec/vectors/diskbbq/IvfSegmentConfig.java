@@ -10,11 +10,12 @@
 package org.elasticsearch.index.codec.vectors.diskbbq;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -52,30 +53,21 @@ public record IvfSegmentConfig(
 
     /**
      * ASH (Asymmetric Scalar Hashing) configuration — used by ASH writers/readers.
-     * ASH handles its own packing via {@code ESVectorUtil.ashPack} and does not use {@link QuantEncoding}.
+     * ASH handles its own packing ({@code AshFastScan} and {@code AshD4Q8} layouts) and does not use {@link QuantEncoding}.
      *
-     * <p>Mirrors how {@link OsqConfig} wraps {@link QuantEncoding} with both document and query bit widths:
-     * {@code bitsPerDim} controls document encoding while {@code queryBitsPerDim} controls query-time
-     * quantization precision. The writer uses document-side parameters for indexing; the reader uses
-     * {@code queryBitsPerDim} for scoring. Set {@code queryBitsPerDim} to 0 for the float scoring path.
+     * <p>{@code bitsPerDim} controls document encoding and, with it, the layout codes are written in and how the query is
+     * prepared to score them, so there is no separate query bit width.
      *
-     * <p>Use {@link #of(int, int, float, int)} to construct with validation, analogous to
+     * <p>Use {@link #of(int, float, int)} to construct with validation, analogous to
      * {@link QuantEncoding#fromDocAndQueryBits(byte, byte)} for OSQ.
      */
-    public record AshConfig(
-        float projectedDimsFraction,
-        int maxProjectedDims,
-        int bitsPerDim,
-        int queryBitsPerDim,
-        int trainingIterations,
-        int trainingFactor
-    ) implements QuantConfig {
-        private static final Set<Integer> SUPPORTED_BITS_PER_DIM = Set.of(1, 2, 3, 4);
+    public record AshConfig(float projectedDimsFraction, int maxProjectedDims, int bitsPerDim, int trainingIterations, int trainingFactor)
+        implements
+            QuantConfig {
 
         public static final float DEFAULT_PROJECTED_DIMS_FRACTION = 0.5f;
         public static final int DEFAULT_MAX_PROJECTED_DIMS = 1024;
         public static final int DEFAULT_BITS_PER_DIM = 2;
-        public static final int DEFAULT_QUERY_BITS_PER_DIM = 4;
         /**
          * Procrustes iterations used to refine the rotation applied to the PCA subspace. With zero, the default, the
          * rotation is a random orthogonal matrix and no projected training sample is needed; any positive value runs
@@ -144,7 +136,12 @@ public record IvfSegmentConfig(
          * Returns {@code true} if the given bits-per-dimension value is supported for ASH document encoding.
          */
         public static boolean isValidBitsPerDim(int bits) {
-            return SUPPORTED_BITS_PER_DIM.contains(bits);
+            return AshCodeLayout.isSupported(bits);
+        }
+
+        /** The bits per dimension supported for ASH document encoding, for code outside the codec; see {@link AshCodeLayout}. */
+        public static List<Integer> supportedBitsPerDim() {
+            return AshCodeLayout.supportedBits();
         }
 
         /**
@@ -152,9 +149,7 @@ public record IvfSegmentConfig(
          * @throws IllegalArgumentException if {@code bits} is not a supported value
          */
         public static void validateBitsPerDim(int bits) {
-            if (isValidBitsPerDim(bits) == false) {
-                throw new IllegalArgumentException("ASH bitsPerDim must be one of " + SUPPORTED_BITS_PER_DIM + ", got: " + bits);
-            }
+            AshCodeLayout.forBits(bits);
         }
 
         /**
@@ -163,29 +158,16 @@ public record IvfSegmentConfig(
          * validated configuration from a single factory call.
          *
          * @param bitsPerDim document encoding bits per projected dimension
-         * @param queryBitsPerDim query quantization bits (0 for float scoring path)
          * @param projectedDimsFraction fraction of original dimensions to project to, in (0, 1]
          * @param maxProjectedDims maximum projected dims to use
          * @throws IllegalArgumentException if any parameter is out of range
          */
-        public static AshConfig of(int bitsPerDim, int queryBitsPerDim, float projectedDimsFraction, int maxProjectedDims) {
+        public static AshConfig of(int bitsPerDim, float projectedDimsFraction, int maxProjectedDims) {
             validateBitsPerDim(bitsPerDim);
-            if (queryBitsPerDim < 0 || queryBitsPerDim > 8) {
-                throw new IllegalArgumentException(
-                    "ASH queryBitsPerDim must be between 0 and 8 (0 for float scoring path), got: " + queryBitsPerDim
-                );
-            }
             if (projectedDimsFraction <= 0 || projectedDimsFraction > 1.0f) {
                 throw new IllegalArgumentException("ASH projectedDimsFraction must be in (0, 1], got: " + projectedDimsFraction);
             }
-            return new AshConfig(
-                projectedDimsFraction,
-                maxProjectedDims,
-                bitsPerDim,
-                queryBitsPerDim,
-                DEFAULT_TRAINING_ITERATIONS,
-                DEFAULT_TRAINING_FACTOR
-            );
+            return new AshConfig(projectedDimsFraction, maxProjectedDims, bitsPerDim, DEFAULT_TRAINING_ITERATIONS, DEFAULT_TRAINING_FACTOR);
         }
 
         /**
@@ -200,16 +182,15 @@ public record IvfSegmentConfig(
          *
          * @param dims the vector dimension of the field
          * @param bitsPerDim the bits per projected dimension the user configured, or {@code null} to derive them
-         * @param queryBitsPerDim query quantization bits (0 for the float scoring path)
          */
-        public static AshConfig forDims(int dims, @Nullable Integer bitsPerDim, int queryBitsPerDim) {
+        public static AshConfig forDims(int dims, @Nullable Integer bitsPerDim) {
             if (dims <= 0) {
                 throw new IllegalArgumentException("ASH dims must be > 0, got: " + dims);
             }
             int bits = bitsPerDim != null ? bitsPerDim : defaultBitsPerDim(dims);
             // The projected dims are fixed exactly, so express them through maxProjectedDims with nothing left to
             // the fraction.
-            return of(bits, queryBitsPerDim, 1.0f, defaultProjectedDims(dims));
+            return of(bits, 1.0f, defaultProjectedDims(dims));
         }
 
         /** Returns the bits per projected dimension {@link #forDims} uses when the user did not configure them. */
@@ -250,7 +231,6 @@ public record IvfSegmentConfig(
                 DEFAULT_PROJECTED_DIMS_FRACTION,
                 DEFAULT_MAX_PROJECTED_DIMS,
                 DEFAULT_BITS_PER_DIM,
-                DEFAULT_QUERY_BITS_PER_DIM,
                 DEFAULT_TRAINING_ITERATIONS,
                 DEFAULT_TRAINING_FACTOR
             );

@@ -26,6 +26,8 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
@@ -35,6 +37,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrate
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -54,6 +57,7 @@ import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.GrokExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
+import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
@@ -61,6 +65,7 @@ import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.junit.Before;
@@ -134,6 +139,28 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         as(count.collect(AggregateExec.class).getLast().child(), ExternalSourceExec.class);
         assertThat(scan(count).output(), empty());
         assertThat(expanded(scan(count)).name(), equalTo("items"));
+    }
+
+    /**
+     * A count over the expansion counts elements, which the file statistics do not hold. On the coordinator the aggregate is
+     * over the expansion and not over the relation, so the files are discovered; on the node the statistics fold sees the
+     * expansion and not the scan. The same count without the expansion is answered from the statistics in both places.
+     */
+    public void testCountOverTheExpansionIsNotAnsweredFromStatistics() {
+        FormatReaderRegistry counting = registry(new CountingReader());
+
+        PhysicalPlan direct = coordinatorPlan(analyze("FROM ds | STATS c = COUNT(*)"));
+        assertTrue(ComputeService.canSkipSplitDiscovery(direct, counting));
+        PhysicalPlan directNode = nodePlan(direct, counting);
+        assertThat(directNode.collect(ExternalSourceExec.class), empty());
+        assertThat(directNode.collect(LocalSourceExec.class), hasSize(1));
+
+        PhysicalPlan expanding = coordinatorPlan(analyze("FROM ds | NESTED_EXPAND items | STATS c = COUNT(*)"));
+        assertThat(expanding.collect(FragmentExec.class).getFirst().fragment().collect(DatasetNestedExpand.class), hasSize(1));
+        assertFalse(ComputeService.canSkipSplitDiscovery(expanding, counting));
+        PhysicalPlan node = nodePlan(expanding, counting);
+        assertThat(node.collect(LocalSourceExec.class), empty());
+        assertThat(expanded(scan(node)).name(), equalTo("items"));
     }
 
     /**
@@ -571,7 +598,57 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }.withoutVerification();
     }
 
+    /**
+     * The coordinator's optimization, without the verification that refuses every expansion for now, and its mapping, of a
+     * plan over {@code ds} whose relation is given file statistics that count its rows.
+     */
+    private PhysicalPlan coordinatorPlan(LogicalPlan analyzed) {
+        LogicalPlan withStatistics = optimizeUnverified(analyzed).transformUp(
+            ExternalRelation.class,
+            r -> new ExternalRelation(
+                r.source(),
+                r.sourcePath(),
+                withRowCount(r.metadata()),
+                r.output(),
+                r.fileList(),
+                r.schemaMap(),
+                r.datasetName(),
+                r.metadataFields(),
+                r.declaredReadSpec()
+            )
+        );
+        return new Mapper().map(new Versioned<>(withStatistics, version()));
+    }
+
+    private static SourceMetadata withRowCount(SourceMetadata metadata) {
+        return new SourceMetadata() {
+            @Override
+            public List<DatasetField> schema() {
+                return metadata.schema();
+            }
+
+            @Override
+            public String sourceType() {
+                return metadata.sourceType();
+            }
+
+            @Override
+            public String location() {
+                return metadata.location();
+            }
+
+            @Override
+            public Map<String, Object> sourceMetadata() {
+                return Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L);
+            }
+        };
+    }
+
     private static PhysicalPlan nodePlan(PhysicalPlan plan) {
+        return nodePlan(plan, registry());
+    }
+
+    private static PhysicalPlan nodePlan(PhysicalPlan plan, FormatReaderRegistry registry) {
         return PlannerUtils.localPlan(
             PlannerSettings.DEFAULTS,
             new EsqlFlags(true),
@@ -579,7 +656,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             FoldContext.small(),
             plan,
             TEST_SEARCH_STATS,
-            registry(),
+            registry,
             List.of(),
             null
         );
@@ -594,8 +671,12 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     private static FormatReaderRegistry registry() {
+        return registry(new FilteringReader());
+    }
+
+    private static FormatReaderRegistry registry(FilteringReader reader) {
         FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        registry.registerLazy("parquet", (settings, blockFactory) -> new FilteringReader(), null, null);
+        registry.registerLazy("parquet", (settings, blockFactory) -> reader, null, null);
         return registry;
     }
 
@@ -676,6 +757,16 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
         @Override
         public void close() {}
+    }
+
+    /** As {@link FilteringReader}, and answers an ungrouped count from the file statistics. */
+    private static class CountingReader extends FilteringReader {
+        @Override
+        public AggregatePushdownSupport aggregatePushdownSupport() {
+            return (aggregates, groupings) -> groupings.isEmpty() && aggregates.stream().allMatch(Count.class::isInstance)
+                ? AggregatePushdownSupport.Pushability.YES
+                : AggregatePushdownSupport.Pushability.NO;
+        }
     }
 
     /** The scan's one column to expand: the rule moves one expansion into a scan. */

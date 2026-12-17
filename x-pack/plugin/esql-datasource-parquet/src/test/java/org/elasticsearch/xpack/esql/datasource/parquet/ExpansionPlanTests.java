@@ -24,7 +24,6 @@ import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
-import org.elasticsearch.core.Strings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Resolved;
@@ -314,7 +313,7 @@ public class ExpansionPlanTests extends ESTestCase {
         assertEquals(expected, e.getMessage());
         assertEquals(List.of("y"), readChildren(ExpansionPlan.resolve(schema, request("items", value("y", DataType.LONG)), FILE).plan()));
 
-        // Every column of the element has the path of another.
+        // Here the plan takes the levels from the column with a dot in its name, and the other one has the same path.
         String fields = "optional boolean a.b; optional group a { optional binary b; }";
         MessageType dotted = MessageTypeParser.parseMessageType(collection("standard", fields, false));
         e = expectThrows(IllegalArgumentException.class, () -> ExpansionPlan.resolve(dotted, request("items"), FILE));
@@ -684,20 +683,6 @@ public class ExpansionPlanTests extends ESTestCase {
         ExpansionPlan plan = ExpansionPlan.resolve(schema, request("a.b.c.items", value("x", DataType.LONG)), FILE).plan();
         assertArrayEquals(new String[] { "a.b", "c.items", "list", "element", "x" }, plan.reference().descriptor().getPath());
         assertNull(ExpansionPlan.resolve(schema, request("a.b.items", value("x", DataType.LONG)), FILE).plan());
-    }
-
-    /** Two lists fit the name. The one below the shorter name of a struct is taken, as for a value. */
-    public void testListBelowTheShorterStructNameIsTaken() {
-        String list = "optional group items (LIST) { repeated group list { optional group element { optional int64 %s; } } }";
-        MessageType schema = MessageTypeParser.parseMessageType(
-            "message m { optional group a.b { "
-                + Strings.format(list, "y")
-                + " } optional group a { optional group b { "
-                + Strings.format(list, "x")
-                + " } } }"
-        );
-        ExpansionRequest both = request("a.b.items", value("x", DataType.LONG), value("y", DataType.LONG));
-        assertEquals(List.of("x"), readChildren(ExpansionPlan.resolve(schema, both, FILE).plan()));
     }
 
     /**

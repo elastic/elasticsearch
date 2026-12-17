@@ -21,8 +21,10 @@ import static org.elasticsearch.common.settings.Setting.boolSetting;
  * class subscribes to updates via {@link ClusterSettings#initializeAndWatch} and exposes the
  * current value through {@link #isEnabled()}.
  *
- * <p>The cluster setting is a kill switch for every producer of batches: it defaults to the feature-flag state.
- * Whether {@code _bulk} converts XContent items into a batch is decided per index by
+ * <p>The cluster setting defaults to the feature-flag state. Producers of batches should check it, so that they can stop
+ * building new ones when it is turned off. It does not take batches that were built before it was turned off out of the write
+ * path: a bulk that already holds them is still routed, and the shards index their rows one document at a time, see
+ * {@link ShardBatchIndexer#canUseBatchIndexing}. Whether {@code _bulk} converts XContent items into a batch is decided per index by
  * {@link org.elasticsearch.index.IndexSettings#BATCH_INDEXING}; producers of pre-built batches (e.g. the OTLP endpoint)
  * decide on their own and may have their own, additional switches.
  *

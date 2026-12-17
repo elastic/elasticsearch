@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative } from "path";
 import { parse } from "yaml";
@@ -8,6 +8,7 @@ import { DEFAULT_TEST_PARTS_DIR, PART_TASKS, SUITES, partNumbers } from "./ci-pa
 import type { Suite } from "./ci-parts/parts.ts";
 import { generatePipelines, setTestPartsDir } from "./pull-request/pipeline.ts";
 import { setBranchesJson } from "./pull-request/later-branches.ts";
+import { renderPipeline } from "./pipelines/render.ts";
 
 // Each part task only runs the share of its suite that .ci/test-parts/<suite>.json gives that part, so a pipeline
 // that runs some parts but not all of them silently skips tests. These checks expand every pipeline into its jobs,
@@ -72,11 +73,15 @@ const yamlFiles = (dir: string): string[] =>
     return name.endsWith(".yml") ? [path] : [];
   });
 
-const isTemplate = (file: string): boolean => file.endsWith(".template.yml");
-
-/** Every pipeline file Buildkite reads as it is: not the pull request templates, and not the Gradle templates. */
+/** Every pipeline outside the pull request pipelines; not the step files that render.ts repeats into a pipeline. */
 const fixedPipelineFiles = (pipelinesDir: string): string[] =>
-  yamlFiles(pipelinesDir).filter((file) => !relative(pipelinesDir, file).startsWith("pull-request") && !isTemplate(file));
+  yamlFiles(pipelinesDir).filter(
+    (file) => !relative(pipelinesDir, file).startsWith("pull-request") && !file.endsWith(".bwc-step.yml"),
+  );
+
+/** A fixed pipeline as Buildkite gets it: rendered by its .yml.sh when it has one, else as it is. */
+const fixedPipeline = (file: string, testPartsDir: string): unknown =>
+  parse(existsSync(`${file}.sh`) ? renderPipeline(file, { testPartsDir }) : readFileSync(file, "utf-8"));
 
 // Labels that let every pull request pipeline with an allow-labels list run.
 const ALL_PR_LABELS = "test-arm,test-fips,test-windows,test-release,test-ipv6,test-gpu,Team:Security";
@@ -89,9 +94,12 @@ const pullRequestPipelines = (pipelinesDir: string) => {
 };
 
 /** Every step of the fixed pipelines that runs part tasks of a suite, with the parts it runs. */
-const fixedPipelineUsers = (pipelinesDir: string): { where: string; suite: Suite; parts: number[] }[] =>
+const fixedPipelineUsers = (
+  pipelinesDir: string,
+  testPartsDir: string,
+): { where: string; suite: Suite; parts: number[] }[] =>
   fixedPipelineFiles(pipelinesDir).flatMap((file) =>
-    leafSteps(parse(readFileSync(file, "utf-8"))?.steps).flatMap((step) =>
+    leafSteps((fixedPipeline(file, testPartsDir) as { steps?: unknown } | null)?.steps).flatMap((step) =>
       SUITES.map((suite) => ({
         where: `${relative(pipelinesDir, file)}: ${String(step.label ?? step.command)}`,
         suite,
@@ -118,7 +126,8 @@ const UPGRADE_SCRIPTS = [".buildkite/scripts/run-pr-upgrade-tests.sh", ".buildki
 
 /** Checks that every pipeline runs every part of every suite, as `parts` in testPartsDir gives them. */
 const expectAllPartsRun = (pipelinesDir: string, testPartsDir: string): void => {
-  const fixed = fixedPipelineUsers(pipelinesDir);
+  setTestPartsDir(testPartsDir);
+  const fixed = fixedPipelineUsers(pipelinesDir, testPartsDir);
   const pullRequest = pullRequestUsers(pipelinesDir);
   for (const user of [...fixed, ...pullRequest]) {
     expect(user.parts, `${user.where} (${user.suite})`).toEqual(partNumbers(user.suite, testPartsDir));
@@ -160,31 +169,6 @@ describe("CI parts", () => {
     expectAllPartsRun(PIPELINES, DEFAULT_TEST_PARTS_DIR);
   });
 
-  // Gradle's updateCIBwcVersions writes the part lists into the fixed pipelines from their templates, so a part-count
-  // change is the JSON plus that task's output, and no pipeline file is edited by hand.
-  test("the Gradle templates list no parts of their own", () => {
-    const templates = yamlFiles(PIPELINES).filter(isTemplate);
-    expect(templates.map((file) => relative(PIPELINES, file))).toEqual(
-      expect.arrayContaining(["intake.template.yml", "periodic.template.yml", "periodic.weekly.template.yml"]),
-    );
-    for (const file of templates) {
-      const text = readFileSync(file, "utf-8");
-      expect(text, file).not.toMatch(/\b(checkPart|bwcTestPart|bcUpgradeTestPart)\d/);
-      expect(text, file).not.toMatch(/\bPART: \[/);
-    }
-  });
-
-  test("every fixed pipeline that runs part tasks is generated from a template", () => {
-    const files = [...new Set(fixedPipelineUsers(PIPELINES).map((user) => user.where.split(":")[0]))];
-    expect(files.length).toBeGreaterThan(0);
-    for (const file of files) {
-      const template = file.replace(/\.yml$/, ".template.yml");
-      const firstLine = readFileSync(join(PIPELINES, file), "utf-8").split("\n")[0];
-      expect(firstLine, file).toBe(`# This file is auto-generated. See .buildkite/pipelines/${template}`);
-      expect(statSync(join(PIPELINES, template)).isFile(), template).toBe(true);
-    }
-  });
-
   test("each pull request part pipeline runs its own part", () => {
     for (const pipeline of pullRequestPipelines(PIPELINES)) {
       const part = pipeline.name.match(/^part-(\d+)/)?.[1];
@@ -194,8 +178,14 @@ describe("CI parts", () => {
     }
   });
 
-  test("the pull request pipelines list no parts of their own", () => {
-    for (const file of yamlFiles(join(PIPELINES, "pull-request"))) {
+  // The pipelines name their parts only through placeholders, filled in from .ci/test-parts when they are uploaded,
+  // so a part-count change edits no pipeline file.
+  test("no pipeline lists parts of its own", () => {
+    const files = yamlFiles(PIPELINES);
+    expect(files.map((file) => relative(PIPELINES, file))).toEqual(
+      expect.arrayContaining(["intake.yml", "periodic.yml", "periodic.weekly.yml", "pull-request/part-N.yml"]),
+    );
+    for (const file of files) {
       const text = readFileSync(file, "utf-8");
       expect(text, file).not.toMatch(/\b(checkPart|bwcTestPart|bcUpgradeTestPart)\d/);
       expect(text, file).not.toMatch(/\bPART: \[/);
@@ -222,7 +212,7 @@ describe("CI parts", () => {
     expect([...new Set(entries.map(([, part]) => part))].sort((a, b) => (a as number) - (b as number))).toEqual(parts);
   });
 
-  // The fixed pipelines need Gradle to follow a part-count change; the pull request pipelines follow it when generated.
+  // Every pipeline takes its part lists from .ci/test-parts when it is uploaded, so it follows a part-count change.
   describe("after a part-count change", () => {
     let dir = "";
 
@@ -241,19 +231,13 @@ describe("CI parts", () => {
     };
 
     test.each([
-      { check: 5, bwc: 3 },
-      { check: 11, bwc: 9 },
-    ])("the pull request pipelines run every part: %o", (counts) => {
-      setParts("check", counts.check);
-      setParts("bwc", counts.bwc);
-      setTestPartsDir(dir);
-
-      const users = pullRequestUsers(PIPELINES);
-      for (const user of users) {
-        expect(user.parts, `${user.where} (${user.suite})`).toEqual(partNumbers(user.suite, dir));
+      { check: 5, bwc: 3, "bc-upgrade": 2 },
+      { check: 11, bwc: 9, "bc-upgrade": 6 },
+    ])("every pipeline runs every part: %o", (counts) => {
+      for (const suite of SUITES) {
+        setParts(suite, counts[suite]);
       }
-      expect(users.filter((user) => user.suite === "check").map((user) => user.where)).toContain("pull-request/part-N");
-      expect(users.filter((user) => user.suite === "bwc").map((user) => user.where)).toContain("pull-request/bwc-snapshots");
+      expectAllPartsRun(PIPELINES, dir);
     });
   });
 });

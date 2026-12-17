@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "vitest";
 
-import { expandPartPlaceholders, generatePipelines, setTestPartsDir } from "./pipeline.ts";
+import { generatePipelines, setTestPartsDir } from "./pipeline.ts";
+import { expandPartPlaceholders } from "../ci-parts/parts.ts";
 import { setBwcVersionsPath, setSnapshotBwcVersionsPath } from "./bwc-versions.ts";
 import { setBranchesJson } from "./later-branches.ts";
 

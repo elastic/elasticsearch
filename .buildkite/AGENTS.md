@@ -44,7 +44,8 @@ Leftover files from earlier builds are inputs.
 
 ## Pipeline YAML
 
-- Edit `*.template.yml` and regenerate with `./gradlew updateCIBwcVersions`; commit template and generated file together (`periodic.template.yml` → `periodic.yml`). Release automation runs this task, so it works with the configuration cache and every template `build.gradle` expands is committed.
+- Pipelines with version or part placeholders (`$BWC_LIST`, `$BWC_STEPS`, `$CHECK_PARTS`, ...) are rendered at upload by the `.yml.sh` next to them (`scripts/pipelines/render.ts`); edit the `.yml` directly, nothing generated is committed. `./gradlew updateCIBwcVersions` only writes the `.ci/*Versions` files; release automation runs it, so it works with the configuration cache.
+- A new templated pipeline needs a `.yml.sh` (copy an existing one) and its `pipeline_file` pointed at it.
 - Derive values scripts already know (EA JDK = bundled + 1), or document the manual bump.
 - Step labels are an interface for dashboards, alerts and triage. Renaming or matrix-splitting a step gets a stable `key` and a check of its consumers.
 - Long steps on spot/GCP agents carry `retry.automatic`, like existing steps.

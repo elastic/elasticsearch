@@ -1,4 +1,4 @@
-# This file is auto-generated. See .buildkite/pipelines/cuvs-snapshot/run-tests.template.yml
+# Buildkite uploads this through run-tests.yml.sh, which fills in its version and part lists. See .buildkite/scripts/pipelines/render.ts
 steps:
   - label: "{{matrix.GRADLE_TASK}}"
     command: .buildkite/scripts/cuvs-snapshot/run-gradle.sh -Dbwc.checkout.align=true -Dorg.elasticsearch.build.cache.push=true -Dignore.tests.seed -Dscan.capture-file-fingerprints {{matrix.GRADLE_TASK}}
@@ -15,11 +15,4 @@ steps:
     matrix:
       setup:
         GRADLE_TASK:
-          - checkPart1
-          - checkPart2
-          - checkPart3
-          - checkPart4
-          - checkPart5
-          - checkPart6
-          - checkPart7
-          - checkPart8
+          - $CHECK_PART_TASKS

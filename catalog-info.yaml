@@ -86,7 +86,7 @@ spec:
       name: elasticsearch / periodic
     spec:
       repository: elastic/elasticsearch
-      pipeline_file: .buildkite/pipelines/periodic.yml
+      pipeline_file: .buildkite/pipelines/periodic.yml.sh
       branch_configuration: main
       teams:
         elasticsearch-team: {}
@@ -120,7 +120,7 @@ spec:
       name: elasticsearch / periodic / java-ea
     spec:
       repository: elastic/elasticsearch
-      pipeline_file: .buildkite/pipelines/periodic-java-ea.yml
+      pipeline_file: .buildkite/pipelines/periodic-java-ea.yml.sh
       branch_configuration: main
       teams:
         elasticsearch-team: {}
@@ -306,7 +306,7 @@ spec:
       name: elasticsearch / lucene-snapshot / tests
     spec:
       repository: elastic/elasticsearch
-      pipeline_file: .buildkite/pipelines/lucene-snapshot/run-tests.yml
+      pipeline_file: .buildkite/pipelines/lucene-snapshot/run-tests.yml.sh
       env:
         ELASTIC_SLACK_NOTIFICATIONS_ENABLED: "true"
         SLACK_NOTIFICATIONS_CHANNEL: "#lucene-ci"

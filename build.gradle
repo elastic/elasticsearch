@@ -115,22 +115,13 @@ tasks.named('prepareDraSnapshotMavenAggregation').configure {
  * */
 
 
-class StepExpansion {
-  String templatePath
-  List<Version> versions
-  String variable
-}
-
-class ListExpansion {
-  List<Version> versions
-  String variable
-}
-
 // Filters out intermediate patch releases to reduce the load of CI testing
 def filterIntermediatePatches = { List<Version> versions ->
   versions.groupBy { "${it.major}.${it.minor}" }.values().collect { it.max() }
 }
 
+// Writes the version lists CI tests against. Pipelines read them when they are uploaded (see
+// .buildkite/scripts/pipelines/render.ts and .buildkite/scripts/pull-request), so no pipeline file is generated here.
 tasks.register("updateCIBwcVersions") {
   // resolve files via a captured directory; calling project.file() from closures at execution time is unsupported by the configuration cache
   def projectDir = layout.projectDirectory
@@ -140,159 +131,26 @@ tasks.register("updateCIBwcVersions") {
   def released = project.buildParams.bwcVersions.released
   def currentMajor = VersionProperties.elasticsearchVersion.major
   def currentMinor = VersionProperties.elasticsearchVersion.minor
-  def writeVersions = { File file, List<Version> versions ->
+  def writeVersions = { File file, String key, List<Version> versions ->
     file.text = ""
-    file << "BWC_VERSION:\n"
+    file << "${key}:\n"
     versions.each {
       file << "  - \"$it\"\n"
     }
   }
 
-  // The number of CI parts per suite is `parts` in .ci/test-parts/<suite>.json, which the weekly rebalance job rewrites.
-  // Templates name the part lists with the same placeholders as .buildkite/scripts/pull-request/pipeline.ts, so changing
-  // `parts` and running this task is the whole change. The files are read here, at execution time.
-  def partNumbers = { String suite ->
-    def file = projectDir.file(".ci/test-parts/${suite}.json").asFile
-    JsonNode parts = new ObjectMapper().readTree(file).get("parts")
-    if (parts == null || parts.isInt() == false || parts.intValue() < 1) {
-      throw new GradleException("${file}: parts must be a positive integer, got ${parts}")
-    }
-    (1..parts.intValue()).collect { it.toString() }
-  }
-
-  // $CHECK_PARTS / $BWC_PARTS become a list of part numbers for a matrix, e.g. PART: $CHECK_PARTS.
-  // A list item `- $CHECK_PART_TASKS` becomes one item per checkPartN task, at the same indentation.
-  def expandPartPlaceholders = { String pipeline, String templatePath ->
-    if (pipeline.contains('$CHECK_PART')) {
-      def checkParts = partNumbers("check")
-      pipeline = pipeline.replaceAll('(?m)^( *)- \\$CHECK_PART_TASKS$') { all, indent ->
-        checkParts.collect { "${indent}- checkPart${it}" }.join("\n")
-      }
-      pipeline = pipeline.replaceAll('\\$CHECK_PARTS\\b', "[" + checkParts.collect { "\"${it}\"" }.join(", ") + "]")
-    }
-    if (pipeline.contains('$BWC_PARTS')) {
-      pipeline = pipeline.replaceAll('\\$BWC_PARTS\\b', "[" + partNumbers("bwc").collect { "\"${it}\"" }.join(", ") + "]")
-    }
-    def leftover = pipeline =~ '\\$[A-Z_]+_PART(S|_TASKS)\\b'
-    if (leftover.find()) {
-      throw new GradleException("${templatePath}: unsupported part placeholder ${leftover.group()}")
-    }
-    pipeline
-  }
-
-  def writeBuildkitePipeline = { String outputFilePath,
-                                 String pipelineTemplatePath,
-                                 List<ListExpansion> listExpansions,
-                                 List<StepExpansion> stepExpansions = [] ->
-    def outputFile = projectDir.file(outputFilePath).asFile
-    def pipelineTemplate = projectDir.file(pipelineTemplatePath).asFile
-
-    def pipeline = pipelineTemplate.text
-
-    listExpansions.each { expansion ->
-      def listString = "[" + expansion.versions.collect { "\"${it}\"" }.join(", ") + "]"
-      pipeline = pipeline.replaceAll('\\$' + expansion.variable, listString)
-    }
-
-    stepExpansions.each { expansion ->
-      def steps = ""
-      expansion.versions.each {
-        steps += "\n" + projectDir.file(expansion.templatePath).asFile.text.replaceAll('\\$BWC_VERSION', it.toString())
-      }
-      pipeline = pipeline.replaceAll(' *\\$' + expansion.variable, steps)
-    }
-
-    pipeline = expandPartPlaceholders(pipeline, pipelineTemplatePath)
-
-    outputFile.text = "# This file is auto-generated. See ${pipelineTemplatePath}\n" + pipeline
-  }
-
-  // Writes a Buildkite pipelime from a template, and replaces a variable with an array of versions
-  // Useful for writing a list of versions in a matrix configuration
-  def expandList = { String outputFilePath, String pipelineTemplatePath, String variable, List<Version> versions ->
-    writeBuildkitePipeline(outputFilePath, pipelineTemplatePath, [new ListExpansion(versions: versions, variable: variable)])
-  }
-
-  // Writes a Buildkite pipeline from a template, and replaces $BWC_STEPS with a list of steps, one for each version
-  // Useful when you need to configure more versions than are allowed in a matrix configuration
-  def expandBwcSteps = { String outputFilePath, String pipelineTemplatePath, String stepTemplatePath, List<Version> versions ->
-    writeBuildkitePipeline(
-      outputFilePath,
-      pipelineTemplatePath,
-      [],
-      [new StepExpansion(templatePath: stepTemplatePath, versions: versions, variable: "BWC_STEPS")]
-    )
-  }
-
   doLast {
-    writeVersions(projectDir.file(".ci/bwcVersions").asFile, filterIntermediatePatches(indexCompatible))
-    writeVersions(projectDir.file(".ci/snapshotBwcVersions").asFile, filterIntermediatePatches(unreleasedIndexCompatible))
-    expandList(
-      ".buildkite/pipelines/lucene-snapshot/run-tests.yml",
-      ".buildkite/pipelines/lucene-snapshot/run-tests.template.yml",
-      "BWC_LIST",
+    writeVersions(projectDir.file(".ci/bwcVersions").asFile, "BWC_VERSION", filterIntermediatePatches(indexCompatible))
+    writeVersions(
+      projectDir.file(".ci/snapshotBwcVersions").asFile,
+      "BWC_VERSION",
       filterIntermediatePatches(unreleasedIndexCompatible)
     )
-    expandList(
-      ".buildkite/pipelines/intake.yml",
-      ".buildkite/pipelines/intake.template.yml",
-      "BWC_LIST",
-      filterIntermediatePatches(unreleasedIndexCompatible)
-    )
-    expandList(
-      ".buildkite/pipelines/periodic-fwc.yml",
-      ".buildkite/pipelines/periodic-fwc.template.yml",
-      "FWC_LIST",
+    // forward compatibility tests run against the released patches of this branch's own minor
+    writeVersions(
+      projectDir.file(".ci/fwcVersions").asFile,
+      "FWC_VERSION",
       released.findAll { it.major == currentMajor && it.minor == currentMinor }
-    )
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic.yml",
-      ".buildkite/pipelines/periodic.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic.bwc.template.yml",
-          versions: filterIntermediatePatches(indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic-java-ea.yml",
-      ".buildkite/pipelines/periodic-java-ea.template.yml",
-      [
-        new ListExpansion(versions: filterIntermediatePatches(unreleasedIndexCompatible), variable: "BWC_LIST"),
-      ],
-      [
-        new StepExpansion(
-          templatePath: ".buildkite/pipelines/periodic-java-ea.bwc.template.yml",
-          versions: filterIntermediatePatches(indexCompatible),
-          variable: "BWC_STEPS"
-        ),
-      ]
-    )
-
-    expandBwcSteps(
-      ".buildkite/pipelines/periodic-packaging.yml",
-      ".buildkite/pipelines/periodic-packaging.template.yml",
-      ".buildkite/pipelines/periodic-packaging.bwc.template.yml",
-      filterIntermediatePatches(indexCompatible)
-    )
-
-    // These templates only list CI parts
-    writeBuildkitePipeline(".buildkite/pipelines/periodic.weekly.yml", ".buildkite/pipelines/periodic.weekly.template.yml", [])
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/periodic-platform-support.yml",
-      ".buildkite/pipelines/periodic-platform-support.template.yml",
-      []
-    )
-    writeBuildkitePipeline(
-      ".buildkite/pipelines/cuvs-snapshot/run-tests.yml",
-      ".buildkite/pipelines/cuvs-snapshot/run-tests.template.yml",
-      []
     )
   }
 }

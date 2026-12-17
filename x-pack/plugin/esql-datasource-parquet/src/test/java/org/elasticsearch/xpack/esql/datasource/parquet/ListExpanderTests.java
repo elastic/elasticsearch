@@ -413,7 +413,7 @@ public class ListExpanderTests extends ListReadTestCase {
                     Map<String, PageReader> pages = Map.of("x", pastTheCount(v2, true), "y", pastTheCount(v2, both));
                     IllegalArgumentException e = expectThrows(
                         IllegalArgumentException.class,
-                        () -> expand(plan(), pages::get, 1, 100, maxEntries, blockFactory)
+                        () -> expand(plan(), pages::get, 1, 100, maxEntries, row -> true, blockFactory)
                     );
                     assertThat(e.getMessage(), containsString(tooMany));
                 }
@@ -423,7 +423,7 @@ public class ListExpanderTests extends ListReadTestCase {
         Map<String, PageReader> child = Map.of("x", pastTheCount(false, false), "y", pastTheCount(false, true));
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> expand(plan(), child::get, 1, 100, 64, blockFactory)
+            () -> expand(plan(), child::get, 1, 100, 64, row -> true, blockFactory)
         );
         assertThat(
             e.getMessage(),
@@ -1230,18 +1230,18 @@ public class ListExpanderTests extends ListReadTestCase {
                 }
             };
         };
-        try (ListExpander expander = expander(plan, failing, 1, 0, blockFactory)) {
+        try (ListExpander expander = expander(plan, failing, true, 1, 0, blockFactory)) {
             assertTrue(expander.nextBatch(4));
             long held = breaker.getUsed();
             // The child that does not end the batches reads its first page now.
             noRoom[0] = true;
-            expectThrows(OutOfMemoryError.class, () -> expander.read(blockFactory));
+            expectThrows(OutOfMemoryError.class, () -> expander.read(null, expander.rows(), blockFactory));
             assertEquals(held, breaker.getUsed());
         }
         long before = breaker.getUsed();
-        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), 1, 0, blockFactory)) {
+        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), true, 1, 0, blockFactory)) {
             assertTrue(expander.nextBatch(4));
-            Expanded expanded = expander.read(blockFactory);
+            Expanded expanded = expander.read(null, expander.rows(), blockFactory);
             expanded.rowsCharge().close();
             expanded.close();
         }

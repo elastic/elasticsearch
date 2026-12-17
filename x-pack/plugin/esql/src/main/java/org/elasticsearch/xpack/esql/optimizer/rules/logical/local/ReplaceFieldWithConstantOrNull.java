@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
@@ -142,7 +141,8 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
                 relationOutput,
                 attr -> (attr instanceof FieldAttribute f && shouldBeRetained.test(f) == false)
                     || (attr instanceof UnmappedFieldsAttribute && nullifyUnmappedFields)
-                    || isNoFieldsPlaceholder(attr)
+                    // No field loader produces the placeholder of a mapping without fields.
+                    || Analyzer.isNoFieldsPlaceholder(attr)
             );
             var nullLiterals = aliasedNulls.v1();
             var newProjections = aliasedNulls.v2();
@@ -192,14 +192,6 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
         }
 
         return plan;
-    }
-
-    /**
-     * The {@link Analyzer#NO_FIELDS} column of a relation over a mapping without fields: no field loader can produce it, so it
-     * becomes a null constant here. Matched by name because the data node reads a deserialized plan, with fresh name ids.
-     */
-    private static boolean isNoFieldsPlaceholder(Attribute attr) {
-        return attr instanceof ReferenceAttribute && attr.synthetic() && Analyzer.NO_FIELDS_NAME.equals(attr.name());
     }
 
     private static void collectConstants(

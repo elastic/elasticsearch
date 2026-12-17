@@ -47,8 +47,10 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
-/// Shows, on a real relocation, that the final flush under the operation permits spends part of its time closing shared
-/// memory arenas, i.e. in JVM-wide thread handshakes. The flushing thread is found by its `finalFlushOrHollow` frame and
+/// Shows, on a real relocation, that the final flush under the operation permits no longer spends its time closing shared
+/// memory arenas, i.e. in JVM-wide thread handshakes: the compound file writer re-reads every flushed file with `READONCE`, and
+/// [org.elasticsearch.xpack.stateless.lucene.IndexDirectory] serves those reads through NIO instead of a shared-arena mapping.
+/// The flushing thread is found by its `finalFlushOrHollow` frame and
 /// sampled every millisecond until that frame is gone; each sample is classified by what the thread is doing. The wall-clock
 /// window of the flush is logged so the JVM's own handshake log (`-Xlog:handshake=info:file=...:time`) can be cut to it and the
 /// `CloseScopedMemory` handshakes inside it counted.
@@ -184,7 +186,7 @@ public class PrimaryRelocationFinalFlushArenaClosesIT extends AbstractStatelessP
         value = "org.elasticsearch.xpack.stateless.recovery.StatelessPrimaryRelocationSourceService:DEBUG",
         reason = "marks the start and end of the flush under permits in the node log"
     )
-    public void testFinalFlushUnderPermitsClosesSharedArenas() throws Exception {
+    public void testFinalFlushUnderPermitsClosesNoSharedArenasInCompoundFile() throws Exception {
         runFinalFlush(4, 0, 0);
     }
 
@@ -196,7 +198,7 @@ public class PrimaryRelocationFinalFlushArenaClosesIT extends AbstractStatelessP
         value = "org.elasticsearch.xpack.stateless.recovery.StatelessPrimaryRelocationSourceService:DEBUG",
         reason = "marks the start and end of the flush under permits in the node log"
     )
-    public void testFinalFlushUnderPermitsClosesSharedArenasUnderLoad() throws Exception {
+    public void testFinalFlushUnderPermitsClosesNoSharedArenasInCompoundFileUnderLoad() throws Exception {
         runFinalFlush(16, 2, 16);
     }
 
@@ -335,7 +337,8 @@ public class PrimaryRelocationFinalFlushArenaClosesIT extends AbstractStatelessP
 
         assertThat("the buffer was filled while the prewarm was held", bufferedBytes, greaterThanOrEqualTo(BUFFER_TO_FILL.getBytes()));
         assertThat("the final flush was long enough to sample", total, greaterThan(20));
-        assertThat("the final flush under permits closed shared arenas", closeInCompound + closeOther, greaterThan(0));
+        // closes elsewhere in the flush (e.g. of temporary files opened with a DEFAULT context) are logged but not asserted on
+        assertThat("compound file creation closed a shared arena during the final flush", closeInCompound, equalTo(0));
 
         // the source's own instrumentation of the same flush: it ran after the last resetMeter() of the fill, so it is all there
         final var sourceTelemetry = getTelemetryPlugin(indexNodeA);

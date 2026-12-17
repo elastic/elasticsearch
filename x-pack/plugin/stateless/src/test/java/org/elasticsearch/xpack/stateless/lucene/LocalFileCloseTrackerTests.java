@@ -88,7 +88,7 @@ public class LocalFileCloseTrackerTests extends ESTestCase {
                 output.writeBytes(content, content.length);
             }
 
-            // READONCE is what compound-file building and checksumming use; it is rewritten to a shared arena (DEFAULT)
+            // READONCE is what compound-file building and checksumming use; it is rewritten to a DEFAULT context read through NIO
             final IndexInput readOnce = directory.openInput(filename, IOContext.READONCE);
             final IndexInput clone = readOnce.clone();
             final IndexInput slice = readOnce.slice("slice", 0L, content.length / 2);

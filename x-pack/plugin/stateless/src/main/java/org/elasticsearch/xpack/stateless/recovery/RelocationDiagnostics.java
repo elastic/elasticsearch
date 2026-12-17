@@ -15,7 +15,7 @@ import org.elasticsearch.xpack.stateless.lucene.LocalFileCloseTracker;
 import java.util.Map;
 
 /// Collects, for one primary relocation, what the duration metrics alone cannot tell: the outcome of the pre-flush, how many
-/// local index inputs each flush closed and how long those closes (shared-arena close handshakes) took, how much was buffered in
+/// local index inputs each flush closed and how long those closes took, how much was buffered in
 /// the IndexWriter when the permits were taken, how long the flush under permits took by itself, without its upload wait, and
 /// how many closes the upload wait saw (the upload thread reads and closes the local files of the commit).
 /// The pre-flush window is measured on the thread that starts the relocation and read later on the handoff thread; the fields

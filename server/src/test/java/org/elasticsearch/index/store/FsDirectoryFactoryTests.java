@@ -99,6 +99,8 @@ public class FsDirectoryFactoryTests extends ESTestCase {
             assertTrue(FsDirectoryFactory.HybridDirectory.useDelegate("foo.kdd", newIOContext(random())));
             assertTrue(FsDirectoryFactory.HybridDirectory.useDelegate("foo.kdi", newIOContext(random())));
             assertFalse(FsDirectoryFactory.HybridDirectory.useDelegate("foo.kdi", Store.READONCE_CHECKSUM));
+            assertFalse(FsDirectoryFactory.HybridDirectory.useDelegate("foo.kdi", IOContext.DEFAULT.withHints(Store.StreamRead.INSTANCE)));
+            assertFalse(FsDirectoryFactory.HybridDirectory.useDelegate("foo.cfs", IOContext.READONCE.withHints(Store.StreamRead.INSTANCE)));
             assertTrue(FsDirectoryFactory.HybridDirectory.useDelegate("foo.tmp", newIOContext(random())));
             // Stored field tmp files that shouldn't preload:
             assertFalse(FsDirectoryFactory.HybridDirectory.useDelegate("foo.fdt__0.tmp", newIOContext(random())));

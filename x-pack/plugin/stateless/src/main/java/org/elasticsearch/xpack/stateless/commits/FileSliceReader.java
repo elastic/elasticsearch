@@ -33,8 +33,8 @@ record FileSliceReader(String filename, Directory directory, long length) implem
         // withHints replaces all existing hints, so re-include ReadOnceHint for segments files so that
         // non-IndexDirectory wrappers (e.g. MockDirectoryWrapper in tests) see the context they require.
         return filename.startsWith(IndexFileNames.SEGMENTS)
-            ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE)
-            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE);
+            ? IOContext.READONCE.withHints(ReadOnceHint.INSTANCE, IndexDirectory.PreferLocalHint.INSTANCE, Store.StreamRead.INSTANCE)
+            : IOContext.DEFAULT.withHints(IndexDirectory.PreferLocalHint.INSTANCE, Store.StreamRead.INSTANCE);
     }
 
     @Override

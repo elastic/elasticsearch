@@ -103,7 +103,7 @@ public class StatelessPrimaryRelocationMetricsCollector {
         );
         relocationFinalFlushLocalFileCloseDurationMetric = meterRegistry.registerDoubleHistogram(
             RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS,
-            "Time the flushing thread spent closing local index inputs (shared-arena close handshakes) in the flush after acquiring permits",
+            "Time the flushing thread spent closing local index inputs in the flush after acquiring permits",
             "seconds"
         );
         relocationFinalFlushLocalFileCloseCountMetric = meterRegistry.registerLongHistogram(

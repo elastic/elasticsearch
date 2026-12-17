@@ -38,6 +38,7 @@ import org.elasticsearch.index.store.LuceneFilesExtensions;
 import org.elasticsearch.index.store.NoHardLinksDirectory;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.SelfAccountingIndexInput;
+import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreMetrics;
 import org.elasticsearch.index.store.StoreMetricsIndexInput;
 import org.elasticsearch.logging.LogManager;
@@ -310,8 +311,9 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
                     }
                     // Index inputs opened with READONCE IO context are expected to be read and closed within the same thread
                     // (see https://github.com/apache/lucene/pull/13535). This is not the case for ReopeningIndexInput that can be closed
-                    // by the uploading thread.
-                    var ctx = context == IOContext.READONCE ? IOContext.DEFAULT : context;
+                    // by the uploading thread. A plain DEFAULT context would map the file in a shared arena, whose close is a handshake
+                    // with every live JVM thread; the StreamRead hint makes the hybrid directory read the file through NIO instead.
+                    var ctx = context == IOContext.READONCE ? IOContext.DEFAULT.withHints(Store.StreamRead.INSTANCE) : context;
                     return new ReopeningIndexInput(name, context, super.openInput(name, ctx), localFile, localFileCloseStats);
                 } finally {
                     localFile.decRef();
@@ -921,7 +923,7 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
                 this.localFile.incRef(); // Do we need to revisit this? It is fixed in Lucene (https://github.com/apache/lucene/pull/13017)
                 this.refCounted = AbstractRefCounted.of(() -> {
                     try {
-                        // this is the close of the mmap-ed input, i.e. the shared-arena close handshake
+                        // this is the close of the local input: a channel close for NIO, a shared-arena close handshake for mmap
                         final long startNanos = System.nanoTime();
                         try {
                             super.close();

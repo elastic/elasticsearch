@@ -11,6 +11,7 @@ import org.apache.lucene.store.FilterIndexInput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.store.MemorySegmentAccessInput;
 import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.apache.lucene.tests.mockfile.HandleTrackingFS;
 import org.elasticsearch.action.ActionListener;
@@ -474,6 +475,11 @@ public class ReopeningIndexInputTests extends ESIndexInputTestCase {
             var input = indexDirectory.openInput(fileName, IOContext.READONCE);
             assertThat(input, instanceOf(IndexDirectory.ReopeningIndexInput.class));
             assertThat(((IndexDirectory.ReopeningIndexInput) input).getDelegate().isCached(), equalTo(false));
+            assertThat(
+                "a read-once local file is read through NIO, not mapped in a shared arena, even though HybridDirectory would mmap it",
+                ((IndexDirectory.ReopeningIndexInput) input).getDelegate().getDelegate(),
+                not(instanceOf(MemorySegmentAccessInput.class))
+            );
             readNBytes(input, bytes, 0L, 1024);
 
             var future = new PlainActionFuture<Void>();

@@ -17,9 +17,11 @@ import java.util.concurrent.atomic.LongAdder;
 
 /// Measures how long closing a local, not-yet-uploaded index input takes.
 ///
-/// [IndexDirectory#openInput] rewrites `READONCE` to `DEFAULT` for local files, so every one-pass read (compound-file build,
-/// checksum, upload) is mmap-ed in a *shared* arena, and closing a shared arena is a JVM-wide thread handshake. Under load those
-/// handshakes serialize behind each other and dominate the final flush of a primary relocation. This tracker records each close
+/// [IndexDirectory#openInput] used to rewrite `READONCE` to `DEFAULT` for local files, so every one-pass read (compound-file build,
+/// checksum, upload) was mmap-ed in a *shared* arena, and closing a shared arena is a JVM-wide thread handshake. Under load those
+/// handshakes serialized behind each other and dominated the final flush of a primary relocation. Such reads now go through NIO
+/// ([org.elasticsearch.index.store.Store.StreamRead]), and this tracker is what shows whether closes still cost anything. It records
+/// each close
 /// node-wide (a histogram of close latency and a counter) and per shard (count, total and max since the last reset), so a
 /// relocation can report how much of its flush went into closes.
 public final class LocalFileCloseTracker {
@@ -35,7 +37,7 @@ public final class LocalFileCloseTracker {
     public LocalFileCloseTracker(MeterRegistry meterRegistry) {
         this.closeTime = meterRegistry.registerDoubleHistogram(
             CLOSE_TIME_METRIC_IN_SECONDS,
-            "Time to close a local (not yet uploaded) index input on the indexing tier, i.e. one shared-arena close handshake",
+            "Time to close a local (not yet uploaded) index input on the indexing tier",
             "seconds"
         );
         this.closeCount = meterRegistry.registerLongCounter(

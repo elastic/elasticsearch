@@ -161,6 +161,14 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
         INSTANCE
     }
 
+    /// A [IOContext.FileOpenHint] that the file will be read once, sequentially, and possibly closed by a different thread than the one
+    /// that opened it. Such a read gains nothing from mmap, and mapping it is costly: Lucene cannot use a thread-confined arena because
+    /// of the cross-thread close, and closing a shared arena is a handshake with every live JVM thread. The hybrid directory serves
+    /// these inputs through NIO instead.
+    public enum StreamRead implements IOContext.FileOpenHint {
+        INSTANCE
+    }
+
     /**
      * Specific {@link IOContext} indicating that we will read only the Lucene file footer (containing the file checksum)
      * See {@link MetadataSnapshot#checksumFromLuceneFile}.

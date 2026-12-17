@@ -369,6 +369,11 @@ public class FsDirectoryFactory implements IndexStorePlugin.DirectoryFactory {
                 // if pre-loading is enabled on this file.
                 return false;
             }
+            if (ioContext.hints().contains(Store.StreamRead.INSTANCE)) {
+                // A single sequential pass that may be closed from another thread: mmap would need a shared arena, whose close is a
+                // JVM-wide handshake, for no benefit over a buffered NIO read.
+                return false;
+            }
 
             final LuceneFilesExtensions extension = LuceneFilesExtensions.fromExtension(getExtension(name));
             if (extension == null || extension.shouldMmap() == false || avoidDelegateForFdtTempFiles(name, extension)) {

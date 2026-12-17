@@ -110,6 +110,38 @@ public class ParquetNestedPushdownTests extends ESTestCase {
         assertThat(result.remainder(), equalTo(List.of(predicate)));
     }
 
+    public void testNegatedPredicateOverANullableBodyIsARecheck() {
+        Expression negated = new Not(Source.EMPTY, predicate(startsWithC(), type));
+        assertThat(pushdown.canPush(negated), equalTo(Pushability.RECHECK));
+
+        PushdownResult result = pushdown.pushFilters(List.of(negated));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(negated)));
+    }
+
+    public void testConjunctReadingAColumnOutsideTheElementIsLeftOut() {
+        Expression body = new And(Source.EMPTY, startsWithC(), new StartsWith(Source.EMPTY, question, keyword("q")));
+        Expression predicate = predicate(body, type);
+        assertThat(pushdown.canPush(predicate), equalTo(Pushability.RECHECK));
+
+        PushdownResult result = pushdown.pushFilters(List.of(predicate));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(predicate)));
+    }
+
+    public void testNegatedPredicateWithAConjunctLeftOutIsRefused() {
+        Expression body = new And(Source.EMPTY, startsWithC(), new StartsWith(Source.EMPTY, question, keyword("q")));
+        Expression negated = new Not(Source.EMPTY, predicate(body, type));
+        assertThat(pushdown.canPush(negated), equalTo(Pushability.NO));
+
+        PushdownResult result = pushdown.pushFilters(List.of(negated));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(negated)));
+    }
+
     /** Only a bare or singly negated predicate is translated; a double negation is neither, so the caller refuses it. */
     public void testDoubleNegationIsNotTranslated() {
         Expression doubleNegated = new Not(Source.EMPTY, new Not(Source.EMPTY, predicate(startsWithC(), type)));

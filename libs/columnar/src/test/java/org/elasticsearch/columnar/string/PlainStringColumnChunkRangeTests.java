@@ -21,7 +21,6 @@ import java.util.NavigableSet;
 import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
@@ -127,14 +126,14 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
     }
 
-    public void testAColumnWhoseChunksAllLookAlikeRecordsARejection() throws IOException {
+    public void testAColumnWhoseChunksAllLookAlikeStillKeepsItsBounds() throws IOException {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = new BytesRef[GROUPS * PER_GROUP][];
         for (int doc = 0; doc < docSlots.length; doc++) {
             docSlots[doc] = new BytesRef[] { randomFrom(pool) };
         }
         withColumn(docSlots, adaptive(PlainStringColumnSkipperTests.sizes(128, 4096)), (metadata, reader) -> {
-            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, skipperOf(metadata));
+            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
             StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
         });
     }
@@ -160,50 +159,6 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
         final StringColumnOptions options = adaptive(PlainStringColumnSkipperTests.sizes(128, 4096)).withPlainSkipIndex(true);
         withColumn(docSlots, options, (metadata, reader) -> assertEquals(SortedSeparatorsSkip.ID, skipperOf(metadata).kind()));
-    }
-
-    public void testNoColumnHoldsMoreEntriesThanTheBoundSays() throws IOException {
-        for (int round = 0; round < 30; round++) {
-            final int valuesPerBlock = randomFrom(128, 256, 512);
-            final int chunkBytes = randomFrom(64, 256, 1024, 4096);
-            final int maxValues = randomFrom(valuesPerBlock, valuesPerBlock * 2, valuesPerBlock * 3, 16384);
-            final int maxLength = randomFrom(0, 1, 8, chunkBytes / 2, chunkBytes);
-            final int shape = between(0, 3);
-            final BytesRef[][] docSlots = new BytesRef[between(1, 4000)][];
-            BytesRef previous = new BytesRef(randomAlphaOfLength(between(0, maxLength)));
-            for (int doc = 0; doc < docSlots.length; doc++) {
-                if (randomInt(9) == 0) {
-                    continue;
-                }
-                final BytesRef[] slots = new BytesRef[shape == 3 ? between(1, 4) : 1];
-                for (int slot = 0; slot < slots.length; slot++) {
-                    if (shape == 1 && randomBoolean()) {
-                        slots[slot] = previous;
-                    } else {
-                        final int length = shape == 2 ? randomFrom(0, maxLength) : between(0, maxLength);
-                        previous = new BytesRef(randomAlphaOfLength(length));
-                        slots[slot] = previous;
-                    }
-                }
-                docSlots[doc] = slots;
-            }
-            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, maxValues);
-            final SkipEligibility keepEverything = new SkipEligibility(256, 1, 1.0, 1, 1.0);
-            final StringColumnOptions options = adaptive(sizes).withAdaptivePlainSkip(
-                AdaptivePlainSkip.DEFAULT.withEligibility(keepEverything)
-            );
-            withColumn(docSlots, options, (metadata, reader) -> {
-                final StringColumnMetadata.Plain plain = (StringColumnMetadata.Plain) metadata;
-                if (plain.values() == null) {
-                    return;
-                }
-                final long bound = SkipEligibility.maxEntries(plain.numValues(), plain.maxLength(), sizes.plainChunks(), valuesPerBlock);
-                assertThat((long) plain.values().chunks().numChunks(), lessThanOrEqualTo(bound));
-                if (plain.skipper() != null) {
-                    assertThat((long) plain.skipper().entryCount(), lessThanOrEqualTo(bound));
-                }
-            });
-        }
     }
 
     private static StringColumnOptions adaptive(StringColumnOptions.Sizes sizes) {

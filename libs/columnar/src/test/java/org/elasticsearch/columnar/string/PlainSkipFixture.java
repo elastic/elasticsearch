@@ -146,8 +146,14 @@ final class PlainSkipFixture implements Closeable {
 
     /** As above, with the bounds of each chunk kept whatever the column. */
     static PlainSkipFixture buildChunkRanges(Directory dir, BytesRef[][] docSlots, int[] owners) throws IOException {
-        final AdaptivePlainSkip keepAll = AdaptivePlainSkip.DEFAULT.withEligibility(new SkipEligibility(1, 1, 1, 1, 1));
-        return build(dir, docSlots, owners, false, ChunkRangeSkip.INSTANCE, StringColumnOptions.DEFAULT.withAdaptivePlainSkip(keepAll));
+        return build(
+            dir,
+            docSlots,
+            owners,
+            false,
+            ChunkRangeSkip.INSTANCE,
+            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT)
+        );
     }
 
     private static PlainSkipFixture build(

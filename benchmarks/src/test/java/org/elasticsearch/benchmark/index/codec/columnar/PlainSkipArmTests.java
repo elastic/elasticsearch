@@ -22,32 +22,17 @@ public class PlainSkipArmTests extends ESTestCase {
 
     private static final int SEGMENTS = 4;
 
-    /** Enough for every segment to hold more than one sorted batch, as a sorted segment records no verdict. */
     private static final int DOCS = SEGMENTS * 20_000;
 
-    public void testTheArmsReachTheStepTheyName() throws IOException {
+    public void testOnlyTheKeepingArmWritesBounds() throws IOException {
         final PlainSkipValues data = randomFrom(PlainSkipValues.values());
         final BytesRef[] values = data.generate(DOCS, randomLong());
-        final long none = flushedSkipBytes(values, PlainSkipArm.OFF);
-        assertEquals(data.toString(), flushedSkipBytes(values, PlainSkipArm.COLLECT), flushedSkipBytes(values, PlainSkipArm.REJECT));
-        assertThat(
-            data.toString(),
-            flushedSkipBytes(values, PlainSkipArm.KEEP),
-            greaterThan(flushedSkipBytes(values, PlainSkipArm.REJECT))
-        );
-        assertThat(data.toString(), flushedSkipBytes(values, PlainSkipArm.KEEP), greaterThan(none));
+        assertThat(data.toString(), flushedSkipBytes(values, PlainSkipArm.KEEP), greaterThan(flushedSkipBytes(values, PlainSkipArm.OFF)));
     }
 
-    public void testOnlyTheInputsOfTheInheritingArmMakeAMergeSkipTheBounds() throws IOException {
+    public void testAMergeWritesBoundsForTheKeepingArmOnly() throws IOException {
         final BytesRef[] values = randomFrom(PlainSkipValues.values()).generate(DOCS, randomLong());
-        final long collected = mergedSkipBytes(values, PlainSkipArm.KEEP);
-        final long inherited;
-        try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, PlainSkipArm.INHERIT.inputSkip());
-            PlainSkipChunks.SMALL_32K_128.merge(directory, PlainSkipArm.KEEP.skip());
-            inherited = PlainSkipChunks.skipBytes(directory);
-        }
-        assertThat(collected, greaterThan(inherited));
+        assertThat(mergedSkipBytes(values, PlainSkipArm.KEEP), greaterThan(mergedSkipBytes(values, PlainSkipArm.OFF)));
     }
 
     private static long flushedSkipBytes(BytesRef[] values, PlainSkipArm arm) throws IOException {
@@ -59,7 +44,7 @@ public class PlainSkipArmTests extends ESTestCase {
 
     private static long mergedSkipBytes(BytesRef[] values, PlainSkipArm arm) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, arm.inputSkip());
+            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, PlainSkipArm.OFF.skip());
             PlainSkipChunks.SMALL_32K_128.merge(directory, arm.skip());
             return PlainSkipChunks.skipBytes(directory);
         }

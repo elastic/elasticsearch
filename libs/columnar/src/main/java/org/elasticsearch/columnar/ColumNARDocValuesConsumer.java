@@ -39,7 +39,6 @@ import org.elasticsearch.columnar.string.BestCoverage;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.DictionaryStringColumnReader;
-import org.elasticsearch.columnar.string.InheritedRejection;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
@@ -540,7 +539,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
         int maxLength = -1;
         boolean recorded = true;
         boolean oneSlotADocument = true;
-        final InheritedRejection rejection = new InheritedRejection();
         for (int i = 0; i < mergeState.docValuesProducers.length; i++) {
             DocValuesProducer producer = mergeState.docValuesProducers[i];
             if (producer == null) {
@@ -565,7 +563,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             if (binary instanceof ColumnarStringBinaryDocValues columnar) {
                 values = columnar.directValues(ordinalMap(binary, vocabulary));
                 final StringColumnReader reader = columnar.reader();
-                rejection.add(reader);
                 numDocsWithField += reader.numDocsWithField();
                 numValues += reader.numValues();
                 // A column keeping an addressing table has a document out of step with its slots somewhere.
@@ -581,7 +578,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             } else {
                 values = decodeBlobs(binary, options);
                 recorded = false;
-                rejection.addForeign();
             }
             cost += values.cost();
             subs.add(new ColumnMergeSub<>(mergeState.docMaps[i], values));
@@ -595,7 +591,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             streams &= sub.values.streamsValues();
             mayBeSorted &= sub.values.mayBeSorted();
         }
-        final boolean boundsRejected = rejection.holds();
         final boolean streamsValues = streams;
         final boolean valuesMayBeSorted = mayBeSorted;
         DocIDMerger<ColumnMergeSub<StringColumnValues>> merger = DocIDMerger.of(subs, mergeState.needsIndexSort);
@@ -672,11 +667,6 @@ final class ColumNARDocValuesConsumer extends DocValuesConsumer {
             @Override
             public boolean mayBeSorted() {
                 return valuesMayBeSorted;
-            }
-
-            @Override
-            public boolean boundsRejected() {
-                return boundsRejected;
             }
 
             @Override

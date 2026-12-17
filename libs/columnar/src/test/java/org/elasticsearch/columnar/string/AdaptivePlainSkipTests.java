@@ -26,17 +26,8 @@ public class AdaptivePlainSkipTests extends ESTestCase {
         }
     }
 
-    public void testAnEligibilityIsRequired() {
-        final IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> AdaptivePlainSkip.DEFAULT.withEligibility(null)
-        );
-        assertThat(e.getMessage(), containsString("an eligibility is required"));
-    }
-
     public void testTheOptionsKeepTheSettingsThroughOtherChanges() {
-        final AdaptivePlainSkip skip = AdaptivePlainSkip.DEFAULT.withBoundBytes(randomIntBetween(1, 256))
-            .withEligibility(new SkipEligibility(randomIntBetween(1, 4096), 9, 0.6, 3, 0.7));
+        final AdaptivePlainSkip skip = AdaptivePlainSkip.DEFAULT.withBoundBytes(randomIntBetween(1, 256));
         final StringColumnOptions options = StringColumnOptions.DEFAULT.withAdaptivePlainSkip(skip);
         assertEquals(skip, options.adaptivePlainSkip());
         assertEquals(skip, options.withSizes(StringColumnOptions.DEFAULT_SIZES).adaptivePlainSkip());

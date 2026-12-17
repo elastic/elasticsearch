@@ -26,7 +26,6 @@ public class PlainSkipKindTests extends ESTestCase {
     public void testTheIdsOnDiskNeverChange() {
         assertEquals(1, SortedSeparatorsSkip.ID);
         assertEquals(2, ChunkRangeSkip.ID);
-        assertEquals(3, StringColumnMetadata.Plain.Skipper.REJECTED);
         assertSame(ChunkRangeSkip.INSTANCE, PlainSkipKind.forId(ChunkRangeSkip.ID));
     }
 

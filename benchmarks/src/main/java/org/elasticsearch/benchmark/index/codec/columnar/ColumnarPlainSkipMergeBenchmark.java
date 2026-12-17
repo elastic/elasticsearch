@@ -34,11 +34,9 @@ import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Merges plain segments into one, to measure what chunk bounds cost in a merge and what a merge saves by inheriting a
- * rejection. Every arm but {@code INHERIT} reads inputs that record no verdict, so it works the bounds out from the
- * values. {@code REJECT} minus {@code OFF} is what a rejected column pays, and {@code REJECT} minus {@code INHERIT} is
- * what inheriting saves. Only {@code OFF}, {@code REJECT} and {@code INHERIT} run by default. Select {@code COLLECT} and
- * {@code KEEP} with {@code -p arm=}.
+ * Merges plain segments into one, to measure what chunk bounds cost in a merge. The inputs hold no bounds, so a merge
+ * that keeps them works them out from the values. {@code KEEP} minus {@code OFF} is the cost of collecting and writing
+ * them.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -53,7 +51,7 @@ public class ColumnarPlainSkipMergeBenchmark {
         BenchmarkLogging.configure();
     }
 
-    @Param({ "OFF", "REJECT", "INHERIT" })
+    @Param({ "OFF", "KEEP" })
     PlainSkipArm arm;
 
     @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })
@@ -87,7 +85,7 @@ public class ColumnarPlainSkipMergeBenchmark {
     public void writeInputs() throws IOException {
         final BytesRef[] column = values.generate(numDocs, 42);
         inputs = new ByteBuffersDirectory();
-        chunks.writeSegments(inputs, column, segments, arm.inputSkip());
+        chunks.writeSegments(inputs, column, segments, PlainSkipArm.OFF.skip());
     }
 
     /** Fresh segments for every merge, since merging consumes them. */

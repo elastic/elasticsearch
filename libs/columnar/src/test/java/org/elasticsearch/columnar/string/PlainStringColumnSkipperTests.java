@@ -213,7 +213,7 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         final StringColumnOptions.Sizes sizes = sizes(128, 4096);
         for (boolean eligible : new boolean[] { false, true }) {
             final Counter held = new Counter();
-            withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, false), plain(eligible, sizes), (metadata, reader) -> {
+            withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), plain(eligible, sizes), (metadata, reader) -> {
                 assertEquals(eligible, ((StringColumnMetadata.Plain) metadata).skipper() != null);
                 StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 10);
             });
@@ -223,18 +223,6 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
                 assertEquals(0, held.get());
             }
         }
-    }
-
-    public void testValuesWhoseBoundsWereRejectedAreCopiedWithoutBeingHeld() throws IOException {
-        final BytesRef[] pool = PlainSkipTestValues.sortedPool(10);
-        final BytesRef[][] docSlots = withoutNullSlots(column(Shape.DESCENDING, 2 * INTERVAL, pool));
-        final StringColumnOptions options = plain(false, sizes(128, 4096)).withAdaptivePlainSkipIndex(true);
-        final Counter held = new Counter();
-        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, true), options, (metadata, reader) -> {
-            assertEquals(StringColumnMetadata.Plain.Skipper.REJECTION, ((StringColumnMetadata.Plain) metadata).skipper());
-            StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 10);
-        });
-        assertEquals(0, held.get());
     }
 
     private static BytesRef[][] withoutNullSlots(BytesRef[][] docSlots) {
@@ -247,21 +235,6 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         return withoutNulls;
     }
 
-    public void testASmallColumnIsCopiedWithoutBeingHeld() throws IOException {
-        final BytesRef[] pool = new BytesRef[10];
-        for (int i = 0; i < pool.length; i++) {
-            pool[i] = new BytesRef(String.format(Locale.ROOT, "value-%02d", i));
-        }
-        final BytesRef[][] docSlots = withoutNullSlots(column(Shape.DESCENDING, 50, pool));
-        final StringColumnOptions options = plain(false, sizes(128, 4096)).withAdaptivePlainSkipIndex(true);
-        final Counter held = new Counter();
-        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, false), options, (metadata, reader) -> {
-            assertNull(((StringColumnMetadata.Plain) metadata).skipper());
-            StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 10);
-        });
-        assertEquals(0, held.get());
-    }
-
     public void testValuesLongerThanAChunkAreCopiedWithoutBeingHeld() throws IOException {
         final int chunkBytes = 4096;
         final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
@@ -271,7 +244,7 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         }
         final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withAdaptivePlainSkipIndex(true);
         final Counter held = new Counter();
-        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held, false), options, (metadata, reader) -> {
+        withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), options, (metadata, reader) -> {
             assertNull(((StringColumnMetadata.Plain) metadata).skipper());
             assertEquals(List.of(0), StringMatchOracle.matched(reader.matchTerm(docSlots[0][0])));
         });
@@ -661,17 +634,9 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         private final StringColumnValues delegate;
         private final Counter held;
 
-        private final boolean boundsRejected;
-
-        HoldingProbe(StringColumnValues delegate, Counter held, boolean boundsRejected) {
+        HoldingProbe(StringColumnValues delegate, Counter held) {
             this.delegate = delegate;
             this.held = held;
-            this.boundsRejected = boundsRejected;
-        }
-
-        @Override
-        public boolean boundsRejected() {
-            return boundsRejected;
         }
 
         @Override

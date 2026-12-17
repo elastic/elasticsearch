@@ -170,9 +170,8 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
-     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file, or
-     *                     {@link Skipper#REJECTION} for a column judged not worth bounds; null for a column that
-     *                     records neither
+     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file; null for a
+     *                     column that records none
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -193,37 +192,24 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         /**
          * Where the skip-index region of a column is: {@code kind} is the id of the {@link PlainSkipKind} that wrote it and
          * so reads it, followed in the skip-index file by {@code entryCount} directory entries, then {@code payloadLength}
-         * bytes. {@link #REJECTION} is the exception: it names no kind and has no region.
+         * bytes.
          */
         record Skipper(byte kind, long dataOffset, int entryCount, long payloadLength) {
 
             static final byte NONE = 0;
-
-            /** Written in place of a kind when the column was judged and no region is worth having. */
-            static final byte REJECTED = 3;
-
-            /** A column that records that no region is worth having. It has nothing in the skip-index file. */
-            static final Skipper REJECTION = new Skipper(REJECTED, 0, 0, 0);
-
-            boolean hasRegion() {
-                return kind != REJECTED;
-            }
 
             /** The first layout version whose metadata can hold this skipper. */
             FormatVersion since() {
                 return kind == SortedSeparatorsSkip.ID ? FormatVersion.VERSION_SKIP_INDEX_PLAIN : FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
             }
 
-            /** The bytes the region takes in the skip-index file. Requires {@link #hasRegion()}. */
+            /** The bytes the region takes in the skip-index file. */
             long regionLength() {
                 return PlainSkipKind.forId(kind).regionLength(entryCount, payloadLength);
             }
 
             void writeTo(DataOutput out) throws IOException {
                 out.writeByte(kind);
-                if (hasRegion() == false) {
-                    return;
-                }
                 out.writeVLong(dataOffset);
                 out.writeVInt(entryCount);
                 out.writeVLong(payloadLength);
@@ -234,7 +220,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 if (kind == NONE) {
                     return null;
                 }
-                final Skipper skipper = kind == REJECTED ? REJECTION : readRegion(kind, in, numValues);
+                final Skipper skipper = readRegion(kind, in, numValues);
                 if (formatVersion.onOrAfter(skipper.since()) == false) {
                     throw new CorruptIndexException(
                         "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + kind + "]",
@@ -503,7 +489,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         switch (this) {
             case Plain plain -> {
                 plain.values().addSpans(spans);
-                if (plain.skipper() != null && plain.skipper().hasRegion()) {
+                if (plain.skipper() != null) {
                     spans.add(DiskSpans.File.SKIP, plain.skipper().dataOffset(), plain.skipper().regionLength());
                 }
             }

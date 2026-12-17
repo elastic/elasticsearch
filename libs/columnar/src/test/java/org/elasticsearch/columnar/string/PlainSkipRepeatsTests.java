@@ -41,8 +41,7 @@ public class PlainSkipRepeatsTests extends ColumnarStringTestCase {
                 : randomColumn(order, constantLength);
             final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(randomFrom(128, 256), between(128, 1024));
             final StringColumnOptions options = chunkRanges
-                ? PlainStringColumnSkipperTests.plain(false, sizes)
-                    .withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT.withEligibility(new SkipEligibility(1, 1, 1, 1, 1)))
+                ? PlainStringColumnSkipperTests.plain(false, sizes).withAdaptivePlainSkip(AdaptivePlainSkip.DEFAULT)
                 : PlainStringColumnSkipperTests.plain(true, sizes);
             final byte[] segmentId = new byte[16];
             random().nextBytes(segmentId);

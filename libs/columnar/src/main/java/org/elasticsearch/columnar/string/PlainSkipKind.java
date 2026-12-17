@@ -29,8 +29,7 @@ import java.io.IOException;
 interface PlainSkipKind {
 
     /**
-     * The id recorded in column metadata. Zero is reserved for a column that records nothing, and
-     * {@link StringColumnMetadata.Plain.Skipper#REJECTED} for one that records that no region is worth having.
+     * The id recorded in column metadata. Zero is reserved for a column that records nothing.
      */
     byte id();
 
@@ -74,7 +73,7 @@ interface PlainSkipKind {
 
         /**
          * Appends the region to {@code skipIndex} and returns where it went. Returns null if the column records
-         * nothing, or {@link StringColumnMetadata.Plain.Skipper#REJECTION} if it records that no region is worth having.
+         * nothing.
          */
         StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
     }

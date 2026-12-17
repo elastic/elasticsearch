@@ -16,30 +16,27 @@ import java.io.IOException;
 import java.util.Arrays;
 
 /**
- * Writes the region of {@link ChunkRangeSkip}, or settles that the column keeps none. An ascending column keeps none
- * and records no verdict, also where its nulls or multi-valued documents keep a search from bisecting it. For any
- * other column {@link SkipEligibility} decides once all slots have arrived.
+ * Writes the region of {@link ChunkRangeSkip}. An ascending column keeps none, also where its nulls or multi-valued
+ * documents keep a search from bisecting it. Every other column keeps one: the writer does not judge whether the
+ * bounds will rule chunks out, because whoever enables them chose the column.
  *
- * <p>Whether to keep the region is known only at the end and takes every entry to answer, so the entries are held on
- * the heap until then: at most three arrays of {@link ChunkRangeSkip#MAX_SHARED_BYTES} plus
- * {@link AdaptivePlainSkip#boundBytes()} bytes per compressed chunk of the column.
+ * <p>The region is written once all slots have arrived, so the entries are held on the heap until then: two arrays of
+ * at most {@link ChunkRangeSkip#MAX_SHARED_BYTES} plus {@link AdaptivePlainSkip#boundBytes()} bytes per compressed
+ * chunk of the column.
  */
 final class ChunkRangeWriter implements PlainSkipKind.Writer {
 
     private final long numValues;
     private final int boundBytes;
-    private final SkipEligibility eligibility;
     private final ValueOrder order = new ValueOrder();
     private final BytesRefBuilder minimum = new BytesRefBuilder();
     private final BytesRefBuilder maximum = new BytesRefBuilder();
-    private final ProbeSampler probeSampler;
 
     private long[] firstSlots = new long[16];
     private int[] firstDocs = new int[16];
     private byte[] flags = new byte[16];
     private byte[][] lowers = new byte[16][];
     private byte[][] uppers = new byte[16][];
-    private byte[][] probes = new byte[16][];
     private int entries;
     private boolean entryOpen;
     private boolean entryHasValue;
@@ -49,8 +46,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     ChunkRangeWriter(long numValues, StringColumnOptions options) {
         this.numValues = numValues;
         this.boundBytes = options.adaptivePlainSkip().boundBytes();
-        this.eligibility = options.adaptivePlainSkip().eligibility();
-        this.probeSampler = new ProbeSampler(ChunkRangeSkip.MAX_SHARED_BYTES + boundBytes);
     }
 
     @Override
@@ -70,7 +65,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (value == null) {
             return;
         }
-        probeSampler.offer(value);
         if (repeat && entryHasValue) {
             return;
         }
@@ -107,11 +101,7 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (order.ascending()) {
             return null;
         }
-        return switch (eligibility.assess(entries, lowers, uppers, probes)) {
-            case KEEP -> append(skipIndex);
-            case REJECT -> StringColumnMetadata.Plain.Skipper.REJECTION;
-            case UNDECIDED -> null;
-        };
+        return entries == 0 ? null : append(skipIndex);
     }
 
     @Override
@@ -125,7 +115,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             flags = Arrays.copyOf(flags, size);
             lowers = Arrays.copyOf(lowers, size);
             uppers = Arrays.copyOf(uppers, size);
-            probes = Arrays.copyOf(probes, size);
         }
         firstSlots[entries] = slot;
         firstDocs[entries] = doc;
@@ -139,7 +128,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         }
         final int entry = entries++;
         entryOpen = false;
-        probes[entry] = probeSampler.take();
         if (entryHasValue == false) {
             flags[entry] = ChunkRangeSkip.NO_VALUES;
             return;

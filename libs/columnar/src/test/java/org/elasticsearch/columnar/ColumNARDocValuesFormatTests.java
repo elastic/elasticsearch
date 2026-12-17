@@ -105,8 +105,8 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
 
     /**
      * Writes a segment of every kind of column, and answers the format that wrote it. The sorted plain column is large enough
-     * to take several chunks, and writes a skipper over them. The clustered and random plain columns take small chunks, enough
-     * of them for the first to keep the bounds of its chunks and for the second to record that it rejected them.
+     * to take several chunks, and writes a skipper over them. The clustered and random plain columns take small chunks and both
+     * keep the bounds of their chunks, as the writer does not judge whether they will rule any out.
      */
     private static ColumNARDocValuesFormat writeColumns(Directory dir) throws IOException {
         final StringColumnOptions plainWithSkipper = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
@@ -276,7 +276,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
         PLAIN_CLUSTERED_FIELD,
         Set.of("data", "metadata", "navigation", "skipper"),
         PLAIN_RANDOM_FIELD,
-        Set.of("data", "metadata", "navigation")
+        Set.of("data", "metadata", "navigation", "skipper")
     );
 
     /**

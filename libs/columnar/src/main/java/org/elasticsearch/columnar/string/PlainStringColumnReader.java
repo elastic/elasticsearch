@@ -39,8 +39,6 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     private final boolean hasNullSlots;
 
-    private final StringColumnMetadata.Plain.Skipper recordedSkipper;
-
     /** The skipper that has a region to read, or null. */
     private final StringColumnMetadata.Plain.Skipper skipper;
 
@@ -53,15 +51,9 @@ public final class PlainStringColumnReader extends StringColumnReader {
         this.valuesWorthNaming = column.valuesWorthNaming();
         this.values = column.numDocsWithField() == 0 ? null : column.values().open(inputs);
         this.hasNullSlots = column.hasNullSlots();
-        this.recordedSkipper = column.skipper();
-        this.skipper = recordedSkipper != null && recordedSkipper.hasRegion() ? recordedSkipper : null;
+        this.skipper = column.skipper();
         this.skipIndex = skipIndex;
         this.numValues = column.values() == null ? 0 : column.values().numValues();
-    }
-
-    /** What the column records about a skip region, which may be a rejection with no region to read, or null. */
-    StringColumnMetadata.Plain.Skipper recordedSkipper() {
-        return recordedSkipper;
     }
 
     /**

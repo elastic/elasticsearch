@@ -207,15 +207,11 @@ public final class StringColumnWriter {
         final SlotAddressing addressing;
         final StringColumnValues values = cursors.get();
         final boolean chunkRanges = options.enableAdaptivePlainSkipIndex() && options.enablePlainSkipIndex() == false && skipIndex != null;
-        final boolean inheritsRejection = chunkRanges && values.boundsRejected();
         // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
         final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
         final PlainWritePlan plan = PlainWritePlan.of(
             options.enablePlainSkipIndex(),
-            chunkRanges
-                && valuesFitAChunk
-                && inheritsRejection == false
-                && options.adaptivePlainSkip().eligibility().canAssess(numValues, totals.maxLength(), sizes.plainChunks(), valuesPerBlock),
+            chunkRanges && valuesFitAChunk,
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -335,11 +331,7 @@ public final class StringColumnWriter {
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            if (inheritsRejection) {
-                skipper = StringColumnMetadata.Plain.Skipper.REJECTION;
-            } else {
-                skipper = bounds == null ? null : bounds.finish(skipIndex);
-            }
+            skipper = bounds == null ? null : bounds.finish(skipIndex);
             finished = true;
         } finally {
             if (finished == false) {

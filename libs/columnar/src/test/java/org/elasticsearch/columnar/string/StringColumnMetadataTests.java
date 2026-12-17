@@ -20,7 +20,6 @@ import org.elasticsearch.columnar.substrate.MonotonicWriter;
 
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.List;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
 import static org.hamcrest.Matchers.containsString;
@@ -309,7 +308,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testAChunkRangeSkipperAndARejectionRoundTrip() throws IOException {
+    public void testAChunkRangeSkipperRoundTrips() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumnWithSummary(docValues, (metadata, reader) -> {
             final StringColumnMetadata.Plain.Skipper ranges = new StringColumnMetadata.Plain.Skipper(
@@ -318,12 +317,10 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                 between(1, docValues.length),
                 randomLongBetween(0, 1L << 30)
             );
-            for (StringColumnMetadata.Plain.Skipper skipper : List.of(ranges, StringColumnMetadata.Plain.Skipper.REJECTION)) {
-                final StringColumnMetadata with = plainOf(metadata).withSkipper(skipper);
-                final StringColumnMetadata read = roundTrip(with, docValues.length);
-                assertEquals(skipper, plainOf(read).skipper());
-                assertSameSummary(metadata.summary(), read.summary());
-            }
+            final StringColumnMetadata with = plainOf(metadata).withSkipper(ranges);
+            final StringColumnMetadata read = roundTrip(with, docValues.length);
+            assertEquals(ranges, plainOf(read).skipper());
+            assertSameSummary(metadata.summary(), read.summary());
         });
     }
 
@@ -343,11 +340,11 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
         });
     }
 
-    public void testAnOlderLayoutHoldsNeitherChunkRangesNorARejection() throws IOException {
+    public void testAnOlderLayoutHoldsNoChunkRanges() throws IOException {
         final BytesRef[] docValues = uniqueValues(between(50, 400));
         withColumn(singleValued(docValues), NO_SUMMARY, (metadata, reader) -> {
             final StringColumnMetadata with = plainOf(metadata).withSkipper(
-                randomFrom(new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1), StringColumnMetadata.Plain.Skipper.REJECTION)
+                new StringColumnMetadata.Plain.Skipper(ChunkRangeSkip.ID, 0, 1, 1)
             );
             final FormatVersion older = randomFrom(
                 FormatVersion.VERSION_SKIP_INDEX_PLAIN,
@@ -371,7 +368,7 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
             assertFalse(metadata.hasSummary());
             final byte[] current = written(metadata, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
             final int presence = presenceOffset(written(metadata, FormatVersion.BASELINE));
-            final byte unknown = randomFrom((byte) 4, (byte) 127, (byte) -1);
+            final byte unknown = randomFrom((byte) 3, (byte) 4, (byte) 127, (byte) -1);
             current[presence] = unknown;
             final CorruptIndexException e = expectThrows(
                 CorruptIndexException.class,

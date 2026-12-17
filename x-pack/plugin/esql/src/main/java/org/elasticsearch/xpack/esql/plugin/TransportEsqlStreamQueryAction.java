@@ -55,6 +55,7 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.action.QueryCost;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.action.StreamHeader;
+import org.elasticsearch.xpack.esql.action.StreamedQueryStats;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -97,7 +98,6 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -293,7 +293,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         }));
         AtomicReference<Map<NameId, Map<String, Object>>> columnMetadataRef = new AtomicReference<>();
         DriverCompletionInfo.AtomicAccumulator completedWork = new DriverCompletionInfo.AtomicAccumulator();
-        BooleanSupplier isPartialSoFar = partialSoFar(executionInfo, completedWork);
+        Supplier<StreamedQueryStats> stats = statsSoFar(executionInfo, completedWork);
         // The stream is started from one of two places, depending on whether the query runs a plan that produces rows. What
         // does not depend on the place is bound here, once, so that neither place can leave out the owner of the stream.
         StreamStarter streamStarter = (columns, nullColumns, zoneId) -> startStream(
@@ -304,8 +304,7 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
             nullColumns,
             zoneId,
             streamTask(task).streamId(),
-            isPartialSoFar,
-            completedWork::warnings,
+            stats,
             originHeaders
         );
         // The metrics of the query are reported once, with the first outcome that is decided for it.
@@ -633,12 +632,11 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         boolean[] nullColumns,
         ZoneId zoneId,
         StreamId streamId,
-        BooleanSupplier isPartial,
-        Supplier<Set<String>> completedWarnings,
+        Supplier<StreamedQueryStats> stats,
         Map<String, String> originHeaders
     ) {
         request.streamSubscriber()
-            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, null, isPartial, completedWarnings, originHeaders), publisher);
+            .start(new StreamHeader(columns, nullColumns, zoneId, streamId, stats.get(), originHeaders), stats, publisher);
         Exception startFailure = publisher.failure();
         if (startFailure != null) {
             return startFailure;
@@ -967,12 +965,16 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
     }
 
     /**
-     * A live view of whether the query is partial so far: the execution info's flag, or work already completed by an earlier
-     * phase. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with one that fails.
-     * The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
+     * Snapshots of the query so far. It is partial if the execution info's flag is set, or if work already completed by an earlier
+     * phase is partial. This is the same condition {@link #failureFooter} reports, so a response that ends at a limit agrees with
+     * one that fails. The warnings that explain it travel alongside, as {@link DriverCompletionInfo.AtomicAccumulator#warnings()}.
      */
-    static BooleanSupplier partialSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
-        return () -> executionInfo.isPartial() || completedWork.partial();
+    static Supplier<StreamedQueryStats> statsSoFar(EsqlExecutionInfo executionInfo, DriverCompletionInfo.AtomicAccumulator completedWork) {
+        return () -> new StreamedQueryStats(
+            executionInfo.isPartial() || completedWork.partial(),
+            tookMillis(executionInfo),
+            List.copyOf(completedWork.warnings())
+        );
     }
 
     /**

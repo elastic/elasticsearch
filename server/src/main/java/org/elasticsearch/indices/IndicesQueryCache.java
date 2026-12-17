@@ -12,7 +12,9 @@ package org.elasticsearch.indices;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.IndexReaderContext;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.search.Explanation;
 import org.apache.lucene.search.FilterWeight;
 import org.apache.lucene.search.LRUQueryCache;
@@ -74,6 +76,16 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         Property.NodeScope
     );
 
+    /**
+     * Lucene splits the entry count and memory budget evenly across partitions and keeps all entries of a query in one partition, so
+     * with more partitions a query can only use a fraction of the cache. Its worst-case size check also runs against that fraction, so a
+     * filter on a large shard can be rejected even when the whole cache has room for it. One partition gives every query the whole cache.
+     */
+    private static final int NUMBER_OF_PARTITIONS = 1;
+    // Lucene's defaults, as in LRUQueryCache(int, long)
+    private static final float SKIP_CACHE_FACTOR = 10f;
+    private static final int MIN_CACHED_SEGMENT_SIZE = 10_000;
+
     private final ElasticsearchLRUQueryCache cache;
     private final ShardCoreKeyMap shardKeyMap = new ShardCoreKeyMap();
     private final Map<ShardId, Stats> shardStats = new ConcurrentHashMap<>();
@@ -123,12 +135,24 @@ public class IndicesQueryCache implements QueryCache, Closeable {
         final ByteSizeValue size = INDICES_CACHE_QUERY_SIZE_SETTING.get(settings);
         final int count = INDICES_CACHE_QUERY_COUNT_SETTING.get(settings);
         logger.debug("using [node] query cache with size [{}] max filter count [{}]", size, count);
-        if (INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING.get(settings)) {
-            // Use the default skip_caching_factor (i.e., 10f) in Lucene
-            cache = new ElasticsearchLRUQueryCache(count, size.getBytes(), Predicates.always(), 10f);
-        } else {
-            cache = new ElasticsearchLRUQueryCache(count, size.getBytes());
+        final Predicate<LeafReaderContext> leavesToCache = INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING.get(settings)
+            ? Predicates.always()
+            : IndicesQueryCache::isLargeSegment;
+        cache = new ElasticsearchLRUQueryCache(count, size.getBytes(), leavesToCache);
+    }
+
+    /**
+     * Whether to cache entries of this segment. Copied from Lucene's {@code LRUQueryCache.MinSegmentSizePredicate}, which isn't public.
+     * TODO: remove once Lucene lets us choose the number of partitions without passing a predicate.
+     */
+    static boolean isLargeSegment(LeafReaderContext context) {
+        final int maxDoc = context.reader().maxDoc();
+        if (maxDoc < MIN_CACHED_SEGMENT_SIZE) {
+            return false;
         }
+        final IndexReaderContext topLevelContext = ReaderUtil.getTopLevelContext(context);
+        final int averageTotalDocs = topLevelContext.reader().maxDoc() / topLevelContext.leaves().size();
+        return maxDoc * 2 > averageTotalDocs;
     }
 
     // Visible for testing:
@@ -402,12 +426,9 @@ public class IndicesQueryCache implements QueryCache, Closeable {
          */
         private final Set<SegmentQueryKey> inFlightPopulations = ConcurrentCollections.newConcurrentSet();
 
-        ElasticsearchLRUQueryCache(int maxSize, long maxRamBytesUsed, Predicate<LeafReaderContext> leavesToCache, float skipFactor) {
-            super(maxSize, maxRamBytesUsed, leavesToCache, skipFactor);
-        }
-
-        ElasticsearchLRUQueryCache(int maxSize, long maxRamBytesUsed) {
-            super(maxSize, maxRamBytesUsed);
+        ElasticsearchLRUQueryCache(int maxSize, long maxRamBytesUsed, Predicate<LeafReaderContext> leavesToCache) {
+            // no cleanup parameters, since Elasticsearch decides when to call cleanUp() instead of a Lucene scheduler
+            super(maxSize, maxRamBytesUsed, leavesToCache, SKIP_CACHE_FACTOR, NUMBER_OF_PARTITIONS, null);
         }
 
         private Stats getStats(Object coreKey) {

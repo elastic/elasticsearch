@@ -12,7 +12,9 @@ package org.elasticsearch.indices;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.search.BulkScorer;
 import org.apache.lucene.search.ConstantScoreScorer;
 import org.apache.lucene.search.ConstantScoreWeight;
@@ -324,7 +326,6 @@ public class IndicesQueryCacheTests extends ESTestCase {
         cache.close(); // asserts nothing is in flight
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): needs one cache partition, see #170317.
     public void testBasics() throws IOException {
         Directory dir = newDirectory();
         IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());
@@ -497,7 +498,6 @@ public class IndicesQueryCacheTests extends ESTestCase {
         cache.close();
     }
 
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): needs one cache partition, see testBasics.
     public void testTwoShards() throws IOException {
         Directory dir1 = newDirectory();
         IndexWriter w1 = new IndexWriter(dir1, newIndexWriterConfig());
@@ -816,6 +816,89 @@ public class IndicesQueryCacheTests extends ESTestCase {
         dir.close();
 
         cache.close(); // this triggers some assertions
+    }
+
+    public void testOnePartitionGivesAQueryTheWholeMemoryBudget() throws IOException {
+        Directory dir = newDirectory();
+        IndexWriter w = new IndexWriter(dir, newIndexWriterConfig());
+        for (int i = 0; i < 2_000; i++) {
+            w.addDocument(new Document());
+        }
+        w.forceMerge(1);
+        DirectoryReader r = DirectoryReader.open(w);
+        w.close();
+
+        IndexSearcher s = new IndexSearcher(r);
+        s.setQueryCachingPolicy(TrivialQueryCachingPolicy.ALWAYS);
+
+        // Lucene caches an entry only if five worst-case bit sets for the reader fit in the memory budget of a partition. With 2,000
+        // documents that is 1,250 bytes, so a 16,000 byte cache caches it with one partition but would not with Lucene's default of 16
+        // partitions, where each one gets 1,000 bytes.
+        Settings settings = Settings.builder()
+            .put(IndicesQueryCache.INDICES_CACHE_QUERY_SIZE_SETTING.getKey(), "16000b")
+            .put(IndicesQueryCache.INDICES_QUERIES_CACHE_ALL_SEGMENTS_SETTING.getKey(), true)
+            .build();
+        IndicesQueryCache cache = new IndicesQueryCache(settings);
+        s.setQueryCache(cache.getCache());
+        assertEquals(1, cache.getCache().getLruQueryCacheSegments().length);
+
+        assertEquals(2_000, s.count(new DummyQuery(0)));
+        assertEquals(1, cache.getCache().getCacheSize());
+        assertEquals(2_000, s.count(new DummyQuery(0)));
+        assertEquals(1, cache.getCache().getHitCount());
+
+        r.close();
+        dir.close();
+
+        cache.close(); // this triggers some assertions
+    }
+
+    public void testOnlyLargeSegmentsAreCachedByDefault() throws IOException {
+        IndicesQueryCache cache = new IndicesQueryCache(Settings.EMPTY);
+        assertEquals(1, cache.getCache().getLruQueryCacheSegments().length);
+        cache.close();
+
+        // the average is 24,000 documents per segment, so the 12,000 document segment is not more than half of it
+        assertLargeSegments(new int[] { 30_000, 30_000, 12_000 }, new boolean[] { true, true, false });
+        assertLargeSegments(new int[] { 30_000, 30_000, 13_000 }, new boolean[] { true, true, true });
+        // a segment needs at least 10,000 documents, even when it is the only one
+        assertLargeSegments(new int[] { 9_999 }, new boolean[] { false });
+        assertLargeSegments(new int[] { 10_000 }, new boolean[] { true });
+    }
+
+    /**
+     * Checks {@link IndicesQueryCache#isLargeSegment} on each segment, and that a cache with the default settings caches a query only on
+     * the large ones.
+     */
+    private static void assertLargeSegments(int[] segmentSizes, boolean[] expected) throws IOException {
+        try (Directory dir = newDirectory()) {
+            IndexWriterConfig config = new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+            try (IndexWriter w = new IndexWriter(dir, config)) {
+                for (int size : segmentSizes) {
+                    for (int i = 0; i < size; i++) {
+                        w.addDocument(new Document());
+                    }
+                    w.commit();
+                }
+            }
+            try (DirectoryReader r = DirectoryReader.open(dir)) {
+                assertEquals(segmentSizes.length, r.leaves().size());
+                int largeSegments = 0;
+                for (LeafReaderContext leaf : r.leaves()) {
+                    assertEquals(segmentSizes[leaf.ord], leaf.reader().maxDoc());
+                    assertEquals("segment " + leaf.ord, expected[leaf.ord], IndicesQueryCache.isLargeSegment(leaf));
+                    largeSegments += expected[leaf.ord] ? 1 : 0;
+                }
+
+                IndicesQueryCache cache = new IndicesQueryCache(Settings.EMPTY);
+                IndexSearcher s = new IndexSearcher(r);
+                s.setQueryCachingPolicy(TrivialQueryCachingPolicy.ALWAYS);
+                s.setQueryCache(cache.getCache());
+                assertEquals(r.maxDoc(), s.count(new DummyQuery(0)));
+                assertEquals(largeSegments, cache.getCache().getCacheSize());
+                cache.close();
+            }
+        }
     }
 
     private static class DummyWeight extends Weight {

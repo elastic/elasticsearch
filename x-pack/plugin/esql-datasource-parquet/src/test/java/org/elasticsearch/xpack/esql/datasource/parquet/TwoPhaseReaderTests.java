@@ -138,6 +138,7 @@ import java.util.stream.IntStream;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.lessThan;
 
@@ -2723,12 +2724,23 @@ public class TwoPhaseReaderTests extends ESTestCase {
         FormatReadContext context,
         @Nullable Consumer<CloseableIterator<Page>> beforeIterate
     ) throws IOException {
+        return readAllPagesWithContext(reader, obj, context, beforeIterate, Integer.MAX_VALUE);
+    }
+
+    /** Pulls at most {@code maxPages}, as a driver whose downstream {@code LIMIT} is met stops pulling. */
+    private List<Page> readAllPagesWithContext(
+        ParquetFormatReader reader,
+        StorageObject obj,
+        FormatReadContext context,
+        @Nullable Consumer<CloseableIterator<Page>> beforeIterate,
+        int maxPages
+    ) throws IOException {
         List<Page> pages = new ArrayList<>();
         try (CloseableIterator<Page> it = reader.read(obj, context)) {
             if (beforeIterate != null) {
                 beforeIterate.accept(it);
             }
-            while (it.hasNext()) {
+            while (pages.size() < maxPages && it.hasNext()) {
                 pages.add(it.next());
             }
             return pages;
@@ -4756,14 +4768,20 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private static final int SKIP_ROW_ROWS = 9_000;
+    private static final int SKIP_ROW_RG_ROWS = 3_000;
 
     /** Rows whose declared-long {@code x} is unparseable: every 7th, plus the whole second batch of 500. */
     private static boolean skipRowBadX(int row) {
         return row % 7 == 0 || (row >= 500 && row < 1_000);
     }
 
+    /** Every 3rd row, but none in the third row group, which the statistics then prune. */
     private static boolean skipRowKeep(int row) {
-        return row % 3 == 0;
+        return row % 3 == 0 && row < 2 * SKIP_ROW_RG_ROWS;
+    }
+
+    private static long skipRowBadXBefore(int end) {
+        return IntStream.range(0, end).filter(TwoPhaseReaderTests::skipRowBadX).count();
     }
 
     private byte[] buildSkipRowFixture() throws IOException {
@@ -4777,7 +4795,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
             .as(LogicalTypeAnnotation.stringType())
             .named("label")
             .named("skip_row_pushdown_schema");
-        return buildThreeRgStagedFixture(schema, SKIP_ROW_ROWS, 3_000, 500, null, i -> {
+        return buildThreeRgStagedFixture(schema, SKIP_ROW_ROWS, SKIP_ROW_RG_ROWS, 500, null, i -> {
             Group g = new SimpleGroupFactory(schema).newGroup();
             g.add("keep", skipRowKeep(i) ? 1L : 0L);
             g.add("x", skipRowBadX(i) ? "bad_" + i : String.valueOf(i));
@@ -4797,6 +4815,17 @@ public class TwoPhaseReaderTests extends ESTestCase {
         ErrorPolicy policy,
         int rowLimit,
         AtomicReference<OptimizedParquetColumnIterator> iterRef
+    ) throws IOException {
+        return readSkipRowPushed(data, nativeAsync, policy, rowLimit, iterRef, Integer.MAX_VALUE);
+    }
+
+    private List<Long> readSkipRowPushed(
+        byte[] data,
+        boolean nativeAsync,
+        ErrorPolicy policy,
+        int rowLimit,
+        AtomicReference<OptimizedParquetColumnIterator> iterRef,
+        int maxPages
     ) throws IOException {
         ReferenceAttribute keepAttr = new ReferenceAttribute(Source.EMPTY, "keep", DataType.LONG);
         List<Attribute> schemaAttrs = List.of(
@@ -4820,7 +4849,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
             reader,
             new CountingStorageObject(data, nativeAsync),
             context,
-            it -> iterRef.set((OptimizedParquetColumnIterator) it)
+            it -> iterRef.set((OptimizedParquetColumnIterator) it),
+            maxPages
         );
         List<Long> xs = new ArrayList<>();
         try {
@@ -4877,12 +4907,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     /**
-     * Every failed row is charged to {@code max_errors} once, including those the filter rejects too: the budget is
-     * exactly the bad-row count, and one less trips it.
+     * Every failed row the reader reaches is charged to {@code max_errors} once, including those the filter rejects
+     * too; the bad rows in the pruned third row group are never decoded, so never charged. The budget is exactly the
+     * bad-row count of the first two row groups, and one less trips it.
      */
     public void testSkipRowPushedFilterChargesDroppedRowsToBudget() throws Exception {
         byte[] data = buildSkipRowFixture();
-        long bad = IntStream.range(0, SKIP_ROW_ROWS).filter(TwoPhaseReaderTests::skipRowBadX).count();
+        long bad = skipRowBadXBefore(2 * SKIP_ROW_RG_ROWS);
         for (boolean nativeAsync : new boolean[] { false, true }) {
             String what = "nativeAsync=" + nativeAsync;
             List<Long> xs = readSkipRowPushed(
@@ -4899,6 +4930,39 @@ public class TwoPhaseReaderTests extends ESTestCase {
             );
             assertThat(what, e.getMessage(), containsString("dropped rows"));
         }
+    }
+
+    /**
+     * Under {@code skip_row} a query {@code LIMIT} does not reach the reader ({@code sourceReaderRowLimit} is
+     * {@code NO_LIMIT}): the driver stops pulling pages once it is met, and only the bad rows decoded by then are
+     * charged. Single-phase decodes one batch per page; two-phase decodes phase 1 over the whole row group before its
+     * first page. So a {@code LIMIT 50} met by the first page is charged the first batch's bad rows, or the first row
+     * group's, never those of the rest of the file.
+     */
+    public void testSkipRowPushedFilterQueryLimitChargesDecodedRowsOnly() throws Exception {
+        byte[] data = buildSkipRowFixture();
+        ErrorPolicy firstBatch = new ErrorPolicy(skipRowBadXBefore(500), false);
+        ErrorPolicy firstRowGroup = new ErrorPolicy(skipRowBadXBefore(SKIP_ROW_RG_ROWS), false);
+        for (boolean nativeAsync : new boolean[] { false, true }) {
+            String what = "nativeAsync=" + nativeAsync;
+            ErrorPolicy enough = nativeAsync ? firstRowGroup : firstBatch;
+            List<Long> xs = readSkipRowPushed(data, nativeAsync, enough, FormatReader.NO_LIMIT, new AtomicReference<>(), 1);
+            assertThat(what, xs.size(), greaterThanOrEqualTo(50));
+            assertEquals(what, expectedSkipRowX(xs.size()), xs);
+            // The whole read needs more than the first row group's; two-phase's first page needs all of those.
+            assertSkipRowBudgetTrips(data, nativeAsync, firstRowGroup, Integer.MAX_VALUE);
+            if (nativeAsync) {
+                assertSkipRowBudgetTrips(data, true, firstBatch, 1);
+            }
+        }
+    }
+
+    private void assertSkipRowBudgetTrips(byte[] data, boolean nativeAsync, ErrorPolicy policy, int maxPages) {
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> readSkipRowPushed(data, nativeAsync, policy, FormatReader.NO_LIMIT, new AtomicReference<>(), maxPages)
+        );
+        assertThat("nativeAsync=" + nativeAsync, e.getMessage(), containsString("dropped rows"));
     }
 
     private static Literal longLiteral(long value) {

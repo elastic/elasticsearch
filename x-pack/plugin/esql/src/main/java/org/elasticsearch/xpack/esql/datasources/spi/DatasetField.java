@@ -8,12 +8,15 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -32,7 +35,8 @@ import java.util.TreeMap;
  */
 public record DatasetField(String name, Kind kind, DataType dataType, boolean nullable, Map<String, DatasetField> children)
     implements
-        SchemaField<DatasetField> {
+        SchemaField<DatasetField>,
+        ChildTypes {
 
     public enum Kind {
         VALUE,
@@ -120,26 +124,61 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
     }
 
-    /**
-     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
-     * value inside the struct {@code price}. A path has more than one of them when a field has a dot in its name, as
-     * {@code a.b} next to {@code b} inside {@code a}.
-     */
-    public SortedMap<String, List<DatasetField>> leaves() {
-        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
-        collectLeaves("", leaves);
-        return leaves;
+    /** Whether this is a list whose element is a struct, which is the list a query can expand. */
+    public boolean isListOfStructs() {
+        DatasetField element = element();
+        return element != null && element.kind == Kind.STRUCT;
     }
 
-    private void collectLeaves(String prefix, SortedMap<String, List<DatasetField>> leaves) {
+    /**
+     * The fields below one element of a list of structs, and none for any other field: the values, lists and maps by their
+     * dotted path below the element, going through structs only, as {@code price.amount} for a value inside the struct
+     * {@code price}. A path has more than one field when a field has a dot in its name, as {@code a.b} next to {@code b}
+     * inside {@code a}.
+     */
+    public SortedMap<String, List<DatasetField>> childFields() {
+        if (isListOfStructs() == false) {
+            return Collections.emptySortedMap();
+        }
+        SortedMap<String, List<DatasetField>> childFields = new TreeMap<>();
+        element().collectChildFields("", childFields);
+        return childFields;
+    }
+
+    private void collectChildFields(String prefix, SortedMap<String, List<DatasetField>> childFields) {
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();
             if (child.kind == Kind.STRUCT) {
-                child.collectLeaves(path + ".", leaves);
+                child.collectChildFields(path + ".", childFields);
             } else {
-                leaves.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
+                childFields.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
             }
         }
+    }
+
+    /**
+     * The type of the child at {@code path} below one element of a list of structs. A path that more than one field has is a
+     * child whose type cannot be told, which is {@link DataType#UNSUPPORTED}, as a list or a map below the element is.
+     */
+    @Override
+    @Nullable
+    public DataType childType(String path) {
+        return childType(childFields(), path);
+    }
+
+    /** {@link #childType(String)} from child fields that were already collected, see {@link #childFields}. */
+    @Nullable
+    public static DataType childType(SortedMap<String, List<DatasetField>> childFields, String path) {
+        List<DatasetField> fields = childFields.get(path);
+        if (fields == null) {
+            return null;
+        }
+        return fields.size() == 1 ? fields.getFirst().dataType() : DataType.UNSUPPORTED;
+    }
+
+    /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */
+    public String typeName() {
+        return kind == Kind.VALUE ? dataType.typeName() : kind.name().toLowerCase(Locale.ROOT);
     }
 
     /** This field under another name, with the same type, nullability and children. */

@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170329
+summary: Fence in-flight external listing cache loads
+type: bug

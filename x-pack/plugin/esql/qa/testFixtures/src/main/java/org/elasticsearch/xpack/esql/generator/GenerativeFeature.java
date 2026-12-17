@@ -26,6 +26,11 @@ public enum GenerativeFeature {
     SUBQUERIES,
 
     /**
+     * Exercise INNER and LEFT OUTER joins on a subquery or a bare index, with a field list in ON.
+     */
+    SUBQUERY_JOIN,
+
+    /**
      * Always prepend {@code SET unmapped_fields="load"} and force unmapped
      * fields to be loaded as keyword fields.
      */

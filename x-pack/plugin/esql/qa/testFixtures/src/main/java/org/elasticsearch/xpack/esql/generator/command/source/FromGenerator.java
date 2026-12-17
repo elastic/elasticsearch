@@ -43,6 +43,9 @@ public class FromGenerator implements CommandGenerator {
      */
     public static final String HAS_UNION_ALL = "hasUnionAll";
 
+    /** A concrete index matched by the first source, so a JOIN can sample keys with overlapping values. */
+    public static final String FIRST_INDEX = "firstIndex";
+
     /**
      * Context key for a {@code Map<String, Boolean>} that maps column names produced by any subquery in the FROM clause to their
      * {@code indexMapped} flag. When the same column name appears in multiple subqueries the flags are AND-ed together. Only present
@@ -133,13 +136,16 @@ public class FromGenerator implements CommandGenerator {
             }
             if (canHaveSubquery && hasViewInFrom == false && (i == 0 || randomDouble() < SUBQUERY_PROBABILITY)) {
                 SubqueryGenerator.SubqueryResult subResult = SubqueryGenerator.build(context, schema, executor);
-                result.append(subResult.queryText());
+                result.append('(').append(subResult.queryText()).append(')');
                 for (Column col : subResult.outputSchema()) {
                     subqueryColumns.merge(col.name(), col.indexMapped(), Boolean::logicalAnd);
                 }
                 hasSubquery = true;
             } else {
                 String idxName = availableIndices.get(randomIntBetween(0, availableIndices.size() - 1));
+                if (i == 0 && context.isFeatureEnabled(GenerativeFeature.SUBQUERY_JOIN)) {
+                    commandContext.put(FIRST_INDEX, idxName);
+                }
                 String pattern = indexPattern(idxName);
                 if (pattern.endsWith("*")) {
                     String prefix = pattern.substring(0, pattern.length() - 1);

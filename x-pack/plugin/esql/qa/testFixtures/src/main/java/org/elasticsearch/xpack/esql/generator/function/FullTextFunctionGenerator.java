@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.LimitByGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.LimitGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.MvExpandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -325,11 +326,16 @@ public final class FullTextFunctionGenerator {
         // column would return null and drop the whole WHERE, even when qstr/kql could have generated a valid clause.
         List<Supplier<String>> forms = new ArrayList<>();
         if (isMatchOnColumnsAllowed(previousCommands)) {
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
-                forms.add(() -> matchFunction(columns));
+            // JOIN payload columns cannot be searched, even as runtime strings. Restrict the choice to mapped
+            // left fields since renames can hide the origin of a materialized column.
+            List<Column> searchable = previousCommands.stream().anyMatch(c -> SubqueryJoinGenerator.SUBQUERY_JOIN.equals(c.commandName()))
+                ? columns.stream().filter(Column::indexMapped).toList()
+                : columns;
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchColumn)) {
+                forms.add(() -> matchFunction(searchable));
             }
-            if (columns.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
-                forms.add(() -> matchPhraseFunction(columns));
+            if (searchable.stream().anyMatch(FullTextFunctionGenerator::isMatchPhraseColumn)) {
+                forms.add(() -> matchPhraseFunction(searchable));
             }
         }
         if (isQstrKqlAllowed(previousCommands)) {

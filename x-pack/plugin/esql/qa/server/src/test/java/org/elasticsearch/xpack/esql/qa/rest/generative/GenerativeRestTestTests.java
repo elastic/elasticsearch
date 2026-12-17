@@ -14,6 +14,9 @@ import org.elasticsearch.xpack.esql.generator.GenerativeFeature;
 import org.elasticsearch.xpack.esql.generator.QueryExecuted;
 import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.FillNullGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
+import org.elasticsearch.xpack.esql.generator.function.FullTextFunctionGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 
 import java.util.List;
@@ -282,6 +285,28 @@ public class GenerativeRestTestTests extends ESTestCase {
         assertTrue("mapped non-metadata underscore column stays mapped", mapped.get("_mapped_keyword"));
         assertTrue("already-mapped underscore metadata column stays mapped", mapped.get("_index"));
         assertFalse("derived underscore column stays non-mapped", mapped.get("_foo"));
+    }
+
+    public void testFullTextAfterSubqueryJoinExcludesShadowedFieldsButKeepsLeftKey() {
+        GenerativeRestTest harness = new GenerativeRestTest() {
+            @Override
+            protected boolean supportsSourceFieldMapping() {
+                return false;
+            }
+        };
+        var from = new CommandGenerator.CommandDescription("from", FromGenerator.INSTANCE, "FROM logs", Map.of());
+        var join = new CommandGenerator.CommandDescription(
+            SubqueryJoinGenerator.SUBQUERY_JOIN,
+            SubqueryJoinGenerator.INSTANCE,
+            " | JOIN hosts ON id",
+            Map.of(SubqueryJoinGenerator.RIGHT_COLUMNS, List.of("name"))
+        );
+        var columns = List.of(new Column("id", "keyword", List.of()), new Column("name", "keyword", List.of()));
+        var mapped = harness.updateIndexMapped(columns, columns, join);
+        assertTrue(mapped.getFirst().indexMapped());
+        assertFalse(mapped.getLast().indexMapped());
+        assertNull(FullTextFunctionGenerator.fullTextFunction(List.of(mapped.getLast()), List.of(from, join)));
+        assertNotNull(FullTextFunctionGenerator.fullTextFunction(mapped, List.of(from, join)));
     }
 
     private static String noMatches(String query, String pattern) {

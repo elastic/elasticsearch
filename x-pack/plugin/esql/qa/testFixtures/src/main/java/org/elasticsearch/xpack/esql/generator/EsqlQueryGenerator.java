@@ -33,6 +33,7 @@ import org.elasticsearch.xpack.esql.generator.command.pipe.RenameGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SampleGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.SortGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.StatsGenerator;
+import org.elasticsearch.xpack.esql.generator.command.pipe.SubqueryJoinGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.TimeSeriesStatsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UriPartsGenerator;
 import org.elasticsearch.xpack.esql.generator.command.pipe.UserAgentGenerator;
@@ -147,6 +148,19 @@ public class EsqlQueryGenerator {
         Stream.of(TimeSeriesStatsGenerator.INSTANCE)
     ).toList();
 
+    // Exercise key and payload transformations on both sides of a JOIN without introducing additional branches or joins.
+    private static final List<CommandGenerator> JOIN_PIPE_COMMANDS = List.of(
+        DropGenerator.INSTANCE,
+        EvalGenerator.INSTANCE,
+        KeepGenerator.INSTANCE,
+        LimitGenerator.INSTANCE,
+        MvExpandGenerator.INSTANCE,
+        RenameGenerator.INSTANCE,
+        SortGenerator.INSTANCE,
+        StatsGenerator.INSTANCE,
+        WhereGenerator.INSTANCE
+    );
+
     public static CommandGenerator sourceCommand() {
         return randomFrom(SOURCE_COMMANDS);
     }
@@ -206,7 +220,15 @@ public class EsqlQueryGenerator {
             if (executor.currentSchema().isEmpty()) {
                 break;
             }
-            commandGenerator = isTimeSeries && canGenerateTimeSeries ? randomMetricsPipeCommandGenerator() : randomPipeCommandGenerator();
+            if (context.isFeatureEnabled(GenerativeFeature.SUBQUERY_JOIN)) {
+                commandGenerator = j == 0 && context.isWithinASubquery() == false
+                    ? SubqueryJoinGenerator.INSTANCE
+                    : randomFrom(JOIN_PIPE_COMMANDS);
+            } else {
+                commandGenerator = isTimeSeries && canGenerateTimeSeries
+                    ? randomMetricsPipeCommandGenerator()
+                    : randomPipeCommandGenerator();
+            }
             if (isTimeSeries) {
                 if (commandGenerator.equals(ForkGenerator.INSTANCE)) {
                     // don't fork with TS command until this is resolved: https://github.com/elastic/elasticsearch/issues/136927
@@ -226,6 +248,10 @@ public class EsqlQueryGenerator {
 
             desc = commandGenerator.generate(executor.previousCommands(), executor.currentSchema(), schema, queryExecutor, context);
             if (desc == CommandGenerator.EMPTY_DESCRIPTION) {
+                if (commandGenerator == SubqueryJoinGenerator.INSTANCE) {
+                    // With no compatible key this would just run another baseline pipeline.
+                    return;
+                }
                 continue;
             }
 

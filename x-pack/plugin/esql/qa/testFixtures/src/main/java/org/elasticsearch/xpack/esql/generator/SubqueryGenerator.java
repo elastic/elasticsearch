@@ -17,7 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Builds a parenthesized subquery suitable for embedding in another query, e.g. {@code (FROM idx)}.
+ * Builds a pipeline suitable for embedding in another query.
  * Each command is run incrementally against the cluster; the pipeline stops appending once a result has an empty schema,
  * but the empty-schema subquery is still returned. Inner exceptions propagate unless the executor considers them allowed.
  */
@@ -32,7 +32,7 @@ public final class SubqueryGenerator {
     public record SubqueryResult(String queryText, List<Column> outputSchema) {}
 
     /**
-     * Returns a parenthesized subquery and its output schema.
+     * Returns the subquery body and its output schema so the caller can append a projection before enclosing it in parentheses.
      * Throws {@link AllowedGeneratorFailureException} if the inner pipeline failed with an allowed/known error
      * (as judged by {@link QueryExecutor#isAllowedFailure}), so callers can detect and propagate the
      * allowed-failure signal rather than silently swallowing it.
@@ -52,7 +52,7 @@ public final class SubqueryGenerator {
             logger.warn(() -> "Subquery generation failed for inner query [" + last.query() + "]", last.exception());
             throw ExceptionsHelper.convertToRuntime(last.exception());
         }
-        return new SubqueryResult("(" + last.query() + ")", inner.currentSchema());
+        return new SubqueryResult(last.query(), inner.currentSchema());
     }
 
     /**
@@ -77,9 +77,14 @@ public final class SubqueryGenerator {
             int depth = lastResult == null ? 0 : lastResult.depth();
             QueryExecuted result = queryExecutor.execute(fullQuery, depth);
             lastResult = result;
-            if (result.exception() != null || result.outputSchema() == null || result.outputSchema().isEmpty()) {
+            if (result.exception() != null) {
                 // Stop appending, but keep the last good schema (the columns the failing command operated on) so the
                 // allowed-failure check can resolve non-index-mapped fields, instead of being handed an empty schema.
+                continueExecuting = false;
+                return;
+            }
+            if (result.outputSchema() == null || result.outputSchema().isEmpty()) {
+                currentSchema = List.of();
                 continueExecuting = false;
                 return;
             }

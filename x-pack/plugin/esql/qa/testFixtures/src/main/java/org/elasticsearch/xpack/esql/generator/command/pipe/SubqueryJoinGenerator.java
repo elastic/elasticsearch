@@ -1,0 +1,175 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.generator.command.pipe;
+
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.generator.AllowedGeneratorFailureException;
+import org.elasticsearch.xpack.esql.generator.Column;
+import org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator;
+import org.elasticsearch.xpack.esql.generator.GenerationContext;
+import org.elasticsearch.xpack.esql.generator.QueryExecuted;
+import org.elasticsearch.xpack.esql.generator.QueryExecutor;
+import org.elasticsearch.xpack.esql.generator.SubqueryGenerator;
+import org.elasticsearch.xpack.esql.generator.command.CommandGenerator;
+import org.elasticsearch.xpack.esql.generator.command.source.FromGenerator;
+import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import static org.elasticsearch.test.ESTestCase.randomBoolean;
+import static org.elasticsearch.test.ESTestCase.randomFrom;
+import static org.elasticsearch.test.ESTestCase.randomIntBetween;
+import static org.elasticsearch.test.ESTestCase.randomSubsetOf;
+import static org.elasticsearch.xpack.esql.generator.EsqlQueryGenerator.quote;
+
+/**
+ * Generates field-list joins against an independently generated pipeline or a bare index. Prefer shared names so that
+ * related inputs can actually match, but also exercise unrelated schemas by aliasing compatible left columns.
+ */
+public class SubqueryJoinGenerator implements CommandGenerator {
+
+    public static final CommandGenerator INSTANCE = new SubqueryJoinGenerator();
+    public static final String SUBQUERY_JOIN = "subquery join";
+    public static final String RIGHT_COLUMNS = "rightColumns";
+    private static final String EXPECTED_COLUMNS = "expectedColumns";
+    private static final String INNER_KEYS = "innerKeys";
+
+    @Override
+    public CommandDescription generate(
+        List<CommandDescription> previousCommands,
+        List<Column> previousOutput,
+        QuerySchema schema,
+        QueryExecutor executor,
+        GenerationContext context
+    ) {
+        if (context.isWithinASubquery()
+            || schema.baseIndices().isEmpty()
+            || previousOutput.stream().noneMatch(SubqueryJoinGenerator::usable)) {
+            return EMPTY_DESCRIPTION;
+        }
+        if (randomBoolean()) {
+            var subquery = SubqueryGenerator.build(context, schema, executor);
+            return joinSubquery(previousOutput, subquery.queryText(), subquery.outputSchema());
+        }
+        String index = previousCommands.isEmpty() == false
+            && previousCommands.getFirst().context().get(FromGenerator.FIRST_INDEX) instanceof String first
+                ? first
+                : randomFrom(schema.baseIndices());
+        QueryExecuted probe = executor.execute("FROM " + index + " | LIMIT 0", 0);
+        if (probe.exception() != null) {
+            if (executor.isAllowedFailure(probe, List.of(), List.of())) {
+                throw new AllowedGeneratorFailureException(probe.query(), probe.exception());
+            }
+            throw ExceptionsHelper.convertToRuntime(probe.exception());
+        }
+        if (probe.outputSchema().stream().allMatch(SubqueryJoinGenerator::usable)) {
+            return join(previousOutput, index, probe.outputSchema());
+        }
+        return joinSubquery(previousOutput, "FROM " + index, probe.outputSchema());
+    }
+
+    CommandDescription joinSubquery(List<Column> left, String query, List<Column> right) {
+        // Wildcard sources can be very wide and include columns a hash join cannot return, such as ranges.
+        List<Column> projected = right.stream().filter(SubqueryJoinGenerator::usable).toList();
+        if (projected.isEmpty()) {
+            return EMPTY_DESCRIPTION;
+        }
+        if (projected.size() > 8) {
+            projected = randomSubsetOf(8, projected);
+        }
+        String keep = projected.stream().map(Column::name).map(EsqlQueryGenerator::quote).collect(Collectors.joining(", "));
+        return join(left, "(" + query + " | KEEP " + keep + " | LIMIT 100)", projected);
+    }
+
+    private static boolean usable(Column column) {
+        DataType type = DataType.fromTypeName(column.type());
+        return EsqlQueryGenerator.fieldCanBeUsed(column) && type != null && AbstractInSubqueryJoin.isSubqueryJoinUnsupported(type) == false;
+    }
+
+    private static boolean compatible(Column left, Column right) {
+        DataType l = DataType.fromTypeName(left.type());
+        DataType r = DataType.fromTypeName(right.type());
+        return l.noText() == r.noText() || (l.isNumeric() && r.isNumeric());
+    }
+
+    CommandDescription join(List<Column> left, String target, List<Column> right) {
+        List<Column> candidates = left.stream().filter(SubqueryJoinGenerator::usable).toList();
+        Map<String, String> matches = new LinkedHashMap<>();
+        for (Column column : right) {
+            if (usable(column) == false) {
+                continue;
+            }
+            List<Column> compatible = candidates.stream().filter(c -> compatible(c, column)).toList();
+            if (compatible.stream().anyMatch(c -> c.name().equals(column.name()))) {
+                matches.put(column.name(), column.name());
+            } else if (compatible.isEmpty() == false && left.stream().noneMatch(c -> c.name().equals(column.name()))) {
+                matches.put(column.name(), randomFrom(compatible).name());
+            }
+        }
+        if (matches.isEmpty()) {
+            return EMPTY_DESCRIPTION;
+        }
+
+        List<String> keys = randomSubsetOf(randomIntBetween(1, Math.min(3, matches.size())), matches.keySet());
+        List<String> expected = new ArrayList<>(left.stream().map(Column::name).toList());
+        StringBuilder command = new StringBuilder();
+        for (String key : keys) {
+            String source = matches.get(key);
+            if (source.equals(key) == false) {
+                command.append(" | EVAL ").append(quote(key)).append(" = ").append(quote(source));
+                expected.add(key);
+            }
+        }
+        boolean inner = randomBoolean();
+        String keyword = inner ? randomFrom("JOIN", "INNER JOIN") : randomFrom("LEFT JOIN", "LEFT OUTER JOIN");
+        command.append(" | ").append(keyword).append(" ").append(target).append(" ON ");
+        command.append(keys.stream().map(EsqlQueryGenerator::quote).collect(Collectors.joining(", ")));
+
+        List<String> payload = right.stream().map(Column::name).filter(name -> keys.contains(name) == false).toList();
+        expected.removeAll(payload);
+        expected.addAll(payload);
+        return new CommandDescription(
+            SUBQUERY_JOIN,
+            this,
+            command.toString(),
+            Map.of(RIGHT_COLUMNS, payload, EXPECTED_COLUMNS, expected, INNER_KEYS, inner ? keys : List.of())
+        );
+    }
+
+    @Override
+    public ValidationResult validateOutput(
+        List<CommandDescription> previousCommands,
+        CommandDescription command,
+        List<Column> previousColumns,
+        List<List<Object>> previousOutput,
+        List<Column> columns,
+        List<List<Object>> output
+    ) {
+        if (command == EMPTY_DESCRIPTION) {
+            return VALIDATION_OK;
+        }
+        List<String> actual = columns.stream().map(Column::name).toList();
+        List<?> expected = (List<?>) command.context().get(EXPECTED_COLUMNS);
+        if (expected.equals(actual) == false) {
+            return new ValidationResult(false, "Expected JOIN columns " + expected + ", got " + actual);
+        }
+        // Row counts can change between executions, but a null key can never match.
+        for (Object key : (List<?>) command.context().get(INNER_KEYS)) {
+            int position = actual.indexOf(key);
+            if (output.stream().anyMatch(row -> row.get(position) == null)) {
+                return new ValidationResult(false, "INNER JOIN returned a null key [" + key + "]");
+            }
+        }
+        return VALIDATION_OK;
+    }
+}

@@ -683,6 +683,23 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         };
     }
 
+    /**
+     * The limit pushed into a scan that expands counts file rows, each of which gives at least one row, so the read is shaped
+     * as without the expansion, and a limit above the scan observes the rows it gives.
+     */
+    public void testScanThatExpandsIsShapedByItsFileRows() {
+        ExternalSourceExec scan = scanThatExpandsItems().withPushedLimit(5);
+        for (boolean reducing : List.of(true, false)) {
+            assertEquals(
+                LocalExecutionPlanner.externalScanShape(scan.withExpandedColumns(List.of()), 4, reducing, true, 1000, 8),
+                LocalExecutionPlanner.externalScanShape(scan, 4, reducing, true, 1000, 8)
+            );
+        }
+        LimitExec limit = new LimitExec(Source.EMPTY, scan, new Literal(Source.EMPTY, 5, DataType.INTEGER), null);
+        assertTrue(LocalExecutionPlanner.hasObservedExternalLimit(limit, scan));
+        assertFalse(LocalExecutionPlanner.isReducingExternalScan(limit));
+    }
+
     public void testNoThresholdOnAFieldOfAnExpandedColumn() {
         ExternalSourceExec scan = scanThatExpandsItems();
         assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));

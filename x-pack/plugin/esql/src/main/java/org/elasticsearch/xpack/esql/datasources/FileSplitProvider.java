@@ -3280,6 +3280,7 @@ public class FileSplitProvider implements SplitProvider {
                         }
                     }
                     if (warmPager != null && ctx.resume() == null) {
+                        Releasables.close(warmPager);
                         return null;
                     }
                     throw e;

@@ -149,7 +149,7 @@
       ]
     },
     {
-      "description": "Catalog minor updates: raised on main with auto-backport and owner approval; release branches only receive patch updates. Own branch prefix keeps minor updates out of grouped PRs of other update types, so labels never mix.",
+      "description": "Catalog minor updates: raised on main with auto-backport to all active branches once the code owner approves (remove the branches:all-active label to skip a backport); release branches only receive patch updates. Own branch prefix keeps minor updates out of grouped PRs of other update types, so labels never mix.",
       "matchFileNames": [
         "gradle/libs.versions.toml"
       ],
@@ -160,6 +160,7 @@
         ">non-issue",
         ":Delivery/Build",
         "Team:Core/Infra",
+        "branches:all-active",
         "auto-backport"
       ],
       "additionalBranchPrefix": "catalog-minor-"

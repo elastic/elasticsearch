@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -356,6 +357,29 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         PhysicalPlan refused = fragmentPlan(analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5"));
         assertThat(refused.collect(DatasetNestedExpandExec.class), hasSize(1));
         assertSame(refused, applyRule(refused));
+    }
+
+    /**
+     * The scan below already expands {@code tags}. Moving {@code items} into it would replace {@code tags}, so the plan stays
+     * as it is.
+     */
+    public void testScanThatAlreadyExpandsIsLeftAlone() {
+        DatasetField tags = ExpandedColumnsFixtures.listOfStructs("tags", "code", DataType.KEYWORD);
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///ds.parquet",
+            "parquet",
+            List.of(
+                new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD),
+                new ReferenceAttribute(Source.EMPTY, "tags.code", DataType.KEYWORD),
+                DatasetExpansionFixtures.itemsColumn()
+            ),
+            Map.of(),
+            Map.of(),
+            null
+        ).withExpandedColumns(List.of(tags));
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        assertSame(plan, applyRule(plan));
     }
 
     /**

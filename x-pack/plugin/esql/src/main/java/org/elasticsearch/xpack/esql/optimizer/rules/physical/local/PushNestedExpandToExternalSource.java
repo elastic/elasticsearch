@@ -124,6 +124,10 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
      */
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
+        // Adding this column would replace the columns the scan already expands
+        if (scan.expandedColumns().isEmpty() == false) {
+            return null;
+        }
         Map<String, String> renames = scan.declaredReadSpec().renames();
         DatasetField field = expand.column().field();
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));

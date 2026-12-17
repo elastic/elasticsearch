@@ -208,7 +208,7 @@ public class Verifier {
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
-        checkNestedAnyNotOverDataset(plan, failures);
+        checkNestedAnyOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -347,21 +347,29 @@ public class Verifier {
     }
 
     /**
-     * A dataset cannot run a bound {@code NESTED_ANY} yet. This is the only place that refuses it, so enabling it removes one
-     * check. A predicate over an index is not refused because a dataset sits elsewhere in the plan: only the rows the predicate
-     * reads count, not the right side of a subquery.
+     * A bound {@code NESTED_ANY} over a dataset runs in the reader alone, which only a {@code WHERE} pushed to the dataset
+     * reaches, so outside one it is refused here rather than left to evaluate over rows that carry no elements. The push
+     * itself is planned in {@code PushFiltersToSource}, which refuses a predicate the reader does not answer whole, and
+     * {@code PhysicalVerifier} refuses one that reached no reader at all. A predicate over an index is not refused because a
+     * dataset sits elsewhere in the plan: only the rows the predicate reads count, not the right side of a subquery.
      */
-    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+    private static void checkNestedAnyOverDataset(LogicalPlan plan, Failures failures) {
         plan.forEachDown(node -> {
-            if (NestedPredicate.usedBy(node)
-                && node.children()
+            if (NestedPredicate.usedBy(node) == false
+                || node.children()
                     .stream()
-                    .anyMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
-                node.forEachExpression(
-                    NestedPredicate.class,
-                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
-                );
+                    .noneMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
+                return;
             }
+            if (node instanceof Filter) {
+                return;
+            }
+            node.forEachExpression(
+                NestedPredicate.class,
+                predicate -> failures.add(
+                    fail(predicate, "NESTED_ANY over a dataset is only supported in WHERE; move it into a WHERE command")
+                )
+            );
         });
     }
 

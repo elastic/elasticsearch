@@ -15,6 +15,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.compute.operator.PlanTimeProfile;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.core.Tuple;
@@ -55,6 +56,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.datasources.DatasetRewriter;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
+import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.dsltranslate.RequestFilterRewriter;
 import org.elasticsearch.xpack.esql.enrich.LookupFromIndexService;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
@@ -272,6 +274,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private AliasFilter aliasFilter;
         private ProjectMetadata datasetMetadata;
         private ExternalSourceResolution externalSourceResolution = ExternalSourceResolution.EMPTY;
+        private FormatReaderRegistry formatReaderRegistry;
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
@@ -424,6 +427,17 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public ExternalSourceResolution externalSourceResolution() {
             return externalSourceResolution;
+        }
+
+        /**
+         * The formats a dataset leaf's pushdown is read from, as {@code ComputeService} hands them to
+         * {@code PlannerUtils#localPlan}. Without it the local rules have no pushdown to offer an
+         * {@link org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec}, so every filter over a dataset stays in its
+         * {@code FilterExec} and a plan that depends on the push cannot be recorded. Pair it with {@link #datasetMetadata}.
+         */
+        public TestBuilder formatReaderRegistry(FormatReaderRegistry formatReaderRegistry) {
+            this.formatReaderRegistry = formatReaderRegistry;
+            return this;
         }
 
         /**
@@ -651,7 +665,8 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
-                flags
+                flags,
+                formatReaderRegistry
             );
         }
 
@@ -801,7 +816,8 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
-        EsqlFlags flags
+        EsqlFlags flags,
+        @Nullable FormatReaderRegistry formatReaderRegistry
     ) {
 
         private List<Tuple<Stage, TestResult>> doTests() throws IOException {
@@ -1059,15 +1075,26 @@ public abstract class GoldenTestCase extends ESTestCase {
         }
 
         private PhysicalPlan localOptimize(PhysicalPlan plan, Configuration conf) {
-            PhysicalPlan localPlan = PlannerUtils.localPlan(
-                PlannerSettings.DEFAULTS,
-                new EsqlFlags(false),
-                conf,
-                conf.newFoldContext(),
-                plan,
-                searchStats,
-                new PlanTimeProfile()
-            );
+            PhysicalPlan localPlan = formatReaderRegistry == null
+                ? PlannerUtils.localPlan(
+                    PlannerSettings.DEFAULTS,
+                    new EsqlFlags(false),
+                    conf,
+                    conf.newFoldContext(),
+                    plan,
+                    searchStats,
+                    new PlanTimeProfile()
+                )
+                : PlannerUtils.localPlan(
+                    PlannerSettings.DEFAULTS,
+                    new EsqlFlags(false),
+                    conf,
+                    conf.newFoldContext(),
+                    plan,
+                    searchStats,
+                    formatReaderRegistry,
+                    new PlanTimeProfile()
+                );
             assertTrue(
                 "[" + MetadataAttribute.TIMESERIES + "] is loaded per document below a time-series aggregation:\n" + localPlan,
                 checkTimeSeriesMetadataLoadOncePerTimeSeries(localPlan)

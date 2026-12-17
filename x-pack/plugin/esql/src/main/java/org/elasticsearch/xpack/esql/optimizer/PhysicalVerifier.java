@@ -11,11 +11,14 @@ import org.elasticsearch.xpack.esql.capabilities.PostPhysicalOptimizationVerific
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -81,6 +84,10 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
             }
         });
 
+        if (isLocal) {
+            checkNestedPredicatesReachedTheSource(optimizedPlan, failures);
+        }
+
         if (isLocal == false) {
             checkDocumentsLeaveTheirNodeOnlyForAFetch(optimizedPlan, failures);
             checkFetchesReadDocumentsThatLeftTheirNode(optimizedPlan, failures);
@@ -106,6 +113,39 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                     );
                 }
             }
+        });
+    }
+
+    /**
+     * A {@code NESTED_ANY} over a dataset's list column is answered by the reader alone, so one left in the plan after the
+     * local rules ran reached no reader and would evaluate over rows that carry no elements. {@code PushFiltersToSource}
+     * refuses the filter it plans; this catches the predicate no rule put over a source, as a command between the dataset and
+     * the {@code WHERE} leaves. A predicate bound over an index reads its children through {@link FieldAttribute} inputs and
+     * is evaluated where it stands, so it is not refused here.
+     */
+    private static void checkNestedPredicatesReachedTheSource(PhysicalPlan plan, Failures failures) {
+        plan.forEachDown(node -> {
+            if (node instanceof ExternalSourceExec) {
+                return;
+            }
+            ExternalSourceExec[] source = new ExternalSourceExec[1];
+            node.forEachDown(ExternalSourceExec.class, external -> source[0] = external);
+            if (source[0] == null) {
+                return;
+            }
+            node.forEachExpression(NestedPredicate.class, predicate -> {
+                if (predicate.inputs().stream().noneMatch(FieldAttribute.class::isInstance)) {
+                    failures.add(
+                        fail(
+                            node,
+                            "NESTED_ANY over [{}] cannot be pushed to the [{}] source: remove the commands between the dataset "
+                                + "and the WHERE that holds it",
+                            predicate.path(),
+                            source[0].sourceType()
+                        )
+                    );
+                }
+            });
         });
     }
 

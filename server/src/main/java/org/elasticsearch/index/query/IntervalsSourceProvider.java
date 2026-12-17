@@ -1637,7 +1637,7 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
-            // the filter needs all intervals of its source, so it does not group alternatives, see getSizedSource
+            // the filter needs all intervals of its source, so it does not group alternatives, see getUngroupedSource
             return new BetweenIntervalsSource(
                 source.getUngroupedSource(context, fieldType),
                 startPosition == null ? 0 : startPosition,

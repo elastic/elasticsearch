@@ -260,7 +260,12 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
             leaf.reader().storedFields().document(segmentDocID, fields);
         }
         final BytesReference source = fields.source() != null && fields.source().length() > 0
-            ? addSyntheticFields(Source.fromBytes(fields.source()), segmentDocID).internalSourceRef()
+            ? addSyntheticFields(
+                Source.fromBytes(fields.source()),
+                segmentDocID,
+                // _recovery_source is the unfiltered original, so it keeps the key order that a filtered _source loses
+                parallelArray.hasRecoverySource[docIndex] == false && mappingLookup.storesFilteredSource()
+            ).internalSourceRef()
             : fields.source();
 
         String routing;
@@ -333,6 +338,13 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
 
     @Override
     protected Source addSyntheticFields(Source source, int segmentDocID) throws IOException {
+        return addSyntheticFields(source, segmentDocID, mappingLookup.storesFilteredSource());
+    }
+
+    /**
+     * @param sourceIsFiltered whether {@code source} was filtered by the mapping as it was indexed, which loses the order of its keys
+     */
+    private Source addSyntheticFields(Source source, int segmentDocID, boolean sourceIsFiltered) throws IOException {
         if (syntheticVectorPatchLoaderLeaf == null) {
             return super.addSyntheticFields(source, segmentDocID);
         }
@@ -341,7 +353,7 @@ public final class LuceneChangesSnapshot extends SearchBasedChangesSnapshot {
         if (patches.size() == 0) {
             return super.addSyntheticFields(source, segmentDocID);
         }
-        var newSource = mappingLookup.applySyntheticVectors(source, patches);
+        var newSource = SourceLoader.applySyntheticVectors(source, patches, sourceIsFiltered);
         return super.addSyntheticFields(newSource, segmentDocID);
     }
 

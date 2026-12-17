@@ -21,7 +21,6 @@ import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
 import org.elasticsearch.inference.InferenceService;
 import org.elasticsearch.search.NestedDocuments;
-import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceFilter;
 
 import java.util.ArrayList;
@@ -776,14 +775,6 @@ public final class MappingLookup {
     public boolean storesFilteredSource() {
         SourceFieldMapper source = mapping.getMetadataMapperByClass(SourceFieldMapper.class);
         return isSourceEnabled && isSourceSynthetic == false && source != null && source.isComplete() == false;
-    }
-
-    /**
-     * Adds the vectors in {@code patches} back to {@code source}, a document read from the stored {@code _source} of this index.
-     * Unlike calling {@link SourceLoader#applySyntheticVectors} directly, this knows from the mapping whether that source was filtered.
-     */
-    public Source applySyntheticVectors(Source source, List<SourceLoader.SyntheticVectorPatch> patches) {
-        return SourceLoader.applySyntheticVectors(source, patches, storesFilteredSource());
     }
 
     private SourceFilter removeExcludedSyntheticVectorFields(@Nullable SourceFilter filter) {

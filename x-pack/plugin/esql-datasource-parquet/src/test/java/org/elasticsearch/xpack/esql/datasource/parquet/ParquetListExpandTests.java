@@ -97,6 +97,7 @@ import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
@@ -781,6 +782,51 @@ public class ParquetListExpandTests extends ESTestCase {
                 // The row is counted in the file; the row group among those this read covers, as for a list column.
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("row group [" + (start == 0 ? 2 : 1) + "]: "));
             }
+        }
+    }
+
+    /**
+     * A damaged list fails the same way wherever the read finds it: when the row group is opened, when a batch is cut, when
+     * its children are read, and when a row goes on in the next batch.
+     */
+    public void testMalformedListFailsTheSameFromEveryCall() throws IOException {
+        String counts = "[items.s] has [2] entries in the row group after row [0] where [items.x] has [3]";
+        assertMalformedFrom("startRowGroup", counts, "s", 2, 2, 1, 1, 1);
+        assertMalformedFrom("nextBatch", "[items.x] has more than the [2] rows of the row group after row [0]", "x", 2, 2, 1, 1, 1, 1);
+        String lengths = "[items.s] and [items.x] have different numbers of elements in row [1]";
+        assertMalformedFrom("emit", lengths, "s", 3, 2, 3, 1, 3, 2, 1);
+        assertMalformedFrom("restOfLastRow", lengths, "s", 2, 40, 20, 20, 40);
+    }
+
+    /**
+     * @param site    the method of the read that finds the damage
+     * @param lengths the lengths of the lists of the file's {@code baseRows} rows, then of the rows the {@code leaf} is from
+     */
+    private void assertMalformedFrom(String site, String what, String leaf, int baseRows, int... lengths) throws IOException {
+        Elem elem = new Elem(1L, "a");
+        List<List<Elem>> base = new ArrayList<>();
+        List<List<Elem>> donor = new ArrayList<>();
+        for (int i = 0; i < lengths.length; i++) {
+            (i < baseRows ? base : donor).add(Collections.nCopies(lengths[i], elem));
+        }
+        byte[] file = spliceLeaf(write("standard", base, 20_000, 100, i -> "c"), write("standard", donor, 20_000, 100, i -> "c"), leaf);
+        StorageObject storage = storage(file);
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+            FormatReadContext ctx = contextBuilder(List.of("id", "items.x", "items.s"), 16).errorPolicy(policy).build();
+            Exception e = expectThrows(Exception.class, () -> read(reader(X, S), storage, ctx));
+            String where = "in file [" + storage.path().objectName() + "]";
+            assertEquals(
+                site,
+                "Failed to expand [items] at row group [1] "
+                    + where
+                    + ": Malformed Parquet LIST column [items] "
+                    + where
+                    + " row group [1]: "
+                    + what,
+                e.getMessage()
+            );
+            assertEquals(site, ListExpansionException.class, e.getClass());
+            assertThat(site, Arrays.stream(e.getCause().getStackTrace()).map(StackTraceElement::getMethodName).toList(), hasItem(site));
         }
     }
 

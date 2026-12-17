@@ -87,9 +87,9 @@ final class RowExpansion implements RowEmitter {
 
     @Override
     public Rows startRowGroup(PageReadStore rowGroup, int ordinal, long firstRow, boolean allPages) {
-        return new ExpandedRows(
-            ordinal,
-            new ListExpander(
+        ListExpander expander;
+        try {
+            expander = new ListExpander(
                 plan,
                 rowGroup::getPageReader,
                 allPages,
@@ -101,8 +101,25 @@ final class RowExpansion implements RowEmitter {
                 dropsFailed,
                 coercionWarnings,
                 warningSink
-            )
-        );
+            );
+        } catch (RuntimeException e) {
+            throw failure(ordinal, e);
+        }
+        return new ExpandedRows(ordinal, expander);
+    }
+
+    /** What every call of the read throws for a list it cannot expand, so that a damaged file is reported in one way. */
+    private RuntimeException failure(int rowGroupOrdinal, RuntimeException e) {
+        String context = "Failed to expand ["
+            + plan.column()
+            + "] at row group ["
+            + (rowGroupOrdinal + 1)
+            + "] in file ["
+            + fileLocation
+            + "]";
+        return e instanceof IllegalArgumentException damaged
+            ? new ListExpansionException(context + ": " + damaged.getMessage(), damaged)
+            : ParquetReadFailures.wrap(e, context);
     }
 
     /** The rows of one row group, one per element. */
@@ -222,9 +239,8 @@ final class RowExpansion implements RowEmitter {
             }
         }
 
-        private RuntimeException failure(Throwable t) {
-            String where = "] at row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]";
-            return ParquetReadFailures.wrap(t, "Failed to expand [" + plan.column() + where);
+        private RuntimeException failure(RuntimeException e) {
+            return RowExpansion.this.failure(rowGroupOrdinal, e);
         }
 
         @Override

@@ -10,6 +10,7 @@
 package org.elasticsearch.action.bulk;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -31,8 +32,10 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfArrayColumns;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
+import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.shard.ShardId;
@@ -40,6 +43,7 @@ import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -282,6 +286,32 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(0, ONE_MB));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, 0));
         expectThrows(IllegalArgumentException.class, () -> new EscfBulkWriter.Policy(1, MAX_TARGET + 1));
+    }
+
+    public void testBooleanArraySupportIsCheckedForEachBatch() {
+        TransportVersion supported = EscfArrayColumns.ESCF_BOOLEAN_ARRAY_COLUMN;
+        AtomicReference<TransportVersion> minVersion = new AtomicReference<>(TransportVersionUtils.getPreviousVersion(supported));
+        EscfBulkService service = new EscfBulkService(service(ONE_MB).indexingPressure(), Runnable::run, recycler, minVersion::get);
+        byte[] values = { SourceValueType.FALSE, SourceValueType.TRUE };
+        for (byte expected : new byte[] { EscfColumnKind.UNION, EscfColumnKind.BOOL }) {
+            for (boolean byRow : new boolean[] { true, false }) {
+                try (EscfBulkWriter.Batch batch = new EscfBulkWriter.Batch(recycler, service.supportsBooleanArrayColumns())) {
+                    if (byRow) {
+                        EscfRowBuffer row = batch.byRow().beginRow();
+                        row.arrayField("b", SourceValueType.UNION_ARRAY, values);
+                        row.finishRow();
+                        batch.byRow().commit(0);
+                    } else {
+                        batch.byColumn().column("b").addArray(SourceValueType.UNION_ARRAY, values);
+                        batch.byColumn().commitRows(1);
+                    }
+                    try (EscfBatch built = batch.build()) {
+                        assertEquals(expected, built.column(0).leafValueKind());
+                    }
+                }
+            }
+            minVersion.set(supported);
+        }
     }
 
     public void testBatchIsWrittenByRowOrByColumn() {

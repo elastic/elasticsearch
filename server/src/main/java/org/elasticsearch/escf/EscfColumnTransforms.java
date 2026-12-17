@@ -12,6 +12,7 @@ package org.elasticsearch.escf;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.Text;
@@ -26,6 +27,26 @@ public final class EscfColumnTransforms {
     private static final BytesRef BOOLEAN_FALSE = new BytesRef("false");
 
     private EscfColumnTransforms() {}
+
+    /**
+     * Maps a BOOL array's dense bitset to the 0/1 values used by boolean doc values. Only the elements in
+     * the current window are converted, keeping the row boundaries without visiting each row or parsing tags.
+     */
+    public static EscfColumnData booleanArrayToLongs(EscfColumn source, Recycler<BytesRef> recycler) {
+        EscfArrayColumn array = (EscfArrayColumn) source;
+        EscfColumn child = array.child();
+        assert child.kind() == EscfColumnKind.BOOL;
+        int[] offsets = EscfColumn.rebasedOffsets(array.rowOffsets(), array.docCount());
+        int from = EscfColumn.intAt(array.rowOffsets(), 0);
+        int count = offsets[array.docCount()];
+        try (EscfColumnBuilder values = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler)) {
+            values.lockScalar(EscfColumnKind.LONG);
+            for (int e = from; e < from + count; e++) {
+                values.addLong(child.getBooleanValue(e) ? 1L : 0L);
+            }
+            return EscfColumnData.ofArray(array.docCount(), array.validity, offsets, values.finish(count));
+        }
+    }
 
     /**
      * Writes all present values from {@code source} with doc-id &lt; {@code beforeDoc} into

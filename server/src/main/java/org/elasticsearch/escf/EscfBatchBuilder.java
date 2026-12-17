@@ -49,6 +49,7 @@ public final class EscfBatchBuilder implements Releasable {
 
     private final SourceSchema schema;
     private final Recycler<BytesRef> recycler;
+    private final boolean booleanArrayColumns;
     private final EscfRowBuffer rowBuffer;
     private Partition[] partitions;
     private String[] cachedPath;
@@ -60,6 +61,12 @@ public final class EscfBatchBuilder implements Releasable {
 
     /** Creates a builder using {@code recycler} to back column byte buffers for high-throughput paths. */
     public EscfBatchBuilder(Recycler<BytesRef> recycler) {
+        this(recycler, false);
+    }
+
+    /** Enable boolean array children only when every node that can read the batch supports them. */
+    public EscfBatchBuilder(Recycler<BytesRef> recycler, boolean booleanArrayColumns) {
+        this.booleanArrayColumns = booleanArrayColumns;
         this.recycler = recycler;
         this.schema = new SourceSchema();
         this.rowBuffer = new EscfRowBuffer(schema);
@@ -251,7 +258,7 @@ public final class EscfBatchBuilder implements Releasable {
      */
     private void ensurePartitionBuilders(Partition partition, int size) {
         while (partition.builders.size() < size) {
-            EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT, recycler);
+            EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.SPLIT, recycler, booleanArrayColumns);
             builder.addAbsents(partition.docCount);
             partition.builders.add(builder);
         }

@@ -16,6 +16,7 @@ import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.sourcebatch.SourceRow;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -26,6 +27,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -70,7 +72,14 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         int size = 0;
         while (array.next()) {
             byte type = array.type();
-            size += type == SourceValueType.STRING ? array.textValue().bytes().length() : Math.max(SourceValueType.elemDataSize(type), 0);
+            // Before BOOL children these elements occupied one type byte each in a UNION_ARRAY.
+            if (type == SourceValueType.TRUE || type == SourceValueType.FALSE) {
+                size++;
+            } else {
+                size += type == SourceValueType.STRING
+                    ? array.textValue().bytes().length()
+                    : Math.max(SourceValueType.elemDataSize(type), 0);
+            }
         }
         return size;
     }
@@ -84,7 +93,7 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         // A spelling that is not the canonical rendering rides along with the double and does not change its size.
         assertKnownSize("{\"d\":1.50}", 8);
         assertKnownSize("{\"b\":true}", 0);
-        // A boolean array is a union array: one type byte per element, unlike a scalar boolean.
+        // A boolean array counts one type byte per element, unlike a scalar boolean.
         assertKnownSize("{\"ba\":[true,false,true]}", 3);
         assertKnownSize("{\"n\":null}", 0);
         assertKnownSize("{\"e\":{}}", 0);
@@ -104,6 +113,33 @@ public class EscfBatchRowSizesTests extends ESTestCase {
             assertThat(json, oracleRowSize(batch, 0), equalTo(expected));
             assertThat(json, batch.rowSizesInBytes(), equalTo(new int[] { expected }));
             assertThat(json, batch.row(0).sizeInBytes(), equalTo(expected));
+        }
+    }
+
+    public void testBooleanArraySizesMatchInline() throws IOException {
+        List<BytesReference> sources = List.of(
+            new BytesArray("{\"b\":[true,false,true]}"),
+            new BytesArray("{}"),
+            new BytesArray("{\"b\":[]}")
+        );
+        try (
+            EscfBatch inline = EscfEncoder.encode(sources, XContentType.JSON);
+            EscfEncoder encoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                randomBoolean(),
+                Set.of(),
+                new EscfArrayColumns(false, true)
+            )
+        ) {
+            for (BytesReference source : sources) {
+                encoder.addDocument(source, XContentType.JSON, 0);
+            }
+            try (EscfBatch batch = encoder.buildPartition(0)) {
+                assertEquals(EscfColumnKind.UNION, inline.column(0).kind());
+                assertEquals(EscfColumnKind.BOOL, batch.column(0).leafValueKind());
+                assertArrayEquals(inline.rowSizesInBytes(), batch.rowSizesInBytes());
+                assertSizesMatchOracle(batch, sources);
+            }
         }
     }
 

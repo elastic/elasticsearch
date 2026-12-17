@@ -41,6 +41,130 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
  */
 public class EscfColumnBuilderTests extends ESTestCase {
 
+    public void testBooleanArraysHaveOneBitPerElement() {
+        for (CollisionPolicy policy : CollisionPolicy.values()) {
+            try (EscfColumnBuilder b = new EscfColumnBuilder(policy)) {
+                b.addAbsent();
+                b.addArray(SourceValueType.UNION_ARRAY, new byte[0]);
+                b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.TRUE, SourceValueType.FALSE });
+                b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.FALSE, SourceValueType.FALSE });
+                b.repeatLastRow(40);
+                try (EscfColumnData data = b.finish(44)) {
+                    assertEquals(EscfColumnKind.ARRAY, data.kind());
+                    assertEquals(EscfColumnKind.BOOL, data.child().kind());
+                    assertEquals(84, data.child().docCount());
+                    assertNull(data.child().validity());
+                    assertNull(data.child().data());
+                    EscfColumn col = EscfColumn.from(data);
+                    assertEquals(policy != CollisionPolicy.MERGE, col.isAbsent(0));
+                    assertBooleans(col, 1);
+                    assertBooleans(col, 2, true, false);
+                    assertBooleans(col, 43, false, false);
+                }
+            }
+        }
+    }
+
+    public void testRepeatedBooleanValuesPromoteTheSameRow() {
+        for (CollisionPolicy policy : List.of(CollisionPolicy.MERGE, CollisionPolicy.MERGE_PRESERVE_ABSENTS)) {
+            try (EscfColumnBuilder b = new EscfColumnBuilder(policy)) {
+                b.setBoolean(0, true);
+                b.setBoolean(2, false);
+                b.setBoolean(2, true);
+                b.setBoolean(3, false);
+                try (EscfColumnData data = b.finish(4)) {
+                    assertArrayEquals(new int[] { 0, 1, 1, 3, 4 }, data.offsets());
+                    EscfColumn col = EscfColumn.from(data);
+                    assertBooleans(col, 0, true);
+                    assertEquals(policy == CollisionPolicy.MERGE_PRESERVE_ABSENTS, col.isAbsent(1));
+                    assertBooleans(col, 2, false, true);
+                    assertBooleans(col, 3, false);
+                }
+            }
+        }
+    }
+
+    public void testBooleanArrayFallbackPreservesTags() {
+        try (EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT)) {
+            b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.FALSE, SourceValueType.TRUE });
+            b.addAbsent();
+            b.beginArray(2);
+            b.appendBoolean(true);
+            b.appendLong(42);
+            b.appendBoolean(false);
+            b.endArray();
+            try (EscfColumnData data = b.finish(3)) {
+                EscfColumn col = EscfColumn.from(data);
+                assertEquals(EscfColumnKind.UNION, col.kind());
+                assertBooleans(col, 0, false, true);
+                assertTrue(col.isAbsent(1));
+                ArrayReader mixed = col.getArrayValue(2);
+                assertTrue(mixed.next());
+                assertTrue(mixed.booleanValue());
+                assertTrue(mixed.next());
+                assertEquals(42L, mixed.longValue());
+                assertTrue(mixed.next());
+                assertFalse(mixed.booleanValue());
+                assertFalse(mixed.next());
+            }
+        }
+    }
+
+    public void testDiscardRepeatedBooleanArrayClearsItsBits() {
+        try (EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT)) {
+            b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.TRUE, SourceValueType.FALSE });
+            b.repeatLastRow(33);
+            b.discardRow(33);
+            b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.FALSE, SourceValueType.TRUE });
+            try (EscfColumnData data = b.finish(34)) {
+                assertEquals(EscfColumnKind.BOOL, data.child().kind());
+                EscfColumnData child = data.child();
+                BytesReference encoded = EscfBatchCodec.encodeArrayChild(child);
+                assertEquals(1 + 2 * Long.BYTES, encoded.length());
+                expectThrows(
+                    IllegalStateException.class,
+                    () -> EscfBatchCodec.decodeArrayChild(encoded, 0, encoded.length() - 1, child.docCount())
+                );
+                EscfColumn decoded = EscfColumn.from(EscfBatchCodec.decodeArrayChild(encoded, 0, encoded.length(), child.docCount()));
+                for (int i = 0; i < 66; i++) {
+                    assertEquals(i % 2 == 0, decoded.getBooleanValue(i));
+                }
+                assertFalse(decoded.getBooleanValue(66));
+                assertTrue(decoded.getBooleanValue(67));
+            }
+        }
+    }
+
+    public void testBooleanScalarAndArrayStayDistinctUnderSplit() {
+        for (boolean scalarFirst : new boolean[] { true, false }) {
+            try (EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT)) {
+                if (scalarFirst) {
+                    b.addBoolean(true);
+                }
+                b.addArray(SourceValueType.UNION_ARRAY, new byte[] { SourceValueType.FALSE });
+                if (scalarFirst == false) {
+                    b.addBoolean(true);
+                }
+                try (EscfColumnData data = b.finish(2)) {
+                    assertEquals(EscfColumnKind.UNION, data.kind());
+                    EscfColumn column = EscfColumn.from(data);
+                    assertTrue(column.getBooleanValue(scalarFirst ? 0 : 1));
+                    assertBooleans(column, scalarFirst ? 1 : 0, false);
+                }
+            }
+        }
+    }
+
+    private static void assertBooleans(EscfColumn column, int row, boolean... expected) {
+        ArrayReader reader = column.getArrayValue(row);
+        for (boolean value : expected) {
+            assertTrue(reader.next());
+            assertEquals(value ? SourceValueType.TRUE : SourceValueType.FALSE, reader.type());
+            assertEquals(value, reader.booleanValue());
+        }
+        assertFalse(reader.next());
+    }
+
     public void testLongKindSelectionAndValues() {
         EscfColumnBuilder b = builder();
         b.addLong(1);

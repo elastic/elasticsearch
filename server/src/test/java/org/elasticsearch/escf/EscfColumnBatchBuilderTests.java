@@ -88,12 +88,18 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
         }
     }
 
-    /**
-     * Booleans have no {@link EscfColumnKind#ARRAY} column, so single booleans and an array of booleans in a later run of rows
-     * make a {@link EscfColumnKind#UNION}, whose single values stay single values.
-     */
-    public void testSingleBooleansAndAnArrayOfBooleansAreAUnion() throws IOException {
-        try (EscfColumnBatchBuilder builder = newBuilder()) {
+    public void testSingleBooleansAndArraysAcrossCommits() throws IOException {
+        checkBooleanColumn(false);
+        checkBooleanColumn(true);
+    }
+
+    private void checkBooleanColumn(boolean booleanArrayColumns) throws IOException {
+        try (
+            EscfColumnBatchBuilder builder = new EscfColumnBatchBuilder(
+                new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),
+                booleanArrayColumns
+            )
+        ) {
             EscfColumnBuilder bools = builder.column("b");
             bools.addBoolean(true);
             bools.addAbsent();
@@ -104,11 +110,11 @@ public class EscfColumnBatchBuilderTests extends ESTestCase {
             builder.commitRows(2);
 
             try (EscfBatch batch = builder.build()) {
-                assertEquals(EscfColumnKind.UNION, batch.column(0).kind());
-                assertEquals(asMap("{\"b\":true}"), reconstruct(batch, 0));
+                assertEquals(booleanArrayColumns ? EscfColumnKind.ARRAY : EscfColumnKind.UNION, batch.column(0).kind());
+                assertEquals(asMap(booleanArrayColumns ? "{\"b\":[true]}" : "{\"b\":true}"), reconstruct(batch, 0));
                 assertEquals(asMap("{}"), reconstruct(batch, 1));
                 assertEquals(asMap("{\"b\":[true,false]}"), reconstruct(batch, 2));
-                assertEquals(asMap("{\"b\":false}"), reconstruct(batch, 3));
+                assertEquals(asMap(booleanArrayColumns ? "{\"b\":[false]}" : "{\"b\":false}"), reconstruct(batch, 3));
             }
         }
     }

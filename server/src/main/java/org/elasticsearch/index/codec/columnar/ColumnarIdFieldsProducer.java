@@ -37,8 +37,9 @@ import java.util.Set;
  *
  * <p>The terms are not enumerable in order: the enum only supports {@link TermsEnum#seekExact(BytesRef)} and
  * {@link TermsEnum#postings}, which is what soft updates and id lookups use, and says so through
- * {@link TermsEnum#preferSeekExact()}. An ordered seek finds the end, as in an empty dictionary. A seek probes the filters of the chunks and reads the values of those that may hold
- * the term, so an absent id costs the probes alone. The terms report no statistics, as they cannot be iterated.
+ * {@link TermsEnum#preferSeekExact()}. An ordered seek finds the end, as in an empty dictionary. A seek probes the filters of
+ * the chunks and reads the values of those that may hold the term, so an absent id costs the probes alone. The terms report no
+ * statistics, as they cannot be iterated.
  */
 final class ColumnarIdFieldsProducer extends FieldsProducer {
 

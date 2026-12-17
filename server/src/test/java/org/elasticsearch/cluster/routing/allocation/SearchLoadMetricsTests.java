@@ -302,7 +302,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
             final DiscoveryNode searchNode = copy == 0 && firstSearchNode != null
                 ? firstSearchNode
                 : discoveryNode(DiscoveryNodeRole.SEARCH_ROLE);
-            final SearchCopyDemand measured = randomDemand();
+            final SearchCopyDemand measured = randomSearchCopyDemand();
             searchNodes.add(new MeasuredNode(searchNode, measured));
             demands.put(new ClusterInfo.NodeAndShard(searchNode.getId(), shardId), measured);
             capacities.put(searchNode.getId(), randomCapacity());
@@ -313,7 +313,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
         for (int copy = startedCopies; copy < replicas; copy++) {
             routing.addShard(shardRoutingBuilder(shardId, null, false, UNASSIGNED).withRole(ShardRouting.Role.SEARCH_ONLY).build());
         }
-        final SearchCopyDemand shardTotal = randomDemand();
+        final SearchCopyDemand shardTotal = randomSearchCopyDemand();
         final ClusterState state = clusterState(index, indexNode, searchNodes, routing.build());
         when(clusterService.state()).thenReturn(state);
         final ClusterInfo clusterInfo = ClusterInfo.builder()
@@ -395,7 +395,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
         return DiscoveryNodeUtils.builder(id).name(name).roles(Set.of(role)).build();
     }
 
-    private static SearchCopyDemand randomDemand() {
+    private static SearchCopyDemand randomSearchCopyDemand() {
         return new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true));
     }
 
@@ -485,7 +485,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
             ESTestCase::randomIdentifier
         );
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand measured = randomSearchCopyDemand();
         final SearchCopyDemand shardTotal = retainedShardTotal(measured);
 
         final SearchLoadMetrics.InputCoverage coverage = coverageOf(
@@ -521,7 +521,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
         final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(),
             Map.of(hostingNodeName, randomNodeSearchCapacity()),
-            Map.of(shardId, randomSearchcopyDemand()),
+            Map.of(shardId, randomSearchCopyDemand()),
             indexMetadata,
             indexRole(primaryNodeName),
             buildPrimary(indexMetadata, 0, primaryNodeName),
@@ -614,7 +614,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
         final String searchNodeName = randomIdentifier();
         final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final SearchCopyDemand shardTotal = randomSearchcopyDemand();
+        final SearchCopyDemand shardTotal = randomSearchCopyDemand();
         final SearchCopyDemand measured = equalShare(shardTotal, numberOfReplicas);
 
         final SearchLoadMetrics.InputCoverage coverage = coverageOf(
@@ -641,7 +641,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
         final String searchNodeName = randomIdentifier();
         final String primaryNodeName = randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand measured = randomSearchCopyDemand();
         final SearchCopyDemand shardTotal = retainedShardTotal(measured);
         final ShardRouting[] shards = new ShardRouting[numberOfReplicas + 1];
         shards[0] = buildPrimary(indexMetadata, 0, primaryNodeName);
@@ -678,7 +678,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
             ESTestCase::randomIdentifier
         );
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
-        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final SearchCopyDemand measured = randomSearchCopyDemand();
         final SearchCopyDemand shardTotal = retainedShardTotal(measured);
         final ShardRouting relocating = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED).relocate(
             targetNodeName,
@@ -691,7 +691,7 @@ public class SearchLoadMetricsTests extends ESTestCase {
                 new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
                 measured,
                 new ClusterInfo.NodeAndShard(targetNodeName, shardId),
-                randomSearchcopyDemand()
+                randomSearchCopyDemand()
             ),
             Map.of(sourceNodeName, randomNodeSearchCapacity(), targetNodeName, randomNodeSearchCapacity()),
             Map.of(shardId, shardTotal),
@@ -722,9 +722,9 @@ public class SearchLoadMetricsTests extends ESTestCase {
         final SearchLoadMetrics.InputCoverage coverage = coverageOf(
             Map.of(
                 new ClusterInfo.NodeAndShard(searchNodeName, initializingShardId),
-                randomSearchcopyDemand(),
+                randomSearchCopyDemand(),
                 new ClusterInfo.NodeAndShard(searchNodeName, defaultShardId),
-                randomSearchcopyDemand()
+                randomSearchCopyDemand()
             ),
             Map.of(searchNodeName, randomNodeSearchCapacity()),
             Map.of(),
@@ -879,9 +879,9 @@ public class SearchLoadMetricsTests extends ESTestCase {
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
         final SearchLoadMetrics.InputCoverage coverage = coverageOf(
-            Map.of(new ClusterInfo.NodeAndShard(indexNodeName, shardId), randomSearchcopyDemand()),
+            Map.of(new ClusterInfo.NodeAndShard(indexNodeName, shardId), randomSearchCopyDemand()),
             Map.of(),
-            Map.of(shardId, randomSearchcopyDemand()),
+            Map.of(shardId, randomSearchCopyDemand()),
             indexMetadata,
             indexRole(indexNodeName),
             buildPrimary(indexMetadata, 0, indexNodeName)
@@ -1142,10 +1142,6 @@ public class SearchLoadMetricsTests extends ESTestCase {
     private static ShardRouting buildSearchCopy(IndexMetadata index, int shard, String nodeId, ShardRoutingState state) {
         return shardRoutingBuilder(new ShardId(index.getIndex(), shard), nodeId, false, state).withRole(ShardRouting.Role.SEARCH_ONLY)
             .build();
-    }
-
-    private static SearchCopyDemand randomSearchcopyDemand() {
-        return new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true));
     }
 
     /** A finite value strictly below zero. */

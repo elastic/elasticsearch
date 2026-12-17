@@ -26,11 +26,10 @@ import java.util.List;
  * and doc-id range are recorded. Intervals are aggregated into a small tree so a range query can skip
  * whole subtrees whose bounds miss the query.
  *
- * <p>On a column written in document order, an interval is one slice of {@link #INTERVAL_SIZE} doc ids of a
- * {@link BlockWindows block window}, or a run of whole windows, so a window is either split in slices or wholly in
- * one interval. On any other column an interval holds {@link #INTERVAL_SIZE} documents, extended while it stays a
- * dense run of one constant value. Level-0 entries are a fixed 29 bytes, which is what lets
- * {@link NumericColumnSkipper} jump a level in a constant number of bytes.
+ * <p>On a column written in document order, an interval is a slice of {@link #INTERVAL_SIZE} doc ids of a
+ * {@link BlockWindows block window}, or a run of whole windows. On any other column an interval holds
+ * {@link #INTERVAL_SIZE} documents, extended while it stays a dense run of one constant value. Level-0 entries are a
+ * fixed 29 bytes, which is what lets {@link NumericColumnSkipper} jump a level in a constant number of bytes.
  */
 public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
 
@@ -169,10 +168,9 @@ public final class MultiLevelSkipIndexCodec implements SkipIndexCodec {
     }
 
     /**
-     * Intervals that follow the block windows. A window's documents are gathered in slices of {@link #INTERVAL_SIZE}
-     * doc ids, and what becomes of them is decided once the window is over: a window holding at least half an
-     * interval's documents gives one interval per slice; a sparser window joins the run of whole windows before it
-     * until the run holds that many; a full window of one constant value joins a run of the same value.
+     * Intervals on the block windows, decided once a window is over: a window holding at least half an interval's
+     * documents gives an interval per slice, sparser windows share a run until it holds that many, and full windows of
+     * one constant value share a run.
      */
     private static final class WindowWriter extends IntervalWriter {
         private final BlockWindows windows;

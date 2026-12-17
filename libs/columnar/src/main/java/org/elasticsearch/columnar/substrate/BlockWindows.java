@@ -10,12 +10,14 @@
 package org.elasticsearch.columnar.substrate;
 
 /**
- * The block windows a stream's chunks end on: fixed ranges of documents, a power of two in size, starting at document
- * 0. A stream written in document order takes the segment's windows and is told where each document starts; a stream
- * in any other order, such as terms in term order, takes {@link #NONE}.
+ * Fixed ranges of documents, a power of two in size and starting at document 0, that the columns of a segment line up
+ * on: chunks, value blocks and skip entries start where a window starts, so bulk reads, and the compute engine and
+ * caches above them, can work one window at a time and touch only that window's data. Writers keep to it as far as
+ * their layout allows, and readers do not depend on it.
  *
- * <p>Blocks of a fixed number of values need no telling: their size is a power of two too, so on a column with one value
- * per document they end on window starts by construction.
+ * <p>A stream written in document order takes the segment's windows and is told where each document starts; a stream
+ * in any other order, such as terms in term order, takes {@link #NONE}. Blocks of a fixed number of values need no
+ * telling: on a column with one value per document they end on window starts by construction.
  */
 public final class BlockWindows {
 

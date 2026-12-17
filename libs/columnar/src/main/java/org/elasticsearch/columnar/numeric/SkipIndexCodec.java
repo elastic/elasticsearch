@@ -29,7 +29,7 @@ public interface SkipIndexCodec {
     /** Frozen identifier persisted in column metadata. Never reuse or repurpose an id. */
     byte id();
 
-    /** A fresh writer fed the column's values in doc order during the value-encode pass, cut on {@code windows}. */
+    /** A fresh writer fed the column's values during the value-encode pass, its intervals on {@code windows}. */
     Writer writer(BlockWindows windows);
 
     /** A reader over the skip region this codec wrote, positioned by {@code meta} within {@code data}. */

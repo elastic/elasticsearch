@@ -4365,9 +4365,34 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
      * The data node reads a deserialized fragment whose {@code <no-fields>} attribute has a new name id.
      */
     public void testNoFieldsPlaceholderIsNullOnDataNodeAfterSerialization() {
-        String query = "FROM empty";
-        PhysicalPlan dataNodePlan = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(noFieldsPlanner().distributedPlan(query), config)
-            .v2();
+        var planner = noFieldsPlanner();
+        for (String query : List.of("FROM empty", "FROM empty | LIMIT 5", "FROM empty | WHERE true")) {
+            assertNoFieldsEvaluatedAsNull(query, localPlanAfterSerialization(planner, query));
+        }
+    }
+
+    /**
+     * A stats or a lookup join over a mapping without fields: the data node plan builds, before and after serialization,
+     * and loads no field.
+     */
+    public void testNoFieldsUnderStatsAndLookupJoin() {
+        var planner = noFieldsPlanner();
+        for (String query : List.of(
+            "FROM empty | STATS c = count(*)",
+            "FROM empty | STATS c = count(*) BY b = 1",
+            "FROM empty | EVAL language_code = 1 | LOOKUP JOIN languages_lookup ON language_code"
+        )) {
+            for (PhysicalPlan plan : List.of(planner.plan(query), localPlanAfterSerialization(planner, query))) {
+                assertThat(query + "\n" + plan, plan.collect(FieldExtractExec.class), empty());
+            }
+        }
+    }
+
+    /**
+     * Plans {@code query} for the data node as it runs there: from a serialized fragment, which gives every attribute a new name id.
+     */
+    private PhysicalPlan localPlanAfterSerialization(TestPlannerOptimizer planner, String query) {
+        PhysicalPlan dataNodePlan = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(planner.distributedPlan(query), config).v2();
         PhysicalPlan deserialized = SerializationTestUtils.serializeDeserialize(
             dataNodePlan,
             StreamOutput::writeNamedWriteable,
@@ -4386,7 +4411,7 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 EsqlTestUtils.TEST_SEARCH_STATS
             )
         );
-        assertNoFieldsEvaluatedAsNull(query, PlannerUtils.localPlan(deserialized, localLogical, localPhysical, null));
+        return PlannerUtils.localPlan(deserialized, localLogical, localPhysical, null);
     }
 
     private TestPlannerOptimizer noFieldsPlanner() {

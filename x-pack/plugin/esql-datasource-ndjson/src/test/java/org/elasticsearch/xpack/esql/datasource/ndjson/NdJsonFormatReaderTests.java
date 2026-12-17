@@ -871,7 +871,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
      */
     public void testLaterSplitIsNotCheckedForText() throws IOException {
         NdJsonFormatReader reader = new NdJsonFormatReader(null, blockFactory);
-        byte[] bytes = { 'P', 'K', 0x03, 0x04, '\n', '{', '"', 'a', '"', ':', '1', '}', '\n' };
+        byte[] bytes = { 'P', 'K', 0x03, 0x04, 0x14, 0x00, '\n', '{', '"', 'a', '"', ':', '1', '}', '\n' };
         FormatReadContext context = FormatReadContext.builder()
             .firstSplit(false)
             .batchSize(10)

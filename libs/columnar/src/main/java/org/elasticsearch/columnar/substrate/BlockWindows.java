@@ -41,8 +41,14 @@ public final class BlockWindows {
         return shift >= 0;
     }
 
+    /** Documents in a window. */
+    public int size() {
+        assert docOrdered();
+        return 1 << shift;
+    }
+
     /** The window holding {@code doc}. */
-    int windowOf(int doc) {
+    public int windowOf(int doc) {
         assert docOrdered();
         return doc >>> shift;
     }

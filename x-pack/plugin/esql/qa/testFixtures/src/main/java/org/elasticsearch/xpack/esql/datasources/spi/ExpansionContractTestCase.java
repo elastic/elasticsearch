@@ -13,8 +13,10 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -323,24 +325,50 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** The file source sets the expansion first and configures each file's reader after. Every later setting must keep it. */
+    /**
+     * The file source sets the expansion on its base reader. For each file it then sets a pushed filter, a dynamic threshold
+     * when the reader takes one, the read config, the block factory and the schema, in that order. Every one of those copies
+     * must keep the expansion. The pruning conditions and the declared type columns, set before the expansion today, must
+     * keep it too. The filter and the threshold here keep every row, so only a lost expansion changes the rows.
+     */
     public void testLaterSettingsKeepTheExpansion() throws IOException {
         StorageObject file = writeFile(
-            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z"))))
+            List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(1, "b", elements(element(30L, "z"))))
         );
+        FieldAttribute id = new FieldAttribute(
+            Source.EMPTY,
+            "id",
+            new EsField("id", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        Expression idIsOne = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG));
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
         try (
+            DynamicThreshold noBound = new DynamicThreshold("id", ElementType.LONG, true, false, channel);
             FormatReader reader = newReader();
             FormatReader expanding = reader.withExpansion(List.of(items("qty")));
             FormatReader pruned = expanding.withPruningConditions(List.of());
             FormatReader declared = pruned.withDeclaredTypeColumns(Set.of());
-            FormatReader stamped = declared.withReadConfig("config");
-            FormatReader bound = stamped.withBlockFactory(blockFactory())
+            FormatReader filtered = declared.withPushedFilter(pushedFilter(declared, idIsOne));
+            FormatReader thresholded = filtered instanceof DynamicThresholdAware aware ? aware.withDynamicThreshold(noBound) : filtered;
+            FormatReader stamped = thresholded.withReadConfig("config");
+            FormatReader bound = stamped.withBlockFactory(blockFactory());
+            FormatReader withSchema = bound.withSchema(FILE_SCHEMA)
         ) {
             assertEquals(
-                List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(2L, 30L)),
-                read(bound, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
+                List.of(List.of(1L, 10L), List.of(1L, 20L), List.of(1L, 30L)),
+                read(withSchema, file, List.of("id", "items.qty"), FormatReader.NO_LIMIT)
             );
         }
+    }
+
+    /** The filter the format makes of {@code filter}, or {@code null} when it takes none, as the file source sets then. */
+    @Nullable
+    private static Object pushedFilter(FormatReader reader, Expression filter) {
+        FilterPushdownSupport support = reader.filterPushdownSupport();
+        if (support == null || support.canPush(filter) == FilterPushdownSupport.Pushability.NO) {
+            return null;
+        }
+        return support.pushFilters(List.of(filter)).pushedFilter();
     }
 
     public void testMoreThanOneColumnIsRefused() throws IOException {

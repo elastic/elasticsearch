@@ -227,6 +227,11 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
     }
 
     @Override
+    public FormatReader withBlockFactory(@Nullable BlockFactory newBlockFactory) {
+        return newBlockFactory == null ? this : new InMemoryExpandingFormatReader(newBlockFactory, expansion, filter);
+    }
+
+    @Override
     public FilterPushdownSupport filterPushdownSupport() {
         return new FilterPushdownSupport() {
             @Override

@@ -129,7 +129,6 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -311,8 +310,8 @@ public final class InternalTestCluster extends TestCluster {
 
     private final EntitledNodePathsProvider entitledNodePathsProvider;
 
-    // handles of the entitled paths of all nodes ever started by this cluster, closed when the cluster closes
-    private final List<Closeable> entitledNodePaths = new CopyOnWriteArrayList<>();
+    // handles of the entitled paths of all nodes ever started by this cluster, closed when the cluster closes; guarded by this
+    private final List<Closeable> entitledNodePaths = new ArrayList<>();
 
     public InternalTestCluster(
         final long clusterSeed,
@@ -992,12 +991,12 @@ public final class InternalTestCluster extends TestCluster {
             Loggers.setLevel(nodeConnectionLogger, Level.ERROR);
             try {
                 IOUtils.close(nodes.values());
+                // only once all nodes closed; if one failed to, others may still be running and need their paths
+                IOUtils.close(entitledNodePaths);
+                entitledNodePaths.clear();
             } finally {
                 nodes = Collections.emptyNavigableMap();
                 Loggers.setLevel(nodeConnectionLogger, initialLogLevel);
-                // all nodes are closed and nothing accesses their paths any longer
-                IOUtils.closeWhileHandlingException(entitledNodePaths);
-                entitledNodePaths.clear();
             }
         }
     }
@@ -1009,6 +1008,7 @@ public final class InternalTestCluster extends TestCluster {
      * (ES-10920). Returns a no-op handle for the node to close.
      */
     private Closeable addEntitledNodePaths(Settings settings, Path configPath) {
+        assert Thread.holdsLock(this);
         entitledNodePaths.add(entitledNodePathsProvider.addEntitledNodePaths(settings, configPath));
         return () -> {};
     }

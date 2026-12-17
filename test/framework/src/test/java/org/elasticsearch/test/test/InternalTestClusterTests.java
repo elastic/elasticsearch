@@ -297,14 +297,15 @@ public class InternalTestClusterTests extends ESTestCase {
         );
         try {
             cluster.beforeTest(random());
-            assertThat(added.get(), equalTo(2));
+            int initialNodes = cluster.size(); // can include randomly added dedicated masters
+            assertThat(added.get(), equalTo(initialNodes));
 
             cluster.startNode();
             cluster.restartRandomDataNode(); // registers the paths of the recreated node again
-            assertThat(added.get(), equalTo(4));
+            assertThat(added.get(), equalTo(initialNodes + 2));
             assertTrue(cluster.stopRandomDataNode());
             cluster.beforeTest(random()); // wipes the data directory of the stopped node, may restart shared nodes
-            assertThat(added.get(), greaterThanOrEqualTo(4));
+            assertThat(added.get(), greaterThanOrEqualTo(initialNodes + 2));
             assertThat("node paths released before the cluster closed", released.get(), equalTo(0));
         } finally {
             cluster.close();

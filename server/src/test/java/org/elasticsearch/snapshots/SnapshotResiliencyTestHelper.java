@@ -180,6 +180,7 @@ import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.transport.DisruptableMockTransport;
+import org.elasticsearch.transport.LeakTracker;
 import org.elasticsearch.transport.TransportInterceptor;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
@@ -190,6 +191,7 @@ import org.junit.Assert;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -356,6 +358,54 @@ public class SnapshotResiliencyTestHelper {
         public void stopNode(TestClusterNode node) {
             node.stop();
             nodes.remove(node.node.getName());
+            checkResourcesLeftBy(node);
+        }
+
+        /**
+         * A resource that a node may leave unreleased when the test stops it, identified by a method on the stack that created it.
+         *
+         * @param className  the binary name of the class, such as {@code Outer$Inner}
+         * @param methodName the method name, or {@code <init>} for a constructor
+         * @param reason     why the stopped node does not release the resource, with an issue link when one exists
+         */
+        private record KnownLeakOnStop(String className, String methodName, String reason) {
+            private KnownLeakOnStop {
+                if (reason == null || reason.isBlank()) {
+                    throw new IllegalArgumentException("a known leak on stop needs a reason");
+                }
+            }
+        }
+
+        private final List<KnownLeakOnStop> knownLeaksOnStop = new ArrayList<>();
+
+        /**
+         * Lets a node that the test stops or restarts leave unreleased resources created in the given method. Each one is still logged.
+         */
+        public void allowLeakOnStop(String className, String methodName, String reason) {
+            knownLeaksOnStop.add(new KnownLeakOnStop(className, methodName, reason));
+        }
+
+        /**
+         * Logs each resource that a stopped node left unreleased, and stops tracking the ones declared by {@link #allowLeakOnStop}.
+         * The others stay tracked, so the test fails unless something releases them later.
+         */
+        private void checkResourcesLeftBy(TestClusterNode stoppedNode) {
+            for (final var resource : LeakTracker.unreleasedResourcesOf(stoppedNode)) {
+                final var knownLeak = knownLeaksOnStop.stream()
+                    .filter(known -> resource.createdIn(known.className(), known.methodName()))
+                    .findFirst();
+                if (knownLeak.isPresent()) {
+                    logger.warn(
+                        "node [{}] stopped with a known leak, {}:{}",
+                        stoppedNode.node.getName(),
+                        knownLeak.get().reason(),
+                        resource
+                    );
+                    resource.untrack();
+                } else {
+                    logger.warn("node [{}] stopped with an unreleased resource:{}", stoppedNode.node.getName(), resource);
+                }
+            }
         }
 
         public TestClusterNode randomDataNodeSafe(String... excludedNames) {
@@ -609,7 +659,8 @@ public class SnapshotResiliencyTestHelper {
             }
 
             /**
-             * Wraps {@code runnable} so it only runs while this node instance is still in the test cluster.
+             * Wraps {@code runnable} so it only runs while this node instance is still in the test cluster, as the owner of the
+             * resources it tracks (see {@link TestClusterNodes#allowLeakOnStop}).
              * After {@link #stop()} / {@link TestClusterNodes#stopNode}, already-scheduled work becomes a no-op.
              * {@link DisruptableMockTransport.RebootSensitiveRunnable} is the exception: transport still needs
              * {@code ifRebooted()} to clean up in-flight handlers when the node is gone (same as
@@ -621,7 +672,7 @@ public class SnapshotResiliencyTestHelper {
                     @Override
                     public void run() {
                         if (nodes.get(node.getName()) == TestClusterNode.this) {
-                            wrapped.run();
+                            LeakTracker.runAsOwner(TestClusterNode.this, wrapped);
                         } else if (runnable instanceof DisruptableMockTransport.RebootSensitiveRunnable rebootSensitiveRunnable) {
                             logger.trace("running transport ifRebooted() for {} from removed node {}", runnable, node);
                             rebootSensitiveRunnable.ifRebooted();
@@ -1327,6 +1378,7 @@ public class SnapshotResiliencyTestHelper {
                 final ClusterState oldState = this.clusterService.state();
                 stop();
                 nodes.remove(node.getName());
+                checkResourcesLeftBy(this);
                 // Schedule on the DTQ ungated: this instance is already removed from nodes,
                 // so anything gated on onNode would drop the task.
                 scheduleSoon(new Runnable() {

@@ -17,6 +17,7 @@ import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -38,7 +39,37 @@ public final class LeakTracker {
      */
     private static final Set<TrackedResource> activeTrackers = Assertions.ENABLED ? ConcurrentCollections.newConcurrentSet() : null;
 
+    /** The owner that each new {@link TrackedResource} records; {@code null} when assertions are disabled. */
+    private static final ThreadLocal<Object> currentOwner = Assertions.ENABLED ? new ThreadLocal<>() : null;
+
     private LeakTracker() {}
+
+    /**
+     * Runs {@code runnable} with {@code owner} recorded on every resource it tracks. For tests that simulate several nodes in one JVM.
+     */
+    public static void runAsOwner(Object owner, Runnable runnable) {
+        if (currentOwner == null) {
+            runnable.run();
+            return;
+        }
+        final Object previousOwner = currentOwner.get();
+        currentOwner.set(owner);
+        try {
+            runnable.run();
+        } finally {
+            currentOwner.set(previousOwner);
+        }
+    }
+
+    /**
+     * Returns the unreleased resources tracked while {@code owner} was set by {@link #runAsOwner}. Empty when assertions are disabled.
+     */
+    public static List<TrackedResource> unreleasedResourcesOf(Object owner) {
+        if (activeTrackers == null) {
+            return List.of();
+        }
+        return activeTrackers.stream().filter(trackedResource -> trackedResource.owner == owner).toList();
+    }
 
     /**
      * Opens a tracking window for synchronous leak detection. Call {@link TrackingWindow#assertNoLeaks()} at the
@@ -219,10 +250,37 @@ public final class LeakTracker {
 
         private final AtomicBoolean closed = new AtomicBoolean(false);
         private final Object obj;
+        private final Object owner;
 
         private TrackedResource(Object obj) {
             this.obj = obj;
+            this.owner = currentOwner.get();
             head = new Record(Record.BOTTOM);
+        }
+
+        /**
+         * Returns whether the stack that created this resource passes through the method {@code methodName} of the class
+         * {@code className}, given by its binary name. Returns {@code false} once the resource is released.
+         */
+        public boolean createdIn(String className, String methodName) {
+            Record record = headUpdater.get(this);
+            if (record == null) {
+                return false;
+            }
+            // access records are only ever dropped from the top, so the creation record stays at the bottom of the chain
+            while (record.next != Record.BOTTOM) {
+                record = record.next;
+            }
+            return Arrays.stream(record.getStackTrace())
+                .anyMatch(element -> element.getClassName().equals(className) && element.getMethodName().equals(methodName));
+        }
+
+        /**
+         * Stops tracking this resource without releasing it. For a test whose simulated node stopped and abandoned the resource,
+         * which a real process exit would free.
+         */
+        public void untrack() {
+            close();
         }
 
         /**

@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
+import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
@@ -529,6 +530,21 @@ public class ParquetListExpandTests extends ESTestCase {
             () -> base.withBaselinePath().read(storage(file), context(columns, 6))
         );
         assertEquals("the baseline Parquet iterator cannot expand [items]", e.getMessage());
+    }
+
+    /** A list of values is refused when the expansion is asked for, by the request's own exception. */
+    public void testListOfValuesIsRefusedAsTheRequestRefusesIt() {
+        DatasetField list = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));
+        IllegalArgumentException own = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(list));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> new ParquetFormatReader(blockFactory).withExpansion(List.of(list))
+        );
+        assertEquals("cannot expand [items]: only a list of structs can be expanded", e.getMessage());
+        assertEquals(own.getMessage(), e.getMessage());
+        assertEquals(IllegalArgumentException.class, e.getClass());
+        assertNull(e.getCause());
+        assertEquals(ExpansionRequest.class.getName(), e.getStackTrace()[0].getClassName());
     }
 
     public void testRefusals() throws IOException {

@@ -7,11 +7,16 @@
 
 package org.elasticsearch.xpack.esql.usage;
 
+import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
+
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESSingleNodeTestCase;
+import org.elasticsearch.test.GraalVMThreadsFilter;
+import org.elasticsearch.test.JnaCleanerThreadsFilter;
+import org.elasticsearch.test.NettyGlobalThreadsFilter;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi;
 import org.elasticsearch.xpack.esql.usage.testfixture.FakeUsageApi.Behavior;
@@ -27,6 +32,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -38,6 +44,13 @@ import static org.hamcrest.Matchers.startsWith;
  * the ES|QL integration test infrastructure is not available to this plugin. For the same reason the listener is built by hand: the
  * service registration through which ES|QL creates it is not exercised here.
  */
+@ThreadLeakFilters(
+    filters = {
+        GraalVMThreadsFilter.class,
+        NettyGlobalThreadsFilter.class,
+        JnaCleanerThreadsFilter.class,
+        HttpUsagePublisherTests.JdkHttpClientThreadFilter.class }
+)
 public class UsageReportingSmokeTests extends ESSingleNodeTestCase {
 
     private static FakeUsageApi api;
@@ -109,12 +122,17 @@ public class UsageReportingSmokeTests extends ESSingleNodeTestCase {
         Map<String, Object> sourceMetadata = (Map<String, Object>) source.get("metadata");
         assertThat(usage.get("type"), equalTo(UsageTypes.EXTERNAL_SOURCES_CPU));
         assertThat(((Number) usage.get("quantity")).longValue(), equalTo(5L));
-        // the first window after the start of the node is shorter than the period, and the seconds are truncated
-        assertThat(((Number) usage.get("period_seconds")).longValue(), greaterThanOrEqualTo(0L));
-        // two nodes must never report under the same id: the id of the record is built from the id of the source
+        // the configured period (1s in this test), whatever window the first drain after the start of the node covers
+        assertThat(((Number) usage.get("period_seconds")).longValue(), equalTo(1L));
+        @SuppressWarnings("unchecked")
+        Map<String, Object> usageMetadata = (Map<String, Object>) usage.get("metadata");
+        assertThat(usageMetadata.get("period_start"), notNullValue());
+        assertThat(Long.parseLong((String) usageMetadata.get("window_seconds")), greaterThanOrEqualTo(0L));
+        // two nodes must never report under the same id: the key of the record id is the node id
         String sourceId = HostedUsageRecordBuilder.SOURCE_ID_PREFIX + getInstanceFromNode(NodeEnvironment.class).nodeId();
         assertThat(source.get("id"), equalTo(sourceId));
-        assertThat((String) record.get("id"), startsWith(sourceId + "_" + UsageTypes.EXTERNAL_SOURCES_CPU + "_"));
+        String nodeId = getInstanceFromNode(NodeEnvironment.class).nodeId();
+        assertThat((String) record.get("id"), startsWith(UsageTypes.EXTERNAL_SOURCES_CPU + ":" + nodeId + ":fake-deployment:"));
         assertThat(source.get("instance_group_id"), equalTo("fake-deployment"));
         assertThat(source.get("provider"), equalTo("aws"));
         assertThat(source.get("region"), equalTo("eu-west-1"));

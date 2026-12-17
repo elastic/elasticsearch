@@ -1148,6 +1148,57 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
     }
 
+    public void testBloomFiltersAreWrittenOnlyForKeywordAndIpFieldsWithoutAnIndex() throws IOException {
+        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final String mapping = """
+            {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "category": { "type": "keyword" },
+                    "address": { "type": "ip", "index": false },
+                    "indexed": { "type": "keyword", "index": true },
+                    "body": { "type": "text" }
+                }
+            }
+            """;
+        final IndexVersion filterVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+            IndexVersion.current()
+        );
+        final IndexVersion olderVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_IP_FIELD,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        for (IndexVersion version : List.of(filterVersion, olderVersion)) {
+            final int expected = version == filterVersion ? 10 : 0;
+            final Settings.Builder settings = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR)
+                .put(IndexMetadata.SETTING_VERSION_CREATED, version)
+                .putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), "host");
+            final MapperService mapperService = MapperTestUtils.newMapperService(
+                xContentRegistry(),
+                createTempDir(),
+                settings.build(),
+                "test"
+            );
+            mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
+            final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+            // The primary sort field is in order, which its bounds already serve.
+            final StringColumnOptions primary = supplier.columnarFields().stringOptions("host", ColumnarFieldType.STRING);
+            assertEquals(0, primary.membershipBitsPerValue());
+            assertTrue(primary.enablePlainSkipIndex());
+            for (String field : List.of("category", "address")) {
+                final StringColumnOptions options = supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING);
+                assertEquals(field + " on " + version, expected, options.membershipBitsPerValue());
+                assertFalse(options.enablePlainSkipIndex());
+            }
+            // A field with an index answers its term queries already.
+            for (String field : List.of("indexed", "body")) {
+                assertEquals(field, 0, supplier.columnarFields().stringOptions(field, ColumnarFieldType.STRING).membershipBitsPerValue());
+            }
+        }
+    }
+
     public void testStringColumnOptionsAreNotGuessedForAFieldWithoutThem() throws IOException {
         final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), randomColumnarEligibleIndexVersion());
         for (String field : List.of("unmapped", "size")) {

@@ -77,8 +77,8 @@ public final class XSortedSetDocValuesRangeQuery extends Query {
         boolean upperInclusive
     ) {
         this.field = Objects.requireNonNull(field);
-        this.lowerValue = lowerValue;
-        this.upperValue = upperValue;
+        this.lowerValue = lowerValue == null ? null : BytesRef.deepCopyOf(lowerValue);
+        this.upperValue = upperValue == null ? null : BytesRef.deepCopyOf(upperValue);
         this.lowerInclusive = lowerInclusive && lowerValue != null;
         this.upperInclusive = upperInclusive && upperValue != null;
     }

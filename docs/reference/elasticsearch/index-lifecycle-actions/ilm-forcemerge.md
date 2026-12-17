@@ -44,11 +44,15 @@ Merges are one of the more expensive background tasks a cluster must perform. Me
 
 ## Force merging time series data streams [ilm-forcemerge-tsds]
 
-Metrics can queue upstream when ingestion falls behind, for example during an outage. As the backlog drains, {{es}} can [route delayed metrics to older backing indices](docs-content://manage-data/data-store/data-streams/time-bound-tsds.md#tsds-accepted-time-range) based on their timestamps. Force merging a backing index to a single segment per shard can slow [duplicate checks](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-series-dimension) when those metrics arrive. Prefer [automatic tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) with data stream lifecycle for backing indices that can still receive writes.
+Metrics can queue upstream when ingestion falls behind, for example during an outage. As the backlog drains, {{es}} can [route delayed metrics to older backing indices](docs-content://manage-data/data-store/data-streams/time-bound-tsds.md#tsds-accepted-time-range) based on their timestamps. Force merging a backing index to a single segment per shard can slow [duplicate checks](docs-content://manage-data/data-store/data-streams/time-series-data-stream-tsds.md#time-series-dimension) when those metrics arrive.
 
-If you need to force merge with {{ilm-init}}, use the warm phase's [`min_age`](docs-content://troubleshoot/elasticsearch/index-lifecycle-management-errors.md#min-age-calculation) to allow time for queued metrics to arrive. Configure `forcemerge` in that phase so the merge waits for the age threshold. With the default age calculation, `"min_age": "1d"` makes a rolled-over index meet the warm phase's age requirement one day after rollover. Allow enough time for ingestion to resume and the backlog to drain. Metrics from a backlog that takes longer to drain can still reach a force-merged index.
+For backing indices that can still receive writes, prefer [automatic tail merging](docs-content://manage-data/lifecycle/data-stream.md#data-streams-lifecycle-how-it-works) with data stream lifecycle.
 
-If you use [automatic tier migration](./ilm-migrate.md), increasing the warm phase's `min_age` also delays migration to the warm tier. When sizing hot nodes, budget disk space for the primary and replica shards of rolled-over indices that stay on the hot tier during this delay.
+If you use {{ilm-init}}, avoid force merging in the `hot` phase. {{ilm-init}} waits until the backing index's `index.time_series.end_time` has passed, but delayed metrics can still arrive after that point. The `hot` phase's [`min_age`](docs-content://troubleshoot/elasticsearch/index-lifecycle-management-errors.md#min-age-calculation) doesn't add a delay between rollover and `forcemerge`.
+
+Instead, configure `forcemerge` in the `warm` phase and set the phase's `min_age` to allow time for ingestion to resume and the backlog to drain. With the default age calculation, `"min_age": "1d"` delays the start of the `warm` phase until at least one day after rollover. If the backlog takes longer to drain, delayed metrics can still reach a force-merged index.
+
+With [automatic tier migration](./ilm-migrate.md), increasing the `warm` phase's `min_age` also delays migration to the warm tier. When sizing hot nodes, budget disk space for the primary and replica shards of rolled-over indices that stay on the hot tier during this delay.
 
 ## Options [ilm-forcemerge-options]
 

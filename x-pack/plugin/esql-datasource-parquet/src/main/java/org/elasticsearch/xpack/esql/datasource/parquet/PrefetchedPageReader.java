@@ -110,7 +110,7 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
     private final AtomicLong dictCharge = new AtomicLong();
     /** The buffers of the pages {@link #readPageKeepingEarlier} left as they were, until {@link #releaseEarlier}. */
     private final AtomicLong keptCharge = new AtomicLong();
-    /** What each of those pages is charged, earliest first. Only the thread that reads the pages touches it. */
+    /** What each of those pages is charged, earliest first. {@link #close} does not touch it: it releases {@link #keptCharge}. */
     private final ArrayDeque<Long> keptPages = new ArrayDeque<>();
     private final AtomicLong dictionaryCopyCharge = new AtomicLong();
     // AtomicBoolean (rather than a plain volatile flag) so concurrent close() callers race

@@ -80,7 +80,7 @@ final class ListExpander implements Releasable {
         /**
          * How many entries are known and not read yet, after reading on over the pages until there are {@code enough} of them
          * or the column has no more by its own count. With none known it reads on whatever the count says, so that a page
-         * after the last one by the count is still seen.
+         * after the last one by the count is refused.
          */
         int entriesKnown(int enough) {
             EntryBits starts = pages.rowStarts();
@@ -441,9 +441,22 @@ final class ListExpander implements Releasable {
         return false;
     }
 
-    /** After the last entry. With only the first pages, the rows after them are not here to count. */
+    /** After the last entry. With only the first pages, the rows and the pages after them are not here to check. */
     private void checkEnd() {
-        if (allPages && rowsRead != rowsInGroup) {
+        if (allPages == false) {
+            return;
+        }
+        // The reference read on to find no page left. A page that another leaf still has is past that leaf's count.
+        for (Leaf leaf : leaves) {
+            if (leaf != reference) {
+                try {
+                    leaf.readOn();
+                } catch (RuntimeException e) {
+                    throw leaf.readFailure(e);
+                }
+            }
+        }
+        if (rowsRead != rowsInGroup) {
             throw malformed(
                 "[%s] has [%d] rows in the row group after row [%d], which has [%d]",
                 reference.name,
@@ -495,11 +508,12 @@ final class ListExpander implements Releasable {
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         long rowBytes = (long) entries * Integer.BYTES;
-        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
-        Releasable rowsCharge = () -> breaker.addWithoutBreaking(-rowBytes);
         failed.clear();
         Block[] blocks = new Block[plan.fields().size()];
+        Releasable rowsCharge = Releasables.releaseOnce(() -> breaker.addWithoutBreaking(-rowBytes));
         boolean success = false;
+        // Nothing is allocated between the charge and the try, so nothing can fail and keep the charge.
+        breaker.addEstimateBytesAndMaybeBreak(rowBytes, ROWS_LABEL);
         try {
             int[] rowOf = new int[entries];
             KeptEntries kept = keepsAll ? allEntries(rowOf) : continuesRow ? KeptEntries.None.NONE : entriesOf(keptRows, keptCount, rowOf);

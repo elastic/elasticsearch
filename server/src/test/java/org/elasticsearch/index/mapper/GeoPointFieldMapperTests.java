@@ -264,6 +264,17 @@ public class GeoPointFieldMapperTests extends MapperTestCase {
         assertThat(doc.rootDoc().getField("field"), notNullValue());
     }
 
+    /** {@link GeoPointEscfSchema} writes points without this mapper, so its field names must be the ones this mapper parses. */
+    public void testParseEscfSchemaFieldNames() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(
+            source(
+                b -> b.startObject("field").field(GeoPointEscfSchema.LAT_FIELD, 1.2).field(GeoPointEscfSchema.LON_FIELD, 1.3).endObject()
+            )
+        );
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
     public void testLatLonValuesStored() throws Exception {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(b -> b.field("type", "geo_point").field("store", true)));
         ParsedDocument doc = mapper.parse(source(b -> b.startObject("field").field("lat", 1.2).field("lon", 1.3).endObject()));

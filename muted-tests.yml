@@ -551,10 +551,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
-- class: org.elasticsearch.escf.EscfEncoderMapTests
-  tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170276
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest
@@ -590,11 +586,6 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
-- class: org.elasticsearch.xpack.esql.action.TransportEsqlStreamQueryActionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testConsumerFailureAfterTheQueryFinishedFailsTheAction
-  issue: https://github.com/elastic/elasticsearch/issues/170706
 - class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -605,3 +596,8 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
+- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFirstErrorAbortsHangingSiblingSegmentStreams
+  issue: https://github.com/elastic/elasticsearch/issues/170784

@@ -96,24 +96,24 @@ public class SearchLoadMetrics {
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_CPU_NET_METRIC_NAME,
             "The net difference in CPU this search node is handling than if each shard's search work were split evenly across its "
-                + "replicas. That difference is divided by the even split of every active search copy on the node. " +
-                "Positive means the node is handling more CPU than an even distribution.",
+                + "replicas. That difference is divided by the even split of every active search copy on the node. "
+                + "Positive means the node is handling more CPU than an even distribution.",
             "1",
             this::recordCpuNetDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_CPU_ABSOLUTE_METRIC_NAME,
-            "The absolute difference in CPU this search node is handling than if each shard's search work were split evenly across its " +
-                "replicas. That difference is divided by the even split of every active search copy on the node. " +
-                "A larger number means the copies are further from an even distribution.",
+            "The absolute difference in CPU this search node is handling than if each shard's search work were split evenly across its "
+                + "replicas. That difference is divided by the even split of every active search copy on the node. "
+                + "A larger number means the copies are further from an even distribution.",
             "1",
             this::recordCpuAbsoluteDeflection
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_THREADS_NET_METRIC_NAME,
             "The net difference in threads this search node is using than if each shard's search work were split evenly "
-                + "across its replicas. That difference is divided by the even split of every active search copy on the node. " +
-                "Positive means the node is using more threads than an even distribution.",
+                + "across its replicas. That difference is divided by the even split of every active search copy on the node. "
+                + "Positive means the node is using more threads than an even distribution.",
             "1",
             this::recordThreadsNetDeflection
         );

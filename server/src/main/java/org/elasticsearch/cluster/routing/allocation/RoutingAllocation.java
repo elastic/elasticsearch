@@ -260,8 +260,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     /**
      * Computes the per-replica share of one shard ({@code perShardDemands / number_of_replicas})
      * <p>
-     * A shard with no demand entry returns a zero demand.
-     * An index that is gone, or whose {@code number_of_replicas} is below one, returns {@link #NO_DEMAND}.
+     * A shard with no demand entry, an index that is gone, or an index whose {@code number_of_replicas} is below one, returns
+     * {@link #NO_DEMAND}.
      */
     public SearchCopyDemand perReplicaDemand(ShardId shardId) {
         final SearchCopyDemand cached = perReplicaDemandCache.get(shardId);
@@ -275,7 +275,8 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     /**
      * The equal share of one shard across its configured replicas.
-     * A shard that has not reported a total is zero. An index that is gone, or that has fewer than one replica, is zero.
+     * A shard with no demand entry, an index that is gone, or an index whose {@code number_of_replicas} is below one, returns
+     * {@link #NO_DEMAND}.
      */
     static SearchCopyDemand perReplicaDemand(Metadata metadata, Map<ShardId, SearchCopyDemand> perShardDemands, ShardId shardId) {
         final int replicas = metadata.findIndex(shardId.getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
@@ -283,9 +284,10 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
             return NO_DEMAND;
         }
         final SearchCopyDemand total = perShardDemands.get(shardId);
-        final double cpu = total == null ? 0d : total.cpuDemand();
-        final double threads = total == null ? 0d : total.threadDemand();
-        return new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
+        if (total == null) {
+            return NO_DEMAND;
+        }
+        return new SearchCopyDemand(total.cpuDemand() / (double) replicas, total.threadDemand() / (double) replicas);
     }
 
     public SnapshotShardSizeInfo snapshotShardSizeInfo() {

@@ -4650,7 +4650,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 ? nextWithLateMaterialization(rowsToRead, firstRowOfBatchInRG)
                 : nextStandard(rowsToRead, firstRowOfBatchInRG);
         }
-        // Both paths open the batch with beginBatch, so the count is this batch's.
+        // Both reading paths open the batch with beginBatch, so the count is this batch's. A row goes on only in a read
+        // that has no drop helper.
         int droppedRows = rowDropHelper != null ? rowDropHelper.failedCount() : 0;
         try {
             listCorruptionHandler.completeBatch(rowsToRead, droppedRows);
@@ -5424,7 +5425,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Closes any non-null entries in {@link #pageColumnReaders}, releasing each reader's cached
-     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}, and lets the {@link #groupRows} go of the row group they
+     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}, and has the {@link #groupRows} let go of the row group they
      * read. Idempotent — null entries and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {

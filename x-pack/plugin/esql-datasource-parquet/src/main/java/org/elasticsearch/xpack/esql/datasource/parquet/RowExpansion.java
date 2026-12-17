@@ -144,6 +144,7 @@ final class RowExpansion implements RowEmitter {
 
         @Override
         public Page restOfLastRow() {
+            assert heldRow != null : "a batch goes on with a row only after one that held it";
             Block[] blocks = heldRow;
             heldRow = null;
             try {

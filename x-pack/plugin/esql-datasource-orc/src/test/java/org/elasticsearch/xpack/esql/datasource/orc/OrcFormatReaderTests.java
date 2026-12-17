@@ -2352,6 +2352,31 @@ public class OrcFormatReaderTests extends ESTestCase {
         }
     }
 
+    public void testBigintDeclaredIpRemainsUncoercible() throws Exception {
+        // Only Parquet permits declared LONG -> IP; ORC bigint -> ip remains rejected.
+        TypeDescription schema = TypeDescription.createStruct().addField("ip", TypeDescription.createLong());
+        byte[] orcData = createOrcFile(schema, batch -> {
+            batch.size = 1;
+            ((LongColumnVector) batch.cols[0]).vector[0] = 167_772_161L;
+        });
+        StorageObject storageObject = createStorageObject(orcData);
+        OrcFormatReader reader = declaredReader("ip");
+        List<DatasetField> plannerSchema = List.of(datasetColumn("ip", DataType.IP, false));
+        Exception e = expectThrows(Exception.class, () -> {
+            try (
+                CloseableIterator<Page> it = reader.readRange(
+                    storageObject,
+                    new RangeReadContext(List.of("ip"), 10, 0, orcData.length, plannerSchema, ErrorPolicy.STRICT)
+                )
+            ) {
+                while (it.hasNext()) {
+                    it.next().releaseBlocks();
+                }
+            }
+        });
+        assertThat(e.getMessage(), containsString("column [ip] in [] is [long] in the file and cannot be read as its declared type [ip]"));
+    }
+
     public void testDefaultErrorPolicyIsStrict() {
         // Guard the columnar default: it must be STRICT (fail_fast) — the base FormatReader default, identical to the
         // text readers (CSV/NDJSON) and Parquet. A per-value coercion failure fails the read unless a query opts into

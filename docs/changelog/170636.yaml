@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 170621
+pr: 170636
+summary: Strip the slice from the `_id` metadata field on slice-enabled indices
+type: bug

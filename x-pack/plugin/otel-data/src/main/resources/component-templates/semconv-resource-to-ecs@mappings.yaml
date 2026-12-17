@@ -16,7 +16,6 @@ template:
             properties:
               service.name:
                 type: keyword
-                ignore_above: 1024
               host.name:
                 type: keyword
                 ignore_above: 1024

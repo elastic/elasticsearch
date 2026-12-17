@@ -649,7 +649,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
                         latch.countDown();
                     }
                 });
-                latch.await();
+                safeAwait(latch);
                 if (workerError.get() != null) {
                     throw workerError.get();
                 }
@@ -701,6 +701,42 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             }
         } finally {
             terminate(resolveThreadPool);
+        }
+    }
+
+    /**
+     * A warning added while the plan runner completes on another thread, before the rest of the chain is attached,
+     * must still reach the response.
+     */
+    public void testWarningsPreservedWhenPlanRunnerCompletesOnAnotherThread() throws Exception {
+        String runnerWarning = "plan runner async warning";
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("ROW x = 1");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(false);
+            EsqlSession.PlanRunner runner = (role, p, configuration, foldContext, planTimeProfile, maxResultSize, r) -> {
+                Thread worker = new Thread(() -> {
+                    try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                        HeaderWarning.addWarning("{}", runnerWarning);
+                        r.onResponse(createPlanRunnerResult(configuration, executionInfo));
+                    }
+                });
+                worker.start();
+                safeJoin(worker);
+            };
+
+            PlainActionFuture<List<String>> warnings = new PlainActionFuture<>();
+            executeEsql(
+                planExecutor,
+                request,
+                executionInfo,
+                runner,
+                warnings.map(r -> List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of())))
+            );
+
+            assertThat(safeGet(warnings), hasItem(containsString(runnerWarning)));
         }
     }
 

@@ -629,6 +629,35 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(query.query().toString(), is(expected.toString()));
     }
 
+    public void testScoreEqualsIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score == 0.5");
+    }
+
+    public void testScoreNotEqualsIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score != 0.5");
+    }
+
+    public void testScoreInIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score in (0.5, 1.5)");
+    }
+
+    public void testScoreRangeIsNotPushedToSource() {
+        assertScoreFilterNotPushedToSource("_score >= 0.5 and _score <= 1.5");
+    }
+
+    /**
+     * {@code _score} is not an indexed field, so a filter on it has no Lucene query to push down to: it must stay
+     * in a {@link FilterExec} and be evaluated on the computed score.
+     */
+    private void assertScoreFilterNotPushedToSource(String condition) {
+        var plan = plannerOptimizer.plan("from test metadata _score | where " + condition);
+
+        assertThat(plan.collect(FilterExec.class), hasSize(1));
+        var queries = plan.collect(EsQueryExec.class);
+        assertThat(queries, hasSize(1));
+        assertThat(String.valueOf(queries.get(0).query()), not(containsString("\"_score\"")));
+    }
+
     /**
      * Expects
      *

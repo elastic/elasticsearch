@@ -75,12 +75,13 @@ final class ListExpander implements Releasable {
 
         /**
          * How many entries are known and not read yet, after reading on over the pages until there are {@code enough} of them
-         * or the last page is read.
+         * or the column has no more by its own count. With none known it reads on whatever the count says, so that a page
+         * after the last one by the count is still seen.
          */
         int entriesKnown(int enough) {
             EntryBits starts = pages.rowStarts();
             try {
-                while (starts.size() < enough && readOn()) {
+                while (starts.size() < enough && (starts.size() == 0 || pages.allPagesRead() == false) && readOn()) {
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);

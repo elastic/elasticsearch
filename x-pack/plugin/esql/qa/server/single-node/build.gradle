@@ -129,9 +129,10 @@ tasks.named('processJavaRestTestResources').configure {
 
 esqlCsvSpecTests {
     specFilesDir = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources')
+    specDataYml = project(xpackModule('esql:qa:testFixtures')).file('src/main/resources/spec_data.yml')
     packageName = 'org.elasticsearch.xpack.esql.qa.single_node'
     variant 'EsqlSpec', 'AbstractEsqlSpecIT'
-    // A class for every spec file, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
+    // A class for every category, which runs the queries that set unmapped_fields="load", see AbstractEsqlSpecLoadAllIT
     variant 'EsqlSpecLoadAll', 'AbstractEsqlSpecLoadAllIT'
     variant 'EsqlSpecApproximation', 'AbstractEsqlSpecApproximationIT'
     variant 'EsqlSpecForceStoredLoading', 'AbstractEsqlSpecForceStoredLoadingIT'
@@ -194,7 +195,7 @@ restTests.register('javaRestTestSecure') {
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
   classpath = sourceSets.csvSpecTest.runtimeClasspath
   filter {
-    // Runs the generated per-csv-spec-file classes with security enabled.
+    // Runs the generated per-category classes with security enabled.
     includeTestsMatching 'org.elasticsearch.xpack.esql.qa.single_node.EsqlSpec*IT'
   }
   systemProperty 'tests.cluster.security.enabled', 'true'

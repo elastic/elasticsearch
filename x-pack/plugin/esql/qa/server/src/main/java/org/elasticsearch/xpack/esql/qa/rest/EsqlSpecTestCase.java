@@ -6,7 +6,6 @@
  */
 package org.elasticsearch.xpack.esql.qa.rest;
 
-import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 
 import org.apache.http.HttpEntity;
@@ -49,10 +48,14 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.Callable;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -69,11 +72,8 @@ import static org.elasticsearch.xpack.esql.CsvTestUtils.isEnabled;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.loadCsvSpecValues;
 import static org.elasticsearch.xpack.esql.CsvTestUtils.substituteTemplates;
 import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.createInferenceEndpoints;
-import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.deleteViews;
-import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.loadDataSetIntoEs;
 import static org.elasticsearch.xpack.esql.CsvTestsDataLoader.loadViewsIntoEs;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.classpathResource;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.classpathResources;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.COMPLETION;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.DENSE_VECTOR_COMMAND_V2;
@@ -92,7 +92,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
-// Each class covers one csv-spec file and should complete well within 20 minutes;
+// Each generated class covers the csv-spec files of one category and should complete well within 20 minutes;
 // monolithic subclasses that run all spec files must add their own longer annotation.
 @TimeoutSuite(millis = 20 * TimeUnits.MINUTE)
 public abstract class EsqlSpecTestCase extends ESRestTestCase {
@@ -120,21 +120,28 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         "TRACE"
     );
 
-    @ParametersFactory(argumentFormatting = "csv-spec:%2$s.%3$s")
-    public static List<Object[]> readScriptSpec() throws Exception {
-        List<URL> urls = classpathResources("/*.csv-spec");
-        assertTrue("Not enough specs found " + urls, urls.size() > 0);
-        return SpecReader.readScriptSpec(urls, CsvSpecReader::specParser);
-    }
-
     /**
-     * Load test cases from a single named CSV spec file, e.g. {@code "/stats.csv-spec"}.
-     * Intended for use by generated per-spec-file test classes.
+     * Load the test cases of every csv-spec file in the given category of the spec_data.yml manifest. Each generated
+     * class calls this with its own category, so its tests share one data load. Generated classes call this by its
+     * unqualified name, so Java static-method hiding lets a variant base (e.g. {@code AbstractEsqlSpecForceStoredLoadingIT})
+     * substitute a filtered version.
      */
-    protected static List<Object[]> readScriptSpec(String specFile) throws Exception {
-        URL url = classpathResource(specFile);
-        assertNotNull("No resource found for " + specFile, url);
-        return SpecReader.readScriptSpec(List.of(url), CsvSpecReader::specParser);
+    protected static List<Object[]> readCategory(String category) throws Exception {
+        Set<String> files = new TreeSet<>();
+        for (Map.Entry<String, String> entry : CsvTestsDataLoader.FILE_CATEGORY.entrySet()) {
+            if (entry.getValue().equals(category)) {
+                files.add(entry.getKey());
+            }
+        }
+        assertFalse("No csv-spec files in category [" + category + "]", files.isEmpty());
+        List<URL> urls = new ArrayList<>(files.size());
+        for (String file : files) {
+            String specFile = "/" + file + ".csv-spec";
+            URL url = classpathResource(specFile);
+            assertNotNull("No resource found for " + specFile, url);
+            urls.add(url);
+        }
+        return SpecReader.readScriptSpec(urls, CsvSpecReader::specParser);
     }
 
     protected EsqlSpecTestCase(
@@ -154,112 +161,136 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         this.mode = randomFrom(Mode.values());
     }
 
-    private static class Protected {
-        private final String description;
-        private volatile boolean completed = false;
-        private volatile boolean started = false;
-        private volatile Throwable failure = null;
-
-        Protected(String description) {
-            this.description = description;
-        }
-
-        private void protectedBlock(Callable<Void> callable) {
-            if (completed) {
-                LOGGER.debug("Skipping [{}]: already completed", description);
-                return;
-            }
-            // In case tests get run in parallel, we ensure only one setup is run, and other tests wait for this
-            synchronized (this) {
-                if (completed) {
-                    LOGGER.debug("Skipping [{}]: already completed", description);
-                    return;
-                }
-                if (started) {
-                    // Should only happen if a previous test setup failed, possibly with partial setup, let's fail fast the current test
-                    if (failure != null) {
-                        fail(failure, "Previous test setup failed: " + failure.getMessage());
-                    }
-                    fail("Previous test setup failed with unknown error");
-                }
-                started = true;
-                LOGGER.info("Starting [{}]", description);
-                try {
-                    callable.call();
-                    completed = true;
-                    LOGGER.info("Completed [{}]", description);
-                } catch (Throwable t) {
-                    failure = t;
-                    fail(failure, "Current test setup failed: " + failure.getMessage());
-                }
-            }
-        }
-
-        private synchronized void reset() {
-            completed = false;
-            started = false;
-            failure = null;
-        }
-    }
-
-    private static final Protected INGEST = new Protected("test data ingestion");
-    private static final Protected VIEWS = new Protected("view loading");
     protected static boolean testClustersOk = true;
     protected static boolean checkEmptyBreaker = true;
 
+    // A JVM runs its csv-spec classes against one shared cluster. Each generated class holds the files of one
+    // category; when the running test's category differs from the one the cluster currently holds, we apply the data
+    // delta to the new category. This keeps "FROM *" scoped to a category and views present only for the views
+    // category, without one cluster per category. Classes may run in any order: each costs at most one switch.
+    private static final Object CATEGORY_LOCK = new Object();
+    private static CsvTestsDataLoader.Category loadedCategory = null;
+    // The index and view names currently loaded (the requested sets, before availability filtering), tracked so a
+    // category switch only applies the delta rather than wiping and reloading. Mutated only under CATEGORY_LOCK.
+    private static Set<String> loadedIndices = Set.of();
+    private static Set<String> loadedViews = Set.of();
+    private static List<String> loadedEnrich = List.of();
+    // The category whose load failed, and why. Its other tests fail fast with that cause instead of retrying a slow load.
+    private static CsvTestsDataLoader.Category failedCategory = null;
+    private static Exception failedCategoryCause = null;
+
     @Before
-    public void setup() throws IOException {
+    public void setup() throws Exception {
         assumeTrue("test clusters were broken", testClustersOk);
-        INGEST.protectedBlock(() -> {
-            ensureRemoteClustersConnected();
-            // Inference endpoints must be created before ingesting any datasets that rely on them (mapping of inference_id)
-            // If multiple clusters are used, only create endpoints on the local cluster if it supports the inference test service.
-            createInferenceEndpointsIfSupported();
-            loadDataSetIntoEs(
-                client(),
-                supportsIndexModeLookup(),
-                supportsSourceFieldMapping(),
-                supportsSemanticTextInference(),
-                timeSeriesOnly(),
-                this::clusterHasCapability,
-                indicesToLoad()
+        ensureCategoryLoaded(category());
+        // Skip view-group tests entirely when the cluster cannot support views: views are not loaded,
+        // so running them would fail with "index not found" rather than giving a meaningful skip. Groups that only
+        // partly use views still run their other tests (see allTestsInGroupNeedViews).
+        if (viewsToLoad().isEmpty() == false && allTestsInGroupNeedViews()) {
+            assumeTrue(
+                "Cluster does not support views (" + RestPutViewAction.VIEWS_PUT_SERVERLESS_SCOPE + " capability absent)",
+                supportsViews()
             );
-            // wait until the newly created indices are ready to search
-            ensureHealth(client(), "", request -> {
-                request.addParameter("wait_for_status", "yellow");
-                request.addParameter("wait_for_no_initializing_shards", "true");
-                request.addParameter("wait_for_no_relocating_shards", "true");
-                request.addParameter("timeout", "60s");
-                request.addParameter("level", "shards");
-            });
-            return null;
-        });
-        // Views can be created before or after ingest, since index resolution is currently only done on the combined query.
-        // Only load views for groups that reference them (see shouldLoadViews) to avoid issues with wildcards like "FROM *".
-        if (shouldLoadViews()) {
-            VIEWS.protectedBlock(() -> {
-                if (supportsViews()) {
-                    loadViewsIntoEs(adminClient(), this::clusterHasCapability);
-                }
-                return null;
-            });
-            // Skip view-group tests entirely when the cluster cannot support views: views are not loaded,
-            // so running them would fail with "index not found" rather than giving a meaningful skip.
-            if (allTestsInGroupNeedViews()) {
-                assumeTrue(
-                    "Cluster does not support views (" + RestPutViewAction.VIEWS_PUT_SERVERLESS_SCOPE + " capability absent)",
-                    supportsViews()
-                );
-            }
-        } else {
-            deleteViews(adminClient());
-            VIEWS.reset();
         }
     }
 
     /**
-     * Hook, run once per JVM at the start of data ingestion, for suites that need a remote cluster to be connected before
-     * any data load or query is issued.
+     * Ensures the cluster holds exactly this test's required data, switching from the previously loaded category if
+     * needed by applying only the delta (create newly needed indices/views/enrich, delete no-longer-needed ones, leave
+     * shared ones in place). No-op if the requested data is already loaded.
+     *
+     * <p>The delta is driven by {@link #indicesToLoad()}/{@link #viewsToLoad()} (the overridable requested sets), so
+     * suites that opt out of category scoping (external-source, generative) work unchanged. A variant may request more
+     * than its category declares, so the requested sets, not only the category, decide whether anything changes.
+     *
+     * <p>If a load fails, the cluster may hold part of it. The next category then starts from a wiped cluster, and the
+     * other tests of the failed category fail with the original cause.
+     */
+    private void ensureCategoryLoaded(CsvTestsDataLoader.Category category) throws Exception {
+        synchronized (CATEGORY_LOCK) {
+            Set<String> targetIndices = new HashSet<>(indicesToLoad());
+            Set<String> targetViews = new HashSet<>(viewsToLoad());
+            if (category.equals(loadedCategory) && targetIndices.equals(loadedIndices) && targetViews.equals(loadedViews)) {
+                return;
+            }
+            if (category.equals(failedCategory)) {
+                throw new AssertionError("loading category [" + category.name() + "] failed earlier", failedCategoryCause);
+            }
+            try {
+                loadCategory(category, targetIndices, targetViews);
+            } catch (Exception e) {
+                failedCategory = category;
+                failedCategoryCause = e;
+                loadedCategory = null;
+                loadedIndices = Set.of();
+                loadedViews = Set.of();
+                loadedEnrich = List.of();
+                throw e;
+            }
+        }
+    }
+
+    private void loadCategory(CsvTestsDataLoader.Category category, Set<String> targetIndices, Set<String> targetViews) throws Exception {
+        if (loadedCategory == null) {
+            // First load in this JVM: one cluster is shared across the per-variant test classes, so start from a
+            // known-clean slate. The subsequent delta then creates this category's data from empty.
+            ensureRemoteClustersConnected();
+            LOGGER.info("Loading first category [{}]: wiping any pre-existing data", category.name());
+            CsvTestsDataLoader.deleteAllData(adminClient());
+        } else {
+            LOGGER.info("Category switch [{}] -> [{}]: applying data delta", loadedCategory.name(), category.name());
+        }
+        // Inference endpoints must exist before ingesting datasets that rely on them; creation is idempotent and
+        // endpoints are not torn down between categories.
+        createInferenceEndpointsIfSupported();
+
+        // A policy is executed against its source index, so only the category's policies whose source this suite loads can exist.
+        List<String> targetEnrich = category.enrich()
+            .stream()
+            .filter(policy -> targetIndices.contains(CsvTestsDataLoader.ENRICH_POLICIES.get(policy).index()))
+            .toList();
+        CsvTestsDataLoader.syncIndicesAndEnrich(
+            client(),
+            supportsIndexModeLookup(),
+            supportsSourceFieldMapping(),
+            supportsSemanticTextInference(),
+            timeSeriesOnly(),
+            this::clusterHasCapability,
+            loadedIndices,
+            targetIndices,
+            loadedEnrich,
+            targetEnrich
+        );
+        // wait until the newly created indices are ready to search
+        ensureHealth(client(), "", request -> {
+            request.addParameter("wait_for_status", "yellow");
+            request.addParameter("wait_for_no_initializing_shards", "true");
+            request.addParameter("wait_for_no_relocating_shards", "true");
+            request.addParameter("timeout", "60s");
+            request.addParameter("level", "shards");
+        });
+
+        // Views delta (only the views category declares any; loaded through the admin client with a cap check).
+        if (supportsViews()) {
+            List<String> viewsToDelete = loadedViews.stream().filter(v -> targetViews.contains(v) == false).toList();
+            if (viewsToDelete.isEmpty() == false) {
+                CsvTestsDataLoader.deleteViews(adminClient(), viewsToDelete);
+            }
+            List<String> viewsToCreate = targetViews.stream().filter(v -> loadedViews.contains(v) == false).toList();
+            if (viewsToCreate.isEmpty() == false) {
+                loadViewsIntoEs(adminClient(), this::clusterHasCapability, viewsToCreate);
+            }
+        }
+
+        loadedIndices = targetIndices;
+        loadedViews = targetViews;
+        loadedEnrich = targetEnrich;
+        loadedCategory = category;
+    }
+
+    /**
+     * Hook, run before the first data load of the JVM (and again after a failed load), for suites that need a remote
+     * cluster to be connected before any data load or query is issued.
      */
     protected void ensureRemoteClustersConnected() throws Exception {}
 
@@ -299,28 +330,42 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         }
     }
 
-    // Load views only for groups whose tests reference view fixtures
-    protected boolean shouldLoadViews() {
-        return "views".equals(groupName)
-            || "approximation".equals(groupName)
-            || "unmapped-load".equals(groupName)
-            || "unmapped-load-all".equals(groupName)
-            || "fillnull".equals(groupName)
-            || "metadata-views-and-subqueries".equals(groupName)
-            || "named_subquery".equals(groupName);
+    /**
+     * The category (from the spec_data.yml manifest) this csv-spec file belongs to. Every file of the testFixtures
+     * corpus has exactly one category (SpecDataManifestTests fails the build otherwise); a file outside it uses the
+     * {@code external} category. Each generated class holds the files of one category, so the cluster is loaded at
+     * most once per class (see {@link #ensureCategoryLoaded}). Suites that are not category-scoped (external-source,
+     * generative) override {@link #indicesToLoad()}/{@link #viewsToLoad()}.
+     */
+    protected CsvTestsDataLoader.Category category() {
+        // Suites outside the testFixtures corpus (the datasource modules own their csv-spec files) have no manifest entry and
+        // are not category-scoped: they override indicesToLoad/viewsToLoad, so they share the fixed "external" category.
+        if (CsvTestsDataLoader.FILE_CATEGORY.containsKey(groupName) == false) {
+            return CsvTestsDataLoader.dataForCategory("external");
+        }
+        return CsvTestsDataLoader.categoryFor(groupName);
     }
 
+    /**
+     * Whether every test in this file's group needs views, rather than only some of them. A cluster without views skips
+     * such a group entirely, since its tests would fail with "index not found"; a group that uses views in only some
+     * tests still runs the others.
+     */
     private boolean allTestsInGroupNeedViews() {
         return "views".equals(groupName) || "metadata-views-and-subqueries".equals(groupName);
     }
 
     /**
-     * Indices to load during setup. Override to control which indices are loaded.
-     *
-     * @return null to load all indices (default); empty list to load nothing; non-empty list to load only those indices
+     * Indices to load during setup: exactly the ones this file's category declares. Non-category-scoped suites
+     * override this. Never {@code null}: return an empty list to load none.
      */
     protected List<String> indicesToLoad() {
-        return null;
+        return category().indices();
+    }
+
+    /** Views to load during setup: exactly the ones this file's category declares (empty for non-view categories). */
+    protected Collection<String> viewsToLoad() {
+        return category().views();
     }
 
     protected void shouldSkipTest(String testName) throws IOException {

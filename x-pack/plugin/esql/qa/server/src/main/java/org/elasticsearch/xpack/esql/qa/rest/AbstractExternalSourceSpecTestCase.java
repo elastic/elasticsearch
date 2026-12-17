@@ -46,6 +46,7 @@ import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -1490,10 +1491,16 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
         return baseUri.endsWith("/") ? baseUri + suffix : baseUri + "/" + suffix;
     }
 
+    // The external-source suites are not category-scoped: they load a fixed set of indices and no views.
     @Override
     protected List<String> indicesToLoad() {
         // languages: enrich policy source; languages_lookup: LOOKUP JOIN (see CsvTestsDataLoader.loadEnrichPoliciesForLoadedSourceIndices)
         return List.of("languages", "languages_lookup");
+    }
+
+    @Override
+    protected Collection<String> viewsToLoad() {
+        return List.of();
     }
 
     @Override

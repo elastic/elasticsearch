@@ -1317,11 +1317,6 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
     // -- helpers --
 
-    private static int splitsUnder(Expression filter, ExternalSourceExec exec, Map<String, ExternalSourceFactory> factories) {
-        FilterExec resolved = (FilterExec) SplitDiscoveryPhase.resolveExternalSplits(new FilterExec(SRC, exec, filter), factories);
-        return ((ExternalSourceExec) resolved.child()).splits().size();
-    }
-
     private static FileList createFileList(int fileCount) {
         List<StorageEntry> entries = new ArrayList<>();
         for (int i = 0; i < fileCount; i++) {

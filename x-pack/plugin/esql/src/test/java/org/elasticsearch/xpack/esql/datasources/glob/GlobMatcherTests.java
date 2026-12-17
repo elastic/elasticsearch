@@ -8,6 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources.glob;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+
+import java.util.List;
 
 public class GlobMatcherTests extends ESTestCase {
 
@@ -256,5 +259,53 @@ public class GlobMatcherTests extends ESTestCase {
         assertTrue(new GlobMatcher("{a,b}/" + "**/*.csv").enumeratesMultiplePrefixes());
         assertTrue(new GlobMatcher("{a,b}/*.csv").enumeratesMultiplePrefixes());
         assertTrue(new GlobMatcher("{a,b}.csv").enumeratesMultiplePrefixes());
+    }
+
+    public void testLiteralPrefixAtDepth() {
+        GlobMatcher oneStar = new GlobMatcher("*/01[0-1]*.csv");
+        assertEquals("", oneStar.literalPrefixAtDepth(0));
+        assertEquals("01", oneStar.literalPrefixAtDepth(1));
+        assertEquals("", oneStar.literalPrefixAtDepth(2));
+        assertEquals("", oneStar.literalPrefixAtDepth(-1));
+
+        GlobMatcher twoStars = new GlobMatcher("*/sub_*/01*.csv");
+        assertEquals("", twoStars.literalPrefixAtDepth(0));
+        assertEquals("sub_", twoStars.literalPrefixAtDepth(1));
+        assertEquals("01", twoStars.literalPrefixAtDepth(2));
+
+        String preGlobstar = "*/sub_*/**" + "/x.csv";
+        GlobMatcher preGlobstarMatcher = new GlobMatcher(preGlobstar);
+        assertEquals("sub_", preGlobstarMatcher.literalPrefixAtDepth(1));
+        assertEquals("", preGlobstarMatcher.literalPrefixAtDepth(2));
+        assertEquals("", preGlobstarMatcher.literalPrefixAtDepth(3));
+
+        String leadingGlobstar = "**" + "/01*.csv";
+        assertEquals("", new GlobMatcher(leadingGlobstar).literalPrefixAtDepth(0));
+        assertEquals("", new GlobMatcher(leadingGlobstar).literalPrefixAtDepth(1));
+
+        String midGlobstar = "*/**" + "/01*.csv";
+        assertEquals("", new GlobMatcher(midGlobstar).literalPrefixAtDepth(1));
+        assertEquals("", new GlobMatcher(midGlobstar).literalPrefixAtDepth(2));
+
+        assertEquals("a", new GlobMatcher("*/a{b,c}.csv").literalPrefixAtDepth(1));
+        assertEquals("", new GlobMatcher("*/{a,b}.csv").literalPrefixAtDepth(1));
+        assertEquals("exact.csv", new GlobMatcher("*/exact.csv").literalPrefixAtDepth(1));
+        assertEquals("a\\b", new GlobMatcher("*/a\\b*.csv").literalPrefixAtDepth(1));
+
+        GlobMatcher emptySegMatcher = new GlobMatcher("*/*/zone_*/prefix_2026_*.csv");
+        String zoneAPrefix = emptySegMatcher.literalPrefixForDirectory("region//zone_a");
+        assertEquals("prefix_2026_", zoneAPrefix);
+        assertSame(zoneAPrefix, emptySegMatcher.literalPrefixForDirectory("region//zone_b"));
+        assertEquals("zone_", emptySegMatcher.literalPrefixForDirectory("region/"));
+        assertEquals("", emptySegMatcher.literalPrefixForDirectory(""));
+        assertEquals("", emptySegMatcher.literalPrefixAtDepth(0));
+    }
+
+    public void testLiteralPrefixAtDepthMatchesStoragePathLiteralNamePrefix() {
+        for (String glob : List.of("01*.csv", "a\\b*.csv", "{a,b}.csv", "pre_?x.csv", "a[0-9]*.csv")) {
+            StoragePath path = StoragePath.of("s3://bucket/data/part=1/" + glob);
+            GlobMatcher matcher = new GlobMatcher("*/" + glob);
+            assertEquals(glob, path.literalNamePrefix(), matcher.literalPrefixAtDepth(1));
+        }
     }
 }

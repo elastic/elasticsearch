@@ -10653,6 +10653,23 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
     }
 
     /**
+     * A query that returns unlimited results has no implicit Limit, so a plan without a pipeline breaker maps to a bare
+     * {@link FragmentExec}, which has nothing to run on a data node. {@link Mapper#ensureExchangeForSubPlan} gives it the
+     * exchange that splits it into a coordinator plan and a data node plan.
+     */
+    public void testUnlimitedResultsPlanWithoutPipelineBreakerSplitsIntoCoordinatorAndDataNodePlans() {
+        var data = testDataWithConfig(config.withUnlimitedResults(true));
+        var plan = physicalPlan("FROM test | WHERE emp_no > 10 | KEEP emp_no", data);
+        as(plan, FragmentExec.class);
+        assertNull(PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(plan, config).v2());
+
+        var withExchange = Mapper.ensureExchangeForSubPlan(plan);
+        as(withExchange, ExchangeExec.class);
+        ExchangeSinkExec sink = as(PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(withExchange, config).v2(), ExchangeSinkExec.class);
+        as(sink.child(), FragmentExec.class);
+    }
+
+    /**
      * A relation that already outputs a {@code _doc}, because the coordinator loads columns by document later, keeps it
      * through node-level late materialization. A second {@code _doc} would fail the data node's planning.
      */

@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -24,14 +25,17 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
@@ -39,6 +43,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInte
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLess;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvRLike;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -1786,19 +1791,16 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         assertEquals(Set.of(), pushed.predicateColumnNames());
     }
 
-    // --- hasYesConjunctOutsideFilterPredicate tests ---
+    // --- TranslatedFilter exactness tests ---
     //
-    // Important: these tests exist because the Pushability.YES promotion of WildcardLike (commit
-    // that added testWildcardLikeKeywordPushedAsYes etc.) introduced a latent bug where the
-    // OptimizedParquetColumnIterator's trivially-passes shortcut would silently bypass late-mat
-    // for row groups whose stats prove the (non-LIKE) FilterPredicate, leaking rows that don't
-    // match the LIKE conjunct (FilterExec was dropped for it). The fix relies on this method
-    // returning true exactly when there is a YES conjunct outside the FilterPredicate. DO NOT
-    // weaken these tests — they are the unit-level guard for the integration regression test
-    // OptimizedFilteredReaderTests.testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak.
+    // Important: these tests verify TranslatedFilter#allConjunctsExact() and
+    // temporalBoundsColumns(), which gate OptimizedParquetColumnIterator's trivially-passes
+    // shortcut. DO NOT weaken these tests — they are the unit-level guard for
+    // OptimizedFilteredReaderTests.testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak and
+    // residual coercion safety.
 
-    public void testHasYesConjunctOutsideFilterPredicateLikeAlone() {
-        // Bare LIKE: YES, doesn't translate. Helper must return true.
+    public void testTranslatedFilterExactnessLikeAlone() {
+        // Bare LIKE: YES, doesn't translate -> allConjunctsExact must be false.
         MessageType schema = Types.buildMessage()
             .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -1806,12 +1808,12 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .named("schema");
         Expression like = new WildcardLike(Source.EMPTY, attr("url", DataType.KEYWORD), new WildcardPattern("*google*"));
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(like));
-        assertTrue("bare LIKE is YES-eligible and untranslatable", pushed.hasYesConjunctOutsideFilterPredicate(schema));
+        assertFalse("bare LIKE is YES-eligible and untranslatable", pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact());
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateLikeAndEquals() {
+    public void testTranslatedFilterExactnessLikeAndEquals() {
         // The exact realistic shape that caused the trivially-passes leak: LIKE (YES, untranslatable)
-        // AND-d with a comparator (RECHECK, translatable). Helper must return true.
+        // AND'd with a comparator (RECHECK, translatable). allConjunctsExact must be false.
         MessageType schema = Types.buildMessage()
             .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -1822,38 +1824,39 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         Expression like = new WildcardLike(Source.EMPTY, attr("url", DataType.KEYWORD), new WildcardPattern("*google*"));
         Expression statusEq = new Equals(Source.EMPTY, attr("status", DataType.LONG), lit(200L, DataType.LONG), null);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(like, statusEq));
-        assertTrue("YES LIKE is silently absent from the FilterPredicate", pushed.hasYesConjunctOutsideFilterPredicate(schema));
+        assertFalse(
+            "YES LIKE is silently absent from the FilterPredicate",
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
+        );
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateAllTranslatable() {
-        // Only translatable comparators: helper must return false so the trivially-passes
+    public void testTranslatedFilterExactnessAllTranslatable() {
+        // Only translatable comparators: allConjunctsExact must be true so the trivially-passes
         // shortcut still fires for the common single-conjunct/all-comparator case.
         MessageType schema = Types.buildMessage().required(INT64).named("status").named("schema");
         Expression statusEq = new Equals(Source.EMPTY, attr("status", DataType.LONG), lit(200L, DataType.LONG), null);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(statusEq));
-        assertFalse(
+        assertTrue(
             "all-translatable filters must still benefit from the trivially-passes shortcut",
-            pushed.hasYesConjunctOutsideFilterPredicate(schema)
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
         );
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateRecheckOnlyUntranslatable() {
-        // INT96 datetime: canConvert=true but translateExpression returns null. Pushability is
-        // RECHECK (not YES) because isFullyEvaluable returns false for non-LIKE comparators —
-        // FilterExec re-applies it. The shortcut is therefore safe to take, so the helper must
-        // return false. This is the case where translatability alone would over-reject.
+    public void testTranslatedFilterExactnessUntranslatableRecheck() {
+        // INT96 datetime: canConvert=true but translation returns null. Even as RECHECK,
+        // untranslatable conjuncts must decline all-match so early projected-column coercion
+        // cannot run before residual filtering rejects rows.
         MessageType schema = Types.buildMessage().required(INT96).named("ts").named("schema");
         Expression tsEq = new Equals(Source.EMPTY, attr("ts", DataType.DATETIME), lit(1700000000000L, DataType.DATETIME), null);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(tsEq));
         assertFalse(
-            "RECHECK conjuncts that fail to translate are still safe under the shortcut " + "(FilterExec catches the over-inclusion)",
-            pushed.hasYesConjunctOutsideFilterPredicate(schema)
+            "untranslatable RECHECK conjuncts must decline all-match",
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
         );
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateNotLike() {
-        // Not(WildcardLike) is YES-eligible per isFullyEvaluable and untranslatable. Same trap as
-        // bare LIKE: FilterExec is dropped, late-mat must run.
+    public void testTranslatedFilterExactnessNotLike() {
+        // Not(WildcardLike) is YES-eligible per isFullyEvaluable and untranslatable.
         MessageType schema = Types.buildMessage()
             .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -1862,18 +1865,20 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         Expression like = new WildcardLike(Source.EMPTY, attr("url", DataType.KEYWORD), new WildcardPattern("*google*"));
         Expression notLike = new Not(Source.EMPTY, like);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(notLike));
-        assertTrue("Not(LIKE) is YES-eligible and untranslatable", pushed.hasYesConjunctOutsideFilterPredicate(schema));
+        assertFalse("Not(LIKE) is YES-eligible and untranslatable", pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact());
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateEmpty() {
+    public void testTranslatedFilterExactnessEmpty() {
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of());
         MessageType schema = Types.buildMessage().required(INT64).named("status").named("schema");
-        assertFalse("empty expression list has no YES conjuncts", pushed.hasYesConjunctOutsideFilterPredicate(schema));
+        assertFalse(
+            "empty expression list cannot take all-match shortcut",
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
+        );
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateBareStartsWith() {
-        // Bare StartsWith is YES-eligible AND translates to a prefix-range FilterPredicate, so
-        // it is NOT "outside" the predicate — the shortcut may still fire.
+    public void testTranslatedFilterExactnessBareStartsWith() {
+        // Bare StartsWith on STRING-annotated BINARY translates exactly to a prefix range.
         MessageType schema = Types.buildMessage()
             .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -1881,13 +1886,14 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             .named("schema");
         Expression sw = new StartsWith(Source.EMPTY, attr("url", DataType.KEYWORD), lit(new BytesRef("https://"), DataType.KEYWORD));
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(sw));
-        assertFalse("bare StartsWith translates to a range FilterPredicate", pushed.hasYesConjunctOutsideFilterPredicate(schema));
+        assertTrue(
+            "bare StartsWith translates to an exact range FilterPredicate",
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
+        );
     }
 
-    public void testHasYesConjunctOutsideFilterPredicateNotStartsWith() {
-        // Not(StartsWith) is YES-eligible and exactly translatable (StartsWith is a leaf with a
-        // pure prefix-range FilterPredicate), so it pushes as FilterApi.not(range) and the
-        // trivially-passes shortcut stays enabled.
+    public void testTranslatedFilterExactnessNotStartsWith() {
+        // Not(StartsWith) on STRING-annotated BINARY is YES-eligible and exactly translatable.
         MessageType schema = Types.buildMessage()
             .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
             .as(LogicalTypeAnnotation.stringType())
@@ -1896,10 +1902,353 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         Expression sw = new StartsWith(Source.EMPTY, attr("url", DataType.KEYWORD), lit(new BytesRef("https://"), DataType.KEYWORD));
         Expression notSw = new Not(Source.EMPTY, sw);
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(notSw));
-        assertFalse(
-            "Not(StartsWith) is exactly translatable (pure leaf, no silent-drop hazard)",
-            pushed.hasYesConjunctOutsideFilterPredicate(schema)
+        assertTrue(
+            "Not(StartsWith) on STRING column is exactly translatable",
+            pushed.toTranslatedFilter(schema, Map.of()).allConjunctsExact()
         );
+    }
+
+    public void testTranslatedFilterStartsWithUpperBoundExactness() {
+        MessageType schema = Types.buildMessage()
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("s")
+            .named("schema");
+
+        // Plain ASCII prefix: upper bound differs only in the last byte -> stays exact.
+        ParquetPushedExpressions.TranslatedFilter ascii = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("abc"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(ascii.predicate());
+        assertTrue(ascii.allConjunctsExact());
+
+        // Bumping "¿" (C2 BF) yields C3 80 (changes first byte too) -> raw [C2 BF, C3 80) admits C2 FF.
+        ParquetPushedExpressions.TranslatedFilter invertedQuestion = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("\u00BF"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(invertedQuestion.predicate());
+        assertFalse(invertedQuestion.allConjunctsExact());
+
+        // Bumping "\x7F" yields C2 80 (length grows 1 -> 2) -> raw [7F, C2 80) admits 0x80.
+        ParquetPushedExpressions.TranslatedFilter del = new ParquetPushedExpressions(
+            List.of(new StartsWith(Source.EMPTY, attr("s", DataType.KEYWORD), lit(new BytesRef("\u007F"), DataType.KEYWORD)))
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(del.predicate());
+        assertFalse(del.allConjunctsExact());
+
+        // Trailing U+10FFFF leaves no single-byte bump (upper == null) -> non-exact.
+        ParquetPushedExpressions.TranslatedFilter maxCodePoint = new ParquetPushedExpressions(
+            List.of(
+                new StartsWith(
+                    Source.EMPTY,
+                    attr("s", DataType.KEYWORD),
+                    lit(new BytesRef(Character.toString(Character.MAX_CODE_POINT)), DataType.KEYWORD)
+                )
+            )
+        ).toTranslatedFilter(schema, Map.of());
+        assertNotNull(maxCodePoint.predicate());
+        assertFalse(maxCodePoint.allConjunctsExact());
+    }
+
+    public void testTranslatedFilterExactnessRules() {
+        MessageType schema = Types.buildMessage()
+            .required(INT32)
+            .named("code")
+            .required(INT32)
+            .as(LogicalTypeAnnotation.intType(32, false))
+            .named("u32")
+            .required(INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("ts")
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("x")
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .named("raw_bin")
+            .named("schema");
+
+        Expression codeIn = new In(
+            Source.EMPTY,
+            attr("code", DataType.INTEGER),
+            List.of(lit(10, DataType.INTEGER), lit(11, DataType.INTEGER))
+        );
+        Expression startsWith = new StartsWith(Source.EMPTY, attr("x", DataType.KEYWORD), lit(new BytesRef("abc"), DataType.KEYWORD));
+        assertTrue(new ParquetPushedExpressions(List.of(codeIn, startsWith)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(
+            new ParquetPushedExpressions(List.of(new And(Source.EMPTY, codeIn, startsWith))).toTranslatedFilter(schema, Map.of())
+                .allConjunctsExact()
+        );
+
+        // Residual RECHECK conjunct dropped by footer translation (string-backed declared LONG `x >= 40`)
+        Expression xGte40 = new GreaterThanOrEqual(Source.EMPTY, attr("x", DataType.LONG), lit(40L, DataType.LONG), null);
+        assertFalse(new ParquetPushedExpressions(List.of(codeIn, xGte40)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertFalse(
+            new ParquetPushedExpressions(List.of(new And(Source.EMPTY, codeIn, xGte40))).toTranslatedFilter(schema, Map.of())
+                .allConjunctsExact()
+        );
+
+        // Exact scalar membership / closed / inclusive MV comparisons on flat signed integers preserve exactness
+        Expression mvContains = new MvContains(Source.EMPTY, attr("code", DataType.INTEGER), lit(10, DataType.INTEGER));
+        Expression mvIntersects = new MvIntersects(Source.EMPTY, attr("code", DataType.INTEGER), lit(List.of(10, 11), DataType.INTEGER));
+        Expression mvInRangeClosed = new MvInRange(
+            Source.EMPTY,
+            attr("code", DataType.INTEGER),
+            lit(10, DataType.INTEGER),
+            lit(12, DataType.INTEGER)
+        );
+        Expression mvGreaterInclusive = new MvGreater(
+            Source.EMPTY,
+            attr("code", DataType.INTEGER),
+            lit(10, DataType.INTEGER),
+            new MapExpression(
+                Source.EMPTY,
+                List.of(Literal.keyword(Source.EMPTY, "include_bound"), new Literal(Source.EMPTY, true, DataType.BOOLEAN))
+            )
+        );
+        Expression mvLessInclusive = new MvLess(
+            Source.EMPTY,
+            attr("code", DataType.INTEGER),
+            lit(12, DataType.INTEGER),
+            new MapExpression(
+                Source.EMPTY,
+                List.of(Literal.keyword(Source.EMPTY, "include_bound"), new Literal(Source.EMPTY, true, DataType.BOOLEAN))
+            )
+        );
+        assertTrue(new ParquetPushedExpressions(List.of(codeIn, mvContains)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(new ParquetPushedExpressions(List.of(mvIntersects)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(new ParquetPushedExpressions(List.of(mvInRangeClosed)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(new ParquetPushedExpressions(List.of(mvGreaterInclusive)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(new ParquetPushedExpressions(List.of(mvLessInclusive)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+
+        // Strict MV_GREATER / MV_LESS and half-open MV_IN_RANGE decline exactness
+        Expression mvGreaterStrict = new MvGreater(Source.EMPTY, attr("code", DataType.INTEGER), lit(10, DataType.INTEGER));
+        Expression mvLessStrict = new MvLess(Source.EMPTY, attr("code", DataType.INTEGER), lit(12, DataType.INTEGER));
+        assertFalse(
+            new ParquetPushedExpressions(List.of(codeIn, mvGreaterStrict)).toTranslatedFilter(schema, Map.of()).allConjunctsExact()
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(mvLessStrict)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        Expression mvInRangeHalfOpen = new MvInRange(
+            Source.EMPTY,
+            attr("code", DataType.INTEGER),
+            lit(10, DataType.INTEGER),
+            lit(12, DataType.INTEGER),
+            new MapExpression(
+                Source.EMPTY,
+                List.of(
+                    Literal.keyword(Source.EMPTY, "include_lower"),
+                    new Literal(Source.EMPTY, false, DataType.BOOLEAN),
+                    Literal.keyword(Source.EMPTY, "include_upper"),
+                    new Literal(Source.EMPTY, true, DataType.BOOLEAN)
+                )
+            )
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(mvInRangeHalfOpen)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+
+        // TIMESTAMP(MICROS) value predicates keep exactness and record ts in temporalBoundsColumns; IS NOT NULL declines
+        Expression tsGte = new GreaterThanOrEqual(Source.EMPTY, attr("ts", DataType.DATE_NANOS), lit(1000L, DataType.DATE_NANOS), null);
+        ParquetPushedExpressions.TranslatedFilter tsTranslated = new ParquetPushedExpressions(List.of(codeIn, tsGte)).toTranslatedFilter(
+            schema,
+            Map.of()
+        );
+        assertTrue(tsTranslated.allConjunctsExact());
+        assertEquals(Set.of(ColumnPath.get("ts")), tsTranslated.temporalBoundsColumns());
+        Expression tsIsNotNull = new IsNotNull(Source.EMPTY, attr("ts", DataType.DATE_NANOS));
+        assertFalse(new ParquetPushedExpressions(List.of(codeIn, tsIsNotNull)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+
+        // UINT_32 declared INTEGER keeps FilterPredicate pruning but declines all-match exactness
+        Expression u32AsInt = new MvContains(Source.EMPTY, attr("u32", DataType.INTEGER), lit(-1, DataType.INTEGER));
+        ParquetPushedExpressions.TranslatedFilter u32Translated = new ParquetPushedExpressions(List.of(u32AsInt)).toTranslatedFilter(
+            schema,
+            Map.of()
+        );
+        assertNotNull(u32Translated.predicate());
+        assertFalse(u32Translated.allConjunctsExact());
+
+        // Annotation-independent UTF-8 rule:
+        // - Positive EQ, IN, MV_CONTAINS, MV_INTERSECTS, STARTS_WITH are exact for any valid UTF-8
+        // literal (including U+FFFD), because raw bytes equal to a valid encoding decode unchanged.
+        // - Negated NOT_EQ, NOT(EQ), NOT IN, NOT STARTS_WITH decline when a literal contains U+FFFD.
+        // - Ordered BINARY comparisons (GT/GTE/LT/LTE/Range/MV_*) are exact iff every literal is pure ASCII.
+        Expression rawStartsWith = new StartsWith(
+            Source.EMPTY,
+            attr("raw_bin", DataType.KEYWORD),
+            lit(new BytesRef("abc"), DataType.KEYWORD)
+        );
+        assertTrue(new ParquetPushedExpressions(List.of(rawStartsWith)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        assertTrue(
+            new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, rawStartsWith))).toTranslatedFilter(schema, Map.of())
+                .allConjunctsExact()
+        );
+        Expression rawEq = eq("raw_bin", DataType.KEYWORD, new BytesRef("abc"));
+        assertTrue(new ParquetPushedExpressions(List.of(rawEq)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        Expression rawIn = new In(
+            Source.EMPTY,
+            attr("raw_bin", DataType.KEYWORD),
+            List.of(lit(new BytesRef("abc"), DataType.KEYWORD), lit(new BytesRef("def"), DataType.KEYWORD))
+        );
+        assertTrue(new ParquetPushedExpressions(List.of(rawIn)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+
+        for (String binCol : List.of("x", "raw_bin")) {
+            Expression posReplacementStartsWith = new StartsWith(
+                Source.EMPTY,
+                attr(binCol, DataType.KEYWORD),
+                lit(new BytesRef("\uFFFD"), DataType.KEYWORD)
+            );
+            assertTrue(
+                new ParquetPushedExpressions(List.of(posReplacementStartsWith)).toTranslatedFilter(schema, Map.of()).allConjunctsExact()
+            );
+
+            Expression notReplacementStartsWith = new Not(Source.EMPTY, posReplacementStartsWith);
+            ParquetPushedExpressions.TranslatedFilter replTranslated = new ParquetPushedExpressions(List.of(notReplacementStartsWith))
+                .toTranslatedFilter(schema, Map.of());
+            assertNotNull(replTranslated.predicate());
+            assertFalse(replTranslated.allConjunctsExact());
+
+            Expression replEq = eq(binCol, DataType.KEYWORD, new BytesRef("a\uFFFD"));
+            assertTrue(new ParquetPushedExpressions(List.of(replEq)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+            assertFalse(
+                new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, replEq))).toTranslatedFilter(schema, Map.of())
+                    .allConjunctsExact()
+            );
+            Expression replNotEq = new NotEquals(
+                Source.EMPTY,
+                attr(binCol, DataType.KEYWORD),
+                lit(new BytesRef("a\uFFFD"), DataType.KEYWORD),
+                null
+            );
+            assertFalse(new ParquetPushedExpressions(List.of(replNotEq)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+
+            Expression replIn = new In(
+                Source.EMPTY,
+                attr(binCol, DataType.KEYWORD),
+                List.of(lit(new BytesRef("ok"), DataType.KEYWORD), lit(new BytesRef("\uFFFD"), DataType.KEYWORD))
+            );
+            assertTrue(new ParquetPushedExpressions(List.of(replIn)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+            assertFalse(
+                new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, replIn))).toTranslatedFilter(schema, Map.of())
+                    .allConjunctsExact()
+            );
+
+            Expression asciiOrderedBin = new GreaterThan(
+                Source.EMPTY,
+                attr(binCol, DataType.KEYWORD),
+                lit(new BytesRef("a"), DataType.KEYWORD),
+                null
+            );
+            assertTrue(new ParquetPushedExpressions(List.of(asciiOrderedBin)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+            assertTrue(
+                new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, asciiOrderedBin))).toTranslatedFilter(schema, Map.of())
+                    .allConjunctsExact()
+            );
+
+            Expression nonAsciiOrderedBin = new GreaterThan(
+                Source.EMPTY,
+                attr(binCol, DataType.KEYWORD),
+                lit(new BytesRef("\u00E9"), DataType.KEYWORD),
+                null
+            );
+            assertFalse(new ParquetPushedExpressions(List.of(nonAsciiOrderedBin)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        }
+
+        // Out-of-range DATE bounds and IN elements must never wrap to INT32.
+        MessageType dateSchema = Types.buildMessage().required(INT32).as(LogicalTypeAnnotation.dateType()).named("ts").named("date_schema");
+        long twoTo32DaysMillis = 371_085_174_374_400_000L;
+        ParquetPushedExpressions.TranslatedFilter outOfRangeDateCmp = new ParquetPushedExpressions(
+            List.of(new GreaterThanOrEqual(Source.EMPTY, attr("ts", DataType.DATETIME), lit(twoTo32DaysMillis, DataType.DATETIME), null))
+        ).toTranslatedFilter(dateSchema, Map.of());
+        assertNull(outOfRangeDateCmp.predicate());
+        assertFalse(outOfRangeDateCmp.allConjunctsExact());
+
+        ParquetPushedExpressions.TranslatedFilter outOfRangeDateIn = new ParquetPushedExpressions(
+            List.of(
+                new In(
+                    Source.EMPTY,
+                    attr("ts", DataType.DATETIME),
+                    List.of(lit(86_400_000L, DataType.DATETIME), lit(twoTo32DaysMillis, DataType.DATETIME))
+                )
+            )
+        ).toTranslatedFilter(dateSchema, Map.of());
+        assertEquals(FilterApi.in(FilterApi.intColumn("ts"), Set.of(1)), outOfRangeDateIn.predicate());
+        assertTrue(outOfRangeDateIn.allConjunctsExact());
+
+        ParquetPushedExpressions.TranslatedFilter allOutOfRangeDateIn = new ParquetPushedExpressions(
+            List.of(new In(Source.EMPTY, attr("ts", DataType.DATETIME), List.of(lit(twoTo32DaysMillis, DataType.DATETIME))))
+        ).toTranslatedFilter(dateSchema, Map.of());
+        assertNull(allOutOfRangeDateIn.predicate());
+        assertFalse(allOutOfRangeDateIn.allConjunctsExact());
+
+        // Total conversions for plain INT64 / TIMESTAMP(MICROS) declared DATE keep exactness;
+        // plain INT64 declared UNSIGNED_LONG keeps exactness with per-row-group non-negative bounds.
+        MessageType declaredSchema = Types.buildMessage()
+            .required(INT64)
+            .named("plain_i64")
+            .required(INT64)
+            .as(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS))
+            .named("ts_micros")
+            .named("declared_schema");
+        Expression plainAsDate = new GreaterThanOrEqual(
+            Source.EMPTY,
+            attr("plain_i64", DataType.DATETIME),
+            lit(1_704_067_200_000L, DataType.DATETIME),
+            null
+        );
+        assertTrue(
+            new ParquetPushedExpressions(List.of(plainAsDate)).toTranslatedFilter(declaredSchema, Map.of(), Set.of("plain_i64"))
+                .allConjunctsExact()
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(plainAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
+        Expression microsAsDate = new GreaterThanOrEqual(
+            Source.EMPTY,
+            attr("ts_micros", DataType.DATETIME),
+            lit(1_704_067_200_000L, DataType.DATETIME),
+            null
+        );
+        assertTrue(
+            new ParquetPushedExpressions(List.of(microsAsDate)).toTranslatedFilter(declaredSchema, Map.of(), Set.of("ts_micros"))
+                .allConjunctsExact()
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(microsAsDate)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact());
+        Expression plainAsUnsigned = eq("plain_i64", DataType.UNSIGNED_LONG, ParquetColumnDecoding.encodeUnsignedLong(1L));
+        ParquetPushedExpressions.TranslatedFilter unsignedTranslated = new ParquetPushedExpressions(List.of(plainAsUnsigned))
+            .toTranslatedFilter(declaredSchema, Map.of(), Set.of("plain_i64"));
+        assertTrue(unsignedTranslated.allConjunctsExact());
+        assertFalse(
+            new ParquetPushedExpressions(List.of(plainAsUnsigned)).toTranslatedFilter(declaredSchema, Map.of()).allConjunctsExact()
+        );
+
+        // Untranslatable YES conjunct and Not(In(..., null))
+        Expression like = new WildcardLike(Source.EMPTY, attr("x", DataType.KEYWORD), new WildcardPattern("*a*"));
+        assertFalse(new ParquetPushedExpressions(List.of(codeIn, like)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+        Expression notInWithNull = new Not(
+            Source.EMPTY,
+            new In(Source.EMPTY, attr("code", DataType.INTEGER), List.of(lit(10, DataType.INTEGER), lit(null, DataType.INTEGER)))
+        );
+        assertFalse(new ParquetPushedExpressions(List.of(notInWithNull)).toTranslatedFilter(schema, Map.of()).allConjunctsExact());
+    }
+
+    public void testMvIntersectsNonLiteralWithConvertibleConjunctDeclinesArmOnly() {
+        MessageType schema = Types.buildMessage()
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("tags")
+            .required(org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("other_col")
+            .required(INT32)
+            .named("code")
+            .named("schema");
+
+        Expression expr = new And(
+            Source.EMPTY,
+            new MvIntersects(Source.EMPTY, attr("tags", DataType.KEYWORD), attr("other_col", DataType.KEYWORD)),
+            eq("code", DataType.INTEGER, 10)
+        );
+        ParquetPushedExpressions.TranslatedFilter translated = new ParquetPushedExpressions(List.of(expr)).toTranslatedFilter(
+            schema,
+            Map.of()
+        );
+        assertEquals(FilterApi.eq(FilterApi.intColumn("code"), 10), translated.predicate());
+        assertFalse(translated.allConjunctsExact());
     }
 
     public void testNotStartsWithTranslatesToFilterPredicate() {
@@ -3200,9 +3549,377 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         }
     }
 
-    /** The predicate {@code expr} alone would push, or {@code null} when it declines. */
+    /** Acceptance test: root CIDR_MATCH translates to IpIntervalSetPredicate. */
+    public void testCidrMatchToFilterPredicateAcceptance() {
+        MessageType schema = Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        FilterPredicate singleBlock = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)))
+        );
+        assertTrue(singleBlock instanceof Operators.UserDefined<?, ?>);
+        assertTrue(((Operators.UserDefined<?, ?>) singleBlock).getUserDefinedPredicate() instanceof IpIntervalSetPredicate);
+
+        FilterPredicate multiBlock = predicateFor(
+            schema,
+            new CIDRMatch(
+                Source.EMPTY,
+                srcIp,
+                List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD), lit(new BytesRef("2001:db8::/32"), DataType.TEXT))
+            )
+        );
+        assertTrue(multiBlock instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate multiUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) multiBlock).getUserDefinedPredicate();
+        assertEquals(2, multiUdp.intervalCount());
+
+        FilterPredicate singleAddr = predicateFor(
+            schema,
+            new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.1"), DataType.KEYWORD)))
+        );
+        assertTrue(singleAddr instanceof Operators.UserDefined<?, ?>);
+        IpIntervalSetPredicate singleUdp = (IpIntervalSetPredicate) ((Operators.UserDefined<?, ?>) singleAddr).getUserDefinedPredicate();
+        assertEquals(1, singleUdp.intervalCount());
+    }
+
+    /**
+     * <b>Guard test</b>: invalid/non-foldable CIDR blocks, {@code NOT(CIDR_MATCH)},
+     * {@code OR} with {@code CIDR_MATCH}, {@code FLBA(16)} / {@code LIST<string>}, and
+     * {@code toPruningFilterPredicate} ({@code allowBinary == false}) decline the CIDR UDP arm,
+     * while {@code AND} and {@code OR(AND(..., CIDR_MATCH), ...)} translate with
+     * {@code allConjunctsExact == false} and stay in sync with {@code predicateColumnNames()}.
+     */
+    public void testCidrMatchGuards() {
+        MessageType schema = Types.buildMessage()
+            .optional(INT64)
+            .named("id")
+            .optional(BINARY)
+            .as(stringType())
+            .named("src_ip")
+            .optional(BINARY)
+            .as(stringType())
+            .named("label")
+            .named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        // Invalid or non-foldable CIDR blocks decline
+        for (Expression badSpec : List.of(
+            lit(new BytesRef("::ffff:10.0.0.0/104"), DataType.KEYWORD),
+            lit(new BytesRef("not-a-cidr"), DataType.KEYWORD),
+            lit(new BytesRef("999.0.0.0/8"), DataType.KEYWORD),
+            new Concat(Source.EMPTY, lit(new BytesRef("10.0.0.0"), DataType.KEYWORD), List.of(lit(new BytesRef("/8"), DataType.KEYWORD))),
+            attr("label", DataType.KEYWORD)
+        )) {
+            assertNull(
+                "Expected null for bad CIDR spec " + badSpec,
+                predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(badSpec)))
+            );
+        }
+
+        Expression validCidr = new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)));
+        Expression idGeZero = new GreaterThanOrEqual(Source.EMPTY, attr("id", DataType.LONG), lit(0L, DataType.LONG), null);
+        Expression labelEq = eq("label", DataType.KEYWORD, new BytesRef("web"));
+        FilterPredicate expectedCidr = predicateFor(schema, validCidr);
+        FilterPredicate expectedLabel = FilterApi.eq(FilterApi.binaryColumn("label"), Binary.fromString("web"));
+        assertNotNull(expectedCidr);
+
+        // NOT(CIDR_MATCH) declines native filter translation (evaluated via late-mat + FilterExec)
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, validCidr)));
+
+        // CIDR_MATCH inside AND translates both arms (inexact); OR(CIDR_MATCH, ...) declines via canConvert
+        ParquetPushedExpressions.TranslatedFilter andTranslated = new ParquetPushedExpressions(
+            List.of(new And(Source.EMPTY, validCidr, labelEq))
+        ).toTranslatedFilter(schema, Map.of());
+        assertTrue(andTranslated.predicate() instanceof Operators.And);
+        Operators.And leftCidrAnd = (Operators.And) andTranslated.predicate();
+        assertEquals(expectedCidr.toString(), leftCidrAnd.getLeft().toString());
+        assertEquals(expectedLabel, leftCidrAnd.getRight());
+        assertFalse(andTranslated.allConjunctsExact());
+        FilterPredicate rightCidrPred = predicateFor(schema, new And(Source.EMPTY, labelEq, validCidr));
+        assertTrue(rightCidrPred instanceof Operators.And);
+        Operators.And rightCidrAnd = (Operators.And) rightCidrPred;
+        assertEquals(expectedLabel, rightCidrAnd.getLeft());
+        assertEquals(expectedCidr.toString(), rightCidrAnd.getRight().toString());
+        Expression directOr = new Or(Source.EMPTY, validCidr, labelEq);
+        assertFalse(ParquetFilterPushdownSupport.canConvert(directOr));
+        assertNull(predicateFor(schema, directOr));
+
+        // OR(AND(id >= 0, CIDR_MATCH), label == "web") emits Operators.Or containing the CIDR UDP
+        // and includes src_ip in predicateColumnNames() for dictionary preloading (while keeping
+        // src_ip out of lateMaterializationColumnNames()).
+        Expression orAndCidr = new Or(Source.EMPTY, new And(Source.EMPTY, idGeZero, validCidr), labelEq);
+        ParquetPushedExpressions orAndPushed = new ParquetPushedExpressions(List.of(orAndCidr));
+        ParquetPushedExpressions.TranslatedFilter orAndTranslated = orAndPushed.toTranslatedFilter(schema, Map.of());
+        assertTrue(orAndTranslated.predicate() instanceof Operators.Or);
+        assertFalse(orAndTranslated.allConjunctsExact());
+        Operators.Or translatedOr = (Operators.Or) orAndTranslated.predicate();
+        assertTrue(translatedOr.getLeft() instanceof Operators.And);
+        Operators.And translatedLeftAnd = (Operators.And) translatedOr.getLeft();
+        assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), translatedLeftAnd.getLeft());
+        assertEquals(expectedCidr.toString(), translatedLeftAnd.getRight().toString());
+        assertEquals(expectedLabel, translatedOr.getRight());
+        assertEquals(Set.of("src_ip", "id", "label"), orAndPushed.predicateColumnNames());
+        assertEquals(Set.of("id", "label"), orAndPushed.lateMaterializationColumnNames());
+
+        // NOT(OR(AND(...))) and AND(id >= 0, NOT(CIDR_MATCH)) exclude src_ip from both translation
+        // and predicateColumnNames().
+        ParquetPushedExpressions notOrAndPushed = new ParquetPushedExpressions(List.of(new Not(Source.EMPTY, orAndCidr)));
+        assertNull(notOrAndPushed.toFilterPredicate(schema));
+        assertEquals(Set.of("id", "label"), notOrAndPushed.predicateColumnNames());
+
+        ParquetPushedExpressions andNotCidrPushed = new ParquetPushedExpressions(
+            List.of(new And(Source.EMPTY, idGeZero, new Not(Source.EMPTY, validCidr)))
+        );
+        FilterPredicate andNotCidrPred = andNotCidrPushed.toFilterPredicate(schema);
+        assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), andNotCidrPred);
+        assertEquals(Set.of("id"), andNotCidrPushed.predicateColumnNames());
+
+        // Non-string physical leaf and LIST<string> decline
+        MessageType flbaSchema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test");
+        assertNull(predicateFor(flbaSchema, validCidr));
+        MessageType listSchema = Types.buildMessage()
+            .optionalList()
+            .element(Types.optional(BINARY).as(stringType()).named("element"))
+            .named("src_ip")
+            .named("test");
+        assertNull(predicateFor(listSchema, validCidr));
+
+        // toPruningFilterPredicate (allowBinary == false) declines
+        assertNull(
+            new ParquetPushedExpressions(List.of(validCidr)).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                Map.of("src_ip", new String[] { "src_ip" })
+            )
+        );
+    }
+
     private static FilterPredicate predicateFor(MessageType schema, Expression expr) {
         return new ParquetPushedExpressions(List.of(expr)).toFilterPredicate(schema);
+    }
+
+    public void testDeclaredIpToFilterPredicateAcceptance() {
+        MessageType schema = Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test");
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef ip2 = StringUtils.parseIP("10.0.0.2");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+
+        assertTrue(predicateFor(schema, eq("src_ip", DataType.IP, ip1)) instanceof Operators.UserDefined<?, ?>);
+        assertTrue(predicateFor(schema, new NotEquals(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)) instanceof Operators.Not);
+        assertTrue(
+            predicateFor(schema, new LessThan(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)) instanceof Operators.UserDefined<?, ?>
+        );
+        assertTrue(
+            predicateFor(schema, new LessThanOrEqual(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)) instanceof Operators.UserDefined<
+                ?,
+                ?>
+        );
+        assertTrue(
+            predicateFor(schema, new GreaterThan(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)) instanceof Operators.UserDefined<?, ?>
+        );
+        assertTrue(
+            predicateFor(schema, new GreaterThanOrEqual(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)) instanceof Operators.UserDefined<
+                ?,
+                ?>
+        );
+        assertTrue(
+            predicateFor(
+                schema,
+                new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), lit(ip2, DataType.IP)))
+            ) instanceof Operators.UserDefined<?, ?>
+        );
+        assertTrue(
+            predicateFor(
+                schema,
+                new Not(Source.EMPTY, new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), lit(ip2, DataType.IP))))
+            ) instanceof Operators.Not
+        );
+        assertTrue(predicateFor(schema, new MvContains(Source.EMPTY, srcIp, lit(ip1, DataType.IP))) instanceof Operators.UserDefined<?, ?>);
+        assertTrue(
+            predicateFor(
+                schema,
+                new MvIntersects(Source.EMPTY, srcIp, new Literal(Source.EMPTY, List.of(ip1, ip2), DataType.IP))
+            ) instanceof Operators.UserDefined<?, ?>
+        );
+        assertTrue(predicateFor(schema, new MvGreater(Source.EMPTY, srcIp, lit(ip1, DataType.IP))) instanceof Operators.UserDefined<?, ?>);
+        assertTrue(predicateFor(schema, new MvLess(Source.EMPTY, srcIp, lit(ip1, DataType.IP))) instanceof Operators.UserDefined<?, ?>);
+        assertEquals(FilterApi.notEq(FilterApi.binaryColumn("src_ip"), null), predicateFor(schema, new IsNotNull(Source.EMPTY, srcIp)));
+    }
+
+    public void testDeclaredIpPhysicalTypeAndAnnotationGate() {
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef ip2 = StringUtils.parseIP("10.0.0.2");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+        Expression eqExpr = eq("src_ip", DataType.IP, ip1);
+        Expression inExpr = new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), lit(ip2, DataType.IP)));
+
+        List<MessageType> acceptedSchemas = List.of(
+            Types.buildMessage().optional(BINARY).named("src_ip").named("test"),
+            Types.buildMessage().optional(BINARY).as(stringType()).named("src_ip").named("test"),
+            Types.buildMessage().optional(BINARY).as(LogicalTypeAnnotation.enumType()).named("src_ip").named("test"),
+            Types.buildMessage().optional(BINARY).as(LogicalTypeAnnotation.jsonType()).named("src_ip").named("test")
+        );
+        for (MessageType schema : acceptedSchemas) {
+            assertTrue("Expected UserDefined for " + schema, predicateFor(schema, eqExpr) instanceof Operators.UserDefined<?, ?>);
+            assertTrue("Expected UserDefined IN for " + schema, predicateFor(schema, inExpr) instanceof Operators.UserDefined<?, ?>);
+        }
+
+        List<MessageType> declinedSchemas = List.of(
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test"),
+            Types.buildMessage()
+                .optional(FIXED_LEN_BYTE_ARRAY)
+                .length(16)
+                .as(LogicalTypeAnnotation.uuidType())
+                .named("src_ip")
+                .named("test"),
+            Types.buildMessage().optional(BINARY).as(decimalType(2, 5)).named("src_ip").named("test"),
+            Types.buildMessage().optional(BINARY).as(LogicalTypeAnnotation.bsonType()).named("src_ip").named("test"),
+            Types.buildMessage()
+                .optionalList()
+                .element(Types.optional(BINARY).as(stringType()).named("element"))
+                .named("src_ip")
+                .named("test"),
+            Types.buildMessage().repeated(BINARY).as(stringType()).named("src_ip").named("test")
+        );
+        for (MessageType schema : declinedSchemas) {
+            assertNull("Expected null EQ for " + schema, predicateFor(schema, eqExpr));
+            assertNull("Expected null IN for " + schema, predicateFor(schema, inExpr));
+        }
+    }
+
+    public void testDeclaredIpNullBoundaryLiteralTypeAndShapeGuards() {
+        MessageType schema = Types.buildMessage()
+            .optional(BINARY)
+            .as(stringType())
+            .named("src_ip")
+            .optional(BINARY)
+            .as(stringType())
+            .named("label")
+            .named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef minIp = StringUtils.parseIP("::");
+        BytesRef maxIp = StringUtils.parseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
+
+        // IS NULL and NOT(IS NOT NULL) decline; IS NOT NULL pushes on BINARY, declines on FLBA16 / LIST / REPEATED
+        assertNull(predicateFor(schema, new IsNull(Source.EMPTY, srcIp)));
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, srcIp))));
+        assertEquals(FilterApi.notEq(FilterApi.binaryColumn("src_ip"), null), predicateFor(schema, new IsNotNull(Source.EMPTY, srcIp)));
+        assertNull(
+            predicateFor(
+                Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test"),
+                new IsNotNull(Source.EMPTY, srcIp)
+            )
+        );
+        assertNull(
+            predicateFor(
+                Types.buildMessage()
+                    .optionalList()
+                    .element(Types.optional(BINARY).as(stringType()).named("element"))
+                    .named("src_ip")
+                    .named("test"),
+                new IsNotNull(Source.EMPTY, srcIp)
+            )
+        );
+        assertNull(
+            predicateFor(
+                Types.buildMessage().repeated(BINARY).as(stringType()).named("src_ip").named("test"),
+                new IsNotNull(Source.EMPTY, srcIp)
+            )
+        );
+
+        // Extreme boundaries: < :: and > ffff:... produce empty interval-set predicates; <= :: and >= ffff:... push
+        FilterPredicate ltMin = predicateFor(schema, new LessThan(Source.EMPTY, srcIp, lit(minIp, DataType.IP), null));
+        assertTrue(ltMin instanceof Operators.UserDefined<?, ?>);
+        assertSame(IpIntervalSetPredicate.empty(), ((Operators.UserDefined<?, ?>) ltMin).getUserDefinedPredicate());
+        FilterPredicate gtMax = predicateFor(schema, new GreaterThan(Source.EMPTY, srcIp, lit(maxIp, DataType.IP), null));
+        assertTrue(gtMax instanceof Operators.UserDefined<?, ?>);
+        assertSame(IpIntervalSetPredicate.empty(), ((Operators.UserDefined<?, ?>) gtMax).getUserDefinedPredicate());
+        assertTrue(
+            predicateFor(schema, new LessThanOrEqual(Source.EMPTY, srcIp, lit(minIp, DataType.IP), null)) instanceof Operators.UserDefined<
+                ?,
+                ?>
+        );
+        assertTrue(
+            predicateFor(
+                schema,
+                new GreaterThanOrEqual(Source.EMPTY, srcIp, lit(maxIp, DataType.IP), null)
+            ) instanceof Operators.UserDefined<?, ?>
+        );
+
+        // Literal type gate: 16-byte KEYWORD literal must decline across all IP value operators
+        BytesRef fake16ByteKw = new BytesRef("2001:db8:0:0::12");
+        assertEquals(16, fake16ByteKw.length);
+        Literal kw16 = lit(fake16ByteKw, DataType.KEYWORD);
+        assertNull(predicateFor(schema, new Equals(Source.EMPTY, srcIp, kw16, null)));
+        assertNull(predicateFor(schema, new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), kw16))));
+        assertNull(predicateFor(schema, new Range(Source.EMPTY, srcIp, kw16, true, lit(ip1, DataType.IP), true, ZoneOffset.UTC)));
+        assertNull(predicateFor(schema, new MvContains(Source.EMPTY, srcIp, kw16)));
+        assertNull(
+            predicateFor(schema, new MvIntersects(Source.EMPTY, srcIp, new Literal(Source.EMPTY, List.of(fake16ByteKw), DataType.KEYWORD)))
+        );
+        assertNull(predicateFor(schema, new MvInRange(Source.EMPTY, srcIp, kw16, lit(ip1, DataType.IP))));
+        assertNull(predicateFor(schema, new MvGreater(Source.EMPTY, srcIp, kw16)));
+        assertNull(predicateFor(schema, new MvLess(Source.EMPTY, srcIp, kw16)));
+
+        // mv_* on flat BINARY vs LIST<string> (mv_in_range declines via ParquetFilterPushdownSupport.declinesRange)
+        assertNull(predicateFor(schema, new MvInRange(Source.EMPTY, srcIp, lit(minIp, DataType.IP), lit(ip1, DataType.IP))));
+        MessageType listSchema = Types.buildMessage()
+            .optionalList()
+            .element(Types.optional(BINARY).as(stringType()).named("element"))
+            .named("src_ip")
+            .named("test");
+        assertNull(predicateFor(listSchema, new MvContains(Source.EMPTY, srcIp, lit(ip1, DataType.IP))));
+        assertNull(predicateFor(listSchema, new MvIntersects(Source.EMPTY, srcIp, new Literal(Source.EMPTY, List.of(ip1), DataType.IP))));
+        assertNull(predicateFor(listSchema, new MvGreater(Source.EMPTY, srcIp, lit(ip1, DataType.IP))));
+        assertNull(predicateFor(listSchema, new MvLess(Source.EMPTY, srcIp, lit(ip1, DataType.IP))));
+
+        // toPruningFilterPredicate (allowBinary == false) declines IP predicates
+        Map<String, String[]> boundPaths = Map.of("src_ip", new String[] { "src_ip" });
+        assertNull(
+            new ParquetPushedExpressions(List.of(eq("src_ip", DataType.IP, ip1))).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                boundPaths
+            )
+        );
+        assertNull(
+            new ParquetPushedExpressions(List.of(new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP))))).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                boundPaths
+            )
+        );
+        assertNull(
+            new ParquetPushedExpressions(List.of(new IsNotNull(Source.EMPTY, srcIp))).toPruningFilterPredicate(
+                schema,
+                Map.of(),
+                Set.of("src_ip"),
+                boundPaths
+            )
+        );
+
+        // OR with keyword arm pushes; NOT(AND(ip == x, LIKE)) declines
+        Expression orExpr = new Or(Source.EMPTY, eq("src_ip", DataType.IP, ip1), eq("label", DataType.KEYWORD, new BytesRef("web")));
+        assertTrue(predicateFor(schema, orExpr) instanceof Operators.Or);
+        Expression notAndLike = new Not(
+            Source.EMPTY,
+            new And(
+                Source.EMPTY,
+                eq("src_ip", DataType.IP, ip1),
+                new WildcardLike(Source.EMPTY, attr("label", DataType.KEYWORD), new WildcardPattern("web*"))
+            )
+        );
+        assertNull(predicateFor(schema, notAndLike));
+
+        // TranslatedFilter.allConjunctsExact() is false for IP (recheck required)
+        ParquetPushedExpressions.TranslatedFilter translated = new ParquetPushedExpressions(List.of(eq("src_ip", DataType.IP, ip1)))
+            .toTranslatedFilter(schema, Map.of());
+        assertNotNull(translated.predicate());
+        assertFalse(translated.allConjunctsExact());
     }
 
     /**

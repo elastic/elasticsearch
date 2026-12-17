@@ -34,6 +34,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -52,6 +53,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
@@ -111,7 +113,9 @@ import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.zip.GZIPOutputStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -1000,7 +1004,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("id", DataType.LONG), ref("value", DataType.INTEGER), ref("year", DataType.INTEGER));
 
         // Non-identity, data-only mapping (cast id INT->LONG) so adaptSchema does not short-circuit.
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("value", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("value", DataType.INTEGER, false))
+        );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, new DataType[] { DataType.LONG, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
             filePath,
@@ -1082,7 +1088,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("a", DataType.INTEGER), ref("b", DataType.INTEGER), ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("a", DataType.INTEGER), ref("city", DataType.INTEGER), ref("b", DataType.INTEGER))
+            List.of(
+                datasetColumn("a", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("b", DataType.INTEGER, false)
+            )
         );
         // File-natural mapping of data columns [a, b] into physical [a, city, b].
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 2 }, null);
@@ -1159,7 +1169,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
-        ExternalSchema fileSchema = new ExternalSchema(List.of(ref("id", DataType.INTEGER), ref("extra", DataType.INTEGER)));
+        ExternalSchema fileSchema = new ExternalSchema(
+            List.of(datasetColumn("id", DataType.INTEGER, false), datasetColumn("extra", DataType.INTEGER, false))
+        );
         // Unified-width non-identity mapping: id, city (missing), extra. Width 3 vs query width 1.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, 1 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1210,6 +1222,51 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
     }
 
     /**
+     * Same zero-split arm, where the files disagree about {@code x} and the query has it as unsupported. This file has it as
+     * a number: the reader is asked for an unsupported column, the rows read null, and nothing says the file lacks it.
+     */
+    public void testZeroSplitTypedColumnTheQueryHasAsUnsupportedReadsNull() throws Exception {
+        StoragePath filePath = StoragePath.of("s3://bucket/data/f1.parquet");
+        List<StorageEntry> entries = List.of(new StorageEntry(filePath, 100, Instant.EPOCH));
+        FileList fileList = GlobExpander.fileListOf(entries, "s3://bucket/data/*.parquet");
+
+        ExternalSchema fileSchema = new ExternalSchema(List.of(datasetColumn("x", DataType.LONG, true)));
+        ColumnMapping mapping = new ColumnMapping(new int[] { -1 }, null);
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TEST_BLOCK_FACTORY, null);
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubMultiFileStorageProvider(),
+            new SinglePageReader(() -> new Page(TEST_BLOCK_FACTORY.newConstantNullBlock(2))),
+            filePath,
+            List.of(ref("x", DataType.UNSUPPORTED)),
+            100,
+            10,
+            (Runnable r) -> r.run()
+        ).fileList(fileList).schemaMap(Map.of(filePath, new SchemaReconciliation.FileSchemaInfo(fileSchema, mapping, null))).build();
+
+        List<Page> pages = new ArrayList<>();
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            while (operator.isFinished() == false) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    pages.add(page);
+                }
+            }
+            assertEquals(1, pages.size());
+            assertEquals(2, pages.get(0).getPositionCount());
+            assertTrue(pages.get(0).getBlock(0).areAllValuesNull());
+        } finally {
+            for (Page p : pages) {
+                p.releaseBlocks();
+            }
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), empty());
+        Releasables.close(driverContext.getSnapshot());
+    }
+
+    /**
      * Same zero-split arm as {@link #testZeroSplitUnifiedMappingNarrowQueryNullFillsInsteadOfTrippingGuard},
      * but the one projected column is present in the file (the {@code STATS BY city} shape when
      * {@code city} is on disk). The adapter must emit the file values, not trip the width guard.
@@ -1228,7 +1285,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         List<Attribute> attributes = List.of(ref("city", DataType.INTEGER));
 
         ExternalSchema fileSchema = new ExternalSchema(
-            List.of(ref("id", DataType.INTEGER), ref("city", DataType.INTEGER), ref("extra", DataType.INTEGER))
+            List.of(
+                datasetColumn("id", DataType.INTEGER, false),
+                datasetColumn("city", DataType.INTEGER, false),
+                datasetColumn("extra", DataType.INTEGER, false)
+            )
         );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1, 2 }, new DataType[] { DataType.LONG, null, null });
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = Map.of(
@@ -1406,7 +1467,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * (an unranged GET from byte 0).
      */
     public void testEmptyProjectionNonLeadingSplitWithReadSchemaSkipsMetadata() throws Exception {
-        List<Attribute> pin = List.of(ref("col0", DataType.KEYWORD), ref("col1", DataType.INTEGER), ref("col2", DataType.DOUBLE));
+        List<DatasetField> pin = List.of(
+            datasetColumn("col0", DataType.KEYWORD, false),
+            datasetColumn("col1", DataType.INTEGER, false),
+            datasetColumn("col2", DataType.DOUBLE, false)
+        );
         CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit(pin);
 
         assertEquals("pinned empty-projection split must not re-infer via metadata()", 0, formatReader.metadataCalls());
@@ -1424,7 +1489,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * {@code withSchema} from that inference. Mixed-version coordinators ship {@code readSchema == null}.
      */
     public void testEmptyProjectionNonLeadingSplitWithoutReadSchemaStillBinds() throws Exception {
-        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<Attribute>) null);
+        CountingBindAndSplitReader formatReader = runEmptyProjectionNonLeadingMacroSplit((List<DatasetField>) null);
 
         assertEquals("unpinned empty-projection split still infers via metadata()", 1, formatReader.metadataCalls());
         assertNotNull(formatReader.withSchemaReceived());
@@ -1458,7 +1523,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertEquals("read() still emits a page", 1, formatReader.readCalls());
     }
 
-    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<Attribute> readSchema) throws Exception {
+    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<DatasetField> readSchema) throws Exception {
         StoragePath path = StoragePath.of("s3://bucket/data.csv");
         FileSplit split = FileSplit.withReadSchema(
             "file",
@@ -2670,6 +2735,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 new EsField("value", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
             )
         );
+        List<DatasetField> splitSchema = ExternalSchema.fieldsOf(readSchema);
         List<ExternalSplit> splits = List.of(
             FileSplit.withReadSchema(
                 "test",
@@ -2680,9 +2746,9 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.RANGE_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             ),
-            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, readSchema),
+            FileSplit.withReadSchema("test", path, 1000, 1000, "csv", Map.of(), Map.of(), null, splitSchema),
             FileSplit.withReadSchema(
                 "test",
                 path,
@@ -2692,7 +2758,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                splitSchema
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -2754,7 +2820,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 Map.of(FileSplitProvider.FIRST_SPLIT_KEY, "true", FileSplitProvider.LAST_SPLIT_KEY, "true"),
                 Map.of(),
                 null,
-                readSchema
+                ExternalSchema.fieldsOf(readSchema)
             )
         );
         HeaderCountingFormatReader formatReader = new HeaderCountingFormatReader(List.of("value"));
@@ -3110,8 +3176,18 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         lastCfg.put(FileSplitProvider.FILE_LENGTH_KEY, Long.toString(payload.length));
         lastCfg.put(FileSplitProvider.LAST_SPLIT_KEY, "true");
         List<ExternalSplit> splits = List.of(
-            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, attributes),
-            FileSplit.withReadSchema("test", path, headLen, payload.length - headLen, "csv", lastCfg, Map.of(), null, attributes)
+            FileSplit.withReadSchema("test", path, 0, headLen, "csv", firstCfg, Map.of(), null, ExternalSchema.fieldsOf(attributes)),
+            FileSplit.withReadSchema(
+                "test",
+                path,
+                headLen,
+                payload.length - headLen,
+                "csv",
+                lastCfg,
+                Map.of(),
+                null,
+                ExternalSchema.fieldsOf(attributes)
+            )
         );
         ExternalSliceQueue sliceQueue = new ExternalSliceQueue(splits);
 
@@ -4992,7 +5068,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5049,7 +5125,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
                 dummyFormatReaderForOpenParallelismTests(),
                 exec
             );
-            List<Attribute> schema = List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER));
+            List<DatasetField> schema = List.of(datasetColumn("a", DataType.INTEGER, false));
             CompressionDelegatingFormatReader cdr = new CompressionDelegatingFormatReader(
                 new NdJsonFormatReader(Settings.EMPTY, TEST_BLOCK_FACTORY, schema),
                 new GzipDecompressionCodec()
@@ -5763,7 +5839,10 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * this narrowing, CsvFormatReader.initProjection throws "Column not found".
      */
     public void testPerFileQueryProjectionDropsColumnsMissingFromFile() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.INTEGER));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.INTEGER, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age"), result);
@@ -5775,7 +5854,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * the file's natural schema) lines up with the reader's output.
      */
     public void testPerFileQueryProjectionPreservesFileNaturalOrder() {
-        List<Attribute> fileSchema = List.of(attr("age", DataType.LONG), attr("name", DataType.KEYWORD), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "city"), result);
@@ -5795,7 +5878,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * projection ordered by the file's natural layout. Confirms FFW/STRICT behavior is unchanged.
      */
     public void testPerFileQueryProjectionIdentityWhenFileHasEveryProjectedColumn() {
-        List<Attribute> fileSchema = List.of(attr("name", DataType.KEYWORD), attr("age", DataType.LONG), attr("city", DataType.KEYWORD));
+        List<DatasetField> fileSchema = List.of(
+            datasetColumn("name", DataType.KEYWORD, true),
+            datasetColumn("age", DataType.LONG, true),
+            datasetColumn("city", DataType.KEYWORD, true)
+        );
         List<String> queryProjection = List.of("name", "age", "city");
         List<String> result = AsyncExternalSourceOperatorFactory.perFileQueryProjection(queryProjection, fileSchema);
         assertEquals(List.of("name", "age", "city"), result);
@@ -6781,6 +6868,315 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             proceed.countDown();
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting one driver ({@code op0.close()}) while a sibling driver ({@code op1}) is still
+     * running and sharing the in-flight {@link ExternalSliceQueue#refill} must not cancel the
+     * shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "shared-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "shared-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 while op1 is still alive and sharing the in-flight refill.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("one driver's hard-cut must not cancel a shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting the driver whose {@code quiesceThenRefill} started an observed-LIMIT refill
+     * while a sibling driver ({@code op1}) is still open must not cancel the shared refill.
+     */
+    public void testSingleDriverHardCutDoesNotCancelQuiescedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/f1.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "quiesced-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(second), 1, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, entered, proceed, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "quiesced-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            factory.setObservedLimiter(new Limiter(100));
+
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(entered.await(30, TimeUnit.SECONDS));
+            proceed.countDown();
+
+            AsyncExternalSourceOperator source0 = (AsyncExternalSourceOperator) op0;
+            assertBusy(() -> assertTrue("op0 must park on caughtUp inside quiesceThenRefill", factory.hasCaughtUpWaiter()));
+            assertTrue(source0.hasQueuedPage());
+
+            Page page = op0.getOutput();
+            assertNotNull(page);
+            page.releaseBlocks();
+            op0.isBlocked();
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            // Create op1 only after op0's quiesceThenRefill has started the refill so op1 cannot win
+            // the single-flight refill slot first.
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            // Hard-cut op0 (whose quiesceThenRefill started the refill) while op1 is still open.
+            op0.close();
+            op0Closed = true;
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+
+            releaseRefill.countDown();
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            int rows1 = drainRemaining(op1);
+            op1.close();
+            op1Closed = true;
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting one driver must not cancel a quiesced shared refill", sawCancelled.get(), equalTo(false));
+            assertThat(rows1, equalTo(1));
+        } finally {
+            proceed.countDown();
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    /**
+     * Hard-cutting every live driver must cancel an in-flight {@link ExternalSliceQueue#refill}.
+     */
+    public void testAllDriversHardCutCancelsSharedRefill() throws Exception {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/f0.parquet"), 0, 100, "parquet", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "s3://bucket/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), new ListingContinuation(seed, new ListingResume("tok-1", 0, 0)));
+
+        CountDownLatch refillEntered = new CountDownLatch(1);
+        CountDownLatch releaseRefill = new CountDownLatch(1);
+        CountDownLatch refillFinished = new CountDownLatch(1);
+        AtomicReference<Boolean> sawCancelled = new AtomicReference<>();
+        ExecutorService refillIo = Executors.newSingleThreadExecutor(EsExecutors.daemonThreadFactory("test", "all-cut-refill-io"));
+        queue.setRefill((cont, cancelled, listener) -> refillIo.execute(() -> {
+            refillEntered.countDown();
+            try {
+                if (releaseRefill.await(30, TimeUnit.SECONDS) == false) {
+                    listener.onFailure(new IllegalStateException("timed out waiting to release refill"));
+                    return;
+                }
+                boolean isCancelled = cancelled.getAsBoolean();
+                sawCancelled.set(isCancelled);
+                if (isCancelled) {
+                    listener.onFailure(new TaskCancelledException("cancelled"));
+                } else {
+                    listener.onResponse(new SplitDiscoveryResult(List.of(), 0, false, 0L, null, null, List.of()));
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                listener.onFailure(e);
+            } finally {
+                refillFinished.countDown();
+            }
+        }));
+
+        AtomicInteger readCount = new AtomicInteger();
+        LatchedPageReader formatReader = new LatchedPageReader(readCount, new CountDownLatch(1), null, 1);
+        ExecutorService pool = Executors.newCachedThreadPool(EsExecutors.daemonThreadFactory("test", "all-cut-refill-prod"));
+        SourceOperator op0 = null;
+        SourceOperator op1 = null;
+        boolean op0Closed = false;
+        boolean op1Closed = false;
+        try {
+            AsyncExternalSourceOperatorFactory factory = limitBudgetFactory(formatReader, queue, pool, FormatReader.NO_LIMIT, 10);
+            CountDownLatch op0Done = new CountDownLatch(1);
+            DriverContext ctx0 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op0Done.countDown();
+                return null;
+            }).when(ctx0).removeAsyncAction();
+            op0 = factory.get(ctx0);
+            assertTrue(refillEntered.await(30, TimeUnit.SECONDS));
+
+            CountDownLatch op1Done = new CountDownLatch(1);
+            DriverContext ctx1 = mockLimitBudgetDriverContext();
+            doAnswer(inv -> {
+                op1Done.countDown();
+                return null;
+            }).when(ctx1).removeAsyncAction();
+            op1 = factory.get(ctx1);
+
+            op0.close();
+            op0Closed = true;
+            op1.close();
+            op1Closed = true;
+            releaseRefill.countDown();
+
+            assertTrue(refillFinished.await(30, TimeUnit.SECONDS));
+            assertTrue(op0Done.await(30, TimeUnit.SECONDS));
+            assertTrue(op1Done.await(30, TimeUnit.SECONDS));
+
+            assertThat("hard-cutting every driver must cancel the refill", sawCancelled.get(), equalTo(true));
+        } finally {
+            releaseRefill.countDown();
+            if (op0 != null && op0Closed == false) {
+                op0.close();
+            }
+            if (op1 != null && op1Closed == false) {
+                op1.close();
+            }
+            pool.shutdownNow();
+            refillIo.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            assertTrue(refillIo.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 
@@ -8449,11 +8845,14 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
      * is identity; this override is required or the pin would never be observed.
      */
     private static class CountingBindAndSplitReader implements NoConfigFormatReader {
-        static final List<Attribute> INFERRED_SCHEMA = List.of(ref("inferred_a", DataType.KEYWORD), ref("inferred_b", DataType.LONG));
+        static final List<DatasetField> INFERRED_SCHEMA = List.of(
+            datasetColumn("inferred_a", DataType.KEYWORD, false),
+            datasetColumn("inferred_b", DataType.LONG, false)
+        );
 
         private final AtomicInteger metadataCalls;
         private final AtomicInteger readCalls;
-        private volatile List<Attribute> withSchemaReceived;
+        private volatile List<DatasetField> withSchemaReceived;
         private volatile boolean replaced;
 
         CountingBindAndSplitReader() {
@@ -8473,7 +8872,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             return readCalls.get();
         }
 
-        List<Attribute> withSchemaReceived() {
+        List<DatasetField> withSchemaReceived() {
             return withSchemaReceived;
         }
 
@@ -8482,7 +8881,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             metadataCalls.incrementAndGet();
             return new SourceMetadata() {
                 @Override
-                public List<Attribute> schema() {
+                public List<DatasetField> schema() {
                     return INFERRED_SCHEMA;
                 }
 
@@ -8499,7 +8898,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         @Override
-        public FormatReader withSchema(List<Attribute> schema) {
+        public FormatReader withSchema(List<DatasetField> schema) {
             withSchemaReceived = schema;
             // A distinct instance: production must assign fileReader = withSchema(...). Returning this
             // would let a dropped assignment still pass, because the original would both record and read.
@@ -8972,17 +9371,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             drain(object);
-            return new SimpleSourceMetadata(
-                List.of(
-                    new FieldAttribute(
-                        Source.EMPTY,
-                        "n",
-                        new EsField("n", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
-                    )
-                ),
-                "ndjson",
-                object.path().toString()
-            );
+            return new SimpleSourceMetadata(List.of(datasetColumn("n", DataType.INTEGER, true)), "ndjson", object.path().toString());
         }
 
         @Override

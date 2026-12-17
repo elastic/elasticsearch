@@ -228,6 +228,11 @@ public class StatelessCoordinationTests extends AtomicRegisterCoordinatorTests {
                 protected Executor getExecutor() {
                     return EsExecutors.DIRECT_EXECUTOR_SERVICE;
                 }
+
+                @Override
+                public void beforeCommit(long term, long version, ActionListener<Void> listener) {
+                    super.beforeCommit(term, version, maybeForkCommitCheck(threadPool, listener));
+                }
             };
             final var heartbeatFrequency = HEARTBEAT_FREQUENCY.get(settings);
             final var storeHeartbeatService = new StoreHeartbeatService(

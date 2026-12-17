@@ -15,9 +15,10 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.ByteArrayStreamInput;
-import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.core.BytesChargeable;
 import org.elasticsearch.index.mapper.FieldArrayContext;
 import org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField;
+import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
 
 import java.io.IOException;
 
@@ -57,8 +58,8 @@ public final class SortingArrayOrderBinaryDocValues extends SortingBinaryDocValu
     }
 
     @Override
-    public long maxDecodeBytes() {
-        return binary instanceof BlockLoader.OptionalDecodeMemoryUsageEstimator estimator ? estimator.maxDecodeBytes() : -1L;
+    public long bytesToCharge() {
+        return binary instanceof BytesChargeable estimator ? estimator.bytesToCharge() : TrackingBinaryDocValues.ESTIMATED_SIZE;
     }
 
     @Override

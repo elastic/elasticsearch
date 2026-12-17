@@ -145,8 +145,16 @@ public final class InlineArrayReader implements ArrayReader {
 
     @Override
     public Text textValue() {
-        int len = ByteUtils.readIntLE(data, currentStart);
-        return new Text(new XContentString.UTF8Bytes(data, currentStart + 4, len));
+        return switch (elemType) {
+            // TODO: textValue() is the ArrayReader interface shared with the columnar reader, whose DOUBLE child answers with
+            // the stored spelling; an inline element keeps none yet, so render the double. Return the text once it carries one.
+            case SourceValueType.DOUBLE -> new Text(Double.toString(doubleValue()));
+            case SourceValueType.STRING -> {
+                int len = ByteUtils.readIntLE(data, currentStart);
+                yield new Text(new XContentString.UTF8Bytes(data, currentStart + 4, len));
+            }
+            default -> throw new IllegalStateException("no text for an element of type " + SourceValueType.name(elemType));
+        };
     }
 
     @Override

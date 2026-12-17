@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoField;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -64,6 +65,8 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.isString;
 import static org.elasticsearch.xpack.esql.core.type.DataType.suggestedCast;
 import static org.elasticsearch.xpack.esql.expression.function.FieldAttributeTestUtils.createFieldAttribute;
 import static org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier.TEST_SOURCE;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.chronoToLong;
+import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.chronoToLongNanos;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.parseDateRange;
 import static org.hamcrest.Matchers.containsString;
@@ -275,6 +278,79 @@ public class EsqlDataTypeConverterTests extends ESTestCase {
     private static void assertNullCommonType(DataType dataType1, DataType dataType2) {
         assertNull("Expected null for " + dataType1 + " and " + dataType2, commonType(dataType1, dataType2));
         assertNull("Expected null for " + dataType1 + " and " + dataType2, commonType(dataType2, dataType1));
+    }
+
+    /** The fixed offset fast path of {@code chronoToLong} gives what {@code java.time} gives, for every field and offset. */
+    public void testChronoToLongFixedOffsetMatchesJavaTime() {
+        final long[] edges = {
+            0,
+            1,
+            -1,
+            999,
+            1000,
+            -999,
+            -1000,
+            -1001,
+            86_399_999,
+            86_400_000,
+            -86_400_001,
+            Long.MAX_VALUE,
+            Long.MIN_VALUE,
+            Long.MAX_VALUE - 1,
+            Long.MIN_VALUE + 1 };
+        for (int i = 0; i < 200; i++) {
+            final ZoneOffset zone = i == 0 ? ZoneOffset.UTC : ZoneOffset.ofTotalSeconds(randomIntBetween(-18 * 3600, 18 * 3600));
+            for (ChronoField field : ChronoField.values()) {
+                for (long millis : edges) {
+                    assertChronoToLong(millis, field, zone);
+                }
+                assertChronoToLong(randomLong(), field, zone);
+                assertChronoToLong(randomLongBetween(-4_000_000_000_000L, 4_000_000_000_000L), field, zone);
+            }
+        }
+    }
+
+    public void testChronoToLongNanosFixedOffsetMatchesJavaTime() {
+        final long[] edges = { 0, 1, 999, 999_999, 999_999_999, 1_000_000_000, 86_399_999_999_999L, Long.MAX_VALUE, Long.MAX_VALUE - 1 };
+        for (int i = 0; i < 200; i++) {
+            final ZoneOffset zone = i == 0 ? ZoneOffset.UTC : ZoneOffset.ofTotalSeconds(randomIntBetween(-18 * 3600, 18 * 3600));
+            for (ChronoField field : ChronoField.values()) {
+                for (long nanos : edges) {
+                    assertChronoToLongNanos(nanos, field, zone);
+                }
+                assertChronoToLongNanos(randomNonNegativeLong(), field, zone);
+            }
+        }
+    }
+
+    public void testChronoToLongNanosRejectsNegativeForFixedOffset() {
+        final IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> EsqlDataTypeConverter.chronoToLongNanos(-1L, ChronoField.MINUTE_OF_HOUR, ZoneOffset.UTC)
+        );
+        assertThat(e.getMessage(), containsString("are before the epoch in 1970"));
+    }
+
+    /** A region zone has no fixed offset, so it must keep going through {@code java.time}. */
+    public void testChronoToLongRegionZoneMatchesJavaTime() {
+        for (String id : new String[] { "Europe/Paris", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe" }) {
+            final ZoneId zone = ZoneId.of(id);
+            for (ChronoField field : ChronoField.values()) {
+                for (int i = 0; i < 20; i++) {
+                    assertChronoToLong(randomLongBetween(-4_000_000_000_000L, 4_000_000_000_000L), field, zone);
+                }
+            }
+        }
+    }
+
+    private static void assertChronoToLong(long millis, ChronoField field, ZoneId zone) {
+        final long expected = Instant.ofEpochMilli(millis).atZone(zone).getLong(field);
+        assertEquals("millis [" + millis + "] field [" + field + "] zone [" + zone + "]", expected, chronoToLong(millis, field, zone));
+    }
+
+    private static void assertChronoToLongNanos(long nanos, ChronoField field, ZoneId zone) {
+        final long expected = DateUtils.toInstant(nanos).atZone(zone).getLong(field);
+        assertEquals("nanos [" + nanos + "] field [" + field + "] zone [" + zone + "]", expected, chronoToLongNanos(nanos, field, zone));
     }
 
     public void testSuggestedCast() {

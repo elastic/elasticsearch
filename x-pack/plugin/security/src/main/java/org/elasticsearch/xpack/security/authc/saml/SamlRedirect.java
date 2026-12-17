@@ -92,6 +92,8 @@ public class SamlRedirect {
             deflaterStream.write(messageStr.getBytes(StandardCharsets.UTF_8));
             deflaterStream.finish();
             return base64Encode(bytesOut.toByteArray());
+        } finally {
+            deflater.end();
         }
     }
 }

@@ -46,4 +46,19 @@ public record Result(
     public Map<String, Object> attributeMetadata(NameId name) {
         return attributeMetadata.get(name);
     }
+
+    /**
+     * Returns a copy whose peak memory is at least {@code peakMemoryBytes}.
+     */
+    public Result withPeakMemory(long peakMemoryBytes) {
+        return new Result(
+            schema,
+            pages,
+            attributeMetadata,
+            configuration,
+            completionInfo.withPeakMemory(peakMemoryBytes),
+            executionInfo,
+            approximationApplied
+        );
+    }
 }

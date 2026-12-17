@@ -7,12 +7,14 @@
 
 package org.elasticsearch.xpack.countedkeyword;
 
+import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.Mapper;
 import org.elasticsearch.index.mapper.MapperTestCase;
@@ -32,6 +34,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.stream.Stream;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class CountedKeywordFieldMapperTests extends MapperTestCase {
@@ -215,5 +218,19 @@ public class CountedKeywordFieldMapperTests extends MapperTestCase {
     @Override
     protected boolean supportsDocValuesSkippers() {
         return false;
+    }
+
+    public void testImmenseValueIsRejected() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        String value = randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH + between(1, 100));
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.field("field", value))));
+        assertThat(e.getCause().getMessage(), containsString("immense term in field=\"field\""));
+        expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.array("field", "short", value))));
+    }
+
+    public void testValueAtTermLimitIsAccepted() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        String value = randomAlphanumericOfLength(IndexWriter.MAX_TERM_LENGTH);
+        assertNotNull(mapper.parse(source(b -> b.field("field", value))).rootDoc().getField("field"));
     }
 }

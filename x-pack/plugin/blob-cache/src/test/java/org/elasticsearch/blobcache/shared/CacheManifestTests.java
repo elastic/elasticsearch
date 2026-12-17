@@ -13,6 +13,7 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.UNKNOWN_TIMESTAMP;
@@ -104,6 +105,39 @@ public class CacheManifestTests extends ESTestCase {
         assertThat(manifest.regionCount(), equalTo(2));
         assertThat(manifest.totalBytes(), equalTo(25L));
         assertThat(List.copyOf(manifest.regions().get(key).keySet()), equalTo(List.of(1, 3)));
+    }
+
+    public void testManifestOfEveryIndexIncludesEveryKey() {
+        final var manifest = CacheManifest.<Key>builder().build();
+
+        assertNull(manifest.indices());
+        assertTrue(manifest.includes(randomKey()));
+    }
+
+    public void testManifestOfSomeIndicesOnlyIncludesTheirKeys() {
+        final var key = randomKey();
+        final var index = key.shardId().getIndex();
+        final var otherKey = randomValueOtherThanMany(k -> k.shardId().getIndex().equals(index), CacheManifestTests::randomKey);
+        final var manifest = CacheManifest.<Key>builder().indices(Set.of(index)).add(key, 0, 1L, List.of(ByteRange.of(0, 10))).build();
+
+        assertThat(manifest.indices(), equalTo(Set.of(index)));
+        assertTrue(manifest.includes(key));
+        assertFalse(manifest.includes(otherKey));
+        // a key of the index is included whether or not the manifest records a region of it
+        assertTrue(manifest.includes(new Key(key.shardId(), randomAlphaOfLength(8))));
+    }
+
+    public void testEqualityConsidersTheIndices() {
+        final var key = randomKey();
+        final var indices = Set.of(key.shardId().getIndex());
+        final var ranges = List.of(ByteRange.of(0, 10));
+        final var everyIndex = CacheManifest.<Key>builder().add(key, 0, 1L, ranges).build();
+        final var someIndices = CacheManifest.<Key>builder().indices(indices).add(key, 0, 1L, ranges).build();
+
+        assertNotEquals(everyIndex, someIndices);
+        final var same = CacheManifest.<Key>builder().indices(indices).add(key, 0, 1L, ranges).build();
+        assertEquals(someIndices, same);
+        assertEquals(someIndices.hashCode(), same.hashCode());
     }
 
     public void testEquality() {

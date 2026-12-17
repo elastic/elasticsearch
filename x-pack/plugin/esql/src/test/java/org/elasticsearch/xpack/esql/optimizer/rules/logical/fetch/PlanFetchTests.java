@@ -500,13 +500,6 @@ public class PlanFetchTests extends ESTestCase {
         );
     }
 
-    /** A build without the fetch phase never plans it, not even when a query asks for it. */
-    public void testABuildWithoutTheFetchPhasePlansNone() {
-        for (Boolean pragma : new Boolean[] { null, true, false }) {
-            assertThat(PlanFetch.mode(FetchPhaseMode.UNAVAILABLE, pragma), equalTo(FetchPhaseMode.DISABLED));
-        }
-    }
-
     /** Without the pragma, the mode of the cluster decides. */
     public void testTheClusterModeDecidesWithoutThePragma() {
         for (FetchPhaseMode clusterMode : List.of(FetchPhaseMode.DISABLED, FetchPhaseMode.AUTO, FetchPhaseMode.ALWAYS)) {
@@ -548,6 +541,28 @@ public class PlanFetchTests extends ESTestCase {
         );
         assertEager(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), old));
         assertThat(plan(BASIC, ALWAYS, configuration(Settings.EMPTY), PlanFetch.PLANNER_MINIMUM).collect(FetchExec.class), hasSize(1));
+    }
+
+    /**
+     * A query that reads a snapshot loads every column eagerly: the fetch phase reads reader contexts of its own.
+     */
+    @TestLogging(value = "org.elasticsearch.xpack.esql.optimizer.rules.logical.fetch.PlanFetch:DEBUG", reason = "asserts the DEBUG event")
+    public void testAQueryThatReadsASnapshotStaysEager() {
+        assumeTrue("needs the query snapshot", EsqlFlags.QUERY_SNAPSHOT_FEATURE_FLAG.isEnabled());
+        Map<String, IndexProperties> properties = Map.of("employees", new IndexProperties(IndexMode.STANDARD, 1));
+        TestAnalyzer employees = EsqlTestUtils.analyzer()
+            .addIndex(new EsIndex("employees", mapping(), properties, Map.of("", List.of("employees")), Map.of("", List.of("employees"))))
+            .minimumTransportVersion(TransportVersion.current());
+        MockLog.assertThatLogger(
+            () -> assertEager(plan(employees, "FROM employees | INLINE STATS m = MAX(emp_no) | SORT emp_no | LIMIT 10")),
+            PlanFetch.class,
+            new MockLog.SeenEventExpectation(
+                "a snapshot",
+                PlanFetch.class.getCanonicalName(),
+                Level.DEBUG,
+                "fetch phase not planned: the query reads a snapshot"
+            )
+        );
     }
 
     private static void assertEager(PhysicalPlan plan) {

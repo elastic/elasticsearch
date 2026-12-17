@@ -186,18 +186,6 @@ final class ChildPageReader implements PageReader, Releasable {
     /** What is made of the definition levels, which are read in step with the repetition levels. */
     interface DefinitionLevels {
 
-        /** For a leaf whose definition levels only its own decoder needs. */
-        DefinitionLevels IGNORED = new DefinitionLevels() {
-            @Override
-            public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {}
-
-            @Override
-            public void readChunk(int levels) {}
-
-            @Override
-            public void append(int word, long entries) {}
-        };
-
         void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed);
 
         void readChunk(int levels);

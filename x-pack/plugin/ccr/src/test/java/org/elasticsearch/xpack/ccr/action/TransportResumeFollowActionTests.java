@@ -32,6 +32,7 @@ import java.util.Set;
 
 import static java.util.Collections.singletonMap;
 import static org.elasticsearch.xpack.ccr.action.TransportResumeFollowAction.validate;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 
@@ -329,6 +330,53 @@ public class TransportResumeFollowActionTests extends ESTestCase {
             mapperService.merge(followIMD, MapperService.MergeReason.MAPPING_RECOVERY);
             validate(request, leaderIMD, followIMD, UUIDs, mapperService);
         }
+        {
+            // should succeed when the leader advanced index.time_series.end_time after the follower was restored
+            IndexMetadata leaderIMD = createIMD(
+                "index1",
+                5,
+                Settings.builder().put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:12.000Z").build(),
+                null
+            );
+            IndexMetadata followIMD = createIMD(
+                "index2",
+                5,
+                Settings.builder()
+                    .put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true)
+                    .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:11.000Z")
+                    .build(),
+                customMetadata
+            );
+            MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), Settings.EMPTY, "index2");
+            mapperService.merge(followIMD, MapperService.MergeReason.MAPPING_RECOVERY);
+            validate(request, leaderIMD, followIMD, UUIDs, mapperService);
+        }
+    }
+
+    public void testValidationFailsWhenFollowerTimeSeriesEndTimeIsAheadOfLeader() throws IOException {
+        final Map<String, String> customMetadata = new HashMap<>();
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_SHARD_HISTORY_UUIDS, "uuid");
+        customMetadata.put(Ccr.CCR_CUSTOM_METADATA_LEADER_INDEX_UUID_KEY, "_na_");
+
+        ResumeFollowAction.Request request = resumeFollow("index2");
+        String[] UUIDs = new String[] { "uuid" };
+        IndexMetadata leaderIMD = createIMD(
+            "index1",
+            5,
+            Settings.builder().put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:11.000Z").build(),
+            null
+        );
+        IndexMetadata followIMD = createIMD(
+            "index2",
+            5,
+            Settings.builder()
+                .put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true)
+                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), "2026-12-16T08:40:12.000Z")
+                .build(),
+            customMetadata
+        );
+        Exception e = expectThrows(IllegalArgumentException.class, () -> validate(request, leaderIMD, followIMD, UUIDs, null));
+        assertThat(e.getMessage(), containsString("must be identical"));
     }
 
     public void testDynamicIndexSettingsAreClassified() {

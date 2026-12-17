@@ -59,6 +59,7 @@ import org.elasticsearch.xpack.core.ccr.action.ShardFollowTask;
 import org.elasticsearch.xpack.core.ilm.LifecycleSettings;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.Iterator;
 import java.util.Locale;
 import java.util.Map;
@@ -330,16 +331,23 @@ public class TransportResumeFollowAction extends AcknowledgedTransportMasterNode
      */
     private static void validateSettings(final Settings leaderIndexSettings, final Settings followerIndexSettings) {
         // make a copy, remove settings that are allowed to be different, and then compare if the settings are equal
-        final Settings leaderSettings = Settings.builder()
+        final Settings.Builder leaderSettingsBuilder = Settings.builder()
             .put(filter(leaderIndexSettings))
             // index.lifecycle.indexing_complete can legitimately differ at follow startup: the leader's ILM may
             // set it during the restore window, before the shard follow task starts syncing settings.
-            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE)
-            .build();
-        final Settings followerSettings = Settings.builder()
+            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE);
+        final Settings.Builder followerSettingsBuilder = Settings.builder()
             .put(filter(followerIndexSettings))
-            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE)
-            .build();
+            .remove(LifecycleSettings.LIFECYCLE_INDEXING_COMPLETE);
+        if (isFollowerTimeSeriesEndTimeBehindLeader(leaderIndexSettings, followerIndexSettings)) {
+            // index.time_series.end_time of a tsdb write index is advanced periodically by the leader cluster (see
+            // UpdateTimeSeriesRangeService), which can happen during the restore window. The follower may then still
+            // have the end_time captured at restore time; the shard follow task syncs it once following starts.
+            leaderSettingsBuilder.remove(IndexSettings.TIME_SERIES_END_TIME.getKey()).build();
+            followerSettingsBuilder.remove(IndexSettings.TIME_SERIES_END_TIME.getKey()).build();
+        }
+        final Settings leaderSettings = leaderSettingsBuilder.build();
+        final Settings followerSettings = followerSettingsBuilder.build();
         if (leaderSettings.equals(followerSettings) == false) {
             final String message = String.format(
                 Locale.ROOT,
@@ -349,6 +357,16 @@ public class TransportResumeFollowAction extends AcknowledgedTransportMasterNode
             );
             throw new IllegalArgumentException(message);
         }
+    }
+
+    private static boolean isFollowerTimeSeriesEndTimeBehindLeader(final Settings leaderSettings, final Settings followerSettings) {
+        final String key = IndexSettings.TIME_SERIES_END_TIME.getKey();
+        if (leaderSettings.hasValue(key) == false || followerSettings.hasValue(key) == false) {
+            return false;
+        }
+        final Instant leaderEndTime = IndexSettings.TIME_SERIES_END_TIME.get(leaderSettings);
+        final Instant followerEndTime = IndexSettings.TIME_SERIES_END_TIME.get(followerSettings);
+        return followerEndTime.isAfter(leaderEndTime) == false;
     }
 
     private static ShardFollowTask createShardFollowTask(

@@ -108,18 +108,18 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
     }
 
     public void testModelSizeStatsRetentionShouldDeleteExpiredStatsAndKeepStabilitySamples() throws Exception {
-        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(2), 0), Duration.ofHours(38));
+        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(2), 0), Duration.ofHours(38), 0L);
     }
 
     public void testLongerSnapshotRetentionShouldKeepStatsOutsideStabilityWindow() throws Exception {
-        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(1), 0), Duration.ofDays(1));
+        assertModelSizeStatsRetention(runModelSizeStatsJob(TimeValue.timeValueHours(1), 0), Duration.ofDays(1), 0L);
     }
 
-    public void testShortBucketHistoryShouldDeleteExpiredStats() throws Exception {
+    public void testShortBucketHistoryShouldDeferModelSizeStatsDeletion() throws Exception {
         long startTime = Instant.now().minus(Duration.ofHours(8)).toEpochMilli();
         String jobId = runModelSizeStatsJob(TimeValue.timeValueHours(1), startTime);
         assertThat(getFinalizedBuckets(jobId).size(), lessThan(20));
-        assertModelSizeStatsRetention(jobId, Duration.ofDays(1));
+        assertModelSizeStatsRetention(jobId, Duration.ofDays(1), 1L);
     }
 
     private String runModelSizeStatsJob(TimeValue bucketSpan, long startTime) throws Exception {
@@ -137,7 +137,8 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
         return jobId;
     }
 
-    private void assertModelSizeStatsRetention(String jobId, Duration expectedRetention) throws Exception {
+    private void assertModelSizeStatsRetention(String jobId, Duration expectedRetention, long expectedExpiredStatsRemaining)
+        throws Exception {
         Instant latestBucket = getFinalizedBuckets(jobId).getLast().getTimestamp().toInstant();
         Instant cutoff = latestBucket.minus(expectedRetention);
         Instant latestLogTime = getJobStats(jobId).getFirst().getModelSizeStats().getLogTime().toInstant().plusMillis(1);
@@ -158,7 +159,12 @@ public class DeleteExpiredDataIT extends MlNativeAutodetectIntegTestCase {
 
         assertThat("samples inside the longer retention window", countModelSizeStats(jobId, boundaryStatsId, recentStatsId), equalTo(2L));
         assertThat(getJobStats(jobId).getFirst().getModelSizeStats().getModelBytes(), equalTo(2000L));
-        assertThat("stats older than both retention windows", countModelSizeStats(jobId, expiredStatsId), equalTo(0L));
+        assertThat(countModelSizeStats(jobId, expiredStatsId), equalTo(expectedExpiredStatsRemaining));
+
+        assertThat(client().execute(DeleteExpiredDataAction.INSTANCE, request).get().isDeleted(), is(true));
+        refresh(AnomalyDetectorsIndex.jobResultsAliasedName(jobId));
+
+        assertThat("samples preserved after repeated cleanup", countModelSizeStats(jobId, boundaryStatsId, recentStatsId), equalTo(2L));
     }
 
     private List<Bucket> getFinalizedBuckets(String jobId) {

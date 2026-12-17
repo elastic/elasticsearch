@@ -8,18 +8,23 @@ package org.elasticsearch.xpack.ml.job.retention;
 
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.search.SearchPhaseExecutionException;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountAwareThreadedActionListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
+import org.elasticsearch.action.support.TransportActions;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.reindex.AbstractBulkByPaginatedSearchRequest;
 import org.elasticsearch.index.reindex.DeleteByQueryAction;
 import org.elasticsearch.index.reindex.DeleteByQueryRequest;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
@@ -46,6 +51,8 @@ import static org.elasticsearch.xpack.ml.job.persistence.JobResultsProvider.BUCK
  */
 public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover {
 
+    private static final Logger logger = LogManager.getLogger(ExpiredModelSizeStatsRemover.class);
+
     private static final String TIMESTAMP = Result.TIMESTAMP.getPreferredName();
     private static final String LOG_TIME = ModelSizeStats.LOG_TIME_FIELD.getPreferredName();
 
@@ -71,12 +78,13 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
             .fetchSource(false)
             .docValueField(TIMESTAMP, "epoch_millis");
         search(jobId, buckets, listener.delegateFailureAndWrap((delegate, response) -> {
-            SearchHit[] hits = response.getHits().getHits();
-            if (hits.length == 0) {
+            // A short visible history may be the result of earlier cleanup. It cannot establish the full memory estimation window.
+            if (response == null || response.getHits().getHits().length < BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE) {
                 delegate.onResponse(null);
                 return;
             }
 
+            SearchHit[] hits = response.getHits().getHits();
             String latestTimestamp = stringFieldValueOrNull(hits[0], TIMESTAMP);
             String earliestTimestamp = stringFieldValueOrNull(hits[hits.length - 1], TIMESTAMP);
             if (latestTimestamp == null || earliestTimestamp == null) {
@@ -99,6 +107,11 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
             QueryBuilders.termQuery(Result.RESULT_TYPE.getPreferredName(), ModelSizeStats.RESULT_TYPE_VALUE)
         ).size(1).trackTotalHits(false).fetchSource(false).sort(LOG_TIME, SortOrder.DESC).docValueField(LOG_TIME, "epoch_millis");
         search(job.getId(), latestStats, listener.delegateFailureAndWrap((delegate, response) -> {
+            if (response == null) {
+                delegate.onResponse(true);
+                return;
+            }
+
             SearchHit[] hits = response.getHits().getHits();
             String latestLogTime = hits.length == 0 ? null : stringFieldValueOrNull(hits[0], LOG_TIME);
             if (latestLogTime == null) {
@@ -112,14 +125,53 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
     private void search(String jobId, SearchSourceBuilder source, ActionListener<SearchResponse> listener) {
         var request = new SearchRequest(AnomalyDetectorsIndex.jobResultsAliasedName(jobId)).source(source)
             .indicesOptions(MlIndicesUtils.addIgnoreUnavailable(SearchRequest.DEFAULT_INDICES_OPTIONS))
-            .allowPartialSearchResults(false);
+            // The search can report which shards failed. Cleanup still requires complete results.
+            .allowPartialSearchResults(true);
         request.setParentTask(getParentTaskId());
-        client.search(request, new RefCountAwareThreadedActionListener<>(executor, listener.delegateFailureAndWrap((delegate, response) -> {
-            if (response.isTimedOut()) {
+
+        var skipUnavailableShards = listener.delegateResponse((delegate, e) -> {
+            if (isShardUnavailable(e)) {
+                logger.debug("Skipping model size stats cleanup for job [{}] because some shards are unavailable", jobId);
+                delegate.onResponse(null);
+            } else {
+                delegate.onFailure(e);
+            }
+        });
+        client.search(request, new RefCountAwareThreadedActionListener<>(executor, skipUnavailableShards.delegateFailureAndWrap((l, r) -> {
+            if (r.isTimedOut()) {
                 throw new ElasticsearchTimeoutException("Search for expired model size stats timed out for job [{}]", jobId);
             }
-            delegate.onResponse(response);
+            if (r.getPhaseFailures().isEmpty() == false) {
+                throw new ElasticsearchException(
+                    "Search for expired model size stats failed for job [{}]",
+                    r.getPhaseFailures().getFirst().cause(),
+                    jobId
+                );
+            }
+            if (r.getShardFailures().isEmpty() == false) {
+                throw new SearchPhaseExecutionException("query", "Search for expired model size stats failed", r.getShardFailures());
+            }
+            if (r.getSuccessfulShards() != r.getTotalShards()) {
+                throw new ElasticsearchException("Search for expired model size stats returned incomplete results for job [{}]", jobId);
+            }
+            l.onResponse(r);
         })));
+    }
+
+    private static boolean isShardUnavailable(Exception e) {
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        if (cause instanceof SearchPhaseExecutionException searchFailure) {
+            Throwable phaseCause = searchFailure.getCause();
+            if (phaseCause != null && TransportActions.isShardNotAvailableException(phaseCause) == false) {
+                return false;
+            }
+            return searchFailure.shardFailures().isEmpty()
+                ? phaseCause != null
+                : searchFailure.shardFailures()
+                    .stream()
+                    .allMatch(failure -> TransportActions.isShardNotAvailableException(failure.getCause()));
+        }
+        return TransportActions.isShardNotAvailableException(cause);
     }
 
     private void deleteExpiredStats(

@@ -145,6 +145,6 @@ public class GeometryCollectionTests extends BaseGeometryTestCase<GeometryCollec
 
     @Override
     protected GeometryCollection<Geometry> mutateInstance(GeometryCollection<Geometry> instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        return new GeometryCollection<>(mutateShapes(instance, () -> GeometryTestUtils.randomGeometry(instance.hasZ())));
     }
 }

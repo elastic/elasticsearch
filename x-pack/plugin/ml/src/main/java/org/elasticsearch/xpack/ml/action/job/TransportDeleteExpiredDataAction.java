@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.ml.job.persistence.SearchAfterJobsIterator;
 import org.elasticsearch.xpack.ml.job.retention.EmptyStateIndexRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredAnnotationsRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredForecastsRemover;
+import org.elasticsearch.xpack.ml.job.retention.ExpiredModelSizeStatsRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredModelSnapshotsRemover;
 import org.elasticsearch.xpack.ml.job.retention.ExpiredResultsRemover;
 import org.elasticsearch.xpack.ml.job.retention.MlDataRemover;
@@ -242,6 +243,13 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
     ) {
 
         return Arrays.asList(
+            // Find the model stabilization window before results retention can remove any of its buckets.
+            new ExpiredModelSizeStatsRemover(
+                originClient,
+                new WrappedBatchedJobsIterator(new SearchAfterJobsIterator(originClient)),
+                parentTaskId,
+                threadPool
+            ),
             new ExpiredResultsRemover(
                 originClient,
                 new WrappedBatchedJobsIterator(new SearchAfterJobsIterator(originClient)),
@@ -273,6 +281,7 @@ public class TransportDeleteExpiredDataAction extends HandledTransportAction<
 
     private List<MlDataRemover> createDataRemovers(List<Job> jobs, TaskId parentTaskId, AnomalyDetectionAuditor anomalyDetectionAuditor) {
         return Arrays.asList(
+            new ExpiredModelSizeStatsRemover(client, new VolatileCursorIterator<>(jobs), parentTaskId, threadPool),
             new ExpiredResultsRemover(client, new VolatileCursorIterator<>(jobs), parentTaskId, anomalyDetectionAuditor, threadPool),
             new ExpiredForecastsRemover(client, threadPool, parentTaskId),
             new ExpiredModelSnapshotsRemover(

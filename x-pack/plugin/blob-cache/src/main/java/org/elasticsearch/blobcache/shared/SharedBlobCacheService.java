@@ -462,15 +462,35 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
         LongSupplier relativeTimeInNanosSupplier,
         EvictionPolicy<KeyType> evictionPolicy
     ) {
+        this(
+            environment,
+            settings,
+            threadPool,
+            ioExecutor,
+            blobCacheMetrics,
+            relativeTimeInNanosSupplier,
+            evictionPolicy,
+            SharedBytes.CACHE_FILE_NAME
+        );
+    }
+
+    /**
+     * @param cacheFileName the name of the cache file in the data path of the node. Another cache in the same node must not use the
+     *                      same name, because the file is not locked and the caches would overwrite each other's regions.
+     */
+    public SharedBlobCacheService(
+        NodeEnvironment environment,
+        Settings settings,
+        ThreadPool threadPool,
+        Executor ioExecutor,
+        BlobCacheMetrics blobCacheMetrics,
+        LongSupplier relativeTimeInNanosSupplier,
+        EvictionPolicy<KeyType> evictionPolicy,
+        String cacheFileName
+    ) {
         this.threadPool = threadPool;
         this.ioExecutor = ioExecutor;
-        long totalFsSize;
-        try {
-            totalFsSize = FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
-        } catch (IOException e) {
-            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
-        }
-        this.cacheSize = calculateCacheSize(settings, totalFsSize);
+        this.cacheSize = calculateCacheSize(settings, totalFsSize(environment));
         final int regionSize = Math.toIntExact(SHARED_CACHE_REGION_SIZE_SETTING.get(settings).getBytes());
         this.numRegions = Math.toIntExact(cacheSize / regionSize);
         if (Assertions.ENABLED) {
@@ -488,7 +508,8 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 environment,
                 writeBytes::add,
                 SHARED_CACHE_COUNT_READS.get(settings) ? readBytes::add : ignored -> {},
-                SHARED_CACHE_MMAP.get(settings)
+                SHARED_CACHE_MMAP.get(settings),
+                cacheFileName
             );
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -514,6 +535,15 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
             ByteSizeValue.ofBytes(regionSize),
             numRegions
         );
+    }
+
+    /** The total size of the filesystem of the node's data path, which a cache size given as a share of the disk is a share of. */
+    public static long totalFsSize(NodeEnvironment environment) {
+        try {
+            return FsProbe.getTotal(Environment.getFileStore(environment.nodeDataPaths()[0]));
+        } catch (IOException e) {
+            throw new IllegalStateException("unable to probe size of filesystem [" + environment.nodeDataPaths()[0] + "]");
+        }
     }
 
     public static long calculateCacheSize(Settings settings, long totalFsSize) {
@@ -1848,6 +1878,82 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                 // todo: should we add to readBytes? readBytes.add(end - offset);
             }
             return res;
+        }
+
+        /**
+         * Reads {@code buf.remaining()} bytes at {@code offset} if every one of them is present in the cache now, wherever they sit in
+         * their region. {@link #tryRead} needs its region present from the region's first byte, so it misses a range in the middle of a
+         * region whose start nobody read; a reader that wants every byte that is there, and nothing that is not, uses this instead.
+         *
+         * <p>Like {@link #tryRead} it never claims a range, never allocates a region and never registers a listener: a range that is
+         * absent, or that another reader is filling, is reported as not there and left alone, so a later {@code populate} still finds
+         * the gap. A range that spans two regions is a miss even when every byte of it is cached, so a caller splits its range by
+         * region.
+         *
+         * @return true with the bytes in {@code buf} when they were all present in one region; false, with {@code buf}'s position
+         *         unchanged, when the range spans regions, any byte of it is absent or pending, or the region was evicted under the
+         *         read. On a false return the bytes of {@code buf} from its position on may have been overwritten, because the copy
+         *         runs before the eviction check.
+         */
+        public boolean tryReadIfPresent(ByteBuffer buf, long offset) throws IOException {
+            assert assertOffsetsWithinFileLength(offset, buf.remaining(), length);
+            final var remembered = lastAccessedRegion;
+            final var fileRegion = presentRegion(offset, offset + buf.remaining());
+            if (fileRegion == null) {
+                return false;
+            }
+            final var region = fileRegion.chunk;
+            final int start = buf.position();
+            if (region.tryRead(buf, offset) == false || buf.hasRemaining()) {
+                buf.position(start);
+                lastAccessedRegion = null;
+                return false;
+            }
+            lastAccessedRegion = fileRegion;
+            if (fileRegion != remembered) {
+                blobCacheMetrics.recordRead(region.timestampMillis());
+            }
+            return true;
+        }
+
+        /**
+         * Whether every byte of {@code [offset, offset + length)} is in one live region's tracker now. Reads no bytes, claims nothing,
+         * allocates no region and registers no listener. A true answer can still be followed by a miss in {@link #tryReadIfPresent},
+         * because the region can be evicted between the two calls.
+         */
+        public boolean isPresent(long offset, long length) {
+            assert assertOffsetsWithinFileLength(offset, length, this.length);
+            return presentRegion(offset, offset + length) != null;
+        }
+
+        /**
+         * The cache entry of the one region that holds every byte of {@code [offset, end)} now, or null when the range spans two
+         * regions, the region is not in the cache or was evicted, or any byte of the range is absent or pending. A remembered region
+         * that was evicted is forgotten here, so the lookup falls through to the cache and finds the range if it was cached again.
+         */
+        @Nullable
+        private CacheEntry<CacheFileRegion<KeyType>> presentRegion(long offset, long end) {
+            final int startRegion = getRegion(offset);
+            if (startRegion != getEndingRegion(end)) {
+                return null;
+            }
+            var fileRegion = lastAccessedRegion;
+            if (fileRegion != null && fileRegion.chunk.regionKey.region == startRegion && fileRegion.chunk.isEvicted() == false) {
+                fileRegion.touch();
+            } else {
+                if (fileRegion != null && fileRegion.chunk.isEvicted()) {
+                    lastAccessedRegion = null;
+                }
+                fileRegion = cache.getIfPresent(cacheKey, startRegion);
+                if (fileRegion == null || fileRegion.chunk.isEvicted()) {
+                    return null;
+                }
+            }
+            final long regionStart = getRegionStart(startRegion);
+            if (fileRegion.chunk.tracker.getAbsentBytesWithin(ByteRange.of(offset - regionStart, end - regionStart)) != 0) {
+                return null;
+            }
+            return fileRegion;
         }
 
         /**

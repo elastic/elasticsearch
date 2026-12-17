@@ -1966,7 +1966,7 @@ public class FileSplitProvider implements SplitProvider {
      * {@link ListedPage}s strictly in slot-index order. Implements {@link Releasable} so queue
      * close, drop, or failure aborts unstarted slots and releases buffered page reservations.
      */
-    private static final class SlotListingCoordinator implements Releasable {
+    static final class SlotListingCoordinator implements Releasable {
         private static final int FILE_SLOT_BATCH_SIZE = 1000;
 
         private static final class SlotState {
@@ -2026,6 +2026,7 @@ public class FileSplitProvider implements SplitProvider {
         private int nextDispatchSlot;
         private int inFlightCount;
         private int speculativeInFlightCount;
+        private int pendingSpeculativeRefunds;
         private boolean sheddingForDemand;
         @Nullable
         private Runnable demandDrainWaiter;
@@ -2323,18 +2324,34 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
+        @Nullable
+        private Runnable takeDrainWaiterIfReadyLocked() {
+            if (demandDrainWaiter == null) {
+                return null;
+            }
+            if (closed || fatalFailure != null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0)) {
+                Runnable waiter = demandDrainWaiter;
+                demandDrainWaiter = null;
+                sheddingForDemand = false;
+                return waiter;
+            }
+            return null;
+        }
+
+        boolean isAwaitingDemandDrain() {
+            synchronized (lock) {
+                return demandDrainWaiter != null;
+            }
+        }
+
         private void unreserveDispatches(List<DispatchTask> dispatches) {
             if (dispatches.isEmpty()) {
                 return;
             }
-            Runnable drainToRun = null;
+            Runnable drainToRun;
             synchronized (lock) {
                 unreserveDispatchesLocked(dispatches);
-                if (sheddingForDemand && speculativeInFlightCount == 0 && demandDrainWaiter != null) {
-                    drainToRun = demandDrainWaiter;
-                    demandDrainWaiter = null;
-                    sheddingForDemand = false;
-                }
+                drainToRun = takeDrainWaiterIfReadyLocked();
             }
             if (drainToRun != null) {
                 drainToRun.run();
@@ -2353,16 +2370,17 @@ public class FileSplitProvider implements SplitProvider {
             }
         }
 
-        ShedResult tryShedSpeculativeForDemand(Runnable onDrained) {
+        ShedResult tryShedSpeculativeForDemand(@Nullable Runnable onDrained) {
             List<Releasable> toClose = new ArrayList<>();
-            boolean awaiting = false;
+            boolean shedAnyBuffered = false;
             synchronized (lock) {
-                if (closed || fatalFailure != null || demandDrainWaiter != null) {
+                if (closed || fatalFailure != null || demandDrainWaiter != null || sheddingForDemand) {
                     return ShedResult.NONE;
                 }
                 for (int i = nextEmitSlot; i < slotStates.length; i++) {
                     SlotState s = slotStates[i];
                     if (s.readyPage != null) {
+                        shedAnyBuffered = true;
                         Releasable reservation = s.readyPage.listingReservation();
                         if (reservation != null) {
                             toClose.add(reservation);
@@ -2373,21 +2391,42 @@ public class FileSplitProvider implements SplitProvider {
                         s.breakerPaused = true;
                     }
                 }
-                if (speculativeInFlightCount > 0) {
-                    sheddingForDemand = true;
-                    demandDrainWaiter = onDrained;
-                    awaiting = true;
+                if (shedAnyBuffered == false && (onDrained == null || (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0))) {
+                    return ShedResult.NONE;
+                }
+                sheddingForDemand = true;
+            }
+            boolean threw = true;
+            try {
+                Releasables.close(toClose);
+                threw = false;
+            } finally {
+                if (threw) {
+                    synchronized (lock) {
+                        sheddingForDemand = false;
+                    }
                 }
             }
-            Releasables.close(toClose);
-            if (awaiting) {
+            synchronized (lock) {
+                if (closed || fatalFailure != null) {
+                    sheddingForDemand = false;
+                    return onDrained != null ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                if (speculativeInFlightCount == 0 && pendingSpeculativeRefunds == 0) {
+                    sheddingForDemand = false;
+                    return (shedAnyBuffered || onDrained != null) ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                if (onDrained == null) {
+                    sheddingForDemand = false;
+                    return shedAnyBuffered ? ShedResult.SHED_NOW : ShedResult.NONE;
+                }
+                demandDrainWaiter = onDrained;
                 return ShedResult.AWAITING_DRAIN;
             }
-            return toClose.isEmpty() ? ShedResult.NONE : ShedResult.SHED_NOW;
         }
 
         boolean shedBufferedSpeculativePages() {
-            return tryShedSpeculativeForDemand(() -> {}) == ShedResult.SHED_NOW;
+            return tryShedSpeculativeForDemand(null) == ShedResult.SHED_NOW;
         }
 
         private void submitDispatches(List<DispatchTask> dispatches) {
@@ -2399,16 +2438,29 @@ public class FileSplitProvider implements SplitProvider {
             final BooleanSupplier cancelled;
             final PlanningMemory memory;
             final ExternalPlanningIo planningIo;
+            Runnable drainToRun = null;
             synchronized (lock) {
                 if (closed || fatalFailure != null) {
                     unreserveDispatchesLocked(dispatches);
-                    return;
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                    executor = null;
+                    restorable = null;
+                    cancelled = null;
+                    memory = null;
+                    planningIo = null;
+                } else {
+                    executor = liveExecutor;
+                    restorable = liveRestorable;
+                    cancelled = liveCancelled;
+                    memory = liveMemory;
+                    planningIo = livePlanningIo;
                 }
-                executor = liveExecutor;
-                restorable = liveRestorable;
-                cancelled = liveCancelled;
-                memory = liveMemory;
-                planningIo = livePlanningIo;
+            }
+            if (executor == null) {
+                if (drainToRun != null) {
+                    drainToRun.run();
+                }
+                return;
             }
             BooleanSupplier taskCancelled = () -> closed || fatalFailure != null || cancelled.getAsBoolean();
             Executor restoring = ExternalIoExecutors.restoring(executor, restorable, taskCancelled);
@@ -2524,6 +2576,7 @@ public class FileSplitProvider implements SplitProvider {
             Runnable drainToRun = null;
             List<Releasable> toClose = new ArrayList<>();
             List<DispatchTask> dispatches = new ArrayList<>();
+            boolean hasSpeculativeRefund;
             synchronized (lock) {
                 inFlightCount--;
                 SlotState s = slotStates[slotIndex];
@@ -2577,63 +2630,73 @@ public class FileSplitProvider implements SplitProvider {
                         collectDispatchesLocked(dispatches);
                     }
                 }
-                if (sheddingForDemand && speculativeInFlightCount == 0 && demandDrainWaiter != null) {
-                    drainToRun = demandDrainWaiter;
-                    demandDrainWaiter = null;
-                    sheddingForDemand = false;
+                hasSpeculativeRefund = dropped != null || toClose.isEmpty() == false;
+                if (hasSpeculativeRefund) {
+                    pendingSpeculativeRefunds++;
+                } else {
+                    drainToRun = takeDrainWaiterIfReadyLocked();
                 }
             }
-            Releasables.close(toClose);
-            if (dropped != null) {
-                Releasables.close(dropped.listingReservation());
-                dropped.releaseFiles();
-            }
-            if (waiterToFail != null) {
-                try {
-                    waiterToFail.listener().onFailure(tokenMismatch);
-                } finally {
-                    if (drainToRun != null) {
-                        drainToRun.run();
-                    }
-                }
-                return;
-            }
-            boolean submitLookAhead = false;
             try {
-                if (waiterToComplete != null) {
-                    if (waiterToComplete.fileBatchEnd() >= 0) {
-                        ListedPage fileBatch;
+                if (hasSpeculativeRefund) {
+                    try {
+                        Releasables.close(toClose);
+                    } finally {
                         try {
-                            fileBatch = buildFileSlotBatch(
-                                fileBatchEntries,
-                                waiterToComplete.fileBatchEnd(),
-                                waiterToComplete.fileBatchMemory(),
-                                waiterToComplete.fileBatchCancelled()
-                            );
-                        } catch (Exception e) {
-                            recordFatalFailure(e);
-                            unreserveDispatches(dispatches);
-                            dispatches = List.of();
-                            waiterToComplete.listener().onFailure(e);
-                            return;
+                            if (dropped != null) {
+                                try {
+                                    Releasables.close(dropped.listingReservation());
+                                } finally {
+                                    dropped.releaseFiles();
+                                }
+                            }
+                        } finally {
+                            synchronized (lock) {
+                                pendingSpeculativeRefunds--;
+                                drainToRun = takeDrainWaiterIfReadyLocked();
+                            }
                         }
-                        waiterToComplete.listener().onResponse(fileBatch);
-                    } else {
-                        waiterToComplete.listener().onResponse(page);
                     }
                 }
-                submitLookAhead = true;
-            } finally {
+                if (waiterToFail != null) {
+                    waiterToFail.listener().onFailure(tokenMismatch);
+                    return;
+                }
+                boolean submitLookAhead = false;
                 try {
+                    if (waiterToComplete != null) {
+                        if (waiterToComplete.fileBatchEnd() >= 0) {
+                            ListedPage fileBatch;
+                            try {
+                                fileBatch = buildFileSlotBatch(
+                                    fileBatchEntries,
+                                    waiterToComplete.fileBatchEnd(),
+                                    waiterToComplete.fileBatchMemory(),
+                                    waiterToComplete.fileBatchCancelled()
+                                );
+                            } catch (Exception e) {
+                                recordFatalFailure(e);
+                                unreserveDispatches(dispatches);
+                                dispatches = List.of();
+                                waiterToComplete.listener().onFailure(e);
+                                return;
+                            }
+                            waiterToComplete.listener().onResponse(fileBatch);
+                        } else {
+                            waiterToComplete.listener().onResponse(page);
+                        }
+                    }
+                    submitLookAhead = true;
+                } finally {
                     if (submitLookAhead) {
                         submitDispatches(dispatches);
                     } else {
                         unreserveDispatches(dispatches);
                     }
-                } finally {
-                    if (drainToRun != null) {
-                        drainToRun.run();
-                    }
+                }
+            } finally {
+                if (drainToRun != null) {
+                    drainToRun.run();
                 }
             }
         }
@@ -2642,7 +2705,7 @@ public class FileSplitProvider implements SplitProvider {
             if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
                 DispatchTask retryTask = null;
                 Waiter waiterToFail = null;
-                Runnable drainToRun = null;
+                Runnable drainToRun;
                 List<DispatchTask> dispatches = List.of();
                 synchronized (lock) {
                     inFlightCount--;
@@ -2669,11 +2732,7 @@ public class FileSplitProvider implements SplitProvider {
                             collectDispatchesLocked(dispatches);
                         }
                     }
-                    if (sheddingForDemand && speculativeInFlightCount == 0 && demandDrainWaiter != null) {
-                        drainToRun = demandDrainWaiter;
-                        demandDrainWaiter = null;
-                        sheddingForDemand = false;
-                    }
+                    drainToRun = takeDrainWaiterIfReadyLocked();
                 }
                 try {
                     if (retryTask != null) {
@@ -2696,6 +2755,7 @@ public class FileSplitProvider implements SplitProvider {
             Waiter waiterToFail = null;
             Runnable drainToRun = null;
             List<Releasable> toClose = new ArrayList<>();
+            boolean hasSpeculativeRefund;
             synchronized (lock) {
                 inFlightCount--;
                 SlotState s = slotStates[slotIndex];
@@ -2712,15 +2772,25 @@ public class FileSplitProvider implements SplitProvider {
                     waiterToFail = activeWaiter;
                     activeWaiter = null;
                 }
-                if (sheddingForDemand && speculativeInFlightCount == 0 && demandDrainWaiter != null) {
-                    drainToRun = demandDrainWaiter;
-                    demandDrainWaiter = null;
-                    sheddingForDemand = false;
-                }
                 drainBufferedReservationsLocked(toClose);
+                hasSpeculativeRefund = toClose.isEmpty() == false;
+                if (hasSpeculativeRefund) {
+                    pendingSpeculativeRefunds++;
+                } else {
+                    drainToRun = takeDrainWaiterIfReadyLocked();
+                }
             }
             try {
-                Releasables.close(toClose);
+                if (hasSpeculativeRefund) {
+                    try {
+                        Releasables.close(toClose);
+                    } finally {
+                        synchronized (lock) {
+                            pendingSpeculativeRefunds--;
+                            drainToRun = takeDrainWaiterIfReadyLocked();
+                        }
+                    }
+                }
                 if (waiterToFail != null) {
                     waiterToFail.listener().onFailure(e);
                 }
@@ -2733,7 +2803,7 @@ public class FileSplitProvider implements SplitProvider {
 
         private void recordFatalFailure(Exception e) {
             Waiter waiterToFail;
-            Runnable drainToRun = null;
+            Runnable drainToRun;
             List<Releasable> toClose = new ArrayList<>();
             synchronized (lock) {
                 if (fatalFailure == null) {
@@ -2741,11 +2811,7 @@ public class FileSplitProvider implements SplitProvider {
                 }
                 waiterToFail = activeWaiter;
                 activeWaiter = null;
-                if (demandDrainWaiter != null) {
-                    drainToRun = demandDrainWaiter;
-                    demandDrainWaiter = null;
-                    sheddingForDemand = false;
-                }
+                drainToRun = takeDrainWaiterIfReadyLocked();
                 drainBufferedReservationsLocked(toClose);
             }
             try {
@@ -2783,9 +2849,7 @@ public class FileSplitProvider implements SplitProvider {
                 closed = true;
                 waiterToFail = activeWaiter;
                 activeWaiter = null;
-                drainToRun = demandDrainWaiter;
-                demandDrainWaiter = null;
-                sheddingForDemand = false;
+                drainToRun = takeDrainWaiterIfReadyLocked();
                 drainBufferedReservationsLocked(toClose);
                 toClose.add(slotTableReservation);
             }

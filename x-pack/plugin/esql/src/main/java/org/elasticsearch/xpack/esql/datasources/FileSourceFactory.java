@@ -13,7 +13,6 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
@@ -42,7 +41,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
-import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
@@ -793,6 +791,44 @@ final class FileSourceFactory implements ExternalSourceFactory {
         };
     }
 
+    static ActionListener<SplitDiscoveryResult> coalescingRefillListener(
+        ListingContinuation cont,
+        ExternalSliceQueue queue,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        return new ActionListener<>() {
+            @Override
+            public void onResponse(SplitDiscoveryResult result) {
+                final SplitDiscoveryResult coalesced;
+                try {
+                    coalesced = coalesceRefillPage(result, queue.coalesceFloor());
+                } catch (Throwable t) {
+                    try {
+                        Releasables.close(result.planningReservation());
+                    } catch (Throwable closeErr) {
+                        if (t != closeErr) {
+                            t.addSuppressed(closeErr);
+                        }
+                    } finally {
+                        listener.onFailure(
+                            SplitDiscoveryPhase.wrapDiscoveryFailure(cont, t instanceof Exception e ? e : new RuntimeException(t))
+                        );
+                    }
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
+                    return;
+                }
+                listener.onResponse(coalesced);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+            }
+        };
+    }
+
     /**
      * Wires single-flight paged refill onto a coordinator slice queue that still has a listing
      * continuation. Live cancel and listing-memory are rebound on each page; failures go through
@@ -819,20 +855,20 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     restorable,
                     cont.planningIo(),
                     ActionListener.wrap(listed -> {
-                        Releasable listingReservation = listed.listingReservation();
-                        try {
-                            ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
-                                Releasables.close(listingReservation);
-                                listener.onFailure(e);
-                            });
-                            runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
+                        ActionListener<SplitDiscoveryResult> wrapped = coalescingRefillListener(cont, queue, listener);
+                        FileSplitProvider.runWithListingLease(
+                            io,
+                            restorable,
+                            cancelled,
+                            cont.planningIo(),
+                            listed.listingReservation(),
+                            wrapped,
+                            claimLease -> {
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
-                                ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
-                            });
-                        } catch (Exception e) {
-                            Releasables.close(listingReservation);
-                            listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
-                        }
+                                claimLease.run();
+                                wrapped.onResponse(files.planListedPage(ctx, listed));
+                            }
+                        );
                     }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
                 );
                 return;
@@ -840,8 +876,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
             runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
-                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
-                    listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
+                    coalescingRefillListener(cont, queue, listener).onResponse(files.planListedPage(ctx, listed));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
                 }
@@ -890,15 +926,23 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     })
                 );
             });
-            queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
-                listener.onResponse(
-                    coalesceRefillPage(
-                        files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
-                        queue.coalesceFloor()
-                    )
+            queue.setPlanPage((page, cont, cancelled, listener) -> {
+                ActionListener<SplitDiscoveryResult> wrapped = coalescingRefillListener(cont, queue, listener);
+                FileSplitProvider.runWithListingLease(
+                    io,
+                    restorable,
+                    cancelled,
+                    cont.planningIo(),
+                    page.listingReservation(),
+                    wrapped,
+                    claimLease -> {
+                        files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
+                        SplitDiscoveryContext refillCtx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                        claimLease.run();
+                        wrapped.onResponse(files.planListedPage(refillCtx, page));
+                    }
                 );
-            }));
+            });
             queue.setPrefetchPublisher(files::publishPrefetchedPage);
         }
     }
@@ -931,28 +975,23 @@ final class FileSourceFactory implements ExternalSourceFactory {
         return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
     }
 
-    private static void runPagedIo(
+    private static <T> void runPagedIo(
         Executor io,
         Supplier<ThreadContext.StoredContext> restorable,
         BooleanSupplier cancelled,
         ListingContinuation cont,
-        ActionListener<?> listener,
+        ActionListener<T> listener,
         CheckedRunnable<Exception> body
     ) {
-        Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
-        restoring.execute(new AbstractRunnable() {
-            @Override
-            protected void doRun() throws Exception {
-                try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
-                    body.run();
-                }
-            }
-
-            @Override
-            public void onFailure(Exception e) {
-                listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
-            }
-        });
+        FileSplitProvider.runWithListingLease(
+            io,
+            restorable,
+            cancelled,
+            cont.planningIo(),
+            null,
+            listener.delegateResponse((l, e) -> l.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))),
+            claimLease -> body.run()
+        );
     }
 
     /**

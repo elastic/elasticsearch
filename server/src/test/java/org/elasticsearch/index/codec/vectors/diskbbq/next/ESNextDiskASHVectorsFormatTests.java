@@ -56,6 +56,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.codec.vectors.ESBaseKnnVectorsFormatTestCase;
 import org.elasticsearch.index.codec.vectors.VectorTestUtils;
+import org.elasticsearch.index.codec.vectors.ash.AshCodeLayout;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
@@ -143,22 +144,35 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 format = ashDimsDerivedFormat();
             } else if (rarely()) {
                 int vectorPerCluster = random().nextInt(2 * MIN_VECTORS_PER_CLUSTER, MAX_VECTORS_PER_CLUSTER);
-                format = new ESNextDiskASHVectorsFormat(
+                format = ashFormat(
+                    AshConfigResolver.fixed(randomBitsConfig()),
                     vectorPerCluster,
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, MAX_CENTROIDS_PER_PARENT_CLUSTER),
+                    ESNextDiskASHVectorsFormat.defaultFlatThreshold(vectorPerCluster),
                     null
                 );
             } else {
                 // run with low numbers to force many clusters with parents
                 int vectorPerCluster = random().nextInt(MIN_VECTORS_PER_CLUSTER, 2 * MIN_VECTORS_PER_CLUSTER);
-                format = new ESNextDiskASHVectorsFormat(
+                format = ashFormat(
+                    AshConfigResolver.fixed(randomBitsConfig()),
                     vectorPerCluster,
                     random().nextInt(MIN_CENTROIDS_PER_PARENT_CLUSTER, MAX_CENTROIDS_PER_PARENT_CLUSTER),
+                    ESNextDiskASHVectorsFormat.defaultFlatThreshold(vectorPerCluster),
                     null
                 );
             }
         }
         return TestUtil.alwaysKnnVectorsFormat(format);
+    }
+
+    /** The default configuration with any of the supported bit widths, so the suite covers both code layouts. */
+    private static IvfSegmentConfig.AshConfig randomBitsConfig() {
+        return IvfSegmentConfig.AshConfig.of(
+            randomFrom(AshCodeLayout.supportedBits()),
+            IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
+            IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS
+        );
     }
 
     @Override
@@ -299,7 +313,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                 for (int f = 0; f < fieldDims.length; f++) {
                     String field = "f" + f;
                     int dims = fieldDims[f];
-                    var expected = IvfSegmentConfig.AshConfig.forDims(dims, null, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+                    var expected = IvfSegmentConfig.AshConfig.forDims(dims, null);
                     ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, field);
                     FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
                     assertEquals("bits for dims [" + dims + "]", expected.bitsPerDim(), ashReader.getBitsPerDimForTest(fieldInfo));
@@ -328,8 +342,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     public void testMixedBitsSegments() throws IOException {
         int dims = random().nextInt(512, 1024);
         int oldBits = 2;
-        // not 8: scoring needs at least as many query bits as document bits, and the query bits are 4
-        int newBits = randomFrom(1, 3, 4);
+        int newBits = randomFrom(1, 4);
         try (Directory dir = newDirectory()) {
             int docsPerWriter = random().nextInt(50, 100);
             for (int bits : new int[] { oldBits, newBits }) {
@@ -354,7 +367,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     ESNextDiskASHVectorsReader ashReader = ashReader(leafReader, "f");
                     bitsSeen.add(ashReader.getBitsPerDimForTest(fieldInfo));
                     assertEquals(
-                        IvfSegmentConfig.AshConfig.forDims(dims, null, 4).projectedDims(dims),
+                        IvfSegmentConfig.AshConfig.forDims(dims, null).projectedDims(dims),
                         ashReader.getProjectionMatrix(fieldInfo).nDims()
                     );
                     TopDocs topDocs = leafReader.searchNearestVectors(
@@ -576,7 +589,6 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION,
             IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS,
             IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
-            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
             0,
             mergeFactor
         );
@@ -690,7 +702,6 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             projectedDimsFraction,
             IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS,
             IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
-            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
             IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_ITERATIONS,
             IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
         );
@@ -702,7 +713,6 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
             1.0f,
             Integer.MAX_VALUE,
             IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM,
-            IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM,
             randomIntBetween(1, 3),
             IvfSegmentConfig.AshConfig.DEFAULT_TRAINING_FACTOR
         );
@@ -1018,7 +1028,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     public void testDimsDerivedConfigWithByteVectors() throws IOException {
         Codec ashCodec = TestUtil.alwaysKnnVectorsFormat(ashDimsDerivedFormat());
         int dims = randomFrom(random().nextInt(64, 512), random().nextInt(512, 2049), 2049);
-        var expected = IvfSegmentConfig.AshConfig.forDims(dims, null, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+        var expected = IvfSegmentConfig.AshConfig.forDims(dims, null);
         try (Directory dir = newDirectory()) {
             IndexWriterConfig iwc = newIndexWriterConfig();
             iwc.setCodec(ashCodec);
@@ -1427,22 +1437,32 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     private static ESNextDiskASHVectorsFormat ashDimsDerivedFormat(Integer bits) {
-        return ashFormat(AshConfigResolver.dimsDerived(bits, IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM));
+        return ashFormat(AshConfigResolver.dimsDerived(bits));
     }
 
     /** An ASH format resolving each field's configuration with {@code resolver}, otherwise with the test defaults. */
     private static ESNextDiskASHVectorsFormat ashFormat(AshConfigResolver resolver) {
+        return ashFormat(resolver, MIN_VECTORS_PER_CLUSTER, ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER, -1, null);
+    }
+
+    private static ESNextDiskASHVectorsFormat ashFormat(
+        AshConfigResolver resolver,
+        int vectorPerCluster,
+        int centroidsPerParentCluster,
+        int flatThreshold,
+        String sliceField
+    ) {
         return new ESNextDiskASHVectorsFormat(
             resolver,
-            MIN_VECTORS_PER_CLUSTER,
-            ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+            vectorPerCluster,
+            centroidsPerParentCluster,
             DenseVectorFieldMapper.ElementType.FLOAT,
             false,
             null,
             1,
             null,
-            -1,
-            null,
+            flatThreshold,
+            sliceField,
             IvfFlushConfigSource.empty(),
             IvfMergeConfigResolver.useCodecDefault(),
             false,
@@ -1451,9 +1471,11 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
     }
 
     private static ESNextDiskASHVectorsFormat ashSlicedFormat(String sliceField) {
-        return new ESNextDiskASHVectorsFormat(
+        return ashFormat(
+            AshConfigResolver.fixed(randomBitsConfig()),
             MIN_VECTORS_PER_CLUSTER,
             ESNextDiskASHVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER,
+            ESNextDiskASHVectorsFormat.defaultFlatThreshold(MIN_VECTORS_PER_CLUSTER),
             sliceField
         );
     }

@@ -24,6 +24,8 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.sort.ShardDocSortField;
@@ -263,6 +265,45 @@ public class SearchSliceIT extends ESIntegTestCase {
         assertThat(totalResults, equalTo(numDocs));
         assertThat(keys.size(), equalTo(numDocs));
         assertThat(new HashSet<>(keys).size(), equalTo(numDocs));
+    }
+
+    /** A {@code long} the ColumNAR codec stores as binary doc values slices over scroll and a PIT as it does as {@code SORTED_NUMERIC}. */
+    public void testBinaryNumericDocValues() throws Exception {
+        assumeTrue("binary numeric doc values are behind a feature flag", IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled());
+        int numShards = randomIntBetween(1, 7);
+        int numDocs = randomIntBetween(100, 1000);
+        assertAcked(
+            indicesAdmin().prepareCreate("columnar")
+                .setSettings(
+                    Settings.builder()
+                        .put("number_of_shards", numShards)
+                        .put("index.mode", IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING.getKey(), true)
+                        .put("index.max_slices_per_scroll", 10000)
+                )
+                .setMapping("long_field", "type=long")
+        );
+        ensureGreen();
+        List<IndexRequestBuilder> requests = new ArrayList<>();
+        for (int i = 0; i < numDocs; i++) {
+            requests.add(prepareIndex("columnar").setSource("long_field", randomLong()));
+        }
+        indexRandom(true, requests);
+        int max = randomIntBetween(2, numShards * 3);
+
+        SearchRequestBuilder scroll = prepareSearch("columnar").setQuery(matchAllQuery())
+            .setScroll(TimeValue.timeValueSeconds(10))
+            .setSize(randomIntBetween(10, 100))
+            .addSort(SortBuilders.fieldSort("_doc"));
+        assertSearchSlicesWithScroll(scroll, "long_field", max, numDocs);
+
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("columnar").keepAlive(TimeValue.timeValueSeconds(10));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet().getPointInTimeId();
+        try {
+            assertSearchSlicesWithPointInTime("long_field", ShardDocSortField.NAME, pointInTimeId, max, numDocs);
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTimeId)).actionGet();
+        }
     }
 
     public void testInvalidFields() throws Exception {

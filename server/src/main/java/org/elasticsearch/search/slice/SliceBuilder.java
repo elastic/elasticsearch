@@ -287,10 +287,10 @@ public class SliceBuilder implements Writeable, ToXContentObject {
                 throw new IllegalArgumentException("cannot load numeric doc values on " + field);
             } else {
                 IndexFieldData<?> ifm = context.getForField(type, MappedFieldType.FielddataOperation.SEARCH);
-                if (ifm instanceof IndexNumericFieldData == false) {
-                    throw new IllegalArgumentException("cannot load numeric doc values on " + field);
+                if (ifm instanceof IndexNumericFieldData numericFieldData) {
+                    return new DocValuesSliceQuery(field, id, max, numericFieldData::storedLongValues);
                 }
-                return new DocValuesSliceQuery(field, id, max);
+                throw new IllegalArgumentException("cannot load numeric doc values on " + field);
             }
         }
     }

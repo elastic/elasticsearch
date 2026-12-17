@@ -77,7 +77,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -665,13 +664,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
-                // Built once and shared: both the pruning conditions and every file's projection use it.
-                Map<String, String> renames = context.declaredReadSpec().renames();
                 boolean expands = context.expandedColumns().isEmpty() == false;
-                Predicate<String> belowExpandedColumn = expands
-                    ? name -> ExpandedColumns.isBelow(context.expandedColumns(), name, renames)
-                    : name -> false;
-                List<Expression> pruningConditions = physicalPruningConditions(context, belowExpandedColumn);
+                List<Expression> pruningConditions = physicalPruningConditions(context);
                 if (pruningConditions.isEmpty() == false) {
                     format = format.withPruningConditions(pruningConditions);
                 }
@@ -790,7 +784,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .deferredExtraction(deferredExtraction)
                     // Declared `path` renames, applied to reader-facing names (projection + read schema) at the last mile.
                     .renames(context.declaredReadSpec().renames())
-                    .belowExpandedColumn(expands ? belowExpandedColumn : null)
+                    .expandedColumns(context.expandedColumns())
                     // How a file's bytes get interpreted, bound to this query's declaration and applied per file by
                     // the operator factory. Computed here because the declared spec lives here; derived rather than
                     // shipped, so both sides reach the same value from what the coordinator already minted.
@@ -1009,7 +1003,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
         return physical;
     }
 
-    private static List<Expression> physicalPruningConditions(SourceOperatorContext context, Predicate<String> belowExpandedColumn) {
+    private static List<Expression> physicalPruningConditions(SourceOperatorContext context) {
         List<Expression> conditions = context.pruningConditions();
         List<Attribute> attrs = context.attributes();
         if (conditions.isEmpty() || attrs == null || attrs.isEmpty()) {
@@ -1023,7 +1017,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             // against the file's own columns and statistics, and those do not include it.
             if (isDataFieldBinding(attr)
                 && (partitionCols == null || partitionCols.contains(attr.name()) == false)
-                && belowExpandedColumn.test(attr.name()) == false) {
+                && ExpandedColumns.isBelow(context.expandedColumns(), attr.name(), renames) == false) {
                 bindings.put(attr.id(), attr);
             }
         }

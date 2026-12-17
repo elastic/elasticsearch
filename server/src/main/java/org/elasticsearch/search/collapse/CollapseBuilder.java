@@ -9,6 +9,7 @@
 package org.elasticsearch.search.collapse;
 
 import org.apache.lucene.index.LeafReader;
+import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -17,13 +18,19 @@ import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.KeywordFieldMapper.KeywordFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.CollapseType;
+import org.elasticsearch.index.mapper.MappedFieldType.FielddataOperation;
+import org.elasticsearch.index.mapper.NumberFieldMapper.DocValuesDiskFormat;
+import org.elasticsearch.index.mapper.NumberFieldMapper.NumberFieldType;
 import org.elasticsearch.index.query.InnerHitBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
+import org.elasticsearch.lucene.grouping.SinglePassGroupingCollector;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
@@ -231,7 +238,25 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
             );
         }
 
-        return new CollapseContext(field, fieldType, binaryValues(fieldType, searchExecutionContext.indexVersionCreated()));
+        CollapseContext.CollectorFactory collectorFactory = switch (fieldType.collapseType()) {
+            case KEYWORD -> {
+                var binaryValues = keywordBinaryValues(fieldType, searchExecutionContext.indexVersionCreated());
+                yield (sort, topN, after) -> SinglePassGroupingCollector.createKeyword(field, fieldType, binaryValues, sort, topN, after);
+            }
+            case NUMERIC -> {
+                var binaryValuesReader = numericBinaryValuesReader(fieldType, searchExecutionContext);
+                yield (sort, topN, after) -> SinglePassGroupingCollector.createNumeric(
+                    field,
+                    fieldType,
+                    binaryValuesReader,
+                    sort,
+                    topN,
+                    after
+                );
+            }
+            case NONE -> throw new IllegalStateException("collapse is not supported on this field type");
+        };
+        return new CollapseContext(field, fieldType, collectorFactory);
     }
 
     /**
@@ -240,7 +265,7 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
      * needs a document's bytes.
      */
     @Nullable
-    private static CheckedFunction<LeafReader, SortableBinaryDocValues, IOException> binaryValues(
+    private static CheckedFunction<LeafReader, SortableBinaryDocValues, IOException> keywordBinaryValues(
         MappedFieldType fieldType,
         IndexVersion indexVersion
     ) {
@@ -249,6 +274,23 @@ public class CollapseBuilder implements Writeable, ToXContentObject {
             if (binaryFormat != null) {
                 return reader -> SortableBinaryDocValues.forFormat(reader, fieldType.name(), indexVersion, binaryFormat);
             }
+        }
+        return null;
+    }
+
+    /**
+     * Binds a reader for a number field's binary doc values, or returns {@code null} for a field that writes
+     * {@code NUMERIC} or {@code SORTED_NUMERIC} doc values. The values come through the field's own field data, which
+     * knows the payload layout, so the grouping collector does not.
+     */
+    @Nullable
+    private static CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> numericBinaryValuesReader(
+        MappedFieldType fieldType,
+        SearchExecutionContext searchExecutionContext
+    ) {
+        if (fieldType instanceof NumberFieldType numberFieldType && numberFieldType.diskFormat() == DocValuesDiskFormat.BINARY) {
+            IndexNumericFieldData fieldData = searchExecutionContext.getForField(fieldType, FielddataOperation.SEARCH);
+            return context -> fieldData.load(context).getLongValues();
         }
         return null;
     }

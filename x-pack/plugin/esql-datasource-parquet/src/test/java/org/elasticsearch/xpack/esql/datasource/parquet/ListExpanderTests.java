@@ -776,6 +776,9 @@ public class ListExpanderTests extends ListReadTestCase {
             try (Expanded expanded = expander.read(factory)) {
                 assertTrue(expanded.rows().length <= maxEntries);
                 for (int i = 0; i < expanded.rows().length; i++) {
+                    if (expander.continuesRow()) {
+                        assertEquals("a continuing batch numbers every row 0", 0, expanded.rows()[i]);
+                    }
                     int row = expander.continuesRow() ? nextRow - 1 : nextRow + expanded.rows()[i];
                     List<Object> children = new ArrayList<>();
                     for (Block child : expanded.children()) {

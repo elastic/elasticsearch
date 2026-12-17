@@ -139,7 +139,7 @@ public abstract class RequestCacheHitHeapPressureTestCase extends SearchHeapPres
                     }
                     assertThat(parkedCount(), equalTo(parked));
                     assertThat(requestCacheHits() - searchHitsBefore, equalTo(cacheHits));
-                }, 2, TimeUnit.MINUTES);
+                }, 30, TimeUnit.SECONDS);
                 logger.info(
                     "[{}] searches hold the results of [{}] cache hits each, data node heap used [{}]",
                     i,

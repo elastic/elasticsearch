@@ -14,6 +14,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.test.ESTestCase;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.function.IntFunction;
 
@@ -42,6 +43,39 @@ public class AshSphericalScalarQuantizerTests extends ESTestCase {
     public void testInvalidBitsPerDimThrows() {
         expectThrows(IllegalArgumentException.class, () -> quantizerFactory.apply(0));
         expectThrows(IllegalArgumentException.class, () -> quantizerFactory.apply(-1));
+    }
+
+    public void testUnsignedLevelsMatchCenteredCodes() {
+        for (int bits : new int[] { 1, 2, 4 }) {
+            var quantizer = quantizerFactory.apply(bits);
+            float center = ((1 << bits) - 1) / 2f;
+            for (int d : new int[] { 1, 3, 4, 7, 8, 15, 16, 17, 32, 129 }) {
+                int inOffset = randomIntBetween(1, 4);
+                int outOffset = randomIntBetween(1, 4);
+                float[] input = randomGaussianVector(inOffset + d);
+                // Include ties and the one-bit fallback for wider codes. Even negative zero carries a sign.
+                for (int pass = 0; pass < 3; pass++) {
+                    if (pass > 0) {
+                        float magnitude = pass == 1 ? 1f : 0f;
+                        for (int i = 0; i < d; i++) {
+                            input[inOffset + i] = (i & 1) == 0 ? -magnitude : magnitude;
+                        }
+                    }
+                    float[] expected = new float[d];
+                    float norm = quantizer.quantizeExact(input, inOffset, expected, 0, d);
+                    float[] codes = new float[outOffset + d];
+                    byte[] levels = new byte[codes.length + 1];
+                    Arrays.fill(levels, (byte) -1);
+                    assertEquals(norm, quantizer.quantizeExact(input, inOffset, codes, outOffset, d, levels), 0f);
+                    assertEquals(-1, levels[outOffset - 1]);
+                    assertEquals(-1, levels[outOffset + d]);
+                    for (int i = 0; i < d; i++) {
+                        assertEquals(expected[i], codes[outOffset + i], 0f);
+                        assertEquals(Math.round(expected[i] + center), levels[outOffset + i]);
+                    }
+                }
+            }
+        }
     }
 
     public void test2BitMagnitudes() {

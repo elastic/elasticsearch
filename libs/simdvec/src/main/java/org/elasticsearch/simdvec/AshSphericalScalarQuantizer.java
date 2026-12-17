@@ -81,15 +81,39 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
      * row-major matrix in place.
      */
     public float quantizeExact(float[] z, int zOffset, float[] out, int outOffset, int d) {
+        return quantizeExact(z, zOffset, out, outOffset, d, null);
+    }
+
+    /**
+     * As {@link #quantizeExact(float[], int, float[], int, int)}, also writing the unsigned levels at
+     * {@code outOffset} when requested. This lets the postings writer pack them without recovering them
+     * from the centered codes used for scoring corrections.
+     */
+    public float quantizeExact(float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
+        assert unsignedLevels == null || bitsPerDim <= Byte.SIZE;
         assert assertAllFinite(z);  // all vector values must be finite for the maths to work
 
-        int nSteps = (1 << (bitsPerDim - 1)) - 1;
+        int nSteps = midpoint() - 1;
 
         return switch (nSteps) {
-            case 0 -> quantizeExact1Bit(z, zOffset, out, outOffset, d);
-            case 1 -> quantizeExact2Bit(z, zOffset, out, outOffset, d);
-            default -> quantizeExactGeneral(z, zOffset, out, outOffset, d, nSteps);
+            case 0 -> quantizeExact1Bit(z, zOffset, out, outOffset, d, unsignedLevels);
+            case 1 -> quantizeExact2Bit(z, zOffset, out, outOffset, d, unsignedLevels);
+            default -> quantizeExactGeneral(z, zOffset, out, outOffset, d, nSteps, unsignedLevels);
         };
+    }
+
+    // The level for +0.5 depends on the configured width even when wider codes fall back to one-bit quantization.
+    protected final int midpoint() {
+        return 1 << (bitsPerDim - 1);
+    }
+
+    private void writeCode(float v, int magnitude, float[] out, byte[] unsignedLevels, int index) {
+        out[index] = Math.copySign(0.5f + magnitude, v);
+        if (unsignedLevels != null) {
+            // A negative sign (including -0.0) maps magnitude m to -m - 1, the complement of m.
+            int sign = Float.floatToRawIntBits(v) >> 31;
+            unsignedLevels[index] = (byte) (midpoint() + (magnitude ^ sign));
+        }
     }
 
     private static boolean assertAllFinite(float[] value) {
@@ -103,9 +127,9 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
      * 1-bit quantization: each dimension is assigned magnitude 0.5 with the sign of the input.
      * The norm is always sqrt(0.25 * d) = 0.5 * sqrt(d).
      */
-    protected float quantizeExact1Bit(float[] z, int zOffset, float[] out, int outOffset, int d) {
+    protected float quantizeExact1Bit(float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
         for (int j = 0; j < d; j++) {
-            out[outOffset + j] = Math.copySign(0.5f, z[zOffset + j]);
+            writeCode(z[zOffset + j], 0, out, unsignedLevels, outOffset + j);
         }
         return (float) Math.sqrt(0.25 * d);
     }
@@ -126,14 +150,14 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
         return dot;
     }
 
-    protected void set2BitOutput(float threshold, float[] z, int zOffset, float[] out, int outOffset, int d) {
+    protected void set2BitOutput(float threshold, float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
         for (int j = 0; j < d; j++) {
             // The tie rule only ever sets bestK at the end of a run of equal magnitudes, so
             // selecting every dimension at or above the smallest upgraded magnitude picks out exactly
             // bestK of them
             // need to recalculate abs(z[..]) here, as the absZ array order has changed
             float v = z[zOffset + j];
-            out[outOffset + j] = Math.copySign(Math.abs(v) >= threshold ? 1.5f : 0.5f, v);
+            writeCode(v, Math.abs(v) >= threshold ? 1 : 0, out, unsignedLevels, outOffset + j);
         }
     }
 
@@ -158,7 +182,7 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
      * cumDot / sqrt(cumNormSq), where upgrading dimension j adds |z_j| to cumDot and 2.0 to cumNormSq.
      * The selected set is recovered via a threshold on |z_j| rather than by tracking indices.
      */
-    protected float quantizeExact2Bit(float[] z, int zOffset, float[] out, int outOffset, int d) {
+    protected float quantizeExact2Bit(float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
         int[] absZF = getAbsZFArray(d);
 
         double dot = calculateBaseLevel(z, zOffset, absZF);
@@ -198,11 +222,11 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
 
         if (bestK == 0) {
             // bah humbug, didn't find anything, so everything is 0.5
-            return quantizeExact1Bit(z, zOffset, out, outOffset, d);
+            return quantizeExact1Bit(z, zOffset, out, outOffset, d, unsignedLevels);
         }
 
         float threshold = Float.intBitsToFloat(absZF[d - bestK]);
-        set2BitOutput(threshold, z, zOffset, out, outOffset, d);
+        set2BitOutput(threshold, z, zOffset, out, outOffset, d, unsignedLevels);
 
         // vector is now (d - bestK) x 0.5, and bestK x 1.5,
         // which is what the iteration accumulated into bestNormSq
@@ -210,7 +234,17 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
         return (float) Math.sqrt(bestNormSq);
     }
 
-    protected void setGeneralOutput(float[] z, int zOffset, float[] out, int outOffset, int d, int nSteps, int bestStep, double bestMag) {
+    protected void setGeneralOutput(
+        float[] z,
+        int zOffset,
+        float[] out,
+        int outOffset,
+        int d,
+        int nSteps,
+        int bestStep,
+        double bestMag,
+        byte[] unsignedLevels
+    ) {
         // Every event up to the winning one was consumed, so dimension j holds each step s whose
         // critical time s / |z_j| is at or below the threshold bestStep / bestMag. The tie rule
         // only ever settles on the last event of a run of equal critical times, so the
@@ -227,7 +261,7 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
             } else if (levels > 0 && levels * bestMag > scaled) {
                 levels--;
             }
-            out[outOffset + j] = Math.copySign(0.5f + levels, v);
+            writeCode(v, levels, out, unsignedLevels, outOffset + j);
         }
     }
 
@@ -242,7 +276,7 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
      * sweep is a merge of the runs. The selected set is recovered from the threshold alone,
      * which is why only magnitudes need sorting and not the dimension indices alongside them.
      */
-    protected float quantizeExactGeneral(float[] z, int zOffset, float[] out, int outOffset, int d, int nSteps) {
+    protected float quantizeExactGeneral(float[] z, int zOffset, float[] out, int outOffset, int d, int nSteps, byte[] unsignedLevels) {
         int[] absZF = getAbsZFArray(d);
 
         double baseDot = calculateBaseLevel(z, zOffset, absZF);
@@ -305,10 +339,10 @@ public sealed class AshSphericalScalarQuantizer permits PanamaAshSphericalScalar
 
         if (bestStep == 0) {
             // bah humbug, didn't find anything, so everything is 0.5
-            return quantizeExact1Bit(z, zOffset, out, outOffset, d);
+            return quantizeExact1Bit(z, zOffset, out, outOffset, d, unsignedLevels);
         }
 
-        setGeneralOutput(z, zOffset, out, outOffset, d, nSteps, bestStep, bestMag);
+        setGeneralOutput(z, zOffset, out, outOffset, d, nSteps, bestStep, bestMag, unsignedLevels);
 
         // Each event contributed 2 * step to normSq, and summing that over steps 1..m gives
         // exactly (0.5 + m)^2 - 0.25, so the tracked value is the code's squared norm

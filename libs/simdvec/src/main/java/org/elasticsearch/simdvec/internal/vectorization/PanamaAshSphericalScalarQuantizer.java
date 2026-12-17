@@ -9,6 +9,7 @@
 
 package org.elasticsearch.simdvec.internal.vectorization;
 
+import jdk.incubator.vector.ByteVector;
 import jdk.incubator.vector.DoubleVector;
 import jdk.incubator.vector.FloatVector;
 import jdk.incubator.vector.IntVector;
@@ -20,15 +21,19 @@ import jdk.incubator.vector.VectorSpecies;
 import org.elasticsearch.simdvec.AshSphericalScalarQuantizer;
 
 import static jdk.incubator.vector.VectorOperators.ADD;
+import static jdk.incubator.vector.VectorOperators.ASHR;
 import static jdk.incubator.vector.VectorOperators.D2F;
 import static jdk.incubator.vector.VectorOperators.D2I;
 import static jdk.incubator.vector.VectorOperators.F2D;
 import static jdk.incubator.vector.VectorOperators.GE;
 import static jdk.incubator.vector.VectorOperators.GT;
+import static jdk.incubator.vector.VectorOperators.I2B;
 import static jdk.incubator.vector.VectorOperators.I2D;
 import static jdk.incubator.vector.VectorOperators.LE;
 import static jdk.incubator.vector.VectorOperators.LT;
+import static jdk.incubator.vector.VectorOperators.XOR;
 import static org.elasticsearch.simdvec.internal.vectorization.PanamaESVectorUtilSupport.fma;
+import static org.elasticsearch.simdvec.internal.vectorization.PanamaVectorConstants.BYTES_FOR_4BYTE_SPECIES;
 
 public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQuantizer {
 
@@ -39,12 +44,23 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
         super(bitsPerDim);
     }
 
+    private void writeLevels(IntVector code, IntVector magnitude, byte[] dest, int offset, int count) {
+        // As in the scalar path, complement negative magnitudes before adding the midpoint.
+        IntVector levels = magnitude.lanewise(XOR, code.lanewise(ASHR, 31)).add(midpoint());
+        ByteVector bytes = (ByteVector) levels.convertShape(I2B, BYTES_FOR_4BYTE_SPECIES, 0);
+        if (count == BYTES_FOR_4BYTE_SPECIES.length()) {
+            bytes.intoArray(dest, offset);
+        } else {
+            bytes.intoArray(dest, offset, BYTES_FOR_4BYTE_SPECIES.indexInRange(0, count));
+        }
+    }
+
     @Override
-    protected float quantizeExact1Bit(float[] z, int zOffset, float[] out, int outOffset, int d) {
+    protected float quantizeExact1Bit(float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
         // on smaller vector sizes, the JVM is better at auto-vectorizing the scalar impl
         // On AVX512, the vector code + mask gets us significant speedups
         if (PanamaVectorConstants.PREFERRED_VECTOR_BITSIZE <= 256) {
-            return super.quantizeExact1Bit(z, zOffset, out, outOffset, d);
+            return super.quantizeExact1Bit(z, zOffset, out, outOffset, d, unsignedLevels);
         }
         IntVector halfConst = FloatVector.broadcast(FLOAT_SPECIES, 0.5f).reinterpretAsInts();
         IntVector signBit = IntVector.broadcast(INTEGER_SPECIES, 0x80000000);
@@ -56,12 +72,18 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
             // Use the sign bit from vec, but the rest of the value from halfConst
             IntVector result = halfConst.or(vec.and(signBit));
             result.reinterpretAsFloats().intoArray(out, outOffset + i);
+            if (unsignedLevels != null) {
+                writeLevels(result, IntVector.zero(INTEGER_SPECIES), unsignedLevels, outOffset + i, FLOAT_SPECIES.length());
+            }
         }
         if (i < d) {
             var mask = FLOAT_SPECIES.indexInRange(i, d);
             IntVector vec = FloatVector.fromArray(FLOAT_SPECIES, z, zOffset + i, mask).reinterpretAsInts();
             IntVector result = halfConst.or(vec.and(signBit));  // don't need to mask this
             result.reinterpretAsFloats().intoArray(out, outOffset + i, mask);
+            if (unsignedLevels != null) {
+                writeLevels(result, IntVector.zero(INTEGER_SPECIES), unsignedLevels, outOffset + i, d - i);
+            }
         }
 
         return (float) Math.sqrt(0.25 * d);
@@ -114,7 +136,7 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
     }
 
     @Override
-    protected void set2BitOutput(float threshold, float[] z, int zOffset, float[] out, int outOffset, int d) {
+    protected void set2BitOutput(float threshold, float[] z, int zOffset, float[] out, int outOffset, int d, byte[] unsignedLevels) {
         final int limit = FLOAT_SPECIES.loopBound(d);
         FloatVector halfConst = FloatVector.broadcast(FLOAT_SPECIES, 0.5f);
         IntVector oneHalfConst = FloatVector.broadcast(FLOAT_SPECIES, 1.5f).reinterpretAsInts();
@@ -127,6 +149,15 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
             VectorMask<Integer> nextLevel = vec.abs().compare(GE, threshold).cast(INTEGER_SPECIES);
             IntVector result = halfConst.reinterpretAsInts().blend(oneHalfConst, nextLevel).or(vec.reinterpretAsInts().and(signBit));
             result.reinterpretAsFloats().intoArray(out, outOffset + i);
+            if (unsignedLevels != null) {
+                writeLevels(
+                    result,
+                    IntVector.zero(INTEGER_SPECIES).blend(1, nextLevel),
+                    unsignedLevels,
+                    outOffset + i,
+                    FLOAT_SPECIES.length()
+                );
+            }
         }
         if (i < d) {
             var mask = FLOAT_SPECIES.indexInRange(i, d);
@@ -135,6 +166,9 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
             VectorMask<Integer> nextLevel = vec.abs().compare(GE, threshold).cast(INTEGER_SPECIES);
             IntVector result = halfConst.reinterpretAsInts().blend(oneHalfConst, nextLevel).or(vec.reinterpretAsInts().and(signBit));
             result.reinterpretAsFloats().intoArray(out, outOffset + i, mask);
+            if (unsignedLevels != null) {
+                writeLevels(result, IntVector.zero(INTEGER_SPECIES).blend(1, nextLevel), unsignedLevels, outOffset + i, d - i);
+            }
         }
     }
 
@@ -158,10 +192,20 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
     }
 
     @Override
-    protected void setGeneralOutput(float[] z, int zOffset, float[] out, int outOffset, int d, int nSteps, int bestStep, double bestMag) {
+    protected void setGeneralOutput(
+        float[] z,
+        int zOffset,
+        float[] out,
+        int outOffset,
+        int d,
+        int nSteps,
+        int bestStep,
+        double bestMag,
+        byte[] unsignedLevels
+    ) {
         if (HALF_FLOAT_SPECIES == null) {
             // uh oh, can't get half vector sizes for some reason, fallback
-            super.setGeneralOutput(z, zOffset, out, outOffset, d, nSteps, bestStep, bestMag);
+            super.setGeneralOutput(z, zOffset, out, outOffset, d, nSteps, bestStep, bestMag, unsignedLevels);
             return;
         }
 
@@ -197,6 +241,15 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
                 .reinterpretAsInts()
                 .or(vec.reinterpretAsInts().and(signBit));
             result.reinterpretAsFloats().intoArray(out, outOffset + i);
+            if (unsignedLevels != null) {
+                writeLevels(
+                    result,
+                    (IntVector) levels.convertShape(D2I, HALF_INTEGER_SPECIES, 0),
+                    unsignedLevels,
+                    outOffset + i,
+                    HALF_FLOAT_SPECIES.length()
+                );
+            }
         }
         if (i < d) {
             var mask = HALF_FLOAT_SPECIES.indexInRange(i, d);
@@ -214,6 +267,9 @@ public final class PanamaAshSphericalScalarQuantizer extends AshSphericalScalarQ
                 .reinterpretAsInts()
                 .or(vec.reinterpretAsInts().and(signBit));
             result.reinterpretAsFloats().intoArray(out, outOffset + i, mask);
+            if (unsignedLevels != null) {
+                writeLevels(result, (IntVector) levels.convertShape(D2I, HALF_INTEGER_SPECIES, 0), unsignedLevels, outOffset + i, d - i);
+            }
         }
     }
 }

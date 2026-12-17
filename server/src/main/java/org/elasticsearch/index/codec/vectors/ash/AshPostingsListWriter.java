@@ -333,11 +333,9 @@ public class AshPostingsListWriter {
         int nDims = w.length / originalDim;
         final PackedLongValues.Builder offsets = PackedLongValues.monotonicBuilder(PackedInts.COMPACT);
         final PackedLongValues.Builder lengths = PackedLongValues.monotonicBuilder(PackedInts.COMPACT);
-        final int bitsPerDim = ashConfig.bitsPerDim();
         // codes are packed from the unsigned levels of a whole block, in the layout of their bits
-        final AshCodeLayout layout = AshCodeLayout.forBits(bitsPerDim);
+        final AshCodeLayout layout = AshCodeLayout.forBits(ashConfig.bitsPerDim());
         final int packedCodeBytes = layout.codeBytes(nDims);
-        final float centerOffset = ((1 << bitsPerDim) - 1) / 2.0f;
         final int[] docIds = new int[maxPostingListSize];
         final int[] docDeltas = new int[maxPostingListSize];
         final int[] clusterOrds = new int[maxPostingListSize];
@@ -425,10 +423,7 @@ public class AshPostingsListWriter {
                     }
 
                     for (int j = 0; j < blockSize; j++) {
-                        float[] code = encoder.code(encodeOffset + j);
-                        for (int d = 0; d < nDims; d++) {
-                            blockLevels[j * nDims + d] = (byte) Math.round(code[d] + centerOffset);
-                        }
+                        System.arraycopy(encoder.levels(encodeOffset + j), 0, blockLevels, j * nDims, nDims);
                     }
                     layout.packBlock(blockLevels, blockSize, nDims, blockCodesBuf);
                     postingsOutput.writeBytes(blockCodesBuf, 0, blockSize * packedCodeBytes);

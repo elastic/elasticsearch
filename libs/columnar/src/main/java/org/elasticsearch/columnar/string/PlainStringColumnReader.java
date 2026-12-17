@@ -79,6 +79,17 @@ public final class PlainStringColumnReader extends StringColumnReader {
         );
     }
 
+    /**
+     * The presence of the documents that could hold {@code term}. The bounds of chunks serve range and prefix queries
+     * only, so a column that has them is read whole here. The separators of an ordered column rule out chunks for a term.
+     */
+    private ColumnIterator presenceWithinTerm(BytesRef term) throws IOException {
+        if (skipper != null && skipper.kind() == ChunkRangeSkip.ID) {
+            return iterator();
+        }
+        return presenceWithin(PlainSkipQuery.range(term, true, term, true));
+    }
+
     private ColumnIterator presenceWithin(PlainSkipQuery query) throws IOException {
         if (skipper == null) {
             return iterator();
@@ -109,13 +120,6 @@ public final class PlainStringColumnReader extends StringColumnReader {
                 }
             }
         );
-    }
-
-    private ColumnIterator presenceForAnyOf(NavigableSet<BytesRef> terms) throws IOException {
-        if (skipper == null || skipper.kind() != ChunkRangeSkip.ID) {
-            return iterator();
-        }
-        return presenceWithin(PlainSkipQuery.terms(terms));
     }
 
     /** See {@link PlainValues.Reader#prefetch}. */
@@ -237,9 +241,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
     protected DocIdSetIterator unorderedMatches(BytesRef prefix, BytesRef exact) throws IOException {
         final BytesRef target = exact != null ? exact : prefix;
         final SlotWindow window = lengthWindow(target.length, exact != null ? target.length : Integer.MAX_VALUE);
-        final ColumnIterator presence = exact != null
-            ? presenceWithin(PlainSkipQuery.range(exact, true, exact, true))
-            : presenceWithin(PlainSkipQuery.prefix(prefix));
+        final ColumnIterator presence = exact != null ? presenceWithinTerm(exact) : presenceWithin(PlainSkipQuery.prefix(prefix));
         final PlainRangePresence region = presence instanceof PlainRangePresence kept ? kept : null;
         final Slots candidates = slotsHeld(window, presence);
         final boolean settled = target.length == 0;
@@ -383,7 +385,7 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
-        final ColumnIterator presence = presenceForAnyOf(terms);
+        final ColumnIterator presence = iterator();
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
             @Override

@@ -37,15 +37,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
-import java.util.NavigableSet;
 import java.util.Random;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -55,7 +51,7 @@ import java.util.stream.Stream;
  * <p>The column holds {@value #GROUPS} groups of {@value #GROUP_DOCS} documents, in random order. Every value of a group
  * starts with the number of the group, and a group fills whole chunks. A query that asks for values of
  * {@code keptPercent} of the groups can rule out every chunk of the others, and no chunk of the groups it asks for.
- * The terms are taken from the middle of each kept group, so that the bounds of each of its chunks contain one.
+ * The bounds serve range and prefix queries, so those are the queries measured.
  *
  * <p>It compares the same column written with and without bounds ({@code bounds}). With {@code keptPercent} 100 the
  * bounds rule out nothing, which {@code PlainSkipPruningBenchmarkTests} checks for every query and chunk size, so the
@@ -89,7 +85,7 @@ public class ColumnarPlainSkipPruningBenchmark {
     int keptPercent;
 
     /** {@code PREFIX} can ask for 100, 50 or 5 percent only. */
-    @Param({ "TERMS_64", "TERMS_512", "RANGE" })
+    @Param({ "RANGE" })
     String query;
 
     private Path path;
@@ -98,8 +94,6 @@ public class ColumnarPlainSkipPruningBenchmark {
     private StringFormat.Column column;
     StringColumnReader reader;
 
-    NavigableSet<BytesRef> terms;
-    Set<BytesRef> membership;
     private BytesRef lower;
     private BytesRef upper;
     private BytesRef prefix;
@@ -113,13 +107,11 @@ public class ColumnarPlainSkipPruningBenchmark {
         }
         Collections.shuffle(order, random);
         final BytesRef[] values = new BytesRef[GROUPS * GROUP_DOCS];
-        final BytesRef[][] byGroup = new BytesRef[GROUPS][GROUP_DOCS];
         for (int doc = 0; doc < values.length; doc++) {
             final int group = order.get(doc / GROUP_DOCS);
             values[doc] = new BytesRef(name(group) + String.format(Locale.ROOT, "-%09d", random.nextInt(1_000_000_000)));
-            byGroup[group][doc % GROUP_DOCS] = values[doc];
         }
-        buildQuery(byGroup, random);
+        buildQuery();
 
         path = Files.createTempDirectory("columnar-plain-skip-usage");
         directory = new MMapDirectory(path);
@@ -134,31 +126,9 @@ public class ColumnarPlainSkipPruningBenchmark {
         return "k" + Integer.toBinaryString(GROUPS + group).substring(1);
     }
 
-    /**
-     * {@code count} terms spread over the first {@code kept} groups, each at the middle of its share of the group's
-     * values in order. A chunk of a kept group holds values from across the group, so its bounds contain one of
-     * the terms of its group and no chunk of a kept group can be ruled out.
-     */
-    static NavigableSet<BytesRef> termsOfKeptGroups(BytesRef[][] byGroup, int count, int kept) {
-        final NavigableSet<BytesRef> terms = new TreeSet<>();
-        for (int group = 0; group < kept; group++) {
-            final int share = count / kept + (group < count % kept ? 1 : 0);
-            final BytesRef[] ordered = byGroup[group].clone();
-            Arrays.sort(ordered);
-            for (int i = 0; i < share; i++) {
-                terms.add(ordered[(int) ((2L * i + 1) * ordered.length / (2L * share))]);
-            }
-        }
-        return terms;
-    }
-
-    private void buildQuery(BytesRef[][] byGroup, Random random) {
+    private void buildQuery() {
         final int kept = Math.max(1, Math.round(GROUPS * keptPercent / 100f));
         switch (query) {
-            case "TERMS_64", "TERMS_512" -> {
-                terms = termsOfKeptGroups(byGroup, Integer.parseInt(query.substring("TERMS_".length())), kept);
-                membership = Set.copyOf(terms);
-            }
             case "RANGE" -> {
                 lower = new BytesRef(name(0));
                 upper = new BytesRef(name(kept - 1) + "~");
@@ -176,9 +146,6 @@ public class ColumnarPlainSkipPruningBenchmark {
     /** The whole query, the way a search runs it. */
     @Benchmark
     public long count() throws IOException {
-        if (terms != null) {
-            return column.queryTerms(terms);
-        }
         return prefix != null ? column.queryPrefix(prefix) : column.queryRange(lower, upper);
     }
 
@@ -190,9 +157,6 @@ public class ColumnarPlainSkipPruningBenchmark {
 
     /** The documents the query asks the reader for, before any of them is read. */
     DocIdSetIterator matches() throws IOException {
-        if (terms != null) {
-            return reader.matchAnyOf(terms, membership);
-        }
         return prefix != null ? reader.matchPrefix(prefix) : reader.matchRange(lower, true, upper, true);
     }
 

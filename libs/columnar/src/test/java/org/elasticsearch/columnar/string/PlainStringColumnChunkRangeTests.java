@@ -21,6 +21,7 @@ import java.util.NavigableSet;
 import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 
 public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
@@ -49,6 +50,8 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         final BytesRef[][] docSlots = clustered(pool, false, false);
         final BytesRef term = docSlots[between(0, docSlots.length - 1)][0];
         final NavigableSet<BytesRef> terms = new TreeSet<>(List.of(term));
+        final long[] rangeSeeks = new long[2];
+        final long[] prefixSeeks = new long[2];
         final long[] termSeeks = new long[2];
         final long[] anyOfSeeks = new long[2];
         for (int arm = 0; arm < 2; arm++) {
@@ -68,11 +71,25 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                         StringMatchOracle.matched(reader.matchAnyOf(terms, terms))
                     );
                     anyOfSeeks[index] = counter.get() - before;
+                    before = counter.get();
+                    assertEquals(
+                        StringMatchOracle.expected(docSlots, term::equals),
+                        StringMatchOracle.matched(reader.matchRange(term, true, term, true))
+                    );
+                    rangeSeeks[index] = counter.get() - before;
+                    before = counter.get();
+                    assertEquals(
+                        StringMatchOracle.expected(docSlots, value -> StringMatchOracle.startsWith(value, term)),
+                        StringMatchOracle.matched(reader.matchPrefix(term))
+                    );
+                    prefixSeeks[index] = counter.get() - before;
                 }
             );
         }
-        assertThat("term", termSeeks[1], greaterThan(termSeeks[0]));
-        assertThat("any of", anyOfSeeks[1], greaterThan(anyOfSeeks[0]));
+        assertThat("range", rangeSeeks[1], greaterThan(rangeSeeks[0]));
+        assertThat("prefix", prefixSeeks[1], greaterThan(prefixSeeks[0]));
+        assertThat("the bounds do not serve a term", termSeeks[0] * 5, greaterThanOrEqualTo(termSeeks[1] * 4));
+        assertThat("the bounds do not serve a term set", anyOfSeeks[0] * 5, greaterThanOrEqualTo(anyOfSeeks[1] * 4));
     }
 
     public void testAnAnyOfThatNoChunkCanBeRuledOutForMatchesItsValues() throws IOException {

@@ -23,8 +23,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.NavigableSet;
-import java.util.TreeSet;
 
 public class ChunkRangeSkipTests extends ESTestCase {
 
@@ -118,7 +116,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             assertEquals(ChunkRangeSkip.ID, skipper.kind());
             try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
                 final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
-                final PlainSkipQuery term = PlainSkipQuery.terms(new TreeSet<>(List.of(column.values[0])));
+                final PlainSkipQuery term = PlainSkipQuery.range(column.values[0], true, column.values[0], true);
                 assertFalse(reader.excludes(0, term));
                 assertTrue(reader.excludes(1, term));
             }
@@ -196,7 +194,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 assertFalse(reader.excludes(0, PlainSkipQuery.range(largest, true, null, false)));
                 assertTrue(reader.excludes(1, PlainSkipQuery.range(largest, true, null, false)));
 
-                final PlainSkipQuery term = PlainSkipQuery.terms(new TreeSet<>(List.of(largest)));
+                final PlainSkipQuery term = PlainSkipQuery.range(largest, true, largest, true);
                 assertFalse(reader.excludes(0, term));
                 assertTrue(reader.excludes(1, term));
                 final PlainSkipQuery prefix = PlainSkipQuery.prefix(new BytesRef(new byte[] { (byte) 0xFF }));
@@ -546,18 +544,11 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private PlainSkipQuery randomQuery(BytesRef[] values) {
         final BytesRef a = randomTerm(values);
         final BytesRef b = randomTerm(values);
-        return switch (between(0, 4)) {
+        return switch (between(0, 3)) {
             case 0 -> PlainSkipQuery.range(a, true, a, true);
             case 1 -> PlainSkipQuery.prefix(new BytesRef(a.bytes, a.offset, between(0, a.length)));
             case 2 -> PlainSkipQuery.range(randomBoolean() ? null : a, randomBoolean(), randomBoolean() ? null : b, randomBoolean());
-            case 3 -> PlainSkipQuery.range(a, randomBoolean(), b, randomBoolean());
-            default -> {
-                final NavigableSet<BytesRef> terms = new TreeSet<>();
-                for (int i = between(1, 5); i > 0; i--) {
-                    terms.add(randomTerm(values));
-                }
-                yield PlainSkipQuery.terms(terms);
-            }
+            default -> PlainSkipQuery.range(a, randomBoolean(), b, randomBoolean());
         };
     }
 
@@ -576,9 +567,6 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private static boolean matches(BytesRef value, PlainSkipQuery query) {
         if (value == null) {
             return false;
-        }
-        if (query.terms() != null) {
-            return query.terms().contains(value);
         }
         if (query.prefix() != null) {
             return StringHelper.startsWith(value, query.prefix());

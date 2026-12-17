@@ -21,20 +21,20 @@ public class PlainSkipPruningBenchmarkTests extends ESTestCase {
 
     public void testWithAllGroupsKeptNoQueryExcludesAChunk() throws IOException {
         for (PlainSkipChunks chunks : PlainSkipChunks.values()) {
-            for (String query : new String[] { "TERMS_64", "TERMS_512", "RANGE", "PREFIX" }) {
+            for (String query : new String[] { "RANGE", "PREFIX" }) {
                 assertEquals(chunks + " " + query, DOCS, candidates(chunks, true, 100, query));
             }
         }
     }
 
     public void testWithoutBoundsEveryDocumentIsACandidate() throws IOException {
-        final String query = randomFrom("TERMS_64", "TERMS_512", "RANGE", "PREFIX");
+        final String query = randomFrom("RANGE", "PREFIX");
         assertEquals(query, DOCS, candidates(randomFrom(PlainSkipChunks.values()), false, 50, query));
     }
 
-    public void testTermsOfHalfTheGroupsExcludeTheOtherHalf() throws IOException {
+    public void testAQueryForHalfTheGroupsExcludesTheOtherHalf() throws IOException {
         final PlainSkipChunks chunks = randomFrom(PlainSkipChunks.values());
-        for (String query : new String[] { "TERMS_64", "TERMS_512" }) {
+        for (String query : new String[] { "RANGE", "PREFIX" }) {
             assertEquals(chunks + " " + query, DOCS / 2, candidates(chunks, true, 50, query));
         }
     }

@@ -38,6 +38,7 @@ import java.util.function.Supplier;
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.found;
 import static org.elasticsearch.columnar.ColumnarStringQueryTestUtils.indexOneSegment;
 import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
+import static org.elasticsearch.columnar.ColumnarTestUtils.formatFor;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
@@ -237,8 +238,23 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         return matching;
     }
 
+    /** Whether a document holds a null slot, which only the older format versions write. */
+    private static boolean holdsNullSlots(BytesRef[][] docs) {
+        for (BytesRef[] slots : docs) {
+            if (slots != null) {
+                for (BytesRef slot : slots) {
+                    if (slot == null) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private static DirectoryReader open(Directory dir, BytesRef[][] docs) throws IOException {
-        indexOneSegment(dir, columnarCodec(ColumnarFieldType.STRING), FIELD, docs);
+        // The current format version has no null slots, so data that holds one is written in the last that has them.
+        indexOneSegment(dir, columnarCodec(formatFor(field -> ColumnarFieldType.STRING, holdsNullSlots(docs))), FIELD, docs);
         return DirectoryReader.open(dir);
     }
 

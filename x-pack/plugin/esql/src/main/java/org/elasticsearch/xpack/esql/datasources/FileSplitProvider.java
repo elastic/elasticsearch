@@ -2983,9 +2983,18 @@ public class FileSplitProvider implements SplitProvider {
         } catch (CircuitBreakingException e) {
             if (keepListingOnBreaker) {
                 SlotListingCoordinator coord = (SlotListingCoordinator) listed.nextResume().fanOut();
-                SlotListingCoordinator.ShedResult shed = coord.tryShedSpeculativeForDemand(
-                    () -> planListedPageAsync(ctx, listed, warmPager, requestedExecutor, listener, true)
-                );
+                final SlotListingCoordinator.ShedResult shed;
+                try {
+                    shed = coord.tryShedSpeculativeForDemand(
+                        () -> planListedPageAsync(ctx, listed, warmPager, requestedExecutor, listener, true)
+                    );
+                } catch (Throwable shedErr) {
+                    if (shedErr != e) {
+                        shedErr.addSuppressed(e);
+                    }
+                    closeAndFail(listener, shedErr, listed.listingReservation(), warmPager);
+                    return;
+                }
                 if (shed == SlotListingCoordinator.ShedResult.AWAITING_DRAIN) {
                     return;
                 }

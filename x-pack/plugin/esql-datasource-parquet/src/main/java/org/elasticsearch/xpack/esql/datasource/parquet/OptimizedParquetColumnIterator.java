@@ -357,6 +357,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     private final boolean unfilteredLimit;
     /**
+     * A filtered {@code LIMIT} that emits every row of a group whose statistics prove all-match: that proof covers
+     * every pushed conjunct, and no {@code skip_row} policy or TopN threshold can drop such a row. Those groups then
+     * count toward the budget in {@link #limitPrefetchCovered}.
+     */
+    private final boolean allMatchLimit;
+    /**
      * When {@code true}, switches the prefetch + decode pipeline to a per-row-group two-phase
      * I/O flow: Phase 1 fetches only predicate column chunks, the iterator fully decodes them
      * to evaluate the filter and accumulate a global survivor mask, and Phase 2 then fetches
@@ -434,6 +440,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * evaluation and survivor compaction are skipped, and the standard read path is used.
      */
     private boolean currentRowGroupTriviallyPasses;
+    /**
+     * {@link #triviallyPasses} verdict per row-group ordinal. Each check builds a per-column map and the LIMIT look-ahead
+     * re-reads the whole queue on every admission; footer statistics are fixed, so each group is checked once.
+     */
+    private Boolean[] triviallyPassesVerdicts;
     /** Diagnostic counter: number of row groups for which the filter was proven to trivially pass. */
     private long rowGroupsWithTrivialFilter;
 
@@ -640,6 +651,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.triviallyPassesNonNegativeLongColumns = this.triviallyPassesPredicate != null && triviallyPassesNonNegativeLongColumns != null
             ? triviallyPassesNonNegativeLongColumns
             : Set.of();
+        this.allMatchLimit = rowLimit != FormatReader.NO_LIMIT
+            && this.triviallyPassesPredicate != null
+            && rowDropHelper == null
+            && dynamicThreshold == null;
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
         this.listColumnPaths = buildListColumnPaths(columnInfos);
@@ -719,7 +734,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             if (budgetExhausted()) {
                 break;
             }
-            if (limitPrefetchCovered()) {
+            boolean required = firstGroupMayBlock && pendingPrefetches.isEmpty();
+            if (limitPrefetchCovered(required)) {
                 break;
             }
             if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
@@ -732,13 +748,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             // Trivially-passes groups fetch every projected column on one ticket so peak is
             // P1+P2 until rollover. The filter path keeps predicate-only Phase 1.
-            boolean trivialFull = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    nextBlock,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            boolean trivialFull = triviallyPasses(nextOrdinal);
             Set<String> phaseColumns = useTwoPhase && trivialFull == false ? predicateColumnPaths : projectedColumnPaths;
             boolean fullProjection = phaseColumns == projectedColumnPaths;
             try {
@@ -805,7 +815,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (pendingPrefetches.isEmpty() == false && sizes.queueBytes() > prefetchByteBudget - queuedPrefetchBytes) {
                     break;
                 }
-                boolean required = firstGroupMayBlock && pendingPrefetches.isEmpty();
                 ParquetIoWatermark watermark = formatReader.ioWatermark();
                 ParquetIoWatermark.AdmitHold admitHold = null;
                 ParquetIoWatermark.ByteGate byteGate;
@@ -1376,15 +1385,56 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     /**
-     * True when already-open plus queued row groups contain at least {@link #rowBudget} rows, so
-     * later groups would never be read. Filtered / late-mat LIMIT must not use this: a large group
-     * may yield zero survivors.
+     * True when the open and queued row groups are sure to fill {@link #rowBudget}, so later groups would never be
+     * read. For an unfiltered {@code LIMIT} every source row counts. A filtered one counts only the groups whose
+     * statistics prove every row matches ({@link #allMatchLimit}): another group may yield no survivors. That credit
+     * never stops a {@code required} admission, the group the scan is waiting on: refusing it would fail the scan
+     * (defensive, as a required admission starts with an empty queue and no open group).
+     * Both counts are taken from the live queue on each call, so a group is not counted twice across a rollover, a
+     * cancellation or a granted ticket.
      */
-    private boolean limitPrefetchCovered() {
-        if (unfilteredLimit == false) {
+    private boolean limitPrefetchCovered(boolean required) {
+        if (unfilteredLimit) {
+            return limitCoveredRows() >= rowBudget;
+        }
+        return allMatchLimit && required == false && allMatchCoveredRows() >= rowBudget;
+    }
+
+    /**
+     * Rows of the open group, when it is all-match, plus those of the queued all-match groups. An undecided group adds
+     * nothing. The open group is the one built, not just chosen: until then {@link #rowsRemainingInGroup} may still
+     * describe the previous group.
+     */
+    private long allMatchCoveredRows() {
+        long rows = rowGroup != null && currentRowGroupTriviallyPasses ? rowsRemainingInGroup : 0;
+        for (PendingPrefetch pending : pendingPrefetches) {
+            int ordinal = pending.ordinal();
+            if (triviallyPasses(ordinal)) {
+                rows += reader.getRowGroups().get(ordinal).getRowCount();
+            }
+        }
+        return rows;
+    }
+
+    /** True when statistics prove every row of the row group at {@code ordinal} matches the pushed filter. */
+    private boolean triviallyPasses(int ordinal) {
+        if (triviallyPassesPredicate == null) {
             return false;
         }
-        return limitCoveredRows() >= rowBudget;
+        if (triviallyPassesVerdicts == null) {
+            triviallyPassesVerdicts = new Boolean[reader.getRowGroups().size()];
+        }
+        Boolean verdict = triviallyPassesVerdicts[ordinal];
+        if (verdict == null) {
+            verdict = TriviallyPassesChecker.check(
+                triviallyPassesPredicate,
+                reader.getRowGroups().get(ordinal),
+                triviallyPassesTemporalBoundsColumns,
+                triviallyPassesNonNegativeLongColumns
+            );
+            triviallyPassesVerdicts[ordinal] = verdict;
+        }
+        return verdict;
     }
 
     /**
@@ -1690,9 +1740,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Computes the initial (floor) prefetch depth from the projected byte footprint of the
      * first row group. This value serves as the floor for the adaptive depth — the runtime
      * stall detector may increase depth up to {@link #MAX_PREFETCH_DEPTH} but never below
-     * this byte-based result. {@link #limitPrefetchCovered()} still stops the queue once open
-     * plus queued groups cover an unfiltered {@code LIMIT} budget, so extra groups are not
-     * fetched even when this floor is greater than 1.
+     * this byte-based result. {@link #limitPrefetchCovered} still stops the queue once open
+     * plus queued groups cover an unfiltered {@code LIMIT} budget, or all-match groups cover a
+     * filtered one, so extra groups are not fetched even when this floor is greater than 1.
      */
     // Package-private for deterministic capped-request-wave policy tests.
     static int computePrefetchDepth(List<BlockMetaData> rowGroups, Set<String> projectedColumnPaths) {
@@ -2362,13 +2412,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // eliminates filter evaluation. Note: when the trivially-passes case applies we
             // also force the single-phase code path even if useTwoPhase is enabled, since
             // there are no survivors-only pages to skip in Phase 2.
-            currentRowGroupTriviallyPasses = triviallyPassesPredicate != null
-                && TriviallyPassesChecker.check(
-                    triviallyPassesPredicate,
-                    block,
-                    triviallyPassesTemporalBoundsColumns,
-                    triviallyPassesNonNegativeLongColumns
-                );
+            currentRowGroupTriviallyPasses = triviallyPasses(rowGroupOrdinal);
             if (currentRowGroupTriviallyPasses) {
                 rowGroupsWithTrivialFilter++;
             }
@@ -4133,8 +4177,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * Adjusts {@link #prefetchDepth} based on whether {@link #waitForReady()} parked for this
      * group. A stall ({@code wasReady == false}) means the consumer outpaced the producer —
      * grow depth by {@link #PREFETCH_DEPTH_GROWTH} unless the circuit breaker is under pressure.
-     * Unfiltered LIMIT still grows: {@link #limitPrefetchCovered()} is what stops extra groups
-     * once the remaining budget is queued. Sustained no-stalls mean the queue is deep enough —
+     * LIMIT still grows: {@link #limitPrefetchCovered} is what stops extra groups once the
+     * remaining budget is queued. Sustained no-stalls mean the queue is deep enough —
      * shrink by 1 after {@link #SHRINK_AFTER_NO_STALLS} consecutive hits.
      */
     // Package-private for testing

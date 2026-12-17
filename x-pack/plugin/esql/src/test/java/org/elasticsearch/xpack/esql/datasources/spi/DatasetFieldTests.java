@@ -245,7 +245,7 @@ public class DatasetFieldTests extends ESTestCase {
     }
 
     /** A struct stays only for the leaves kept below it, never for its own name. A list or a map is one leaf. */
-    public void testRetainLeaves() {
+    public void testPruneLeaves() {
         DatasetField code = LONG_VALUE.withName("code");
         DatasetField meta = DatasetField.struct("meta", true, Map.of("code", code, "at", LONG_VALUE.withName("at")));
         DatasetField tags = DatasetField.list("tags", true, LONG_VALUE.withName("e"));
@@ -256,7 +256,7 @@ public class DatasetFieldTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("meta", meta, "tags", tags, "attrs", attrs, "sku", LONG_VALUE.withName("sku")))
         );
 
-        DatasetField narrowed = items.retainLeaves(Set.of("_element.meta.code", "_element.tags", "_element.sku")::contains);
+        DatasetField narrowed = items.pruneLeaves(Set.of("_element.meta.code", "_element.tags", "_element.sku")::contains);
         assertThat(narrowed.element().children().keySet(), containsInAnyOrder("meta", "tags", "sku"));
         assertThat(narrowed.element().children().get("meta").children().keySet(), contains("code"));
         assertEquals(tags, narrowed.element().children().get("tags"));
@@ -264,13 +264,13 @@ public class DatasetFieldTests extends ESTestCase {
         assertEquals(Set.of("_element.meta.code", "_element.tags", "_element.sku"), narrowed.leaves().keySet());
         // A struct's own path keeps nothing. Neither does a path into a list or a map, such as _element.attrs._key
         assertThat(
-            items.retainLeaves(Set.of("_element.meta", "_element.tags._element", "_element.attrs._key")::contains).element().children(),
+            items.pruneLeaves(Set.of("_element.meta", "_element.tags._element", "_element.attrs._key")::contains).element().children(),
             anEmptyMap()
         );
     }
 
     /** A struct with no leaf left is dropped, however deep the accepted path pointed into it. */
-    public void testRetainLeavesKeepsNoEmptyStruct() {
+    public void testPruneLeavesKeepsNoEmptyStruct() {
         DatasetField inner = DatasetField.struct("b", true, Map.of("c", LONG_VALUE.withName("c")));
         DatasetField map = DatasetField.map("m", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
         DatasetField outer = DatasetField.struct("a", true, Map.of("m", map, "b", inner));
@@ -280,23 +280,23 @@ public class DatasetFieldTests extends ESTestCase {
             DatasetField.struct("e", true, Map.of("a", outer, "qty", LONG_VALUE.withName("qty")))
         );
         for (String name : List.of("_element.a.m._key", "_element.a.b", "_element.a")) {
-            DatasetField narrowed = items.retainLeaves(Set.of("_element.qty", name)::contains);
+            DatasetField narrowed = items.pruneLeaves(Set.of("_element.qty", name)::contains);
             assertThat(name, narrowed.element().children().keySet(), contains("qty"));
-            assertEquals(name, narrowed, narrowed.retainLeaves(Set.of("_element.qty", name)::contains));
+            assertEquals(name, narrowed, narrowed.pruneLeaves(Set.of("_element.qty", name)::contains));
         }
     }
 
-    public void testRetainLeavesAlwaysKeepsAListsElement() {
+    public void testPruneLeavesAlwaysKeepsAListsElement() {
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("sku", LONG_VALUE.withName("sku"))));
-        DatasetField none = items.retainLeaves(path -> false);
+        DatasetField none = items.pruneLeaves(path -> false);
         assertEquals(DatasetField.Kind.STRUCT, none.element().kind());
         assertThat(none.element().children(), anEmptyMap());
         DatasetField numbers = DatasetField.list("numbers", true, LONG_VALUE.withName("e"));
-        assertEquals(numbers, numbers.retainLeaves(path -> false));
+        assertEquals(numbers, numbers.pruneLeaves(path -> false));
     }
 
     /** A field named {@code a.b} and the field {@code b} in the struct {@code a} share a path. Both stay or neither does. */
-    public void testRetainLeavesWhenANameHoldsADot() {
+    public void testPruneLeavesWhenANameHoldsADot() {
         DatasetField inA = LONG_VALUE.withName("b");
         DatasetField dotted = LONG_VALUE.withName("a.b");
         DatasetField field = DatasetField.struct(
@@ -304,8 +304,8 @@ public class DatasetFieldTests extends ESTestCase {
             true,
             Map.of("a", DatasetField.struct("a", true, Map.of("b", inA)), "a.b", dotted, "c", LONG_VALUE.withName("c"))
         );
-        assertThat(field.retainLeaves("a.b"::equals).children().keySet(), containsInAnyOrder("a", "a.b"));
-        assertThat(field.retainLeaves("c"::equals).children().keySet(), contains("c"));
+        assertThat(field.pruneLeaves("a.b"::equals).children().keySet(), containsInAnyOrder("a", "a.b"));
+        assertThat(field.pruneLeaves("c"::equals).children().keySet(), contains("c"));
     }
 
     /** A child is named by its path below the field, through structs; a value keeps its own name. */

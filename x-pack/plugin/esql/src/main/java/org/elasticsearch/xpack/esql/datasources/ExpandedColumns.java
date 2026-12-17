@@ -70,7 +70,7 @@ public final class ExpandedColumns {
         for (DatasetField expanded : expandedColumns) {
             // A leaf's path starts with the element's name, such as _element.qty, while the column is named items.qty.
             narrowed.add(
-                expanded.retainLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
+                expanded.pruneLeaves(path -> namesInFile.contains(expanded.name() + path.substring(DatasetField.ELEMENT_NAME.length())))
             );
         }
         return List.copyOf(narrowed);
@@ -93,7 +93,7 @@ public final class ExpandedColumns {
     }
 
     /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
-    public static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
+    private static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
         return expandedColumns.isEmpty() == false
             && expression.references().stream().anyMatch(a -> isBelow(expandedColumns, a.name(), renames));
     }

@@ -97,13 +97,12 @@ public final class ExpansionRequest {
     }
 
     private static ExpansionRequest chainOf(DatasetField list) {
-        DatasetField element = list.element();
-        if (isListOfStructs(list) == false) {
+        if (list.isListOfStructs() == false) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
         ExpansionRequest inner = null;
-        for (Map.Entry<String, List<DatasetField>> leaf : namedLeaves(list, element).entrySet()) {
+        for (Map.Entry<String, List<DatasetField>> leaf : namedLeaves(list).entrySet()) {
             String name = leaf.getKey();
             if (leaf.getValue().size() > 1) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
@@ -111,7 +110,7 @@ public final class ExpansionRequest {
             DatasetField child = leaf.getValue().getFirst();
             if (child.kind() == DatasetField.Kind.VALUE) {
                 children.put(name, child.withName(name));
-            } else if (isListOfStructs(child) == false) {
+            } else if (child.isListOfStructs() == false) {
                 throw new IllegalArgumentException(
                     "cannot expand [" + list.name() + "]: [" + name + "] is a list of values or of lists, or a map"
                 );
@@ -128,14 +127,10 @@ public final class ExpansionRequest {
     }
 
     /** The leaves of the element by the name a projection uses for each: the list's name, a dot, and the path. */
-    private static SortedMap<String, List<DatasetField>> namedLeaves(DatasetField list, DatasetField element) {
+    private static SortedMap<String, List<DatasetField>> namedLeaves(DatasetField list) {
         SortedMap<String, List<DatasetField>> named = new TreeMap<>();
-        element.leaves().forEach((path, fields) -> named.put(list.name() + "." + path, fields));
+        list.childFields().forEach((path, fields) -> named.put(list.name() + "." + path, fields));
         return named;
-    }
-
-    private static boolean isListOfStructs(DatasetField field) {
-        return field.element() != null && field.element().kind() == DatasetField.Kind.STRUCT;
     }
 
     /**

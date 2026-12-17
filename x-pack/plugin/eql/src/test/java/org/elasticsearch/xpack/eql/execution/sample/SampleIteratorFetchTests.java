@@ -9,18 +9,25 @@ package org.elasticsearch.xpack.eql.execution.sample;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.SearchSortValues;
+import org.elasticsearch.search.sort.ShardDocSortField;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.search.FetchStepQueryClient;
 import org.elasticsearch.xpack.eql.execution.sequence.SequenceKey;
 import org.elasticsearch.xpack.eql.session.Payload;
 
 import java.util.Arrays;
 import java.util.List;
+
+import static org.elasticsearch.search.DocValueFormat.RAW;
 
 public class SampleIteratorFetchTests extends ESTestCase {
 
@@ -59,6 +66,40 @@ public class SampleIteratorFetchTests extends ESTestCase {
         assertEquals(1, payload.values().size());
         assertEquals(2, payload.shardFailures().size());
         assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
+    }
+
+    public void testASampleOnAnExternalPointInTimeReferencesTheMatchedDocuments() {
+        SearchHit first = sortedByShardDoc(hitIn("a", null), 7);
+        SearchHit second = sortedByShardDoc(hitIn("b", null), 8);
+        Sample sample;
+        try {
+            sample = new Sample(new SequenceKey("k"), List.of(first, second), true);
+        } finally {
+            first.decRef();
+            second.decRef();
+        }
+
+        SamplePayload payload = new SamplePayload(List.of(sample), false, TimeValue.ZERO, List.of(), List.of());
+
+        List<EqlSearchResponse.Event> events = payload.values().get(0).events();
+        ShardId shardId = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+        assertEquals(new EqlSearchResponse.Event("logs", "a", null, null, false, new EventDocReference(shardId, 7)), events.get(0));
+        assertEquals(new EqlSearchResponse.Event("logs", "b", null, null, false, new EventDocReference(shardId, 8)), events.get(1));
+    }
+
+    public void testASampleHitNotSortedByShardDocHasNoReference() {
+        SearchHit hit = hitIn("a", null);
+        try {
+            expectThrows(IllegalStateException.class, () -> new Sample(new SequenceKey("k"), List.of(hit), true));
+        } finally {
+            hit.decRef();
+        }
+    }
+
+    private static SearchHit sortedByShardDoc(SearchHit hit, int doc) {
+        long shardDoc = ShardDocSortField.encodeShardAndDoc(randomIntBetween(0, 10), doc);
+        hit.sortValues(new SearchSortValues(new Object[] { shardDoc }, new DocValueFormat[] { RAW }));
+        return hit;
     }
 
     private static Sample sample(String key, String secondHitCluster) {

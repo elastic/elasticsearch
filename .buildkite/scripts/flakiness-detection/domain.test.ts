@@ -1,6 +1,13 @@
 import { describe, expect, test } from "vitest";
 
-import { BLOCKING_LABELS, FLAKINESS_PROVEN_EXIT_CODE, matchedBlockingLabels } from "./domain.ts";
+import {
+  BLOCKING_LABELS,
+  findNonBlockingTest,
+  FLAKINESS_PROVEN_EXIT_CODE,
+  matchedBlockingLabels,
+  NON_BLOCKING_TESTS,
+  type NonBlockingTest,
+} from "./domain.ts";
 
 describe("matchedBlockingLabels", () => {
   const OPTED_IN = BLOCKING_LABELS[0];
@@ -28,6 +35,39 @@ describe("matchedBlockingLabels", () => {
   test("matches exactly, so a near miss does not opt a team in by accident", () => {
     expect(matchedBlockingLabels(`${OPTED_IN}-something`)).toEqual([]);
     expect(matchedBlockingLabels(OPTED_IN.toLowerCase())).toEqual([]);
+  });
+});
+
+describe("findNonBlockingTest", () => {
+  const METHOD: NonBlockingTest = { className: "org.example.FooTests", method: "testFoo", reason: "Leaves an index behind." };
+  const SECOND_METHOD: NonBlockingTest = { className: "org.example.FooTests", method: "testBaz", reason: "Leaks a thread." };
+  const CLASS_ONLY: NonBlockingTest = { className: "org.example.BarTests", reason: "Leaves an index behind." };
+
+  test.each<[string, string, NonBlockingTest | undefined]>([
+    ["org.example.FooTests", "testFoo", METHOD],
+    ["org.example.FooTests", "testFoo {p0=x, p1=y}", METHOD],
+    ["org.example.FooTests", "testFoo {p0=x seed=[AAAA:1]}", METHOD],
+    ["org.example.FooTests", "testFooBar", undefined],
+    ["org.example.FooTests", "testFooBar {p0=x}", undefined],
+    ["org.example.FooTests", "testBaz", SECOND_METHOD],
+    ["org.example.FooTests", "testBar", undefined],
+    ["org.example.FooTestsExtra", "testFoo", undefined],
+    ["org.example.BarTests", "testAnything", CLASS_ONLY],
+    ["org.example.BarTests", "testOther {p0=x}", CLASS_ONLY],
+    ["org.example.BarTestsExtra", "testAnything", undefined],
+    ["org.example.Bar", "testAnything", undefined],
+  ])("%s#%s", (className, method, expected) => {
+    expect(findNonBlockingTest(className, method, [METHOD, SECOND_METHOD, CLASS_ONLY])).toBe(expected);
+  });
+});
+
+describe("NON_BLOCKING_TESTS", () => {
+  test("each entry is not shadowed by another and has a reason that fits in one annotation table cell", () => {
+    for (const entry of NON_BLOCKING_TESTS) {
+      expect(findNonBlockingTest(entry.className, entry.method ?? "testAnything")).toBe(entry);
+      expect(entry.reason.trim()).not.toBe("");
+      expect(entry.reason).not.toMatch(/[|\r\n]/);
+    }
   });
 });
 

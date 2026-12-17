@@ -1649,18 +1649,30 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
     }
 
     /**
-     * BigDecimal.toBigInteger() throws ArithmeticException -- not an IllegalArgumentException -- when the decimal
-     * exponent is large enough that expanding it would overflow BigInteger. Escaping this method, it would bypass
+     * BigDecimal.toBigInteger() throws ArithmeticException -- not an IllegalArgumentException -- when the positive
+     * decimal exponent is large enough that expanding it would overflow BigInteger. "1e2147483647" also guards the
+     * below-one short-circuit against int overflow. Escaping this method, it would bypass
      * every reader's per-cell error policy and hard-fail the whole read. It is remapped to the ordinary
      * out-of-range failure at the one place that parses.
      */
     public void testCoerceToUnsignedLongExoticExponentIsOutOfRangeNotArithmetic() {
-        for (String token : List.of("1e999999999", "1e-999999999")) {
+        for (String token : List.of("1e999999999", "1e2147483647")) {
             IllegalArgumentException e = expectThrows(
                 IllegalArgumentException.class,
                 () -> DeclaredTypeCoercions.coerceToUnsignedLong(token)
             );
             assertThat(e.getMessage(), containsString("out of range for an unsigned_long"));
+        }
+    }
+
+    /**
+     * A magnitude below one truncates toward zero, however extreme its exponent. BigDecimal.toBigInteger() throws for
+     * "1e-999999999" on JDKs up to 27 and returns zero on later ones, so the result must not depend on it.
+     */
+    public void testCoerceToUnsignedLongTinyExponentTruncatesToZero() {
+        long zero = DeclaredTypeCoercions.coerceToUnsignedLong("0");
+        for (String token : List.of("1e-999999999", "-1e-999999999", "12e-999999999", "1e-2147483647", "0.5", "-0.5")) {
+            assertThat(token, DeclaredTypeCoercions.coerceToUnsignedLong(token), equalTo(zero));
         }
     }
 
@@ -2518,5 +2530,108 @@ public class DeclaredTypeCoercionsTests extends ESTestCase {
         assertEquals("scale-up exact multiple inverts by division", Long.valueOf(5L), DeclaredTypeCoercions.rawBoundFor(up, 5000L, NE));
         assertNull("scale-up non-multiple matches everything -> decline", DeclaredTypeCoercions.rawBoundFor(up, 5001L, NE));
         assertNull("scale-down != is a band complement -> decline", DeclaredTypeCoercions.rawBoundFor(down, 5L, NE));
+    }
+
+    public void testCastLongToIp() {
+        // Unsigned 32-bit IPv4 integer -> IPv4-mapped IPv6 BytesRef; negative or >= 2^32 follows ErrorPolicy.
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(5)) {
+            builder.appendLong(0L); // 0.0.0.0
+            builder.appendLong(167_772_161L); // 10.0.0.1
+            builder.appendLong(0x8000_0000L); // 128.0.0.0 (high bit set)
+            builder.appendLong(0xFFFF_FFFFL); // 255.255.255.255
+            builder.appendNull();
+            try (Block src = builder.build(); Block cast = castStrict(src, DataType.LONG, DataType.IP)) {
+                BytesRefBlock ips = (BytesRefBlock) cast;
+                assertEquals(StringUtils.parseIP("0.0.0.0"), ips.getBytesRef(0, new BytesRef()));
+                assertEquals(StringUtils.parseIP("10.0.0.1"), ips.getBytesRef(1, new BytesRef()));
+                assertEquals(StringUtils.parseIP("128.0.0.0"), ips.getBytesRef(2, new BytesRef()));
+                assertEquals(StringUtils.parseIP("255.255.255.255"), ips.getBytesRef(3, new BytesRef()));
+                assertTrue(ips.isNull(4));
+            }
+        }
+
+        for (long outOfRange : new long[] { -1L, 0x1_0000_0000L, Long.MIN_VALUE, Long.MAX_VALUE }) {
+            try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(1)) {
+                builder.appendLong(outOfRange);
+                try (Block src = builder.build()) {
+                    expectThrows(
+                        InvalidArgumentException.class,
+                        () -> DeclaredTypeCoercions.castBlock(src, DataType.LONG, DataType.IP, null, blockFactory, "ip", null).close()
+                    );
+
+                    List<String> warnings = new ArrayList<>();
+                    try (
+                        Block cast = DeclaredTypeCoercions.castBlock(
+                            src,
+                            DataType.LONG,
+                            DataType.IP,
+                            null,
+                            blockFactory,
+                            "ip",
+                            capturing(warnings)
+                        )
+                    ) {
+                        assertTrue("out-of-range [" + outOfRange + "] must null", cast.isNull(0));
+                        assertThat(warnings, hasSize(1));
+                    }
+
+                    List<Integer> failed = new ArrayList<>();
+                    try (
+                        Block cast = DeclaredTypeCoercions.castBlock(
+                            src,
+                            DataType.LONG,
+                            DataType.IP,
+                            null,
+                            blockFactory,
+                            "ip",
+                            capturing(new ArrayList<>()),
+                            failed::add
+                        )
+                    ) {
+                        assertTrue("out-of-range [" + outOfRange + "] must null", cast.isNull(0));
+                        assertThat(failed, equalTo(List.of(0)));
+                    }
+                }
+            }
+        }
+
+        // Dense LongVector fast path and multi-value element removal.
+        try (
+            Block denseSrc = blockFactory.newLongArrayVector(new long[] { 167_772_161L, 0xFFFF_FFFFL }, 2).asBlock();
+            Block denseCast = castStrict(denseSrc, DataType.LONG, DataType.IP)
+        ) {
+            BytesRefBlock ips = (BytesRefBlock) denseCast;
+            assertEquals(StringUtils.parseIP("10.0.0.1"), ips.getBytesRef(0, new BytesRef()));
+            assertEquals(StringUtils.parseIP("255.255.255.255"), ips.getBytesRef(1, new BytesRef()));
+        }
+
+        List<String> mvWarnings = new ArrayList<>();
+        try (LongBlock.Builder builder = blockFactory.newLongBlockBuilder(2)) {
+            builder.beginPositionEntry();
+            builder.appendLong(167_772_161L);
+            builder.appendLong(-1L);
+            builder.endPositionEntry();
+            builder.beginPositionEntry();
+            builder.appendLong(0x1_0000_0000L);
+            builder.endPositionEntry();
+            try (
+                Block mvSrc = builder.build();
+                Block mvCast = DeclaredTypeCoercions.castBlock(
+                    mvSrc,
+                    DataType.LONG,
+                    DataType.IP,
+                    null,
+                    blockFactory,
+                    "ip",
+                    capturing(mvWarnings)
+                )
+            ) {
+                BytesRefBlock ips = (BytesRefBlock) mvCast;
+                assertEquals(1, ips.getValueCount(0));
+                assertEquals(StringUtils.parseIP("10.0.0.1"), ips.getBytesRef(ips.getFirstValueIndex(0), new BytesRef()));
+                assertTrue(ips.isNull(1));
+            }
+        }
+        assertThat(mvWarnings, hasSize(2));
     }
 }

@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -343,6 +346,244 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
         }
     }
 
+    /**
+     * A prefix literal of up to eight bytes is compared with one wide load that may read past the literal, and past
+     * the row, within the backing array. It must still agree with a plain byte comparison for every literal length,
+     * for a literal that sits right at the end of the array (no room for a wide load), at a non-zero offset, and when
+     * the bytes around the match differ.
+     */
+    public void testPrefixPartMatchesAtAgreesWithByteComparison() {
+        for (int litLen = 1; litLen <= 10; litLen++) {
+            byte[] literal = randomByteArrayOfLength(litLen);
+            ReplaceCaptureUntilDelimiter.Idiom.PrefixPart part = new ReplaceCaptureUntilDelimiter.Idiom.PrefixPart(
+                literal,
+                randomBoolean()
+            );
+            for (int iter = 0; iter < 50; iter++) {
+                int before = randomIntBetween(0, 12);
+                int after = randomIntBetween(0, 12);
+                byte[] array = randomByteArrayOfLength(before + litLen + after);
+                System.arraycopy(literal, 0, array, before, litLen);
+                int off = randomIntBetween(0, before);
+                int pos = before - off;
+                assertTrue("exact match, litLen=" + litLen, part.matchesAt(array, off, pos));
+
+                int flip = randomIntBetween(0, litLen - 1);
+                array[before + flip] ^= (byte) randomIntBetween(1, 255);
+                assertFalse("mismatch at " + flip + ", litLen=" + litLen, part.matchesAt(array, off, pos));
+            }
+        }
+    }
+
+    /**
+     * A row is a view into a larger page, so the bytes just past its end can complete a prefix literal that the row
+     * itself only partly contains. They must not count.
+     */
+    public void testPrefixLiteralCannotBeCompletedByBytesPastTheRow() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStrRef = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+        assertNotNull(idiom);
+        BytesRef page = new BytesRef("http://www.host/x");
+        for (int rowLen = 0; rowLen < page.length; rowLen++) {
+            BytesRef row = new BytesRef(page.bytes, page.offset, rowLen);
+            BytesRef expected = Replace.safeReplace(new BytesRef(row.utf8ToString()), pattern, newStrRef);
+            assertThat("rowLen=" + rowLen, ReplaceCaptureUntilDelimiter.process(row, idiom), equalTo(expected));
+        }
+    }
+
+    /**
+     * Differential test over prefix literals of 1 to about 30 bytes, built from ASCII and multi-byte UTF-8 characters,
+     * so that literals fall on both sides of the eight-byte limit of the wide-load comparison. Each row is a view
+     * into a larger array whose surrounding bytes are filled with the literal's own bytes, the likeliest bytes to
+     * wrongly complete a partial match. The result must agree with the real regex engine.
+     */
+    public void testFastPathAgreesWithRealRegexEngineOnLongAndNonAsciiPrefixLiterals() {
+        String[] alphabet = { "a", "b", "\u00e9", "\u65e5", "\uD83D\uDE00" };
+        int iterations = atLeast(200);
+        for (int iter = 0; iter < iterations; iter++) {
+            String optional = randomLiteral(alphabet, 1, 6);
+            String required = randomLiteral(alphabet, 1, 8);
+            boolean optionalFirst = randomBoolean();
+            String regex = "^" + (optionalFirst ? "(?:" + optional + ")?" + required : required + "(?:" + optional + ")?") + "([^/]+)/.*$";
+            Pattern pattern = Pattern.compile(regex);
+            BytesRef newStrRef = new BytesRef("$1");
+            ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+            assertNotNull(regex, idiom);
+
+            for (int i = 0; i < 30; i++) {
+                StringBuilder input = new StringBuilder();
+                for (String literal : optionalFirst ? new String[] { optional, required } : new String[] { required, optional }) {
+                    // Mostly include each literal, so some rows match, but not always so that some are genuine misses.
+                    if (randomInt(9) > 0) {
+                        input.append(literal);
+                    }
+                    if (randomInt(9) == 0) {
+                        input.append(randomFrom(alphabet));
+                    }
+                }
+                input.append(randomBoolean() ? "" : randomLiteral(alphabet, 1, 4));
+                if (randomBoolean()) {
+                    input.append('/').append(randomTailContent());
+                }
+                byte[] raw = input.toString().getBytes(UTF_8);
+                byte[] garbage = required.getBytes(UTF_8);
+                int before = randomIntBetween(0, 10);
+                int after = randomIntBetween(0, 10);
+                byte[] backing = new byte[before + raw.length + after];
+                for (int k = 0; k < backing.length; k++) {
+                    backing[k] = garbage[k % garbage.length];
+                }
+                System.arraycopy(raw, 0, backing, before, raw.length);
+
+                BytesRef expected = Replace.safeReplace(new BytesRef(input.toString()), pattern, newStrRef);
+                BytesRef actual = ReplaceCaptureUntilDelimiter.process(new BytesRef(backing, before, raw.length), idiom);
+                assertThat(regex + " / " + input, actual.utf8ToString(), equalTo(expected.utf8ToString()));
+            }
+        }
+    }
+
+    /**
+     * The wide-load comparison can only be used when eight bytes are readable from the start of a literal, which is
+     * not the case near the end of a storage page, and a row that crosses a page boundary is copied out rather than
+     * viewed in place. Placing a URL row so that it starts at every distance from 0 to 20 bytes before the end of
+     * the first page, and then a stream of rows of varying length across several pages, exercises both situations
+     * through the real evaluator.
+     */
+    public void testEvaluatorAgreesWithRegexEngineAcrossStoragePageBoundaries() {
+        String[] urls = { "http://www.example.com/path", "https://example.org/", "http://a/x", "https://www.b.net/q?z=1" };
+        for (int distanceFromPageEnd = 0; distanceFromPageEnd <= 20; distanceFromPageEnd++) {
+            for (String url : urls) {
+                List<String> inputs = new ArrayList<>();
+                inputs.add("x".repeat(PageCacheRecycler.PAGE_SIZE_IN_BYTES - distanceFromPageEnd));
+                inputs.add(url);
+                inputs.add(url);
+                assertEvaluatorAgreesWithRegexEngine(inputs);
+            }
+        }
+
+        List<String> inputs = new ArrayList<>();
+        int totalBytes = 0;
+        while (totalBytes < 4 * PageCacheRecycler.PAGE_SIZE_IN_BYTES) {
+            String input = randomUrlInput();
+            inputs.add(input);
+            totalBytes += input.getBytes(UTF_8).length;
+        }
+        assertEvaluatorAgreesWithRegexEngine(inputs);
+    }
+
+    private void assertEvaluatorAgreesWithRegexEngine(List<String> inputs) {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(inputs.size())) {
+            for (String input : inputs) {
+                builder.appendBytesRef(new BytesRef(input));
+            }
+            try (
+                BytesRefBlock block = builder.build().asBlock();
+                var eval = constantRegexAndNewStrEvaluator(URL_REGEX, "$1").get(driverContext());
+                Block output = eval.eval(new Page(block))
+            ) {
+                assertThat(eval.toString(), containsString("idiom=true"));
+                for (int i = 0; i < inputs.size(); i++) {
+                    BytesRef expected = Replace.safeReplace(new BytesRef(inputs.get(i)), pattern, new BytesRef("$1"));
+                    assertThat(
+                        "row " + i,
+                        ((BytesRef) BlockUtils.toJavaObject(output, i)).utf8ToString(),
+                        equalTo(expected.utf8ToString())
+                    );
+                }
+            }
+        }
+    }
+
+    private static String randomLiteral(String[] alphabet, int minChars, int maxChars) {
+        StringBuilder sb = new StringBuilder();
+        int chars = randomIntBetween(minChars, maxChars);
+        for (int i = 0; i < chars; i++) {
+            sb.append(randomFrom(alphabet));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * A row with no delimiter after the prefix, like {@code http://host}, has no match whatever combination of the
+     * optional segments is tried, so it is returned unchanged without trying them. The delimiter byte {@code /} is
+     * itself part of the required {@code ://} literal here, which must not be mistaken for the delimiter of the capture.
+     */
+    public void testRowWithoutDelimiterAfterPrefixIsReturnedUnchanged() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStrRef = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+        assertNotNull(idiom);
+        assertThat(idiom.minCaptureStart(), equalTo("http".length() + "://".length()));
+        for (String input : List.of(
+            "http://host",
+            "https://host",
+            "http://www.host",
+            "https://www.",
+            "http://",
+            "http://www.",
+            "http:///",
+            "http://www./",
+            "http://www.host/x"
+        )) {
+            BytesRef in = new BytesRef(input);
+            assertThat(input, ReplaceCaptureUntilDelimiter.process(in, idiom), equalTo(Replace.safeReplace(in, pattern, newStrRef)));
+        }
+        BytesRef noPath = new BytesRef("http://host");
+        assertSame(noPath, ReplaceCaptureUntilDelimiter.process(noPath, idiom));
+    }
+
+    /**
+     * As {@link #testFastPathAgreesWithRealRegexEngineOnRandomPrefixStructures}, but the prefix literals contain the
+     * delimiter itself, so a delimiter byte can sit inside a prefix segment that one combination of the optional
+     * segments consumes and another does not.
+     */
+    public void testFastPathAgreesWithRealRegexEngineWhenPrefixLiteralsContainTheDelimiter() {
+        String[] alphabet = { "a/", "/a", "//", "a", "/" };
+        int iterations = atLeast(100);
+        for (int iter = 0; iter < iterations; iter++) {
+            int numParts = randomIntBetween(1, 4);
+            record Part(String literal, boolean optional) {}
+            List<Part> partsSpec = new ArrayList<>();
+            int numOptional = 0;
+            for (int p = 0; p < numParts; p++) {
+                boolean optional = numOptional < 4 && randomBoolean();
+                if (optional) {
+                    numOptional++;
+                }
+                partsSpec.add(new Part(randomFrom(alphabet), optional));
+            }
+            StringBuilder regexBuilder = new StringBuilder("^");
+            for (Part part : partsSpec) {
+                String literal = part.literal().replace("/", "\\/");
+                regexBuilder.append(part.optional() ? "(?:" + literal + ")?" : literal);
+            }
+            regexBuilder.append("([^/]+)/.*$");
+            String regex = regexBuilder.toString();
+            Pattern pattern = Pattern.compile(regex);
+            BytesRef newStrRef = new BytesRef("$1");
+            ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStrRef);
+            assertNotNull(regex, idiom);
+
+            for (int i = 0; i < 50; i++) {
+                StringBuilder inputBuilder = new StringBuilder();
+                for (Part part : partsSpec) {
+                    if (randomBoolean()) {
+                        inputBuilder.append(part.literal());
+                    }
+                }
+                inputBuilder.append(randomBoolean() ? "" : randomAlphaOfLengthBetween(0, 4));
+                if (randomBoolean()) {
+                    inputBuilder.append('/').append(randomAlphaOfLengthBetween(0, 4));
+                }
+                BytesRef inputRef = new BytesRef(inputBuilder.toString());
+                BytesRef groundTruth = Replace.safeReplace(inputRef, pattern, newStrRef);
+                assertThat(regex + " / " + inputBuilder, ReplaceCaptureUntilDelimiter.process(inputRef, idiom), equalTo(groundTruth));
+            }
+        }
+    }
+
     public void testBacktracksOptionalPrefix() {
         // Greedily consuming the optional "www." would leave an empty capture ("www./x" -> host starts
         // right at the delimiter), which isn't a valid match; the real regex backtracks to capture
@@ -441,6 +682,129 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
         for (int tailLen = 0; tailLen <= 20; tailLen++) {
             String input = "host/" + "x".repeat(tailLen);
             assertThat("tailLen=" + tailLen, processConstantRegexAndNewStr(input, regex, newStr), equalTo("host"));
+        }
+    }
+
+    /**
+     * Many-row pages, large enough to span several storage pages, with a line terminator (or just an unrelated
+     * byte that shares a terminator's UTF-8 lead byte) placed in one random row of some of them. The page-wide
+     * proof must never hold when a row really has a terminator, must always hold when no row has even a lead byte,
+     * and, whether or not it holds, every row must still agree with the real regex engine.
+     */
+    public void testMultiRowPagesAgreeWithRegexEngine() {
+        final Pattern pattern = Pattern.compile(URL_REGEX);
+        for (int iter = 0; iter < 30; iter++) {
+            // At least two rows: a single row builds a constant vector, for which the proof is deliberately never given.
+            int rows = randomIntBetween(2, 400);
+            int oddRow = randomIntBetween(0, rows - 1);
+            // A real terminator, a lookalike lead byte (em-dash: E2 80 94), or nothing.
+            String odd = randomFrom("", "\n", "\r", "\u0085", "\u2028", "\u2029", "\u2014", "\u00ab");
+            List<String> inputs = new ArrayList<>(rows);
+            for (int i = 0; i < rows; i++) {
+                StringBuilder sb = new StringBuilder(randomBoolean() ? "https://" : "http://");
+                sb.append(randomBoolean() ? "www." : "").append(randomAlphaOfLengthBetween(1, 12));
+                if (randomInt(9) > 0) {
+                    sb.append('/').append(randomAlphaOfLengthBetween(0, randomBoolean() ? 20 : 300));
+                }
+                if (i == oddRow) {
+                    sb.insert(randomIntBetween(0, sb.length()), odd);
+                }
+                inputs.add(sb.toString());
+            }
+            boolean anyLeadByte = false;
+            boolean realTerminator = odd.equals("\n")
+                || odd.equals("\r")
+                || odd.equals("\u0085")
+                || odd.equals("\u2028")
+                || odd.equals("\u2029");
+            try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(rows)) {
+                for (String input : inputs) {
+                    BytesRef ref = new BytesRef(input);
+                    for (int b = 0; b < ref.length; b++) {
+                        byte x = ref.bytes[ref.offset + b];
+                        anyLeadByte |= x == '\n' || x == '\r' || x == (byte) 0xC2 || x == (byte) 0xE2;
+                    }
+                    builder.appendBytesRef(ref);
+                }
+                try (
+                    BytesRefBlock input = builder.build().asBlock();
+                    var eval = constantRegexAndNewStrEvaluator(URL_REGEX, "$1").get(driverContext());
+                    Block output = eval.eval(new Page(input))
+                ) {
+                    assertThat(eval.toString(), containsString("idiom=true"));
+                    boolean proven = ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(input);
+                    if (realTerminator) {
+                        assertFalse("proof must not hold when a row has a line terminator", proven);
+                    }
+                    if (anyLeadByte == false) {
+                        assertTrue("proof must hold when no row has even a lead byte", proven);
+                    }
+                    for (int i = 0; i < rows; i++) {
+                        BytesRef expected = Replace.safeReplace(new BytesRef(inputs.get(i)), pattern, new BytesRef("$1"));
+                        assertThat(
+                            inputs.get(i),
+                            ((BytesRef) BlockUtils.toJavaObject(output, i)).utf8ToString(),
+                            equalTo(expected.utf8ToString())
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /** Lookalike lead bytes (an em-dash, or "\u00ab") must not spoil the proof, as they do in real web data. */
+    public void testLookalikeLeadBytesStillProveNoLineTerminators() {
+        try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(2)) {
+            builder.appendBytesRef(new BytesRef("https://a.com/x \u2014 y"));
+            builder.appendBytesRef(new BytesRef("https://b.com/\u00ab"));
+            try (BytesRefBlock block = builder.build().asBlock()) {
+                assertTrue(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(block));
+            }
+        }
+    }
+
+    /** A multi-byte terminator whose lead byte is the last byte of a storage page can't be confirmed, so it must not be proven absent. */
+    public void testTerminatorSplitAcrossPagesIsNotProvenAbsent() {
+        for (String terminator : new String[] { "\u0085", "\u2028", "\u2029" }) {
+            int length = terminator.getBytes(UTF_8).length;
+            for (int cut = 1; cut < length; cut++) {
+                // Pad so exactly `cut` bytes of the terminator land at the end of the first storage page.
+                int pad = PageCacheRecycler.PAGE_SIZE_IN_BYTES - cut;
+                try (BytesRefVector.Builder builder = blockFactory().newBytesRefVectorBuilder(2)) {
+                    builder.appendBytesRef(new BytesRef("x".repeat(pad)));
+                    builder.appendBytesRef(new BytesRef(terminator));
+                    try (BytesRefBlock block = builder.build().asBlock()) {
+                        assertFalse("cut=" + cut, ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(block));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Only vectors that expose their backing pages can be proven; everything else must answer "unknown". */
+    public void testProvablyHasNoLineTerminatorsIsUnknownWithoutBackingPages() {
+        try (BytesRefBlock constant = blockFactory().newConstantBytesRefBlockWith(new BytesRef("host/path"), 3)) {
+            assertFalse(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(constant));
+        }
+        try (
+            BytesRefBlock nulls = blockFactory().newBytesRefBlockBuilder(2).appendNull().appendBytesRef(new BytesRef("host/path")).build()
+        ) {
+            assertFalse(ReplaceCaptureUntilDelimiter.provablyHasNoLineTerminators(nulls));
+        }
+    }
+
+    /** Skipping the per-row scan is only allowed to change the cost, never the answer, when the caller's claim holds. */
+    public void testProcessWithNoLineTerminatorsClaimAgreesWithDefault() {
+        Pattern pattern = Pattern.compile(URL_REGEX);
+        BytesRef newStr = new BytesRef("$1");
+        ReplaceCaptureUntilDelimiter.Idiom idiom = ReplaceCaptureUntilDelimiter.extract(pattern, newStr);
+        assertNotNull(idiom);
+        for (int i = 0; i < 1000; i++) {
+            BytesRef input = new BytesRef(randomUrlInput().replaceAll("[\\n\\r\u0085\u2028\u2029]", ""));
+            assertThat(
+                ReplaceCaptureUntilDelimiter.process(input, idiom, true),
+                equalTo(ReplaceCaptureUntilDelimiter.process(input, idiom))
+            );
         }
     }
 

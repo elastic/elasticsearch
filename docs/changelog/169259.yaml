@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169259
+summary: "ESQL:DS: Pick bulk or per-run Parquet projection decode per batch"
+type: enhancement

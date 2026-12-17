@@ -36,6 +36,8 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.analysis.Analyzer.NO_FIELDS;
+import static org.elasticsearch.xpack.esql.core.type.DataType.COUNTER_DOUBLE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.COUNTER_INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.COUNTER_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
@@ -102,14 +104,47 @@ public class AlignMergeBranchesTests extends ESTestCase {
     }
 
     /**
-     * A null fill is typed like the column, except for types an {@code EVAL} cannot return: {@code UNSUPPORTED} is filled as
-     * {@code KEYWORD} and a counter as its non-counter type.
+     * A null fill keeps the merge column's type, including counters, except {@code UNSUPPORTED}, which is filled as {@code KEYWORD}.
      */
-    public void testNullFillTypes() {
+    public void testForkNullFillTypes() {
         List<Attribute> output = List.of(
             new ReferenceAttribute(Source.EMPTY, "a", INTEGER),
             new ReferenceAttribute(Source.EMPTY, "unsupported", UNSUPPORTED),
-            new ReferenceAttribute(Source.EMPTY, "counter", COUNTER_LONG)
+            new ReferenceAttribute(Source.EMPTY, "counter_long", COUNTER_LONG),
+            new ReferenceAttribute(Source.EMPTY, "counter_int", COUNTER_INTEGER),
+            new ReferenceAttribute(Source.EMPTY, "counter_double", COUNTER_DOUBLE)
+        );
+        Fork fork = new Fork(Source.EMPTY, List.of(row("a"), row("a")), output);
+
+        MergePlan aligned = align(fork);
+
+        for (LogicalPlan branch : aligned.children()) {
+            Eval fill = as(as(branch, Project.class).child(), Eval.class);
+            assertNullFills(
+                fill,
+                Map.of(
+                    "unsupported",
+                    KEYWORD,
+                    "counter_long",
+                    COUNTER_LONG,
+                    "counter_int",
+                    COUNTER_INTEGER,
+                    "counter_double",
+                    COUNTER_DOUBLE
+                )
+            );
+        }
+        assertFalse(hasConsistencyFailures(aligned));
+    }
+
+    /**
+     * {@code UnionAll} output reaches alignment with counters already demoted by the analyzer, so its counter column is a {@code LONG}.
+     */
+    public void testUnionAllNullFillTypes() {
+        List<Attribute> output = List.of(
+            new ReferenceAttribute(Source.EMPTY, "a", INTEGER),
+            new ReferenceAttribute(Source.EMPTY, "unsupported", UNSUPPORTED),
+            new ReferenceAttribute(Source.EMPTY, "counter", LONG)
         );
         UnionAll union = new UnionAll(Source.EMPTY, List.of(row("a"), row("a")), output);
 
@@ -119,6 +154,7 @@ public class AlignMergeBranchesTests extends ESTestCase {
             Eval fill = as(as(branch, Project.class).child(), Eval.class);
             assertNullFills(fill, Map.of("unsupported", KEYWORD, "counter", LONG));
         }
+        assertFalse(hasConsistencyFailures(aligned));
     }
 
     /**

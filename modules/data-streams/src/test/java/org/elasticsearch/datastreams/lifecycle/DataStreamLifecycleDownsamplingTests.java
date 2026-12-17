@@ -226,6 +226,20 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
             // no further requests should be triggered
             assertThat(clientSeenRequests.size(), is(2));
         }, 30, TimeUnit.SECONDS);
+
+        // on the next run, the round generates the name of the downsampled backing index itself, which is a completed round
+        ProjectMetadata project = clusterService.state().metadata().getProject(projectId);
+        DataStream updatedDataStream = project.dataStreams().get(dataStreamName);
+        Index downsampleIndex = project.index(downsampleIndexName).getIndex();
+        affectedIndices = dataStreamLifecycleService.maybeExecuteDownsampling(
+            clusterService.state().projectState(projectId),
+            updatedDataStream,
+            List.of(downsampleIndex),
+            0
+        );
+        assertThat(affectedIndices, is(Set.of()));
+        assertThat(clientSeenRequests.size(), is(2));
+        assertThat(dataStreamLifecycleService.getErrorStore().getError(projectId, downsampleIndex), nullValue());
     }
 
     public void testDownsamplingWhenTargetIndexNameClashYieldsException() throws Exception {
@@ -557,6 +571,75 @@ public class DataStreamLifecycleDownsamplingTests extends DataStreamLifecycleSer
 
         // The STARTED re-issue is not gated by canTriggerNewDownsampling — it must still fire
         assertThat(countDownsampleRequests(), is(1L));
+    }
+
+    public void testResumingDownsamplingUsesTheSamplingMethodOfTheTarget() {
+        var targetMethod = randomFrom(DownsampleConfig.SamplingMethod.values());
+        var configuredMethod = targetMethod == DownsampleConfig.SamplingMethod.AGGREGATE
+            ? DownsampleConfig.SamplingMethod.LAST_VALUE
+            : DownsampleConfig.SamplingMethod.AGGREGATE;
+        var interval = new DateHistogramInterval("5m");
+        var dataStream = createDataStream(
+            projectBuilder,
+            dataStreamName,
+            2,
+            settings(IndexVersion.current()).put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES)
+                .put("index.routing_path", "@timestamp")
+                .put(IndexSettings.TIME_SERIES_START_TIME.getKey(), now - 20000L)
+                .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), now - 10000L),
+            DataStreamLifecycle.dataLifecycleBuilder()
+                .downsamplingRounds(List.of(new DownsamplingRound(TimeValue.timeValueMillis(0), interval)))
+                .downsamplingMethod(configuredMethod)
+                .build(),
+            now
+        );
+        projectBuilder.put(dataStream);
+
+        Index backingIndex = dataStream.getIndices().getFirst();
+        ProjectMetadata initialProject = projectBuilder.build();
+        ProjectMetadata.Builder updatedProjectBuilder = ProjectMetadata.builder(initialProject);
+        ClusterBlocks.Builder blocks = ClusterBlocks.builder();
+        markReadOnlyAndForceMerged(updatedProjectBuilder, blocks, projectId, initialProject.index(backingIndex));
+
+        String downsampleIndexName = DownsampleConfig.generateDownsampleIndexName(
+            DOWNSAMPLED_INDEX_PREFIX,
+            initialProject.index(backingIndex),
+            interval
+        );
+        updatedProjectBuilder.put(
+            IndexMetadata.builder(downsampleIndexName)
+                .settings(
+                    Settings.builder()
+                        .put(initialProject.index(backingIndex).getSettings())
+                        .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, backingIndex.getName())
+                        .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID.getKey(), backingIndex.getUUID())
+                        .put(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY, interval.toString())
+                        .put(IndexMetadata.INDEX_DOWNSAMPLE_METHOD_KEY, targetMethod.toString())
+                        .put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey(), STARTED)
+                )
+                .numberOfShards(1)
+                .numberOfReplicas(0)
+        );
+
+        String nodeId = "node-1";
+        DiscoveryNodes.Builder nodesBuilder = buildNodes(nodeId);
+        nodesBuilder.masterNodeId(nodeId);
+        setState(
+            clusterService,
+            ClusterState.builder(ClusterName.DEFAULT).putProjectMetadata(updatedProjectBuilder).blocks(blocks).nodes(nodesBuilder).build()
+        );
+
+        dataStreamLifecycleService.maybeExecuteDownsampling(
+            clusterService.state().projectState(projectId),
+            dataStream,
+            List.of(backingIndex),
+            0
+        );
+
+        var requests = clientSeenRequests.stream().filter(r -> r instanceof DownsampleAction.Request).toList();
+        assertThat(requests.size(), is(1));
+        var request = (DownsampleAction.Request) requests.getFirst();
+        assertThat(request.getDownsampleConfig().getSamplingMethodOrDefault(), is(targetMethod));
     }
 
     public void testSuccessSwapUnaffectedByFloodGate() throws Exception {

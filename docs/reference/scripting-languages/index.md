@@ -1,3 +1,9 @@
+---
+applies_to:
+  stack: ga
+  serverless: ga
+---
+
 # Scripting languages
 
 This section provides reference information about the Painless scripting language.

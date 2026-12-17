@@ -9,7 +9,9 @@ package org.elasticsearch.xpack.searchablesnapshots.cache.shared;
 
 import org.elasticsearch.action.support.broadcast.BroadcastResponse;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -32,8 +34,10 @@ import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearcha
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.xpack.core.searchablesnapshots.MountSearchableSnapshotRequest.Storage;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
@@ -106,17 +110,48 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
             assertThat(nodeCachesStats.getBytesRead(), equalTo(0L));
         }
 
-        // Make sure we have at least one query that matches docs on all shards.
-        prepareSearch(mountedIndex).addAggregation(
-            AggregationBuilders.global("all").subAggregation(AggregationBuilders.histogram("by_id").field("id").interval(100))
-        ).setSize(0).get().decRef();
+        // The nodes to check are the ones that hold shards when the searches run. Working them out afterwards would also pick up a node
+        // that a shard only arrived on after the searches: it has a cache and a started shard, but never served a search, so all of its
+        // cache stats are legitimately zero.
+        final ClusterState stateBeforeSearches = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
+        final String[] nodesWithFrozenShards = stateBeforeSearches.routingTable()
+            .index(mountedIndex)
+            .shardsWithState(ShardRoutingState.STARTED)
+            .stream()
+            .filter(ShardRouting::assignedToNode)
+            .map(ShardRouting::currentNodeId)
+            .collect(toSet())
+            .toArray(String[]::new);
+        // Selecting only STARTED shards above would silently skip a shard which had started to relocate since the mount completed, so
+        // check that nothing has moved rather than checking fewer nodes.
+        assertThat(
+            "all shards should be started before the searches, routing:\n"
+                + stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
+            stateBeforeSearches.routingTable()
+                .index(mountedIndex)
+                .allShards()
+                .flatMap(IndexShardRoutingTable::allShards)
+                .filter(shard -> shard.state() != ShardRoutingState.STARTED)
+                .toList(),
+            empty()
+        );
+
+        // Make sure we have at least one query that matches docs on all shards. Shard failures are not ignored, because a shard that
+        // failed to search did not use its node's cache either.
+        assertNoFailures(
+            prepareSearch(mountedIndex).addAggregation(
+                AggregationBuilders.global("all").subAggregation(AggregationBuilders.histogram("by_id").field("id").interval(100))
+            ).setSize(0)
+        );
 
         for (int i = 0; i < 20; i++) {
-            prepareSearch(mountedIndex).setQuery(
-                randomBoolean()
-                    ? QueryBuilders.rangeQuery("id").gte(randomIntBetween(0, 1000))
-                    : QueryBuilders.termQuery("test", "value" + randomIntBetween(0, 1000))
-            ).setSize(randomIntBetween(0, 1000)).get().decRef();
+            assertNoFailures(
+                prepareSearch(mountedIndex).setQuery(
+                    randomBoolean()
+                        ? QueryBuilders.rangeQuery("id").gte(randomIntBetween(0, 1000))
+                        : QueryBuilders.termQuery("test", "value" + randomIntBetween(0, 1000))
+                ).setSize(randomIntBetween(0, 1000))
+            );
         }
 
         assertExecutorIsIdle(SearchableSnapshots.CACHE_FETCH_ASYNC_THREAD_POOL_NAME);
@@ -128,17 +163,7 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
         assertThat(clearCacheResponse.getSuccessfulShards(), greaterThan(0));
         assertThat(clearCacheResponse.getFailedShards(), equalTo(0));
 
-        final String[] nodesWithFrozenShards = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT)
-            .get()
-            .getState()
-            .routingTable()
-            .index(mountedIndex)
-            .shardsWithState(ShardRoutingState.STARTED)
-            .stream()
-            .filter(ShardRouting::assignedToNode)
-            .map(ShardRouting::currentNodeId)
-            .collect(toSet())
-            .toArray(String[]::new);
+        final ClusterState stateAfterSearches = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
 
         final var response = client().execute(
             TransportSearchableSnapshotsNodeCachesStatsAction.TYPE,
@@ -147,7 +172,7 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
         assertThat(response.getNodes().stream().map(r -> r.getNode().getId()).toList(), containsInAnyOrder(nodesWithFrozenShards));
         assertThat(response.hasFailures(), equalTo(false));
 
-        // include all nodes' stats in the assertion message so that any failure
+        // include all nodes' stats and the shard routing in the assertion message so that any failure
         // provides enough context to debug edge cases not captured in #129863
         final var allNodesStats = String.join(
             ",",
@@ -155,8 +180,10 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 .stream()
                 .map(
                     nodeStats -> format(
-                        "[node=[%s], numRegions=[%d], writes=[%d], bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
+                        "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], "
+                            + "bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
                         nodeStats.getNode().getName(),
+                        nodeStats.getNode().getId(),
                         nodeStats.getNumRegions(),
                         nodeStats.getWrites(),
                         nodeStats.getBytesWritten(),
@@ -167,30 +194,36 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
                 )
                 .toList()
         );
+        final String failureContext = format(
+            "all stats: [%s], routing before searches:\n%s, routing after searches:\n%s",
+            allNodesStats,
+            stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
+            stateAfterSearches.routingTable().index(mountedIndex).prettyPrint()
+        );
         response.getNodes().forEach(nodeStats -> {
             final var nodeName = nodeStats.getNode().getName();
             assertThat(
-                format("unexpected write stats for node [%s], all stats: [%s]", nodeName, allNodesStats),
+                format("unexpected write stats for node [%s], %s", nodeName, failureContext),
                 nodeStats.getWrites(),
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
             assertThat(
-                format("unexpected bytes written stats for node [%s], all stats: [%s]", nodeName, allNodesStats),
+                format("unexpected bytes written stats for node [%s], %s", nodeName, failureContext),
                 nodeStats.getBytesWritten(),
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
             assertThat(
-                format("unexpected read stats for node [%s], all stats: [%s]", nodeName, allNodesStats),
+                format("unexpected read stats for node [%s], %s", nodeName, failureContext),
                 nodeStats.getReads(),
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
             assertThat(
-                format("unexpected bytes read stats for node [%s], all stats: [%s]", nodeName, allNodesStats),
+                format("unexpected bytes read stats for node [%s], %s", nodeName, failureContext),
                 nodeStats.getBytesRead(),
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
             assertThat(
-                format("unexpected evictions stats for node [%s], all stats: [%s]", nodeName, allNodesStats),
+                format("unexpected evictions stats for node [%s], %s", nodeName, failureContext),
                 nodeStats.getEvictions(),
                 nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );

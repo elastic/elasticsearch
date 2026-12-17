@@ -49,8 +49,10 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.core.ml.datafeed.ChunkingConfig.Mode;
 import org.elasticsearch.xpack.core.ml.job.config.JobTests;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.utils.QueryProvider;
 import org.elasticsearch.xpack.core.ml.utils.XContentObjectTransformer;
+import org.elasticsearch.xpack.core.security.authc.AuthenticationServiceField;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialsExtension;
 import org.junit.Before;
 
@@ -391,12 +393,12 @@ public class DatafeedUpdateTests extends AbstractXContentSerializingTestCase<Dat
         DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
         List<DatafeedUpdate> queryShapeUpdates = List.of(
             new DatafeedUpdate.Builder(datafeed.getId()).setEsqlQuery("FROM different-index").build(),
-            new DatafeedUpdate.Builder(datafeed.getId()).setIndices(Collections.emptyList()).build(),
+            new DatafeedUpdate.Builder(datafeed.getId()).setIndices(List.of("different-index")).build(),
             new DatafeedUpdate.Builder(datafeed.getId()).setQuery(QueryProvider.defaultQuery()).build(),
             new DatafeedUpdate.Builder(datafeed.getId()).setAggregations(AggProvider.fromParsedAggs(new AggregatorFactories.Builder()))
                 .build(),
-            new DatafeedUpdate.Builder(datafeed.getId()).setRuntimeMappings(Collections.emptyMap()).build(),
-            new DatafeedUpdate.Builder(datafeed.getId()).setScrollSize(DatafeedConfig.DEFAULT_SCROLL_SIZE).build(),
+            new DatafeedUpdate.Builder(datafeed.getId()).setRuntimeMappings(Map.of("runtime_field", Map.of("type", "keyword"))).build(),
+            new DatafeedUpdate.Builder(datafeed.getId()).setScrollSize(DatafeedConfig.DEFAULT_SCROLL_SIZE + 1).build(),
             new DatafeedUpdate.Builder(datafeed.getId()).setIndicesOptions(IndicesOptions.STRICT_EXPAND_OPEN_HIDDEN_FORBID_CLOSED).build()
         );
 
@@ -429,6 +431,123 @@ public class DatafeedUpdateTests extends AbstractXContentSerializingTestCase<Dat
             updated.getDelayedDataCheckConfig(),
             equalTo(DelayedDataCheckConfig.enabledDelayedDataCheckConfig(TimeValue.timeValueHours(2)))
         );
+    }
+
+    public void testApplyStoredShapeValuesOnEsqlDatafeedShouldBeNoop() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = storedShapeValuesUpdate(datafeed).build();
+
+        assertThat(update.isNoop(datafeed), is(true));
+        assertThat(update.apply(datafeed, Collections.emptyMap(), clusterState), equalTo(datafeed));
+    }
+
+    public void testApplyEmptyRuntimeMappingsOnEsqlDatafeedShouldChangeOnlyOperationalSetting() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setRuntimeMappings(Collections.emptyMap())
+            .setQueryDelay(TimeValue.timeValueMinutes(3))
+            .build();
+
+        DatafeedConfig updated = update.apply(datafeed, Collections.emptyMap(), clusterState);
+
+        assertThat(updated.getQueryDelay(), equalTo(TimeValue.timeValueMinutes(3)));
+        assertThat(new DatafeedConfig.Builder(updated).setQueryDelay(datafeed.getQueryDelay()).build(), equalTo(datafeed));
+    }
+
+    public void testApplyStoredShapeValuesWithOperationalSettingShouldChangeOnlyOperationalSetting() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = storedShapeValuesUpdate(datafeed).setQueryDelay(TimeValue.timeValueMinutes(3)).build();
+
+        DatafeedConfig updated = update.apply(datafeed, Collections.emptyMap(), clusterState);
+
+        assertThat(updated.getQueryDelay(), equalTo(TimeValue.timeValueMinutes(3)));
+        assertThat(new DatafeedConfig.Builder(updated).setQueryDelay(datafeed.getQueryDelay()).build(), equalTo(datafeed));
+    }
+
+    private static DatafeedUpdate.Builder storedShapeValuesUpdate(DatafeedConfig datafeed) {
+        return new DatafeedUpdate.Builder(datafeed.getId()).setEsqlQuery(datafeed.getEsqlQuery())
+            .setIndices(datafeed.getIndices())
+            .setScrollSize(datafeed.getScrollSize());
+    }
+
+    public void testApplyMaxConsecutiveExtractionFailuresOnEsqlDatafeedShouldSucceed() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setMaxConsecutiveExtractionFailures(9).build();
+
+        assertThat(update.apply(datafeed, Collections.emptyMap(), clusterState).getMaxConsecutiveExtractionFailures(), equalTo(9));
+    }
+
+    public void testApplyChunkingOffOnEsqlDatafeedShouldReject() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setChunkingConfig(ChunkingConfig.newOff()).build();
+
+        ElasticsearchStatusException exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> update.apply(datafeed, Collections.emptyMap(), clusterState)
+        );
+
+        assertThat(exception.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(exception.getMessage(), equalTo(Messages.DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED));
+    }
+
+    public void testApplyScriptFieldsOnEsqlDatafeedShouldRejectWithGenericIncompatibleMessage() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setScriptFields(
+            List.of(new ScriptField("doubled", new Script("params.x * 2"), false))
+        ).build();
+
+        ElasticsearchStatusException exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> update.apply(datafeed, Collections.emptyMap(), clusterState)
+        );
+
+        assertThat(exception.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(exception.getMessage(), equalTo("script_fields cannot be used in combination with esql_query"));
+    }
+
+    public void testApplySameJobIdOnEsqlDatafeedShouldSucceed() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setJobId(datafeed.getJobId()).build();
+
+        assertThat(update.apply(datafeed, Collections.emptyMap(), clusterState), equalTo(datafeed));
+    }
+
+    public void testApplyDifferentJobIdOnEsqlDatafeedShouldReject() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setJobId("another-job").build();
+
+        ElasticsearchStatusException exception = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> update.apply(datafeed, Collections.emptyMap(), clusterState)
+        );
+
+        assertThat(exception.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(exception.getMessage(), equalTo(DatafeedUpdate.ERROR_MESSAGE_ON_JOB_ID_UPDATE));
+    }
+
+    public void testApplyProjectRoutingOnEsqlDatafeedShouldSucceed() {
+        DatafeedConfig datafeed = createEsqlDatafeed("esql-datafeed");
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setProjectRouting("_alias:linked-project").build();
+
+        DatafeedConfig updated = update.apply(datafeed, Collections.emptyMap(), clusterState);
+
+        assertThat(updated.getProjectRouting(), equalTo("_alias:linked-project"));
+        assertThat(updated.getEsqlQuery(), equalTo(datafeed.getEsqlQuery()));
+    }
+
+    public void testApplyOperationalUpdateOnEsqlDatafeedShouldStoreUpdaterPersistableSecurityHeaders() {
+        DatafeedConfig datafeed = new DatafeedConfig.Builder(createEsqlDatafeed("esql-datafeed")).setHeaders(
+            Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, "original-creator")
+        ).build();
+        DatafeedUpdate update = new DatafeedUpdate.Builder(datafeed.getId()).setQueryDelay(TimeValue.timeValueMinutes(3)).build();
+
+        DatafeedConfig updated = update.apply(
+            datafeed,
+            Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, "updater", "X-Opaque-Id", "not-persisted"),
+            clusterState
+        );
+
+        assertThat(updated.getHeaders(), equalTo(Map.of(AuthenticationServiceField.RUN_AS_USER_HEADER, "updater")));
+        assertThat(updated.getEsqlQuery(), equalTo(datafeed.getEsqlQuery()));
     }
 
     private static DatafeedConfig createEsqlDatafeed(String id) {

@@ -30,8 +30,10 @@ import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
+import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedMetadataAttributeExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedStar;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
@@ -68,6 +70,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.inference.InferenceSettings;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
@@ -1642,13 +1645,35 @@ public class StatementParserTests extends AbstractStatementParserTests {
         expectError("from test | eval y = a" + "::long".repeat(MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
     }
 
+    /** The levels of the largest balanced tree that {@link #SMALL_PARENTHESES_COUNT} accepts: 2^3 - 1 = 7 left parentheses. */
+    private static final int SMALL_TREE_LEVELS = 3;
+
+    /** A lowered {@link EsqlFlags#ESQL_MAX_PARENTHESES_COUNT}, which allows 8 left parentheses. */
+    private static final int SMALL_PARENTHESES_COUNT = 16;
+
+    private static final String SMALL_LEFT_PARENTHESES_ERROR = "exceeded the maximum number of left parentheses allowed in an expression ("
+        + SMALL_PARENTHESES_COUNT / 2
+        + ")";
+
     public void testBalancedOperatorTreeFailsMaxLeftParentheses() {
         // Reproduces https://github.com/elastic/esql-planning/issues/2297: shallow parenthesis nesting, but a huge number of operators
         expectError("from test | eval y = " + balancedAdditionTree(17) + " | keep y", MAX_LEFT_PARENTHESES_ERROR);
         // 2^10 - 1 = 1023 parentheses
         expectError("from test | eval y = " + balancedAdditionTree(10), MAX_LEFT_PARENTHESES_ERROR);
-        // 2^8 - 1 = 255 parentheses
-        query("from test | eval y = " + balancedAdditionTree(8) + " | keep y");
+        // A small tree under a lowered limit covers the same boundary as a tree just below the default limit. Parsing a tree of 255
+        // parentheses, as the default limit would allow, makes ANTLR allocate about 1 GB and keep hundreds of MB alive, which is
+        // too much for the heap of the test JVM
+        parseWithParserLimits(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
+        expectParserLimitError(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS + 1) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBalancedFunctionCallTreeFailsMaxLeftParentheses() {
@@ -1692,16 +1717,27 @@ public class StatementParserTests extends AbstractStatementParserTests {
             "from test | stats "
                 + IntStream.range(0, 5 * MAX_BINARY_OPERATORS).mapToObj(i -> "c" + i + " = count(*)").collect(Collectors.joining(", "))
         );
-        // Two big trees in two fields are accepted, the same trees in one expression are not
-        String tree = balancedAdditionTree(8);
-        query("from test | eval x = " + tree + ", y = " + tree);
-        expectError("from test | eval x = " + tree + " + " + tree, MAX_LEFT_PARENTHESES_ERROR);
+        // Two trees in two fields are accepted, the same trees in one expression are not. The limit is lowered so that the trees stay
+        // small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
+        parseWithParserLimits("from test | eval x = " + tree + ", y = " + tree, MAX_BINARY_OPERATORS, SMALL_PARENTHESES_COUNT);
+        expectParserLimitError(
+            "from test | eval x = " + tree + " + " + tree,
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBinaryOperatorCountIsResetByPipe() {
-        String tree = balancedAdditionTree(8);
+        // The limit of the left parentheses is lowered so that the trees stay small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
         // Each command is below the limit while the statement total is above it
-        query("from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x");
+        parseWithParserLimits(
+            "from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
         String conditions = " and a > 0".repeat(MAX_BINARY_OPERATORS / 4);
         query("from test | where a > 0" + conditions + " | where a > 0" + conditions + " | where a > 0" + conditions);
     }
@@ -1726,7 +1762,8 @@ public class StatementParserTests extends AbstractStatementParserTests {
         List<String> invalidEnds = List.of(" | keep \u00c5", " \"unterminated", " /* unterminated");
         for (String end : invalidEnds) {
             expectError("row x = 0" + " + 0".repeat(MAX_BINARY_OPERATORS + 1) + end, MAX_BINARY_OPERATORS_ERROR);
-            expectError("from test | eval y = " + balancedAdditionTree(17) + end, MAX_LEFT_PARENTHESES_ERROR);
+            // 2^11 - 1 = 2047 parentheses, well over the limit while the lexed tokens stay small
+            expectError("from test | eval y = " + balancedAdditionTree(11) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError("row x = " + balancedFunctionCallTree(10) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError(
                 "row x = "
@@ -1886,8 +1923,63 @@ public class StatementParserTests extends AbstractStatementParserTests {
         }
     }
 
+    /**
+     * The parser leaves every {@code METADATA} name unresolved, a known one, an unknown one and a pattern alike, in the order written.
+     */
+    public void testMetadataNamesParseUnresolved() {
+        List<UnresolvedRelation> relations = query("FROM x METADATA _index, _bogus, _ind*").collect(UnresolvedRelation.class);
+        assertThat(relations, hasSize(1));
+        List<String> patterns = new ArrayList<>();
+        for (NamedExpression field : relations.get(0).metadataFields()) {
+            patterns.add(as(field, UnresolvedMetadataAttributeExpression.class).pattern());
+        }
+        assertThat(patterns, contains("_index", "_bogus", "_ind*"));
+    }
+
+    /**
+     * The parsed plan prints with its {@code METADATA} names unresolved, as {@code EXPLAIN} and the anonymized failure log print it.
+     */
+    public void testParsedPlanWithMetadataPrints() {
+        LogicalPlan plan = query("FROM x METADATA _index, _bogus, _ind*");
+        assertThat(plan.toString(), containsString("_index,_bogus,_ind*"));
+        String json = PlanJsonLog.toJsonOrNull(plan);
+        assertThat(json, notNullValue());
+        assertThat(json, containsString("_bogus"));
+    }
+
     public void testMetadataFieldMultipleDeclarations() {
         expectError("from test metadata _index, _version, _index", "1:38: metadata field [_index] already declared [@1:20]");
+    }
+
+    /**
+     * An info command keeps the source's {@code METADATA} names and appends {@code _doc} to them.
+     */
+    public void testInfoCommandsKeepMetadataAndAddDoc() {
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            List<UnresolvedRelation> relations = query("TS k8s METADATA _index | " + command).collect(UnresolvedRelation.class);
+            assertThat(command, relations, hasSize(1));
+            assertThat(
+                command,
+                relations.get(0).metadataFields().stream().map(MetadataAttribute::metadataName).toList(),
+                contains("_index", "_doc")
+            );
+        }
+    }
+
+    /**
+     * An info command reads the source's {@code METADATA} names without resolving them: a pattern is kept and {@code _doc} appended,
+     * and a {@code _doc} the user wrote is kept as written, with nothing injected next to it.
+     */
+    public void testInfoCommandsReadUnresolvedMetadataNames() {
+        for (String command : List.of("TS_INFO", "METRICS_INFO")) {
+            UnresolvedRelation pattern = query("TS k8s METADATA _ind* | " + command).collect(UnresolvedRelation.class).get(0);
+            assertThat(command, pattern.metadataFields().stream().map(MetadataAttribute::metadataName).toList(), contains("_ind*", "_doc"));
+
+            UnresolvedRelation doc = query("TS k8s METADATA _doc | " + command).collect(UnresolvedRelation.class).get(0);
+            assertThat(command, doc.metadataFields(), hasSize(1));
+            UnresolvedMetadataAttributeExpression written = as(doc.metadataFields().get(0), UnresolvedMetadataAttributeExpression.class);
+            assertThat(command, written.pattern(), equalTo("_doc"));
+        }
     }
 
     public void testDissectPattern() {

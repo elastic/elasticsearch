@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.enrich;
 
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.ClusterModule;
@@ -47,6 +48,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
+import org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.test.CannedSourceOperator;
 import org.elasticsearch.compute.test.MockBlockFactory;
@@ -64,6 +66,7 @@ import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ClusterServiceUtils;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -863,6 +866,57 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
             operator.close();
             for (Page page : results) {
                 page.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * The driver closes this operator with batches still in flight when a downstream {@code LIMIT} finishes.
+     */
+    public void testCloseWithBatchesInFlightDoesNotWarn() throws Exception {
+        // Only test with null operation (field-based join) or EQ to avoid timeout
+        if (operation != null && operation.equals(EsqlBinaryComparison.BinaryComparisonOperation.EQ) == false) {
+            return;
+        }
+        // At most one batch completes before the first output page, so two or more leave at least one in flight.
+        int numBatches = between(2, 5);
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        Operator operator = simple(SimpleOptions.DEFAULT, numBatches).get(driverContext);
+        Page firstOutput = null;
+        try {
+            for (int i = 0; i < numBatches; i++) {
+                assertTrue("Should accept batch " + i, operator.needsInput());
+                long value = i % LOOKUP_SIZE;
+                LongBlock block1 = blockFactory.newConstantLongBlockWith(value, 1);
+                if (numberOfJoinColumns == 1) {
+                    operator.addInput(new Page(block1));
+                } else {
+                    operator.addInput(new Page(block1, blockFactory.newConstantLongBlockWith(value + 1, 1)));
+                }
+            }
+            while (firstOutput == null) {
+                safeAwait(operator.isBlocked().listener());
+                firstOutput = operator.getOutput();
+            }
+            // Closing while a worker is still connecting or its server has not fetched its page cancels that worker's
+            // channel, which records a failure and skips the incomplete-batches check. Wait for every worker first.
+            operator.finish();
+            assertBusy(() -> assertFalse(driverContext.hasPendingAsyncActions()));
+            MockLog.assertThatLogger(
+                operator::close,
+                BidirectionalBatchExchangeClient.class,
+                new MockLog.UnseenEventExpectation(
+                    "no WARN for batches abandoned on close",
+                    BidirectionalBatchExchangeClient.class.getCanonicalName(),
+                    Level.WARN,
+                    "*incomplete batches*"
+                )
+            );
+        } finally {
+            operator.close();
+            if (firstOutput != null) {
+                firstOutput.releaseBlocks();
             }
         }
     }

@@ -36,6 +36,19 @@ public class EsqlProfileSchemaIT extends AbstractEsqlIntegTestCase {
         assertProfileMatchesSchema("FROM test | STATS total = SUM(v), count = COUNT(*) BY host | SORT total DESC | LIMIT 10", true);
     }
 
+    /** A query that reads no external source still reports the time and CPU of split discovery, with 0 where nothing was spent. */
+    public void testProfileOfQueryWithoutExternalSourceHasSplitDiscoveryTimes() throws IOException {
+        createTestIndex();
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM test | STATS c = COUNT(*)");
+        request.profile(true);
+        try (EsqlQueryResponse response = run(request)) {
+            Map<String, Object> renderedProfile = object(XContentTestUtils.convertToMap(response).get("profile"));
+            XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_nanos"), 0L);
+            XContentTestUtils.assertLongValueEquals(renderedProfile.get("split_discovery_cpu_nanos"), 0L);
+            assertTrue(renderedProfile.containsKey("planning_cpu_nanos"));
+        }
+    }
+
     /** A FORK over subqueries has merges, with a driver for each branch, and their exchanges. */
     public void testForkProfileMatchesPublishedSchema() throws IOException {
         createTestIndex();

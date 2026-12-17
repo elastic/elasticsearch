@@ -1,0 +1,7 @@
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (
+    FROM remote:languages
+    | INNER JOIN (FROM languages | RENAME language_name AS local_name) ON language_code
+  ) ON language_code
+| STATS c = COUNT(*) BY language_name, local_name

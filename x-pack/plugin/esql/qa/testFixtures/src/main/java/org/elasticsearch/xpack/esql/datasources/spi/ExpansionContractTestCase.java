@@ -450,6 +450,13 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
+    public void testAColumnThatIsNotAListOfStructsIsRefused() throws IOException {
+        DatasetField listOfLongs = DatasetField.list("items", true, DatasetField.value(DatasetField.ELEMENT_NAME, DataType.LONG, true));
+        try (FormatReader reader = newReader()) {
+            expectThrows(IllegalArgumentException.class, () -> reader.withExpansion(List.of(listOfLongs)));
+        }
+    }
+
     /**
      * A projection that names a field below the column to expand that the column does not describe is refused. Here that is
      * {@code items.sku}, a field the file's elements have. Reading it as null, or from a file column of that name, would give

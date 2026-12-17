@@ -290,7 +290,7 @@ public interface FormatReader extends Closeable {
      * Batch sizes and row limits apply to the rows after expanding. A pushed filter reads the other columns only.
      * <p>
      * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
-     * may not list the field. The reader converts it as it would a top-level column of the same types.
+     * may not list the field.
      * <p>
      * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
      * expands returns one that does not. A format that expands refuses more than one

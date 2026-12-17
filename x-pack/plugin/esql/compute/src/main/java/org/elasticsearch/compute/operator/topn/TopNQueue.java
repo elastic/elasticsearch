@@ -64,10 +64,12 @@ class TopNQueue implements Accountable, Releasable {
         if (topCount < 0) {
             throw new IllegalArgumentException("topCount must be >= 0; got: " + topCount);
         }
-        long fullBytes = SHALLOW_SIZE + arrayBytes(topCount);
+        // Weighed by the overhead as the breaker weighs what it holds. Limits of 0 (always trips) and -1 (none) are left to it.
+        long fullBytes = (long) ((SHALLOW_SIZE + arrayBytes(topCount)) * breaker.getOverhead());
         long limit = breaker.getLimit();
-        // A negative limit means the breaker has none.
-        if (limit >= 0 && fullBytes > limit) {
+        if (limit > 0 && fullBytes > limit) {
+            // circuitBreak counts the trip in the breaker's stats and throws, unless the breaker is a no-op.
+            breaker.circuitBreak(BREAKER_LABEL, fullBytes);
             throw new CircuitBreakingException(
                 "["
                     + BREAKER_LABEL
@@ -82,7 +84,7 @@ class TopNQueue implements Accountable, Releasable {
                     + "]",
                 fullBytes,
                 limit,
-                CircuitBreaker.Durability.PERMANENT
+                breaker.getDurability()
             );
         }
         int capacity = Math.min(topCount, INITIAL_CAPACITY);

@@ -217,9 +217,22 @@ public class TopNQueueTests extends ESTestCase {
     public void testRejectsTopCountThatCouldNeverFit() {
         queueBreaker = breaker(ByteSizeValue.ofMb(1).getBytes());
         int topCount = randomBoolean() ? 10_000_000 : Integer.MAX_VALUE;
-        CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> TopNQueue.build(queueBreaker, topCount));
-        assertThat(e.getDurability(), equalTo(CircuitBreaker.Durability.PERMANENT));
+        expectThrows(CircuitBreakingException.class, () -> TopNQueue.build(queueBreaker, topCount));
+        assertThat("counted in the breaker's stats", queueBreaker.getTrippedCount(), equalTo(1L));
         assertThat(queueBreaker.getUsed(), equalTo(0L));
+    }
+
+    public void testOverheadWeighsTheFullArray() {
+        // Large enough that half the full array still holds the initial one.
+        int topCount = between(4 * INITIAL_CAPACITY, 8 * INITIAL_CAPACITY);
+        double overhead = randomFrom(0.5, 2.0);
+        long weighted = (long) (queueBytes(topCount) * overhead);
+        CircuitBreaker tooSmall = breaker(weighted - 1, overhead);
+        expectThrows(CircuitBreakingException.class, () -> TopNQueue.build(tooSmall, topCount));
+        queueBreaker = breaker(weighted, overhead);
+        try (TopNQueue queue = TopNQueue.build(queueBreaker, topCount)) {
+            assertThat(queue.size(), equalTo(0));
+        }
     }
 
     public void testTopCountThatJustFits() {
@@ -282,17 +295,50 @@ public class TopNQueueTests extends ESTestCase {
         return breaker;
     }
 
-    /**
-     * A {@link LimitedBreaker} that reports its limit. {@link LimitedBreaker} reports none, which
-     * would skip {@link TopNQueue}'s up-front check; the request breaker reports its limit.
-     */
     private static CircuitBreaker breaker(long limit) {
-        return new LimitedBreaker("topn-queue-test", ByteSizeValue.ofBytes(limit)) {
-            @Override
-            public long getLimit() {
-                return limit;
-            }
-        };
+        return breaker(limit, 1.0);
+    }
+
+    private static CircuitBreaker breaker(long limit, double overhead) {
+        return new LimitReportingBreaker(limit, overhead);
+    }
+
+    /**
+     * A {@link LimitedBreaker} that reports its limit and overhead and trips through
+     * {@link #circuitBreak}, as the request breaker does. {@link LimitedBreaker} reports no limit,
+     * which would skip {@link TopNQueue}'s up-front check.
+     */
+    private static class LimitReportingBreaker extends LimitedBreaker {
+        private final long limit;
+        private final double overhead;
+        private long trips;
+
+        LimitReportingBreaker(long limit, double overhead) {
+            super("topn-queue-test", ByteSizeValue.ofBytes(limit));
+            this.limit = limit;
+            this.overhead = overhead;
+        }
+
+        @Override
+        public long getLimit() {
+            return limit;
+        }
+
+        @Override
+        public double getOverhead() {
+            return overhead;
+        }
+
+        @Override
+        public void circuitBreak(String fieldName, long bytesNeeded) {
+            trips++;
+            throw new CircuitBreakingException("tripped on [" + fieldName + "]", bytesNeeded, limit, Durability.TRANSIENT);
+        }
+
+        @Override
+        public long getTrippedCount() {
+            return super.getTrippedCount() + trips;
+        }
     }
 
     /**

@@ -266,7 +266,7 @@ The `any_of` rule returns intervals produced by any of its sub-rules.
 
 ## `between` rule parameters [intervals-between]
 ```{applies_to}
-stack: ga 9.7
+stack: ga 9.7+
 serverless: ga
 ```
 

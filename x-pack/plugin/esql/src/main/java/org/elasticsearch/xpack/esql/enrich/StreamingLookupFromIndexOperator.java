@@ -51,6 +51,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -84,7 +85,9 @@ public class StreamingLookupFromIndexOperator implements Operator {
     // State
     private final AtomicLong batchIdGenerator = new AtomicLong(0);
     private final Map<Long, PendingJoin> activeBatches = new HashMap<>();
-    private BidirectionalBatchExchangeClient client;
+    // volatile: the exchange handlers read it on transport threads
+    private volatile BidirectionalBatchExchangeClient client;
+    private final AtomicBoolean serverCpuNanosAdded = new AtomicBoolean();
     private final AtomicReference<Exception> failure = new AtomicReference<>();
 
     private volatile boolean finished = false;
@@ -286,12 +289,26 @@ public class StreamingLookupFromIndexOperator implements Operator {
 
     private void handleBatchExchangeSuccess() {
         logger.debug("Batch exchange completed successfully");
+        addServerCpuNanos();
         driverContext.removeAsyncAction();
+    }
+
+    /**
+     * Bills the thread CPU time of the lookup drivers to this driver. Runs once, when the exchange is over and before the
+     * async action that lets this driver finish is removed, so it also covers an operator that was closed early. A worker
+     * that failed reports nothing, but the ones that answered before are counted.
+     */
+    private void addServerCpuNanos() {
+        // A success and a failure of the exchange can both be reported when they race: count the CPU once.
+        if (client != null && serverCpuNanosAdded.compareAndSet(false, true)) {
+            driverContext.addRemoteCpuNanos(client.cpuNanos());
+        }
     }
 
     private void handleBatchExchangeFailure(Exception e) {
         BidirectionalBatchExchangeBase.logExchangeFailure(logger, Level.ERROR, true, e, "Batch exchange failed", e);
         failure.set(e);
+        addServerCpuNanos();
         driverContext.removeAsyncAction();
     }
 

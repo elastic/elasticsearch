@@ -262,6 +262,9 @@ public class BidirectionalBatchExchangeTests extends ESTestCase {
             waitForClientCompletion(client, batchExchangeStatusFuture, TEST_TIMEOUT_SECONDS);
             logger.debug("[TEST] waitForClientCompletion() returned");
 
+            // The server drivers processed batches, so they used thread CPU time, and the client has it by now
+            assertThat("thread CPU time of the server drivers", client.cpuNanos(), greaterThan(0L));
+
             // Verify results and release pages
             verifyResultsAndReleasePages(
                 batchesSent,

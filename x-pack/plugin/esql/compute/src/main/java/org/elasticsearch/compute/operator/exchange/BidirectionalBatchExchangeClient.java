@@ -94,6 +94,8 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
     private final ActionListener<Void> batchExchangeStatusListener; // Listener for batch exchange status completion
     // Accumulated directory bytes read across all worker BatchExchangeStatusResponses (set on transport threads).
     private final AtomicLong totalBytesRead = new AtomicLong();
+    // Accumulated thread CPU time of the server drivers across all worker BatchExchangeStatusResponses (set on transport threads).
+    private final AtomicLong totalCpuNanos = new AtomicLong();
     /**
      * Warnings accumulated from lookup-side {@link DriverContext} across all worker
      * {@link BatchExchangeStatusResponse}s. Replayed into the {@link DriverContext}
@@ -396,6 +398,7 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                     );
                     if (response.isSuccess()) {
                         totalBytesRead.addAndGet(response.bytesRead());
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         warnings.addAll(response.warnings());
                         worker.statusRef.onResponse(null);
                     } else {
@@ -668,6 +671,15 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
      */
     public long bytesRead() {
         return totalBytesRead.get();
+    }
+
+    /**
+     * Returns the thread CPU time the server drivers used, accumulated from {@link BatchExchangeStatusResponse}s
+     * across all workers that answered successfully. Updated on transport callback threads, before the response of
+     * the worker completes the exchange.
+     */
+    public long cpuNanos() {
+        return totalCpuNanos.get();
     }
 
     /**

@@ -339,7 +339,11 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
                     DriverCompletionInfo completionInfo = batchDriver != null
                         ? DriverCompletionInfo.excludingProfiles(List.of(batchDriver), 0L, new QueryLoad(), 0L, false)
                         : DriverCompletionInfo.EMPTY;
-                    response = new BatchExchangeStatusResponse(completionInfo.bytesRead(), completionInfo.warnings());
+                    response = new BatchExchangeStatusResponse(
+                        completionInfo.bytesRead(),
+                        completionInfo.cpuNanos(),
+                        completionInfo.warnings()
+                    );
                 } else {
                     response = new BatchExchangeStatusResponse(failure);
                 }

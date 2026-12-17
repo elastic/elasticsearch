@@ -105,8 +105,10 @@ import static org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperatorTests.L
 import static org.elasticsearch.xpack.esql.enrich.LookupFromIndexOperatorTests.LOOKUP_SIZE;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.isIn;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
@@ -761,6 +763,29 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
         try (Operator op = factory.get(driverContext())) {
             assertTrue("Expected StreamingLookupFromIndexOperator instance", op instanceof StreamingLookupFromIndexOperator);
         }
+    }
+
+    /**
+     * The thread CPU time of the lookup drivers is billed to the driver of the operator, once. The context records what
+     * the operator adds, because the CPU time of the real lookup drivers cannot be set to a known value. It is thread CPU
+     * time they really used, so it is positive.
+     */
+    public void testBillsTheCpuOfTheLookupDriversOnce() {
+        BlockFactory blockFactory = blockFactory();
+        List<Long> added = Collections.synchronizedList(new ArrayList<>());
+        DriverContext context = new DriverContext(blockFactory.bigArrays(), blockFactory, null) {
+            @Override
+            public void addRemoteCpuNanos(long cpuNanos) {
+                added.add(cpuNanos);
+                super.addRemoteCpuNanos(cpuNanos);
+            }
+        };
+        List<Page> input = CannedSourceOperator.collectPages(simpleInput(blockFactory, between(1, 100)));
+        List<Page> results = new TestDriverRunner().builder(context).input(input).run(simple().get(context));
+        Releasables.closeExpectNoException(Releasables.wrap(Iterators.map(results.iterator(), page -> page::releaseBlocks)));
+        assertThat(added, hasSize(1));
+        assertThat(added.get(0), greaterThan(0L));
+        assertThat("the driver reports it in its CPU time", context.cpuNanos(), greaterThanOrEqualTo(added.get(0)));
     }
 
     /**

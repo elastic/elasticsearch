@@ -12,6 +12,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.transport.TransportResponse;
 
@@ -40,14 +41,17 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
     @Nullable
     private final Exception failure;
     private final long bytesRead;
+    private final long cpuNanos;
     private final List<String> warnings;
 
     /**
      * Create a success response.
+     * @param cpuNanos thread CPU time the server driver used, never wall time
      */
-    public BatchExchangeStatusResponse(long bytesRead, Collection<String> warnings) {
+    public BatchExchangeStatusResponse(long bytesRead, long cpuNanos, Collection<String> warnings) {
         this.failure = null;
         this.bytesRead = bytesRead;
+        this.cpuNanos = cpuNanos;
         this.warnings = List.copyOf(warnings);
     }
 
@@ -57,6 +61,7 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
     public BatchExchangeStatusResponse(Exception failure) {
         this.failure = failure;
         this.bytesRead = 0L;
+        this.cpuNanos = 0L;
         this.warnings = List.of();
     }
 
@@ -75,6 +80,7 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
                 .map(s -> HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(s, false)))
                 .toList();
         }
+        this.cpuNanos = in.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS) ? in.readVLong() : 0L;
         if (in.getTransportVersion().supports(ESQL_BATCH_EXCHANGE_PROFILE) && in.readBoolean()) {
             skipProfile(in);
         }
@@ -99,6 +105,9 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
         if (out.getTransportVersion().supports(ESQL_DRIVER_WARNINGS)) {
             out.writeStringCollection(warnings);
         }
+        if (out.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS)) {
+            out.writeVLong(cpuNanos);
+        }
         if (out.getTransportVersion().supports(ESQL_BATCH_EXCHANGE_PROFILE)) {
             out.writeBoolean(false); // no profile
         }
@@ -114,6 +123,11 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
 
     public long bytesRead() {
         return bytesRead;
+    }
+
+    /** Thread CPU time the server driver used. 0 when the server does not report it. */
+    public long cpuNanos() {
+        return cpuNanos;
     }
 
     /**

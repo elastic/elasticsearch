@@ -46,7 +46,7 @@ public class BatchExchangeStatusResponseBwcWarningsTests extends ESTestCase {
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
         // Serialize a success response at the old version (won't write warnings field)
-        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(123L, List.of("warn1", "warn2"));
+        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(123L, 0L, List.of("warn1", "warn2"));
         BytesReference bytes = serialize(original, oldVersion);
 
         // Simulate transport depositing warnings into thread context
@@ -75,7 +75,7 @@ public class BatchExchangeStatusResponseBwcWarningsTests extends ESTestCase {
         TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_DRIVER_WARNINGS);
         ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
 
-        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(0L, List.of());
+        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(0L, 0L, List.of());
         BytesReference bytes = serialize(original, oldVersion);
 
         BatchExchangeStatusResponse deserialized = deserialize(bytes, oldVersion, threadContext);
@@ -93,7 +93,7 @@ public class BatchExchangeStatusResponseBwcWarningsTests extends ESTestCase {
             BatchExchangeStatusResponse.ESQL_BATCH_EXCHANGE_PROFILE,
             BatchExchangeStatusResponse.ESQL_BATCH_EXCHANGE_GRANULAR_PROFILE
         );
-        BytesReference withoutProfile = serialize(new BatchExchangeStatusResponse(123L, List.of("warn1")), version);
+        BytesReference withoutProfile = serialize(new BatchExchangeStatusResponse(123L, 0L, List.of("warn1")), version);
         assertThat("the response ends with an empty profile slot", withoutProfile.get(withoutProfile.length() - 1), equalTo((byte) 0));
 
         BytesReference withProfile;
@@ -115,6 +115,29 @@ public class BatchExchangeStatusResponseBwcWarningsTests extends ESTestCase {
             assertThat(response.warnings(), contains("warn1"));
             assertThat("the profile is read in full", in.available(), equalTo(0));
         }
+    }
+
+    /**
+     * The thread CPU time of the server driver travels with the response, and a node that predates it sends and reads 0.
+     */
+    public void testCpuNanos() throws IOException {
+        long cpuNanos = randomLongBetween(1, Long.MAX_VALUE);
+        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(123L, cpuNanos, List.of("warn1"));
+
+        BatchExchangeStatusResponse current = deserialize(
+            serialize(original, TransportVersion.current()),
+            TransportVersion.current(),
+            new ThreadContext(Settings.EMPTY)
+        );
+        assertThat(current.cpuNanos(), equalTo(cpuNanos));
+        assertThat(current.bytesRead(), equalTo(123L));
+        assertThat(current.warnings(), contains("warn1"));
+
+        TransportVersion oldVersion = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS);
+        BatchExchangeStatusResponse old = deserialize(serialize(original, oldVersion), oldVersion, new ThreadContext(Settings.EMPTY));
+        assertThat(old.cpuNanos(), equalTo(0L));
+        assertThat(old.bytesRead(), equalTo(123L));
+        assertThat(old.warnings(), contains("warn1"));
     }
 
     private static BytesReference serialize(BatchExchangeStatusResponse response, TransportVersion version) throws IOException {

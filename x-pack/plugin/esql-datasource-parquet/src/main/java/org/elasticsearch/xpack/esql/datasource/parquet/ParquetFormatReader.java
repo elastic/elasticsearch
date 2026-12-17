@@ -1061,7 +1061,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     /** Only the optimized iterator expands; a read that would use the baseline one is refused. */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
-        if (columns.isEmpty()) {
+        if (columns.isEmpty() && expansion == null) {
             return this;
         }
         if (columns.size() > 1) {
@@ -1078,7 +1078,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             dynamicThreshold,
             declaredDateFormats,
             declaredTypeColumns,
-            ExpansionRequest.of(columns.getFirst()),
+            columns.isEmpty() ? null : ExpansionRequest.of(columns.getFirst()),
             footerBytes,
             parsedFooters,
             splitRanges,
@@ -1249,7 +1249,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (counters == null) {
             return;
         }
-        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.predicateColumnNames() : Set.of();
+        Set<String> predicateNames = pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : Set.of();
         boolean lateActive = useOptimized && pushedExpressions != null;
         for (DatasetField attr : projectedAttributes) {
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -3730,7 +3730,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             FilterCompat.isFilteringRequired(recordFilter),
             pageRangeColumnPaths,
             pushedExpressions != null,
-            predicateColumnPaths,
+            pushedExpressions != null ? pushedExpressions.lateMaterializationColumnNames() : null,
             dynamicThreshold != null ? dynamicThreshold.columnName() : null,
             projectedSchema,
             unfilteredLimit ? rowLimit : NO_LIMIT

@@ -232,6 +232,8 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
     public void testExpansionOfNoColumnOrOfTwo() {
         ParquetFormatReader receiver = new ParquetFormatReader(BLOCK_FACTORY);
         assertSame(receiver, receiver.withExpansion(List.of()));
+        // An empty list replaces an earlier call, as the interface says.
+        assertFalse(receiver.withExpansion(List.of(items())).withExpansion(List.of()).isExpanded("items"));
         Exception e = expectThrows(IllegalArgumentException.class, () -> receiver.withExpansion(List.of(items(), items())));
         assertEquals("cannot expand [items, items]: only one column can be expanded", e.getMessage());
     }

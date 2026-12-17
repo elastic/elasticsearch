@@ -20,12 +20,12 @@ import java.util.SortedMap;
  * nested objects. It holds the {@link SchemaField} it was made from, so that what is below the column is read from the
  * attribute and stays with the column when a query renames or copies it.
  * <p>
- * Having children says nothing about where the column's value comes from, so this is an interface: an index's parent is a
- * {@link NestedFieldAttribute} as the relation gives it and a {@link NestedReferenceAttribute} once a query renames or
- * copies it, and a dataset's is a {@link DatasetFieldAttribute}. What copies or rebuilds a column, or reads its children,
- * asks for a {@link NestedAttribute}.
+ * It is an interface because having children says nothing about what else a column is. A dataset's list or map is a
+ * {@link DatasetFieldAttribute}, and a rename or a copy of the parent of an index's nested objects is a
+ * {@link IndexNestedReference}. That parent as a relation gives it stays a {@link FieldAttribute}, whose field says what
+ * is below it. What copies or rebuilds a column asks for a {@link NestedAttribute}.
  */
-public sealed interface NestedAttribute permits NestedFieldAttribute, NestedReferenceAttribute, DatasetFieldAttribute {
+public sealed interface NestedAttribute permits IndexNestedReference, DatasetFieldAttribute {
 
     /** The field keeps its own name when the attribute is renamed. */
     SchemaField<?> field();

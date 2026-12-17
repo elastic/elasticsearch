@@ -25,7 +25,7 @@ import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * A {@link NestedAttribute} carries the field of its source. {@link DatasetFieldAttributeTests} covers a dataset's; these
- * use an index's, and what copies or rebuilds a column, which asks for the base class.
+ * use an index's, and what copies or rebuilds a column, which asks for the interface.
  */
 public class NestedAttributeTests extends ESTestCase {
 
@@ -57,12 +57,12 @@ public class NestedAttributeTests extends ESTestCase {
         return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
     }
 
-    private static NestedReferenceAttribute attribute(EsField field) {
-        return new NestedReferenceAttribute(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
+    private static IndexNestedReference attribute(EsField field) {
+        return new IndexNestedReference(Source.EMPTY, null, field.name(), field, field.name(), Nullability.TRUE, null, false);
     }
 
     public void testHoldsTheFieldOfItsSource() {
-        NestedReferenceAttribute items = attribute(ITEMS);
+        IndexNestedReference items = attribute(ITEMS);
         assertSame(ITEMS, items.field());
         assertThat(items.dataType(), equalTo(DataType.UNSUPPORTED));
         assertThat(items.field().children().get("qty").dataType(), equalTo(DataType.LONG));
@@ -70,9 +70,9 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** {@code RENAME items AS i} and {@code EVAL i = items}: the column's new name does not rename its field. */
     public void testACopyCarriesTheField() {
-        NestedReferenceAttribute items = attribute(ITEMS);
+        IndexNestedReference items = attribute(ITEMS);
         Attribute copy = new Alias(Source.EMPTY, "i", items).toAttribute();
-        assertThat(copy.getClass(), equalTo(NestedReferenceAttribute.class));
+        assertThat(copy.getClass(), equalTo(IndexNestedReference.class));
         assertThat(copy.name(), equalTo("i"));
         assertSame(ITEMS, ((NestedAttribute) copy).field());
         assertThat(((NestedAttribute) copy).field().name(), equalTo("items"));
@@ -97,7 +97,7 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     public void testCloneHelpersKeepTheField() {
-        NestedReferenceAttribute items = attribute(ITEMS);
+        IndexNestedReference items = attribute(ITEMS);
         assertSame(ITEMS, ((NestedAttribute) items.withName("renamed")).field());
         assertSame(ITEMS, ((NestedAttribute) items.withId(new NameId())).field());
         assertSame(ITEMS, ((NestedAttribute) items.withQualifier("q")).field());
@@ -106,7 +106,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** The output of a merge with one branch keeps the field; with several it is a plain reference, whatever the source. */
     public void testMergeOutputKeepsTheFieldOfOneBranchOnly() {
-        NestedReferenceAttribute items = attribute(ITEMS);
+        IndexNestedReference items = attribute(ITEMS);
         Attribute kept = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(), true).getFirst();
         assertSame(ITEMS, ((NestedAttribute) kept).field());
         Attribute dropped = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(), false).getFirst();
@@ -115,23 +115,20 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     public void testEqualsComparesTheField() {
-        NestedReferenceAttribute items = attribute(ITEMS);
+        IndexNestedReference items = attribute(ITEMS);
         EsField other = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
         assertEquals(items, items.withId(items.id()));
-        assertNotEquals(
-            items,
-            new NestedReferenceAttribute(Source.EMPTY, null, "items", other, "items", Nullability.TRUE, items.id(), false)
-        );
+        assertNotEquals(items, new IndexNestedReference(Source.EMPTY, null, "items", other, "items", Nullability.TRUE, items.id(), false));
         // the same field at another place in the source is another column
         assertNotEquals(
             items,
-            new NestedReferenceAttribute(Source.EMPTY, null, "items", ITEMS, "orders.items", Nullability.TRUE, items.id(), false)
+            new IndexNestedReference(Source.EMPTY, null, "items", ITEMS, "orders.items", Nullability.TRUE, items.id(), false)
         );
     }
 
     public void testWithDataTypeIsRefused() {
         Exception e = expectThrows(UnsupportedOperationException.class, () -> attribute(ITEMS).withDataType(DataType.KEYWORD));
-        assertThat(e.getMessage(), equalTo("NestedReferenceAttribute obtains its type from the contained EsField."));
+        assertThat(e.getMessage(), equalTo("IndexNestedReference obtains its type from the contained EsField."));
     }
 
     /**
@@ -157,7 +154,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** The children of a nested object below an object are named after the column, whatever its place in the index. */
     public void testChildrenOfANestedObjectBelowAnObject() {
-        NestedReferenceAttribute items = new NestedReferenceAttribute(
+        IndexNestedReference items = new IndexNestedReference(
             Source.EMPTY,
             null,
             "o",
@@ -183,6 +180,9 @@ public class NestedAttributeTests extends ESTestCase {
         SortedMap<String, List<Attribute>> children = attribute(field).children(Source.EMPTY);
         assertThat(children.get("n").getFirst().dataType(), equalTo(DataType.INTEGER));
         assertThat(children.get("shape").getFirst(), instanceOf(UnsupportedAttribute.class));
+        UnsupportedAttribute shape = (UnsupportedAttribute) children.get("shape").getFirst();
+        assertThat(shape.name(), equalTo("items.shape"));
+        assertTrue(shape.isAlwaysNull());
     }
 
     /** The path of a child is the key it is mapped under, also where the field's own name is something else. */
@@ -208,49 +208,9 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(attribute(field).children(Source.EMPTY).keySet(), contains("qty"));
     }
 
-    /** The parent as an index gives it is a field attribute, named by where it is in the index, and names its children after itself. */
-    public void testTheParentOfAnIndexIsAFieldAttributeWithTheSameChildren() {
-        NestedFieldAttribute items = new NestedFieldAttribute(
-            Source.EMPTY,
-            "orders",
-            null,
-            "orders.items",
-            ITEMS,
-            Nullability.TRUE,
-            null,
-            false
-        );
-        assertThat(items.sourcePath(), equalTo("orders.items"));
-        assertSame(ITEMS, items.field());
-        SortedMap<String, List<Attribute>> children = items.children(Source.EMPTY);
-        assertThat(children.keySet(), contains("dims.w", "note", "note.keyword", "qty", "sku"));
-        assertThat(children.get("qty").getFirst().name(), equalTo("orders.items.qty"));
-        assertThat(items.withId(new NameId()), instanceOf(NestedFieldAttribute.class));
-    }
-
-    /** A rename of the index's parent is a reference, as for any field, that keeps the field and where it is in the index. */
-    public void testACopyOfTheParentOfAnIndexIsAReferenceWithItsField() {
-        NestedFieldAttribute items = new NestedFieldAttribute(Source.EMPTY, null, null, "items", ITEMS, Nullability.TRUE, null, false);
-        Attribute copy = new Alias(Source.EMPTY, "i", items).toAttribute();
-        assertThat(copy.getClass(), equalTo(NestedReferenceAttribute.class));
-        assertThat(copy.name(), equalTo("i"));
-        assertSame(ITEMS, ((NestedReferenceAttribute) copy).field());
-        assertThat(((NestedReferenceAttribute) copy).sourcePath(), equalTo("items"));
-        assertThat(((NestedAttribute) copy).children(Source.EMPTY).keySet(), equalTo(items.children(Source.EMPTY).keySet()));
-    }
-
-    /** The output of a merge with one branch keeps the field of the index's parent too, as a reference. */
-    public void testMergeOutputOfTheParentOfAnIndex() {
-        NestedFieldAttribute items = new NestedFieldAttribute(Source.EMPTY, null, null, "items", ITEMS, Nullability.TRUE, null, false);
-        Attribute kept = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(), true).getFirst();
-        assertSame(ITEMS, ((NestedReferenceAttribute) kept).field());
-        Attribute dropped = Expressions.toReferenceAttributesPreservingIds(List.of(items), List.of(), false).getFirst();
-        assertThat(dropped.getClass(), equalTo(ReferenceAttribute.class));
-    }
-
     /** The type of a child is asked of the column, by the child's path, and is the same before and after a rename. */
     public void testChildType() {
-        NestedFieldAttribute items = new NestedFieldAttribute(Source.EMPTY, null, null, "items", ITEMS, Nullability.TRUE, null, false);
+        IndexNestedReference items = attribute(ITEMS);
         NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", items).toAttribute();
         for (NestedAttribute column : List.of(items, renamed)) {
             assertThat(column.childType("qty"), equalTo(DataType.LONG));

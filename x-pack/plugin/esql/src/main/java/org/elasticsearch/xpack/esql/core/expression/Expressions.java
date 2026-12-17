@@ -108,7 +108,6 @@ public final class Expressions {
                     exp.synthetic()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
-                case NestedFieldAttribute nf -> nf.copy(nf.source(), nf.name(), nf.nullable(), id, nf.synthetic());
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(
                     xa.source(),
                     xa.name(),

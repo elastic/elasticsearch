@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
+import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterApi;
@@ -52,6 +53,23 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     public void testEqMatchIsNeitherUseful() {
         BlockMetaData block = dictBlock(5, 5, 0L, 100L, true);
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);
+    }
+
+    public void testEqOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.eq(FilterApi.doubleColumn(COL), 5.0), block);
+        assertFalse("5.0 is a stored value, so the bloom cannot reject it whatever NaN rows are hidden", bloom[0]);
+    }
+
+    public void testInOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0, 7.0)), block);
+        assertFalse(bloom[0]);
+    }
+
+    public void testEqOnConstantColumnWithNullsStaysBloomUseful() {
+        BlockMetaData block = dictBlock(5, 5, 1L, 100L, true);
+        assertTrue(bloomUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block)[0]);
     }
 
     public void testEqMissIsNeitherUseful() {
@@ -252,6 +270,20 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     }
 
     // ----- helpers -----
+
+    private static BlockMetaData constantDoubleBlock(double value) {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(value, value);
+        stats.setNumNulls(0L);
+        return blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+    }
+
+    private static boolean[] bloomUseful(FilterPredicate pred, BlockMetaData block) {
+        boolean[] dictOut = new boolean[1];
+        boolean[] bloomOut = new boolean[1];
+        FilterLevelUsefulness.fill(pred, List.of(block), new boolean[] { true }, dictOut, bloomOut);
+        return bloomOut;
+    }
 
     private static void assertUseful(FilterPredicate pred, BlockMetaData block, boolean dict, boolean bloom) {
         boolean[] dictOut = new boolean[1];

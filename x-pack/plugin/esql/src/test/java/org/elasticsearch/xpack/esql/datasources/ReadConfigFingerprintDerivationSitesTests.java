@@ -89,7 +89,7 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
         ),
         new Site(
             RESOLVER,
-            "stampInferredReadConfig — of(entry.toAttributes(), NONE) on the inferred text rail",
+            "stampInferredReadConfig — of(entry.schema(), NONE) on the inferred text rail",
             Role.STAMP,
             "the HARVEST over the schema this entry was minted from; entry round-trip half pinned by "
                 + "testInferredEntryStampRoundTripsToTheHarvestFingerprint below; stamp presence and its forwarding "
@@ -216,9 +216,9 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
     }
 
     /**
-     * The pairing fixture this class owns: the inferred-rail STAMP derives from {@code entry.toAttributes()}, the
+     * The pairing fixture this class owns: the inferred-rail STAMP derives from {@code entry.schema()}, the
      * HARVEST derives from the schema the coordinator minted the entry FROM — two derivations of one identity that
-     * meet only at the serve gate. The entry round trip (attributes → column arrays → fresh attributes) must
+     * meet only at the serve gate. The entry round trip (minted fields → the entry's copy of them) must
      * preserve the fingerprint, or every inferred text entry goes permanently cold. The wire round trip is pinned
      * separately by {@code ReadConfigSymmetryTests}; this is the seam that test derived away.
      */
@@ -232,11 +232,11 @@ public class ReadConfigFingerprintDerivationSitesTests extends ESTestCase {
         SchemaCacheEntry entry = SchemaCacheEntry.from(minted, "csv", "s3://bucket/data.csv", Map.of(), Map.of());
 
         String harvestSide = ReadConfigFingerprint.of(minted, DeclaredReadSpec.NONE);
-        String stampSide = ReadConfigFingerprint.of(entry.toAttributes(), DeclaredReadSpec.NONE);
+        String stampSide = ReadConfigFingerprint.of(entry.schema(), DeclaredReadSpec.NONE);
 
         assertNotEquals(ReadConfigFingerprint.UNKNOWN, harvestSide);
         assertEquals(
-            "the inferred-rail stamp (entry.toAttributes()) and the harvest (the minted schema) must derive the same "
+            "the inferred-rail stamp (entry.schema()) and the harvest (the minted schema) must derive the same "
                 + "fingerprint — a disagreement serves nothing and re-scans forever",
             harvestSide,
             stampSide

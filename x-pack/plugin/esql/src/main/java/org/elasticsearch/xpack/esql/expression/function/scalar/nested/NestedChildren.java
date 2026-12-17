@@ -13,6 +13,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntVector;
@@ -228,7 +229,7 @@ public final class NestedChildren implements Releasable {
     private final ElementType[] types;
     /** Block 0 of each page the reader gives is the child documents and the child fields follow it. */
     private final int[] fieldsProjection;
-    /** Block 0 of each page {@link #read} loads is the parent positions and the child fields follow it. */
+    /** Block 0 of each page {@link #read} loads is the parent positions, the child fields follow it, and the child documents end it. */
     private final int[] readProjection;
     @Nullable
     private Buffers buffers;
@@ -245,13 +246,14 @@ public final class NestedChildren implements Releasable {
         this.reader = reader;
         this.types = types;
         this.fieldsProjection = IntStream.range(1, 1 + types.length).toArray();
-        this.readProjection = IntStream.range(1, 2 + types.length).toArray();
+        this.readProjection = IntStream.concat(IntStream.range(1, 2 + types.length), IntStream.of(0)).toArray();
     }
 
     /**
      * Reads the children of the parents at the positions of {@code parents} that are {@code included} and hands them, in
      * parent order, to {@code consumer} in pages of at most {@link #PAGE_SIZE} children. Block 0 of each page is an
-     * {@link IntVector} of each child's parent position, and the child fields follow it. Each page is released once
+     * {@link IntVector} of each child's parent position, the child fields follow it, and the last block is the {@link DocBlock} of
+     * the child documents, which a search of the children runs on. Each page is released once
      * {@code consumer} returns.
      */
     void read(DocVector parents, IntPredicate included, Consumer<Page> consumer) {

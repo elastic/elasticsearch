@@ -33,7 +33,6 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 import static org.hamcrest.Matchers.containsString;
@@ -116,30 +115,19 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * The context of every read. A format that needs more than the projection, the row limit, the read schema and the
-     * warning sink overrides this to add it, and must keep {@code batchSize}.
+     * The context of every read. A format that needs more than the projection, the row limit and the read schema
+     * overrides this to add it, and must keep {@code batchSize}.
      *
      * @param readSchema {@code null} unless a test passes one
-     * @param warnings   receives the read's warnings; some cases assert on them
      */
-    protected FormatReadContext readContext(
-        List<String> projection,
-        int rowLimit,
-        @Nullable List<DatasetField> readSchema,
-        Consumer<String> warnings,
-        int batchSize
-    ) {
+    protected FormatReadContext readContext(List<String> projection, int rowLimit, @Nullable List<DatasetField> readSchema, int batchSize) {
         return FormatReadContext.builder()
             .projectedColumns(projection)
             .batchSize(batchSize)
             .rowLimit(rowLimit)
             .readSchema(readSchema)
-            .informationalWarningSink(warnings)
             .build();
     }
-
-    /** The warnings of every read of this test, in order. */
-    private final List<String> warnings = new ArrayList<>();
 
     /** A block factory that charges no breaker, for formats that need one. */
     protected static BlockFactory blockFactory() {
@@ -451,9 +439,26 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     public void testAColumnThatIsNotAListOfStructsIsRefused() throws IOException {
-        DatasetField listOfLongs = DatasetField.list("items", true, DatasetField.value(DatasetField.ELEMENT_NAME, DataType.LONG, true));
+        DatasetField listOfLongs = DatasetField.list("items", true, DatasetField.value("element", DataType.LONG, true));
         try (FormatReader reader = newReader()) {
             expectThrows(IllegalArgumentException.class, () -> reader.withExpansion(List.of(listOfLongs)));
+        }
+    }
+
+    public void testAnElementFieldThatIsAListIsRefused() throws IOException {
+        DatasetField tags = DatasetField.list("tags", true, DatasetField.value("element", DataType.KEYWORD, true));
+        DatasetField column = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("tags", tags)));
+        try (FormatReader reader = newReader()) {
+            expectThrows(IllegalArgumentException.class, () -> reader.withExpansion(List.of(column)));
+        }
+    }
+
+    public void testTwoElementFieldsOfOnePathAreRefused() throws IOException {
+        DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
+        DatasetField dotted = DatasetField.value("a.b", DataType.LONG, true);
+        DatasetField column = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("a", a, "a.b", dotted)));
+        try (FormatReader reader = newReader()) {
+            expectThrows(IllegalArgumentException.class, () -> reader.withExpansion(List.of(column)));
         }
     }
 
@@ -512,7 +517,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         @Nullable List<DatasetField> readSchema
     ) throws IOException {
         int batchSize = randomIntBetween(1, 3);
-        return read(reader, file, projection, readContext(projection, rowLimit, readSchema, warnings::add, batchSize), size -> {});
+        return read(reader, file, projection, readContext(projection, rowLimit, readSchema, batchSize), size -> {});
     }
 
     /** Like {@link #read(FormatReader, StorageObject, List, int)}, with a fixed batch size. Each page's size goes to {@code pageSizes}. */
@@ -524,7 +529,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         int batchSize,
         IntConsumer pageSizes
     ) throws IOException {
-        return read(reader, file, projection, readContext(projection, rowLimit, null, warnings::add, batchSize), pageSizes);
+        return read(reader, file, projection, readContext(projection, rowLimit, null, batchSize), pageSizes);
     }
 
     private static List<List<Object>> read(

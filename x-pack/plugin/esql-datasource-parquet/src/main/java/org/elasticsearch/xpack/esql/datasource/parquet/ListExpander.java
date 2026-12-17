@@ -69,7 +69,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */

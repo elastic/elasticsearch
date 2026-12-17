@@ -40,8 +40,6 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final ReadAheadPages pages;
     private final ColumnDescriptor descriptor;
-    private final String name;
-    private final String fileLocation;
     private final long totalLevels;
     private long levelsRead;
 
@@ -54,19 +52,10 @@ final class ChildPageReader implements PageReader, Releasable {
     private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
 
     /** @param missing what the definition levels of each page say of the list and its element; closed with this */
-    ChildPageReader(
-        PageReader pages,
-        ColumnDescriptor descriptor,
-        String name,
-        String fileLocation,
-        CircuitBreaker breaker,
-        MissingElements missing
-    ) {
+    ChildPageReader(PageReader pages, ColumnDescriptor descriptor, String name, CircuitBreaker breaker, MissingElements missing) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         this.pages = ReadAheadPages.of(pages);
         this.descriptor = descriptor;
-        this.name = name;
-        this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
@@ -148,7 +137,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 default -> throw new IllegalArgumentException("Unexpected page type: " + page.getClass().getName());
             };
         } catch (IOException | IllegalArgumentException e) {
-            throw ParquetReadFailures.wrap(e, "Failed to read the levels of [" + name + "] in [" + fileLocation + "]");
+            throw ParquetReadFailures.wrap(e, "Failed to read the levels");
         }
     }
 

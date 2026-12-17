@@ -168,6 +168,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
+    /** Which rows of the current batch a value that could not be converted dropped. */
+    private final IntPredicate failedRow;
     private final ColumnInfo[] columnInfos;
     private final RowEmitter emitter;
     /** The rows of the current row group; between row groups, those of none. */
@@ -4706,9 +4708,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
         return result;
     }
-
-    /** Which rows of the current batch a value that could not be converted dropped. */
-    private final IntPredicate failedRow;
 
     /** Both paths open the batch with beginBatch, so the count is this batch's. */
     private int failedRows() {

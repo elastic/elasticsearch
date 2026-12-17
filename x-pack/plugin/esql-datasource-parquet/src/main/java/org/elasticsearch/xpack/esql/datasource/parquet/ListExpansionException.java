@@ -12,7 +12,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
  * {@link ParquetReadFailures#wrap} gives it back as it is: whichever call of the read finds the damage, the failure is the
  * same.
  */
-final class ListExpansionException extends IllegalArgumentException {
+final class ListExpansionException extends IllegalArgumentException implements ParquetReadFailures.Placed {
     ListExpansionException(String message, IllegalArgumentException cause) {
         super(message, cause);
     }

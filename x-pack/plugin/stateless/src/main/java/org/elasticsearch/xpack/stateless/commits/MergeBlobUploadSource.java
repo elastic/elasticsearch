@@ -13,6 +13,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.core.AbstractRefCounted;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 
@@ -124,14 +125,7 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
 
     @Override
     public InputStream openStream() throws IOException {
-        acquire();
-        try {
-            abortGuard.check();
-            return new ReleasingInputStream(slices.openStream());
-        } catch (Exception e) {
-            decRef();
-            throw e;
-        }
+        return openWithReference(slices::openStream);
     }
 
     @Override
@@ -142,14 +136,7 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
     @Override
     public InputStream openRangedStream(long offset, long length) throws IOException {
         assert offset >= 0 && length >= 0 && offset + length <= length() : "invalid range [" + offset + ", " + length + "]";
-        acquire();
-        try {
-            abortGuard.check();
-            return new ReleasingInputStream(slices.openRange(offset, length));
-        } catch (Exception e) {
-            decRef();
-            throw e;
-        }
+        return openWithReference(() -> slices.openRange(offset, length));
     }
 
     @Override
@@ -160,6 +147,21 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
             slices.writeRange(offset, length, output);
         } finally {
             decRef();
+        }
+    }
+
+    private InputStream openWithReference(CheckedSupplier<InputStream, IOException> opener) throws IOException {
+        acquire();
+        boolean success = false;
+        try {
+            abortGuard.check();
+            final var stream = new ReleasingInputStream(opener.get());
+            success = true;
+            return stream;
+        } finally {
+            if (success == false) {
+                decRef();
+            }
         }
     }
 

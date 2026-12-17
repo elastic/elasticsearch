@@ -91,6 +91,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
+import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -318,6 +319,55 @@ public class ParquetListExpandTests extends ESTestCase {
             assertThat(given, containsString(id == 0 ? "[-5]" : "[-6]"));
             assertThat(given, not(containsString(id == 0 ? "[-6]" : "[-5]")));
         }
+    }
+
+    private static final String TIMES = "message m { optional int32 id; optional group items (LIST) { repeated group list {"
+        + " optional group element { optional int64 t (TIMESTAMP(MICROS,true)); optional int64 u (TIMESTAMP(MICROS,true)); } } } }";
+    private static final DatasetField T = DatasetField.value("t", DataType.DATE_NANOS, true);
+    private static final DatasetField U = DatasetField.value("u", DataType.DATE_NANOS, true);
+    /** Microseconds that do not fit in nanoseconds, which the read gives as null with a warning. */
+    private static final long OUT_OF_RANGE = Long.MAX_VALUE / 2;
+
+    /** A file of {@link #TIMES} whose row {@code i} has {@code lengths[i]} elements, with the times {@code time} gives a row. */
+    private byte[] writeTimes(int[] lengths, IntToLongFunction time) throws IOException {
+        return writeSchema(TIMES, lengths.length, 100, (g, i) -> {
+            g.add("id", i);
+            Group items = g.addGroup("items");
+            for (int e = 0; e < lengths[i]; e++) {
+                Group element = items.addGroup("list").addGroup("element");
+                element.add("t", time.applyAsLong(i));
+                element.add("u", time.applyAsLong(i));
+            }
+        });
+    }
+
+    /** A value that the read warns about while it decodes it, in a row that the filter drops, gives no warning. */
+    public void testNoWarningForAValueOutOfRangeInAFilteredRow() throws IOException {
+        int[] lengths = new int[20];
+        Arrays.fill(lengths, 1);
+        byte[] file = writeTimes(lengths, i -> i == 5 ? OUT_OF_RANGE : 1_000L * i);
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.t", "items.u"), 100).build();
+        assertEquals(20, read(reader(T, U), storage(file), ctx).size());
+        assertThat(String.join(";", warnings), containsString("column [items.t]: timestamps outside"));
+        // Rows 0 to 2 and 10 to 12: enough of the batch, in two runs, for a child to be decoded whole and then filtered.
+        Expression kept = new Or(Source.EMPTY, idIn(0, 3), idIn(10, 13));
+        warnings.clear();
+        assertEquals(6, read(reader(T, U).withPushedFilter(new ParquetPushedExpressions(List.of(kept))), storage(file), ctx).size());
+        assertEquals(List.of(), warnings);
+    }
+
+    /** A damaged list fails the read before a value is decoded, so the read does not warn about a value of such a file. */
+    public void testDamagedListFailsBeforeAValueWarns() throws IOException {
+        byte[] base = writeTimes(new int[] { 1, 2, 3 }, i -> i == 0 ? OUT_OF_RANGE : 1_000L);
+        byte[] donor = writeTimes(new int[] { 1, 3, 2 }, i -> i == 0 ? OUT_OF_RANGE : 1_000L);
+        byte[] file = spliceLeaf(base, donor, "u");
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.t", "items.u"), 100).build();
+        Exception e = expectThrows(ListExpansionException.class, () -> read(reader(T, U), storage(file), ctx));
+        assertThat(e.getMessage(), containsString("have different numbers of elements in row [2]"));
+        assertEquals(List.of(), warnings);
+        // The values are read where the list is whole.
+        assertEquals(6, read(reader(T, U), storage(base), ctx).size());
+        assertThat(String.join(";", warnings), containsString("column [items.t]: timestamps outside"));
     }
 
     /** Rows that a filter rejects are no errors, however few errors are allowed. */

@@ -5492,6 +5492,12 @@ public class EsqlCapabilities {
          */
         FIX_SCORE_FILTER_PUSHDOWN,
 
+        /**
+         * CHANGE_POINT uses the input grouping column even when an output alias shadows it.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/148617">#148617</a>.
+         */
+        FIX_CHANGE_POINT_GROUPING_SHADOW,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

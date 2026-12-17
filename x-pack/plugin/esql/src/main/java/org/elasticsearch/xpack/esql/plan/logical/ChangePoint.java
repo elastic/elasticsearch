@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.SupportsObservabilityTier;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -154,7 +155,7 @@ public class ChangePoint extends UnaryPlan
             && Objects.equals(groupings, ((ChangePoint) other).groupings);
     }
 
-    private List<Order> orders() {
+    private List<Order> orders(List<Expression> groupings) {
         var keyOrder = new Order(source(), key, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
         if (groupings.isEmpty()) {
             return List.of(keyOrder);
@@ -169,18 +170,32 @@ public class ChangePoint extends UnaryPlan
 
     @Override
     public LogicalPlan surrogate() {
-        OrderBy orderBy = new OrderBy(source(), child(), orders());
+        var inputGroupings = new ArrayList<>(groupings);
+        var savedGroupings = new ArrayList<Alias>();
+        for (int i = 0; i < groupings.size(); i++) {
+            Expression grouping = groupings.get(i);
+            if (grouping.references().stream().anyMatch(a -> a.name().equals(targetType.name()) || a.name().equals(targetPvalue.name()))) {
+                // The output limit still groups by the input value when CHANGE_POINT shadows a grouping column.
+                String name = Attribute.rawTemporaryName("change_point_group", targetType.id().toString(), Integer.toString(i));
+                var savedGrouping = new Alias(grouping.source(), name, grouping, null, true);
+                savedGroupings.add(savedGrouping);
+                inputGroupings.set(i, savedGrouping.toAttribute());
+            }
+        }
+        LogicalPlan input = savedGroupings.isEmpty() ? child() : new Eval(source(), child(), savedGroupings);
+        OrderBy orderBy = new OrderBy(source(), input, orders(inputGroupings));
         Literal limitPlusOne = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT + 1, DataType.INTEGER);
         Literal limitExact = new Literal(Source.EMPTY, ChangePointOperator.INPUT_VALUE_COUNT_LIMIT, DataType.INTEGER);
         // The first Limit of N+1 data points is necessary to generate a possible warning.
         LogicalPlan limited = groupings.isEmpty()
             ? new Limit(source(), limitPlusOne, orderBy)
-            : new LimitBy(source(), limitPlusOne, orderBy, groupings);
-        ChangePoint changePoint = new ChangePoint(source(), limited, value, key, targetType, targetPvalue, groupings);
+            : new LimitBy(source(), limitPlusOne, orderBy, inputGroupings);
+        ChangePoint changePoint = new ChangePoint(source(), limited, value, key, targetType, targetPvalue, inputGroupings);
         // The second Limit of N data points is to truncate the output.
-        return groupings.isEmpty()
+        LogicalPlan result = groupings.isEmpty()
             ? new Limit(source(), limitExact, changePoint)
-            : new LimitBy(source(), limitExact, changePoint, groupings);
+            : new LimitBy(source(), limitExact, changePoint, inputGroupings);
+        return savedGroupings.isEmpty() ? result : new Project(source(), result, output());
     }
 
     @Override

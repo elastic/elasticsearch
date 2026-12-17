@@ -355,16 +355,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsRemoteOnlyMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166258
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166260
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -561,10 +551,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
-- class: org.elasticsearch.escf.EscfEncoderMapTests
-  tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170276
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest
@@ -575,27 +561,6 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
   issue: https://github.com/elastic/elasticsearch/issues/168351
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testRequestFilterOnDatasetAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170367
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testExternalSourceWireCompatibilityInBothDirections
-  issue: https://github.com/elastic/elasticsearch/issues/170370
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testDatasetSchemaAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170377
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -636,3 +601,8 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
+- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFirstErrorAbortsHangingSiblingSegmentStreams
+  issue: https://github.com/elastic/elasticsearch/issues/170784

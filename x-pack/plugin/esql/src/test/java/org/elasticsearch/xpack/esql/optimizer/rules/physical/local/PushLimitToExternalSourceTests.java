@@ -14,9 +14,12 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -25,6 +28,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class PushLimitToExternalSourceTests extends ESTestCase {
@@ -41,6 +45,44 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
         assertThat(resultLimit.child(), instanceOf(ExternalSourceExec.class));
         ExternalSourceExec resultExt = (ExternalSourceExec) resultLimit.child();
         assertEquals(10, resultExt.pushedLimit());
+    }
+
+    /**
+     * A scan that expands a column still takes the limit and keeps the column. The pushed limit counts file rows, and the
+     * limit also stays above the scan.
+     */
+    public void testLimitPushedToAScanThatExpandsAColumn() {
+        List<Attribute> attrs = List.of(
+            new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER),
+            new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG)
+        );
+        DatasetField items = itemsWithQty(DataType.LONG);
+        ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
+            .withExpandedColumns(List.of(items));
+
+        LimitExec result = (LimitExec) applyRule(new LimitExec(Source.EMPTY, ext, literal(10), null));
+
+        ExternalSourceExec resultExt = (ExternalSourceExec) result.child();
+        assertEquals(10, resultExt.pushedLimit());
+        assertEquals(List.of(items), resultExt.expandedColumns());
+    }
+
+    /**
+     * A filter on an element field, such as {@code items.qty}, stays above the scan. It can drop any number of the scan's
+     * rows. So the limit stays above the filter. Pushed into the scan, it would stop the read after that many file rows,
+     * before the filter found that many matches. The rule behaves the same with or without a column to expand.
+     */
+    public void testLimitNotPushedPastAFilterAboveAScanThatExpandsAColumn() {
+        ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
+        List<Attribute> attrs = List.of(new ReferenceAttribute(Source.EMPTY, "x", DataType.INTEGER), qty);
+        DatasetField items = itemsWithQty(DataType.LONG);
+        ExternalSourceExec ext = new ExternalSourceExec(Source.EMPTY, "file:///test.parquet", "parquet", attrs, Map.of(), Map.of(), null)
+            .withExpandedColumns(List.of(items));
+        FilterExec filter = new FilterExec(Source.EMPTY, ext, new IsNotNull(Source.EMPTY, qty));
+        LimitExec limit = new LimitExec(Source.EMPTY, filter, literal(10), null);
+
+        assertSame(limit, applyRule(limit));
+        assertEquals(FormatReader.NO_LIMIT, ext.pushedLimit());
     }
 
     public void testLimitNotPushedToNonExternalSource() {

@@ -40,6 +40,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -66,6 +68,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
 
 public class SplitDiscoveryPhaseTests extends ESTestCase {
 
@@ -1285,7 +1289,80 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(fileList, discovered.fileList());
     }
 
+    /**
+     * No file has a column {@code items.qty}. For a top-level column, a filter on it lets discovery skip every file. Under
+     * the column to expand {@code items}, it is an element field, so no file is skipped.
+     */
+    public void testFilterBelowAnExpandedColumnSkipsNoFiles() {
+        FileList fileList = createFileList(3);
+        Attribute id = fieldAttr("id", DataType.LONG);
+        Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap = new HashMap<>();
+        for (int file = 0; file < fileList.fileCount(); file++) {
+            ExternalSchema fileSchema = new ExternalSchema(List.of(DatasetField.value("id", DataType.LONG, true)));
+            schemaMap.put(fileList.path(file), new SchemaReconciliation.FileSchemaInfo(fileSchema, null, null));
+        }
+        ExternalSourceExec exec = createExternalSourceExec(fileList, "parquet").withAttributes(List.of(id, qty)).withSchemaMap(schemaMap);
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(new FileSplitProvider()));
+
+        Expression equals = new Equals(SRC, qty, new Literal(SRC, 1, DataType.INTEGER));
+        for (Expression filter : List.of(equals, new IsNotNull(SRC, qty))) {
+            assertEquals("skipped without the column to expand", 0, splitsUnder(filter, exec, factories));
+        }
+        for (Expression filter : List.of(equals, new IsNotNull(SRC, qty), new IsNull(SRC, qty))) {
+            assertEquals(filter.toString(), 3, splitsUnder(filter, exec.withExpandedColumns(List.of(ITEMS)), factories));
+        }
+    }
+
+    /**
+     * The row budget for discovery counts file rows. A limit right above the scan reaches discovery. A filter between the
+     * limit and the scan can drop any number of rows, so then the budget does not reach discovery. This is the same with or
+     * without a column to expand.
+     */
+    public void testRowBudgetForAScanThatExpandsAColumn() {
+        Attribute id = fieldAttr("id", DataType.INTEGER);
+        Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
+        ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "parquet").withAttributes(List.of(id, qty))
+            .withExpandedColumns(List.of(ITEMS));
+        Literal ten = new Literal(SRC, 10, DataType.INTEGER);
+
+        RecordingSplitProvider unfiltered = new RecordingSplitProvider();
+        SplitDiscoveryPhase.resolveExternalSplits(new LimitExec(SRC, exec, ten, null), Map.of("parquet", testFactory(unfiltered)));
+        assertEquals(10, unfiltered.lastContext.rowLimit());
+
+        RecordingSplitProvider filtered = new RecordingSplitProvider();
+        FilterExec filter = new FilterExec(SRC, exec, new IsNotNull(SRC, qty));
+        SplitDiscoveryPhase.resolveExternalSplits(new LimitExec(SRC, filter, ten, null), Map.of("parquet", testFactory(filtered)));
+        assertEquals(FormatReader.NO_LIMIT, filtered.lastContext.rowLimit());
+    }
+
+    public void testOnlyFileColumnsReachDiscoveryWhenAColumnIsExpanded() {
+        Attribute id = fieldAttr("id", DataType.INTEGER);
+        Attribute qty = fieldAttr("items.qty", DataType.INTEGER);
+        Expression onId = new Equals(SRC, id, new Literal(SRC, 1, DataType.INTEGER));
+        Expression onQty = new Equals(SRC, qty, new Literal(SRC, 2, DataType.INTEGER));
+        ExternalSourceExec exec = createExternalSourceExec(createFileList(1), "parquet").withAttributes(List.of(id, qty))
+            .withPruningConditions(List.of(onId, onQty))
+            .withExpandedColumns(List.of(ITEMS));
+
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+        SplitDiscoveryPhase.resolveExternalSplits(
+            new FilterExec(SRC, exec, new And(SRC, onId, onQty)),
+            Map.of("parquet", testFactory(recorder))
+        );
+
+        assertEquals(List.of(onId), recorder.lastContext.filePruningHints());
+        assertEquals(List.of(onId), recorder.lastContext.filterHints());
+    }
+
     // -- helpers --
+
+    private static final DatasetField ITEMS = itemsWithQty(DataType.INTEGER);
+
+    private static int splitsUnder(Expression filter, ExternalSourceExec exec, Map<String, ExternalSourceFactory> factories) {
+        FilterExec resolved = (FilterExec) SplitDiscoveryPhase.resolveExternalSplits(new FilterExec(SRC, exec, filter), factories);
+        return ((ExternalSourceExec) resolved.child()).splits().size();
+    }
 
     private static FileList createFileList(int fileCount) {
         List<StorageEntry> entries = new ArrayList<>();

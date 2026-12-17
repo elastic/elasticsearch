@@ -972,13 +972,19 @@ public final class SplitDiscoveryPhase {
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
         ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
 
+        // Fields below a column to expand, such as items.qty, bind no filter. No file lists them as columns, so a filter on
+        // one would make every file look as if it lacked the field, and skip it.
+        List<Attribute> bindable = exec.expandedColumns().isEmpty()
+            ? exec.output()
+            : exec.output().stream().filter(a -> exec.isBelowExpandedColumns(a.name()) == false).toList();
+
         // Bind filter hints to the relation's output by NameId, not by name. A downstream EVAL/DISSECT/GROK/ENRICH can
         // introduce an attribute that SHARES A NAME with a partition column (e.g. `EVAL year = ...`) whose filter
         // `PushDownAndCombineFilters` may leave above the generating node and thus in ancestorFilters. Pruning by the
         // path partition value for such a row-derived column produces silently wrong answers. Keeping only conjuncts
         // whose every attribute reference resolves by id into exec.output() drops those shadowing filters; the split
         // provider's per-file matcher then sees only genuine partition/data-column predicates.
-        List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, exec.output());
+        List<Expression> boundFilters = filtersBoundToOutput(ancestorFilters, bindable);
         Set<String> metadataColumnNames = ExternalMetadataColumns.metadataNames(exec.output());
 
         return new SplitDiscoveryContext(
@@ -1011,7 +1017,7 @@ public final class SplitDiscoveryPhase {
             null,
             traversal.pagedListing(),
             traversal.reducingScan(),
-            boundPruningConditions(exec.pruningConditions(), exec.output())
+            boundPruningConditions(exec.pruningConditions(), bindable)
         );
     }
 

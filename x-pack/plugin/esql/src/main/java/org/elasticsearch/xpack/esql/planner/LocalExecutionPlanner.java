@@ -2725,14 +2725,6 @@ public class LocalExecutionPlanner {
         // have run.
         Federation.ensureEnabled(settings);
 
-        if (externalSource.expandedColumns().isEmpty() == false) {
-            // No reader learns of the columns to expand yet. A read would return one row per file row instead of one row
-            // per element.
-            throw new IllegalStateException(
-                "cannot read a scan that expands " + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
-            );
-        }
-
         Layout.Builder layout = new Layout.Builder();
         layout.append(externalSource.output());
 
@@ -2747,14 +2739,25 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            if (externalSource.expandedColumns().isEmpty() == false) {
+                throw new IllegalArgumentException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2764,7 +2767,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. Columns to expand still reach the
+        // reader through expandedColumns below, so the read still gives one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
@@ -2843,6 +2847,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

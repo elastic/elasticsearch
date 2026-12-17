@@ -120,6 +120,11 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         AttributeMap<Attribute> aliasReplacedBy = info.aliasReplacedBy();
         Expression filterCondition = info.filterCondition();
 
+        // A scan that expands returns element rows. The statistics count file rows and know nothing of element fields.
+        if (externalExec.expandedColumns().isEmpty() == false) {
+            return aggregateExec;
+        }
+
         // Consulting the format's implicit-nulls declaration requires the registry. Honor the
         // ExternalOptimizerContext.NONE contract — treat a missing registry as "no information" and bail.
         // (A NONE context never carries an ExternalSourceExec today, but bailing keeps the rule and the

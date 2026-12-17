@@ -1,0 +1,6 @@
+ProjectExec[[question{r}#0]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[question{r}#0],false]
+    \_ProjectExec[[question{r}#0]]
+      \_LimitExec[1000[INTEGER],50]
+        \_ExternalSourceExec[dns.parquet][parquet][filter=NestedFilter[predicates=[NESTED_ANY(answers, STARTS_WITH(answers.name, "alpha") AND ENDS_WITH(answers.type, "NAME"))]]][limit=1000][dataset=dns][question{r}#0]

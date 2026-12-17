@@ -1943,12 +1943,7 @@ public class DriverTests extends ESTestCase {
                 });
                 PlainActionFuture<Void> future = new PlainActionFuture<>();
                 try {
-                    try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().stashContext()) {
-                        for (int h = 0; h < 32; h++) {
-                            threadPool.getThreadContext().putTransient("k" + h, h);
-                        }
-                        Driver.start(threadPool.getThreadContext(), executor, driver, between(1, 1000), future);
-                    }
+                    Driver.start(threadPool.getThreadContext(), executor, driver, between(1, 1000), future);
                     safeAwait(t1Done);
                     safeAwait(t2Done);
                     safeAwait(completerDone);

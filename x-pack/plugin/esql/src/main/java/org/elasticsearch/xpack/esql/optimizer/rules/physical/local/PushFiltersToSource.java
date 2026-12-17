@@ -28,7 +28,9 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
@@ -263,6 +265,80 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
      * @return the optimized plan
      */
     private static PhysicalPlan planFilterExecForExternalSource(
+        FilterExec filterExec,
+        ExternalSourceExec externalExec,
+        LocalPhysicalOptimizerContext ctx
+    ) {
+        PhysicalPlan planned = pushFiltersToExternalSource(filterExec, externalExec, ctx);
+        checkNestedPredicatesRun(filterExec, externalExec, planned, ctx);
+        return planned;
+    }
+
+    /**
+     * A bound {@code NESTED_ANY} over a dataset runs nowhere but in the reader, so one this {@code FilterExec} keeps because
+     * the source did not take it, or one it drops without reaching a reader that runs it, is refused rather than left to
+     * return every row. Only a {@code FilterExec} directly over the source is seen here, the one shape this rule plans.
+     */
+    private static void checkNestedPredicatesRun(
+        FilterExec filterExec,
+        ExternalSourceExec externalExec,
+        PhysicalPlan planned,
+        LocalPhysicalOptimizerContext ctx
+    ) {
+        List<Expression> nested = splitAnd(filterExec.condition()).stream()
+            .filter(conjunct -> conjunct.anyMatch(NestedPredicate.class::isInstance))
+            .toList();
+        if (nested.isEmpty()) {
+            return;
+        }
+        List<Expression> kept = planned instanceof FilterExec filter ? splitAnd(filter.condition()) : List.of();
+        for (Expression conjunct : nested) {
+            if (kept.contains(conjunct)) {
+                throw new IllegalArgumentException(
+                    "NESTED_ANY over [" + pathOf(conjunct) + "] cannot be pushed to the [" + externalExec.sourceType() + "] source"
+                );
+            }
+        }
+        FormatReader formatReader = resolveFormatReader(externalExec.sourceType(), ctx);
+        if (formatReader == null || formatReader.appliesNestedPredicates() == false) {
+            throw new IllegalArgumentException(
+                "the [" + externalExec.sourceType() + "] source does not run the predicates its pushdown took"
+            );
+        }
+        // A filter does not carry a predicate it was not given, so the count has to reach the number dropped.
+        if (nestedPredicateCount(plannedSource(planned)) < nested.size()) {
+            throw new IllegalArgumentException(
+                "the ["
+                    + externalExec.sourceType()
+                    + "] pushdown dropped NESTED_ANY over ["
+                    + pathOf(nested.getFirst())
+                    + "] from the plan without putting it on its filter"
+            );
+        }
+    }
+
+    @Nullable
+    private static ExternalSourceExec plannedSource(PhysicalPlan planned) {
+        if (planned instanceof ExternalSourceExec source) {
+            return source;
+        }
+        return planned instanceof FilterExec filter && filter.child() instanceof ExternalSourceExec source ? source : null;
+    }
+
+    private static int nestedPredicateCount(@Nullable ExternalSourceExec source) {
+        if (source != null && source.pushedFilter() instanceof NestedPredicateFilter nestedFilter) {
+            return nestedFilter.nestedPredicateCount();
+        }
+        return 0;
+    }
+
+    private static String pathOf(Expression conjunct) {
+        List<String> paths = new ArrayList<>(1);
+        conjunct.forEachDown(NestedPredicate.class, predicate -> paths.add(predicate.path()));
+        return paths.getFirst();
+    }
+
+    private static PhysicalPlan pushFiltersToExternalSource(
         FilterExec filterExec,
         ExternalSourceExec externalExec,
         LocalPhysicalOptimizerContext ctx

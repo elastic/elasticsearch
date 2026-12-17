@@ -265,15 +265,17 @@ public class ExternalSourceExecTests extends ESTestCase {
 
     /** A column below another column to expand is one of its element fields, which the reader expands inside that one. */
     public void testNoExpandedColumnIsBelowAnother() {
-        DatasetField inner = listOfStructs("items.qty", "x", DataType.LONG);
+        // Each column on its own would pass: every element field has a column, and neither column to expand is one
+        DatasetField inner = listOfStructs("items.sub", "x", DataType.LONG);
         ExternalSourceExec scan = plainScan().withAttributes(
-            List.of(field("items.qty", DataType.LONG), field("items.qty.x", DataType.LONG))
+            List.of(field("items.qty", DataType.LONG), field("items.sub.x", DataType.LONG))
         );
+        assertEquals(List.of(inner), scan.withExpandedColumns(List.of(inner)).expandedColumns());
         for (List<DatasetField> columns : List.of(List.of(ITEMS, inner), List.of(inner, ITEMS))) {
             IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.withExpandedColumns(columns));
             assertEquals(
                 columns.toString(),
-                "a scan cannot expand [items.qty], which is below [items] that it also expands",
+                "a scan cannot expand [items.sub], which is below [items] that it also expands",
                 e.getMessage()
             );
         }

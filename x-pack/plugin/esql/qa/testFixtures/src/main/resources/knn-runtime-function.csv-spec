@@ -410,3 +410,23 @@ id:integer | _score:double
 0          | 0.0
 1          | 0.0
 ;
+
+// The vector of id 5 is below the similarity threshold, so knn does not match it and adds nothing to its score. The
+// OR keeps the row through its other side.
+knnRuntimeSimilarityThresholdUnderOrWithScore
+required_capability: knn_runtime_field
+required_capability: fix_runtime_knn_score_similarity_threshold
+
+FROM knn_hex_vectors METADATA _score
+| EVAL dv = to_dense_vector(emb_hex)
+| WHERE knn(dv, [64, 0, 0], {"similarity": 0.6}) OR id == 5
+| SORT id ASC
+| KEEP id, _score
+;
+
+id:integer | _score:double
+0          | 1.0
+3          | 0.8535534143447876
+4          | 0.9456390142440796
+5          | 0.0
+;

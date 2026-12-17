@@ -225,8 +225,12 @@ public class MlAssignmentNotifierTests extends ESTestCase {
         when(clock.instant()).thenReturn(firstEventInstant);
         notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous));
 
-        final MockLog log = MockLog.capture(MlAssignmentNotifier.class);
-        log.addExpectation(
+        // Force an event in the future that will trigger a warning message
+        final Instant secondEventInstant = firstEventInstant.plus(MlAssignmentNotifier.LONG_TIME_UNASSIGNED_INTERVAL).plusSeconds(1);
+        when(clock.instant()).thenReturn(secondEventInstant);
+        MockLog.assertThatLogger(
+            () -> notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous)),
+            MlAssignmentNotifier.class,
             new MockLog.PatternSeenEventExpectation(
                 "expect-warning-log",
                 MlAssignmentNotifier.class.getName(),
@@ -234,13 +238,6 @@ public class MlAssignmentNotifierTests extends ESTestCase {
                 Pattern.quote("In project [" + projectId + "] ML persistent tasks unassigned for a long time [") + ".*"
             )
         );
-
-        // Force an event in the future that will trigger a warning message
-        final Instant secondEventInstant = firstEventInstant.plus(MlAssignmentNotifier.LONG_TIME_UNASSIGNED_INTERVAL).plusSeconds(1);
-        when(clock.instant()).thenReturn(secondEventInstant);
-        notifier.clusterChanged(new ClusterChangedEvent("_test", newState, previous));
-
-        log.assertAllExpectationsMatched();
     }
 
     public void testClusterChanged_noPersistentTaskChanges() {

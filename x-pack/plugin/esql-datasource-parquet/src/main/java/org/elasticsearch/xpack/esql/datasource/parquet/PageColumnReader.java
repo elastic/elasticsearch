@@ -167,7 +167,7 @@ final class PageColumnReader implements Releasable {
     @Nullable
     private IntegerDictionaryIds lastIds;
 
-    private final DefinitionLevelDecoder defDecoder;
+    private final DefinitionLevelDecoder defDecoder = new DefinitionLevelDecoder();
     private final PlainValueDecoder plainDecoder = new PlainValueDecoder();
     private final DictionaryValueDecoder dictDecoder = new DictionaryValueDecoder();
     private ValuesReader fallbackReader;
@@ -219,19 +219,14 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
-        this(
-            pageReader,
-            descriptor,
-            info,
-            String.join(".", descriptor.getPath()),
-            rowRanges,
-            coercionWarnings,
-            informationalWarningSink,
-            new DefinitionLevelDecoder()
-        );
+        this(pageReader, descriptor, info, String.join(".", descriptor.getPath()), rowRanges, coercionWarnings, informationalWarningSink);
     }
 
-    /** A reader of a child of a list, named as a query names it. */
+    /**
+     * A reader of a child of a list, named as a query names it. It takes any definition level from the maximum on for a
+     * value, so the {@link ChildPageReader} it reads from has to be given a {@link MissingElements}, which refuses a level
+     * above the maximum.
+     */
     static PageColumnReader ofListChild(
         PageReader pageReader,
         ColumnDescriptor descriptor,
@@ -242,8 +237,7 @@ final class PageColumnReader implements Releasable {
     ) {
         assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
         assert descriptor.getMaxRepetitionLevel() <= 1 : name + " is below an inner list, so its values are not one per entry";
-        DefinitionLevelDecoder levels = new DefinitionLevelDecoder();
-        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, levels);
+        return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink);
     }
 
     private PageColumnReader(
@@ -253,10 +247,8 @@ final class PageColumnReader implements Releasable {
         String name,
         @Nullable RowRanges rowRanges,
         @Nullable SkipWarnings coercionWarnings,
-        @Nullable Consumer<String> informationalWarningSink,
-        DefinitionLevelDecoder defDecoder
+        @Nullable Consumer<String> informationalWarningSink
     ) {
-        this.defDecoder = defDecoder;
         this.pageReader = pageReader;
         this.descriptor = descriptor;
         this.info = info;

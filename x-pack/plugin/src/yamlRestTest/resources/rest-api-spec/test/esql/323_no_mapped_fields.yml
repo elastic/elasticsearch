@@ -49,7 +49,26 @@ setup:
           - { "index": { "_index": "no_fields_object_only" } }
           - { "c": 4 }
 
-# The columns are not asserted: whether such a query returns a placeholder column, no column or an error is still open.
+  - do:
+      indices.create:
+        index: no_fields_lookup
+        body:
+          settings:
+            index:
+              mode: lookup
+          mappings:
+            properties:
+              k:
+                type: long
+              color:
+                type: keyword
+
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "no_fields_lookup" } }
+          - { "k": 1, "color": "red" }
 
 ---
 "FROM an empty mapping without documents":
@@ -59,6 +78,9 @@ setup:
       esql.query:
         body:
           query: 'FROM no_fields_empty'
+  - match: { columns.0.name: "<no-fields>" }
+  - match: { columns.0.type: "null" }
+  - length: { columns: 1 }
   - length: { values: 0 }
 
 ---
@@ -69,13 +91,17 @@ setup:
       esql.query:
         body:
           query: 'FROM no_fields_dynamic_false'
-  - length: { values: 3 }
+  - match: { columns.0.name: "<no-fields>" }
+  - match: { columns.0.type: "null" }
+  - length: { columns: 1 }
+  - match: { values: [ [ null ], [ null ], [ null ] ] }
 
   - do:
       esql.query:
         body:
           query: 'FROM no_fields_dynamic_false | LIMIT 2'
-  - length: { values: 2 }
+  - length: { columns: 1 }
+  - match: { values: [ [ null ], [ null ] ] }
 
   - do:
       allowed_warnings_regex:
@@ -83,7 +109,45 @@ setup:
       esql.query:
         body:
           query: 'FROM no_fields_dynamic_false | WHERE true'
-  - length: { values: 3 }
+  - length: { columns: 1 }
+  - match: { values: [ [ null ], [ null ], [ null ] ] }
+
+---
+"FROM a mapping without fields with METADATA":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false METADATA _index'
+  - match: { columns.0.name: "_index" }
+  - length: { columns: 1 }
+  - match: { values: [ [ "no_fields_dynamic_false" ], [ "no_fields_dynamic_false" ], [ "no_fields_dynamic_false" ] ] }
+
+---
+"STATS over a mapping without fields":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false | STATS c = count(*)'
+  - match: { columns.0.name: "c" }
+  - length: { columns: 1 }
+  - match: { values: [ [ 3 ] ] }
+
+---
+"LOOKUP JOIN on a mapping without fields":
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM no_fields_dynamic_false | EVAL k = 1 | LOOKUP JOIN no_fields_lookup ON k'
+  - match: { columns.0.name: "k" }
+  - match: { columns.1.name: "color" }
+  - length: { columns: 2 }
+  - match: { values: [ [ 1, "red" ], [ 1, "red" ], [ 1, "red" ] ] }
 
 ---
 "FROM a mapping with only object fields returns its documents":
@@ -93,4 +157,6 @@ setup:
       esql.query:
         body:
           query: 'FROM no_fields_object_only'
-  - length: { values: 2 }
+  - match: { columns.0.name: "<no-fields>" }
+  - length: { columns: 1 }
+  - match: { values: [ [ null ], [ null ] ] }

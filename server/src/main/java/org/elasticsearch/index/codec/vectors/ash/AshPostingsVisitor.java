@@ -15,15 +15,17 @@ import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
 import org.elasticsearch.common.CheckedIntFunction;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.vectors.diskbbq.DocIdsWriter;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.PostingMetadata;
 import org.elasticsearch.index.codec.vectors.diskbbq.SlicedBlockRange;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
 import org.elasticsearch.search.vectors.QueryTransformCache;
+import org.elasticsearch.simdvec.AshBlockScorer;
+import org.elasticsearch.simdvec.AshD4Q8;
+import org.elasticsearch.simdvec.AshFastScan;
+import org.elasticsearch.simdvec.AshPreparedQuery;
 import org.elasticsearch.simdvec.AshScoreCorrections;
-import org.elasticsearch.simdvec.AshScorer;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.simdvec.ScoringQuery;
@@ -36,141 +38,68 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
 /**
  * PostingVisitor for ASH-encoded posting lists.
  * <p>
- * Parameterized on {@code T}, the query type passed to the {@link AshScorer}:
- * {@code float[]} for the float-query path or {@link ScoringQuery} for the integer-query path.
- * <p>
  * The on-disk format per block is:
  * <pre>
  *   [docIds][packed_codes × blockSize]
- *   [scales × blockSize][offsets × blockSize][docSums × blockSize]
- *   [vecCentroidDots × blockSize][vecCentroidSqDists × blockSize]
+ *   [scales × blockSize][offsets × blockSize]
+ *   [vecCentroidDots × blockSize][vecCentroidSqDists × blockSize]   (EUCLIDEAN only)
  * </pre>
- * Corrections use SoA (Structure of Arrays) layout: each correction field is stored
- * contiguously for all vectors in the block, matching the OSQ correction format.
+ * The codes of 1 and 2 bit vectors are in the {@link AshFastScan} block layout, those of 4 bit vectors in the
+ * {@link AshD4Q8} layout. Corrections are little-endian floats in SoA (Structure of Arrays) layout: each correction field
+ * is stored contiguously for all vectors in the block, like the OSQ corrections.
  * <p>
- * Two scoring paths are supported:
- * <ul>
- *   <li>Float path ({@code queryBitsPerDim == 0}): full-precision projected query × packed document codes</li>
- *   <li>Integer path ({@code queryBitsPerDim > 0}): query quantized to {@code queryBitsPerDim} bits,
- *       scored via AND+popcount with per-vector docSum correction</li>
- * </ul>
- * <p>
- * Scoring of packed codes is delegated to an {@link AshScorer} which
- * reads directly from the {@link IndexInput}, avoiding heap copies when backed by mmap.
+ * The projected query is prepared once per query and projection matrix, as {@link AshFastScan} lookup tables or an
+ * {@link AshD4Q8} int8 query, and an {@link AshBlockScorer} scores the codes of a block against it, reading directly from the
+ * {@link IndexInput} to avoid heap copies when backed by mmap. Both account for the centering of the codes, so a vector's
+ * approximate dot product only needs its scale and offset.
  * <p>
  * EUCLIDEAN scoring implements the ASH paper Appendix A (Eq. A.2):
  * <pre>
  *   ‖q - x‖² = ‖q - μ*‖² + ‖x - μ*‖² - 2·(⟨q,x⟩ - ⟨μ*,x⟩ - ⟨q,μ*⟩ + ‖μ*‖²)
  * </pre>
  */
-public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
-
-    /** Total bytes of correction data per vector: scale + offset + docSum + vecCentroidDot + vecCentroidSqDist. */
-    public static final int CORRECTION_BYTES = AshScoreCorrections.BYTES_PER_VECTOR;
+public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
 
     /**
-     * Result of quantizing a projected query for the integer scoring path.
-     *
-     * @param queryQuantized quantized query in bit-plane format
-     * @param invQScale inverse of the query quantization scale
-     * @param qOffset the query minimum value (used as offset in correction)
-     * @param constantCorrection precomputed centering correction term
-     */
-    private record QuantizedQuery(ScoringQuery queryQuantized, float invQScale, float qOffset, float constantCorrection) {}
-
-    /**
-     * Quantizes a projected query vector for the integer scoring path.
-     *
-     * @param queryTransformed the projected query (query @ W)
-     * @param nDims number of projected dimensions
-     * @param queryBitsPerDim bits per dimension for query quantization
-     * @param bitsPerDim bits per dimension for document codes
-     * @return the quantized query and correction parameters
-     */
-    private static QuantizedQuery quantizeQuery(float[] queryTransformed, int nDims, int queryBitsPerDim, int bitsPerDim) {
-        // TODO: combine with ESVectorUtil.ashPack & panamize somehow
-        int planeBytes = (nDims + 7) >>> 3;
-        int numQueryLevels = 1 << queryBitsPerDim;
-
-        float qMin = Float.MAX_VALUE, qMax = -Float.MAX_VALUE;
-        for (int j = 0; j < nDims; j++) {
-            qMin = Math.min(qMin, queryTransformed[j]);
-            qMax = Math.max(qMax, queryTransformed[j]);
-        }
-        float range = qMax - qMin;
-        float qScale = range > 0 ? (numQueryLevels - 1) / range : 1.0f;
-        float invQScale = range > 0 ? range / (numQueryLevels - 1) : 0f;
-
-        int[] rounded = new int[nDims];
-        int unsignedSum = 0;
-        for (int j = 0; j < nDims; j++) {
-            rounded[j] = Math.clamp(Math.round((queryTransformed[j] - qMin) * qScale), 0, numQueryLevels - 1);
-            unsignedSum += rounded[j];
-        }
-
-        byte[] queryQuantized = new byte[queryBitsPerDim * planeBytes];
-        switch (queryBitsPerDim) {
-            case 1 -> ESVectorUtil.pack1BitValues(rounded, queryQuantized);
-            case 2 -> ESVectorUtil.stride2BitValues(rounded, queryQuantized);
-            case 4 -> ESVectorUtil.stride4BitValues(rounded, queryQuantized);
-            case 3, 8 -> {
-                for (int j = 0; j < nDims; j++) {
-                    int byteIdx = j >>> 3;
-                    int bitIdx = 7 - (j & 7);
-                    for (int p = 0; p < queryBitsPerDim; p++) {
-                        if ((rounded[j] & (1 << p)) != 0) {
-                            queryQuantized[p * planeBytes + byteIdx] |= (byte) (1 << bitIdx);
-                        }
-                    }
-                }
-            }
-            default -> throw new IllegalArgumentException("Unsupported bitsPerDim: " + queryBitsPerDim);
-        }
-
-        float centerOffset = ((1 << bitsPerDim) - 1) / 2.0f;
-        float constantCorrection = centerOffset * (unsignedSum * invQScale + qMin * nDims);
-        return new QuantizedQuery(new ScoringQuery(queryQuantized), invQScale, qMin, constantCorrection);
-    }
-
-    /**
-     * Factory method that creates a fully-configured {@link AshPostingsVisitor} for the
-     * appropriate query path (float or integer), encapsulating query projection, optional
-     * quantization, and scorer selection.
+     * Factory method that creates a fully-configured {@link AshPostingsVisitor}, encapsulating query projection and
+     * preparation, and scorer selection.
      *
      * @param projection the projection of queries through the segment's W
      * @param query the raw query vector
      * @param similarityFunction the vector similarity function for score conversion
      * @param indexInput input for reading posting list data (must be unwrapped for MemorySegment access)
      * @param acceptDocs live docs filter
-     * @param bitsPerDim bits per dimension for document codes
-     * @param queryBitsPerDim bits per dimension for query quantization (0 for float path)
+     * @param layout the layout of the document codes
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
-     * @param transformCache the query's cache of transformed queries, to reuse the projected query of another
-     *                         segment with the same projection matrix, or {@link QueryTransformCache#NONE} to project it
+     * @param transformCache the query's cache of transformed queries, to reuse the prepared query of another
+     *                         segment with the same projection matrix, or {@link QueryTransformCache#NONE} to prepare it
      *                         for this segment alone
-     * @return a configured visitor for the appropriate scoring path
+     * @return a configured visitor
      */
-    public static AshPostingsVisitor<?> create(
+    public static AshPostingsVisitor create(
         AshQueryProjection projection,
         float[] query,
         VectorSimilarityFunction similarityFunction,
         IndexInput indexInput,
         Bits acceptDocs,
-        int bitsPerDim,
-        int queryBitsPerDim,
+        AshCodeLayout layout,
         CheckedIntFunction<float[], IOException> centroidReader,
         QueryTransformCache transformCache
     ) throws IOException {
-        return createVisitor(
-            projection,
+        AshPreparedQuery preparedQuery = transformCache.getSharedQuery(
+            new ProjectedQueryKey(projection.id(), layout),
+            () -> prepareQuery(projection, query, layout)
+        );
+        AshBlockScorer scorer = layout.scorer(indexInput, projection.nDims());
+        return new AshPostingsVisitor(
             query,
             similarityFunction,
+            scorer,
+            preparedQuery,
             indexInput,
             acceptDocs,
-            bitsPerDim,
-            queryBitsPerDim,
-            centroidReader,
-            transformCache
+            layout.codeBytes(projection.nDims()),
+            centroidReader
         );
     }
 
@@ -184,129 +113,61 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
      * @param similarityFunction the vector similarity function for score conversion
      * @param indexInput input for reading posting list data (must be unwrapped for MemorySegment access)
      * @param acceptDocs live docs filter
-     * @param bitsPerDim bits per dimension for document codes
-     * @param queryBitsPerDim bits per dimension for query quantization (0 for float path)
+     * @param layout the layout of the document codes
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
      * @param vectorValues vector values for ordinal-to-doc translation in the sliced path
      * @param startDoc inclusive start of the slice doc range
      * @param endDoc exclusive end of the slice doc range
-     * @param transformCache the query's cache of transformed queries, to reuse the projected query
+     * @param transformCache the query's cache of transformed queries, to reuse the prepared query
      *                         of another segment or named slice with the same projection matrix, or
-     *                         {@link QueryTransformCache#NONE} to project it for this named slice alone
-     * @return a configured sliced visitor for the appropriate scoring path
+     *                         {@link QueryTransformCache#NONE} to prepare it for this named slice alone
+     * @return a configured sliced visitor
      */
-    public static AshPostingsVisitor<?> createSliced(
+    public static AshPostingsVisitor createSliced(
         AshQueryProjection projection,
         float[] query,
         VectorSimilarityFunction similarityFunction,
         IndexInput indexInput,
         Bits acceptDocs,
-        int bitsPerDim,
-        int queryBitsPerDim,
+        AshCodeLayout layout,
         CheckedIntFunction<float[], IOException> centroidReader,
         KnnVectorValues vectorValues,
         int startDoc,
         int endDoc,
         QueryTransformCache transformCache
     ) throws IOException {
-        AshPostingsVisitor<?> base = createVisitor(
+        AshPostingsVisitor base = create(
             projection,
             query,
             similarityFunction,
             indexInput,
             acceptDocs,
-            bitsPerDim,
-            queryBitsPerDim,
+            layout,
             centroidReader,
             transformCache
         );
-        return new SlicedAshPostingsVisitor<>(base, vectorValues, startDoc, endDoc);
+        return new SlicedAshPostingsVisitor(base, vectorValues, startDoc, endDoc);
     }
 
     /**
-     * The query projected through W, and for the integer scoring path also quantized. It depends on nothing but the query,
-     * W, and the bits, so segments that share W can share it.
+     * Key of a prepared query in a query's {@link QueryTransformCache}. It leaves out the query vector, as the cache holds
+     * those of a single vector: two segments whose projections have the same id have the same W, so they project the query
+     * the same way, and with the same layout they prepare it the same way.
      */
-    record ProjectedQuery(float[] projected, @Nullable QuantizedQuery quantized) {}
+    record ProjectedQueryKey(UUID matrixId, AshCodeLayout layout) {}
 
-    /**
-     * Key of a {@link ProjectedQuery} in a query's {@link QueryTransformCache}. It leaves out the query vector, as
-     * the cache holds those of a single vector: two segments whose projections have the same id have the same W, so they
-     * project the query the same way. The document bits only matter to the quantized query, so the float path ignores them.
-     */
-    record ProjectedQueryKey(UUID matrixId, int queryBitsPerDim, int bitsPerDim) {
-        static ProjectedQueryKey of(UUID matrixId, int queryBitsPerDim, int bitsPerDim) {
-            return new ProjectedQueryKey(matrixId, queryBitsPerDim, queryBitsPerDim > 0 ? bitsPerDim : 0);
-        }
-    }
-
-    static ProjectedQuery projectQuery(AshQueryProjection projection, float[] query, int queryBitsPerDim, int bitsPerDim) {
+    /** Projects the query through W and prepares it for codes in {@code layout}. */
+    static AshPreparedQuery prepareQuery(AshQueryProjection projection, float[] query, AshCodeLayout layout) {
         // queryTransformed = W^T @ query
-        float[] queryTransformed = projection.projectQuery(query);
-        QuantizedQuery quantized = queryBitsPerDim > 0
-            ? quantizeQuery(queryTransformed, projection.nDims(), queryBitsPerDim, bitsPerDim)
-            : null;
-        return new ProjectedQuery(queryTransformed, quantized);
-    }
-
-    private static AshPostingsVisitor<?> createVisitor(
-        AshQueryProjection projection,
-        float[] query,
-        VectorSimilarityFunction similarityFunction,
-        IndexInput indexInput,
-        Bits acceptDocs,
-        int bitsPerDim,
-        int queryBitsPerDim,
-        CheckedIntFunction<float[], IOException> centroidReader,
-        QueryTransformCache transformCache
-    ) throws IOException {
-        ProjectedQuery projectedQuery = transformCache.getSharedQuery(
-            ProjectedQueryKey.of(projection.id(), queryBitsPerDim, bitsPerDim),
-            () -> projectQuery(projection, query, queryBitsPerDim, bitsPerDim)
-        );
-        float[] queryTransformed = projectedQuery.projected();
-
-        if (queryBitsPerDim > 0) {
-            QuantizedQuery qq = projectedQuery.quantized();
-            AshScorer<ScoringQuery> scorer = ESVectorUtil.getAshIntegerVectorsScorer(
-                indexInput,
-                projection.nDims(),
-                bitsPerDim,
-                queryBitsPerDim
-            );
-            return new AshPostingsVisitor<>(
-                projection.nDims(),
-                query,
-                similarityFunction,
-                scorer,
-                qq.queryQuantized(),
-                indexInput,
-                acceptDocs,
-                bitsPerDim,
-                qq,
-                centroidReader
-            );
-        } else {
-            AshScorer<float[]> scorer = ESVectorUtil.getAshFloatVectorsScorer(indexInput, projection.nDims(), bitsPerDim);
-            return new AshPostingsVisitor<>(
-                projection.nDims(),
-                query,
-                similarityFunction,
-                scorer,
-                queryTransformed,
-                indexInput,
-                acceptDocs,
-                bitsPerDim,
-                null,
-                centroidReader
-            );
-        }
+        return layout.prepareQuery(projection.projectQuery(query), projection.nDims());
     }
 
     // package-private: accessed by SlicedAshPostingsVisitor
     final IndexInput indexInput;
     final Bits acceptDocs;
     final int packedCodeBytes;
+    // bytes of a vector's codes and corrections
+    final int bytesPerVector;
     final VectorSimilarityFunction similarityFunction;
 
     // Raw query vector — retained for exact centroid dot products at query time
@@ -315,16 +176,15 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
     // Centroid lookup: ordinal → float[] centroid vector (reads from centroid file)
     final CheckedIntFunction<float[], IOException> centroidReader;
 
-    // The scorer and its query, both typed on T
-    final AshScorer<T> scorer;
-    final T scorerQuery;
-
-    private final AshScoreCorrections corrections;
+    // The scorer and the prepared query it scores against
+    final AshBlockScorer scorer;
+    final AshPreparedQuery preparedQuery;
 
     // Scratch buffers for bulk I/O
     final DocIdsWriter idsWriter = new DocIdsWriter();
     final int[] docIdsScratch = new int[BULK_SIZE];
     private final float[] scores = new float[BULK_SIZE];
+    private final AshScoreCorrections corrections;
 
     // Per-posting-list state
     int vectors;
@@ -335,61 +195,36 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
     private float currentQueryCentroidSqDist;
     private float currentCentroidNormSq;
 
-    /** Shares query-specific state only. Each visitor supplies its own posting-list state when scoring. */
-    private AshPostingsVisitor(AshPostingsVisitor<T> delegate) {
-        this.indexInput = delegate.indexInput;
-        this.acceptDocs = delegate.acceptDocs;
-        this.packedCodeBytes = delegate.packedCodeBytes;
-        this.similarityFunction = delegate.similarityFunction;
-        this.query = delegate.query;
-        this.centroidReader = delegate.centroidReader;
-        this.scorer = delegate.scorer;
-        this.scorerQuery = delegate.scorerQuery;
-        this.corrections = delegate.corrections;
-    }
-
     /**
-     * @param nDims number of projected dimensions
      * @param query the raw query vector
      * @param similarityFunction the vector similarity function for score conversion
      * @param scorer the scorer to use for reading and scoring packed codes
-     * @param scorerQuery the query to pass to the scorer (float[] or ScoringQuery)
+     * @param preparedQuery the prepared query the scorer scores against
      * @param indexInput input for reading posting list data (doc IDs, corrections)
      * @param acceptDocs live docs filter
-     * @param bitsPerDim bits per dimension for document codes
-     * @param quantizedQuery quantized query parameters (null for float path)
+     * @param packedCodeBytes bytes of packed codes per vector
      * @param centroidReader function mapping centroid ordinal to float[] centroid vector
      */
-    private AshPostingsVisitor(
-        int nDims,
+    AshPostingsVisitor(
         float[] query,
         VectorSimilarityFunction similarityFunction,
-        AshScorer<T> scorer,
-        T scorerQuery,
+        AshBlockScorer scorer,
+        AshPreparedQuery preparedQuery,
         IndexInput indexInput,
         Bits acceptDocs,
-        int bitsPerDim,
-        QuantizedQuery quantizedQuery,
+        int packedCodeBytes,
         CheckedIntFunction<float[], IOException> centroidReader
     ) {
         this.indexInput = indexInput;
         this.acceptDocs = acceptDocs;
-        this.packedCodeBytes = bitsPerDim * ((nDims + 7) >>> 3);
+        this.packedCodeBytes = packedCodeBytes;
+        this.bytesPerVector = packedCodeBytes + AshScoreCorrections.bytesPerVector(similarityFunction);
         this.similarityFunction = similarityFunction;
         this.query = query;
         this.centroidReader = centroidReader;
         this.scorer = scorer;
-        this.scorerQuery = scorerQuery;
-
-        this.corrections = quantizedQuery == null
-            ? AshScoreCorrections.create(indexInput, similarityFunction, 1f, 0f, 0f)
-            : AshScoreCorrections.create(
-                indexInput,
-                similarityFunction,
-                quantizedQuery.invQScale(),
-                quantizedQuery.qOffset(),
-                quantizedQuery.constantCorrection()
-            );
+        this.preparedQuery = preparedQuery;
+        this.corrections = AshScoreCorrections.create(indexInput, similarityFunction, preparedQuery);
     }
 
     @Override
@@ -440,19 +275,19 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
         int docsToScore = Integer.bitCount(mask);
         if (docsToScore == 0) {
             // Skip the entire block: codes + corrections
-            long bytesToSkip = (long) blockSize * packedCodeBytes + (long) blockSize * CORRECTION_BYTES;
-            indexInput.skipBytes(bytesToSkip);
+            indexInput.skipBytes((long) blockSize * bytesPerVector);
             return 0;
         }
 
-        // Read packed codes via the scorer to produce raw dot products.
+        // Step 1: Read packed codes via the scorer, which gives raw scores; the prepared query maps them to dot products
+        ScoringQuery scorerQuery = preparedQuery.query();
         if (docsToScore < blockSize) {
             scorer.scoreBulkMasked(scorerQuery, mask, scores, blockSize);
         } else {
             scorer.scoreBulk(scorerQuery, blockSize, scores);
         }
 
-        // The scorer has advanced past the codes to this block's correction columns.
+        // Correct and convert only the selected scores using this posting list's centroid.
         float maxScore = corrections.apply(
             scores,
             blockSize,
@@ -461,7 +296,6 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
             currentQueryCentroidSqDist,
             currentCentroidNormSq
         );
-
         if (knnCollector.minCompetitiveSimilarity() < maxScore) {
             collectBulk(knnCollector, blockSize, mask, docsToScore, maxScore);
         }
@@ -532,14 +366,23 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
      * the block-skip optimization in {@link #resetPostingsScorer} computes the ordinal range from the
      * doc range and skips the {@link IndexInput} past irrelevant blocks.
      */
-    static class SlicedAshPostingsVisitor<T> extends AshPostingsVisitor<T> {
+    static class SlicedAshPostingsVisitor extends AshPostingsVisitor {
         private final int startDocId;
         private final int endDocId;
         private final KnnVectorValues vectorValues;
         private int docBase;
 
-        SlicedAshPostingsVisitor(AshPostingsVisitor<T> delegate, KnnVectorValues vectorValues, int startDocId, int endDocId) {
-            super(delegate);
+        SlicedAshPostingsVisitor(AshPostingsVisitor delegate, KnnVectorValues vectorValues, int startDocId, int endDocId) {
+            super(
+                delegate.query,
+                delegate.similarityFunction,
+                delegate.scorer,
+                delegate.preparedQuery,
+                delegate.indexInput,
+                delegate.acceptDocs,
+                delegate.packedCodeBytes,
+                delegate.centroidReader
+            );
             this.startDocId = startDocId;
             this.endDocId = endDocId;
             this.vectorValues = vectorValues;
@@ -550,8 +393,7 @@ public class AshPostingsVisitor<T> implements IVFVectorsReader.PostingVisitor {
             int totalVectors = super.resetPostingsScorer(metadata);
             // The docEncoding byte is consumed by super.resetPostingsScorer() but is unused
             // in the sliced path since no doc IDs are stored on disk.
-            long perVectorBytes = packedCodeBytes + CORRECTION_BYTES;
-            SlicedBlockRange range = SlicedBlockRange.compute(vectorValues, startDocId, endDocId, totalVectors, BULK_SIZE, perVectorBytes);
+            SlicedBlockRange range = SlicedBlockRange.compute(vectorValues, startDocId, endDocId, totalVectors, BULK_SIZE, bytesPerVector);
             this.vectors = range.vectors();
             docBase = range.docBase();
             indexInput.skipBytes(range.skipBytes());

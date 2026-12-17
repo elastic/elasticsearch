@@ -15,11 +15,10 @@
 #include "vec.h"
 #include "vec_common.h"
 
-// AshPostingsListWriter stores five unaligned, big-endian columns. All libvec targets are little-endian.
-template<typename T>
-static inline T ash_read(const int8_t* corrections, int index) {
-    const uint32_t value = load_bytes<4>(corrections + index * sizeof(uint32_t));
-    return __builtin_bit_cast(T, __builtin_bswap32(value));
+// AshPostingsListWriter stores unaligned little-endian float columns on both supported architectures.
+static inline f32_t ash_read(const int8_t* corrections, int index) {
+    const uint32_t value = load_bytes<4>(corrections + index * sizeof(f32_t));
+    return __builtin_bit_cast(f32_t, value);
 }
 
 // Keep the per-lane maxima independent so the compiler can vectorize the full 32-document block.
@@ -30,9 +29,8 @@ static inline f32_t ash_apply_corrections(
     const int32_t count,
     const int32_t mask,
     const int32_t mode,
-    const f32_t invQScale,
-    const f32_t qOffset,
-    const f32_t constantCorrection,
+    const f32_t queryScale,
+    const f32_t queryBias,
     const f32_t queryDotCentroid,
     const f32_t queryCentroidSqDist,
     const f32_t centroidNormSq,
@@ -40,10 +38,9 @@ static inline f32_t ash_apply_corrections(
 ) {
     auto apply = [&](auto convert) {
         auto correct = [&](int i) {
-            const f32_t scale = ash_read<f32_t>(corrections, i);
-            const f32_t offset = ash_read<f32_t>(corrections, count + i);
-            const f32_t docSum = ash_read<int32_t>(corrections, 2 * count + i);
-            const f32_t centered = __builtin_fmaf(invQScale, scores[i], __builtin_fmaf(qOffset, docSum, -constantCorrection));
+            const f32_t scale = ash_read(corrections, i);
+            const f32_t offset = ash_read(corrections, count + i);
+            const f32_t centered = __builtin_fmaf(scores[i], queryScale, queryBias);
             const f32_t dot = __builtin_fmaf(centered, scale, queryDotCentroid + offset);
             const f32_t score = convert(dot, i);
             scores[i] = score;
@@ -78,9 +75,11 @@ static inline f32_t ash_apply_corrections(
             return apply([](f32_t dot, int) { return dot < 0.0f ? 1.0f / (1.0f - dot) : dot + 1.0f; });
         case 2: // euclidean
             return apply([&](f32_t dot, int i) {
-                const f32_t docCentroidDot = ash_read<f32_t>(corrections, 3 * count + i);
-                const f32_t docCentroidSqDist = ash_read<f32_t>(corrections, 4 * count + i);
-                const f32_t dist = queryCentroidSqDist + docCentroidSqDist - 2.0f * (dot - docCentroidDot - queryDotCentroid + centroidNormSq);
+                const f32_t docCentroidDot = ash_read(corrections, 2 * count + i);
+                const f32_t docCentroidSqDist = ash_read(corrections, 3 * count + i);
+                const f32_t dist = __builtin_fmaf(
+                    -2.0f, dot - docCentroidDot - queryDotCentroid + centroidNormSq, queryCentroidSqDist + docCentroidSqDist
+                );
                 return 1.0f / (1.0f + std::max(dist, 0.0f));
             });
         default:

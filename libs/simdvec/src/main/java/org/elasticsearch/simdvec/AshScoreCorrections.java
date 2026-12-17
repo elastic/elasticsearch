@@ -11,7 +11,6 @@ package org.elasticsearch.simdvec;
 
 import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.lucene.store.IndexInputUtils;
 import org.elasticsearch.lucene.store.SegmentBufferScratch;
@@ -25,44 +24,27 @@ import java.lang.foreign.MemorySegment;
  */
 public abstract sealed class AshScoreCorrections {
 
-    /** Five big-endian columns hold scales, offsets, integer document sums, centroid dots and squared distances. */
-    public static final int BYTES_PER_VECTOR = 4 * Float.BYTES + Integer.BYTES;
+    /** The writer stores scale and offset for every similarity, with two extra centroid columns for Euclidean distance. */
+    public static int bytesPerVector(VectorSimilarityFunction similarity) {
+        return similarity == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
+    }
 
-    /**
-     * Uses the same unwrapped input as the code scorer. A float query already scores centered levels,
-     * so its raw scores use the identity transform (inverse scale 1, offset and constant 0).
-     */
-    public static AshScoreCorrections create(
-        IndexInput input,
-        VectorSimilarityFunction similarity,
-        float invQScale,
-        float qOffset,
-        float constantCorrection
-    ) {
+    /** Uses the same unwrapped input as the code scorer, which leaves it positioned at the correction columns. */
+    public static AshScoreCorrections create(IndexInput input, VectorSimilarityFunction similarity, AshPreparedQuery query) {
         if (ESVectorizationProvider.getInstance().getVectorScorerFactory().usesNative() && IndexInputUtils.canUseSegmentSlices(input)) {
-            return new Native(input, similarity, invQScale, qOffset, constantCorrection);
+            return new Native(input, similarity, query);
         }
-        return new Scalar(input, similarity, invQScale, qOffset, constantCorrection);
+        return new Scalar(input, similarity, query);
     }
 
     final IndexInput input;
     final VectorSimilarityFunction similarity;
-    final float invQScale;
-    final float qOffset;
-    final float constantCorrection;
+    final AshPreparedQuery query;
 
-    private AshScoreCorrections(
-        IndexInput input,
-        VectorSimilarityFunction similarity,
-        float invQScale,
-        float qOffset,
-        float constantCorrection
-    ) {
+    private AshScoreCorrections(IndexInput input, VectorSimilarityFunction similarity, AshPreparedQuery query) {
         this.input = input;
         this.similarity = similarity;
-        this.invQScale = invQScale;
-        this.qOffset = qOffset;
-        this.constantCorrection = constantCorrection;
+        this.query = query;
     }
 
     /**
@@ -79,35 +61,38 @@ public abstract sealed class AshScoreCorrections {
     ) throws IOException;
 
     static final class Scalar extends AshScoreCorrections {
-        private final byte[] buffer = new byte[Integer.SIZE * BYTES_PER_VECTOR];
+        private final float[] scales = new float[Integer.SIZE];
+        private final float[] offsets = new float[Integer.SIZE];
+        private final float[] vecCentroidDots = new float[Integer.SIZE];
+        private final float[] vecCentroidSqDists = new float[Integer.SIZE];
 
-        Scalar(IndexInput input, VectorSimilarityFunction similarity, float invQScale, float qOffset, float constantCorrection) {
-            super(input, similarity, invQScale, qOffset, constantCorrection);
+        Scalar(IndexInput input, VectorSimilarityFunction similarity, AshPreparedQuery query) {
+            super(input, similarity, query);
         }
 
         @Override
         public float apply(float[] scores, int count, int mask, float queryDotCentroid, float queryCentroidSqDist, float centroidNormSq)
             throws IOException {
             assert BulkMask.validate(mask, count);
-            input.readBytes(buffer, 0, count * BYTES_PER_VECTOR);
-            int stride = count * Float.BYTES;
+            input.readFloats(scales, 0, count);
+            input.readFloats(offsets, 0, count);
+            if (similarity == VectorSimilarityFunction.EUCLIDEAN) {
+                input.readFloats(vecCentroidDots, 0, count);
+                input.readFloats(vecCentroidSqDists, 0, count);
+            }
             float maxScore = Float.NEGATIVE_INFINITY;
             for (int m = mask; m != 0; m = BulkMask.deselectFirst(m)) {
                 int i = BulkMask.first(m);
-                int pos = i * Float.BYTES;
-                float scale = readFloat(pos);
-                float offset = readFloat(stride + pos);
-                int docSum = (int) BitUtil.VH_BE_INT.get(buffer, 2 * stride + pos);
-                float centered = Math.fma(invQScale, scores[i], Math.fma(qOffset, docSum, -constantCorrection));
-                float dot = Math.fma(centered, scale, queryDotCentroid + offset);
+                float dot = Math.fma(query.dotProduct(scores[i]), scales[i], queryDotCentroid + offsets[i]);
                 scores[i] = switch (similarity) {
                     case COSINE, DOT_PRODUCT -> VectorUtil.normalizeToUnitInterval(dot);
                     case MAXIMUM_INNER_PRODUCT -> VectorUtil.scaleMaxInnerProductScore(dot);
                     case EUCLIDEAN -> {
-                        float vecCentroidDot = readFloat(3 * stride + pos);
-                        float vecCentroidSqDist = readFloat(4 * stride + pos);
-                        float sqDist = queryCentroidSqDist + vecCentroidSqDist - 2 * (dot - vecCentroidDot - queryDotCentroid
-                            + centroidNormSq);
+                        float sqDist = Math.fma(
+                            -2,
+                            dot - vecCentroidDots[i] - queryDotCentroid + centroidNormSq,
+                            queryCentroidSqDist + vecCentroidSqDists[i]
+                        );
                         yield 1 / (1 + Math.max(0, sqDist));
                     }
                 };
@@ -116,10 +101,6 @@ public abstract sealed class AshScoreCorrections {
                 }
             }
             return maxScore;
-        }
-
-        private float readFloat(int offset) {
-            return Float.intBitsToFloat((int) BitUtil.VH_BE_INT.get(buffer, offset));
         }
     }
 
@@ -130,8 +111,8 @@ public abstract sealed class AshScoreCorrections {
         private float[] cachedScores;
         private MemorySegment scoresSegment;
 
-        Native(IndexInput input, VectorSimilarityFunction similarity, float invQScale, float qOffset, float constantCorrection) {
-            super(input, similarity, invQScale, qOffset, constantCorrection);
+        Native(IndexInput input, VectorSimilarityFunction similarity, AshPreparedQuery query) {
+            super(input, similarity, query);
             mode = mode(similarity);
         }
 
@@ -154,16 +135,15 @@ public abstract sealed class AshScoreCorrections {
             }
             return IndexInputUtils.withFloatSlice(
                 input,
-                (long) count * BYTES_PER_VECTOR,
+                (long) count * bytesPerVector(similarity),
                 scratch,
                 corrections -> LIBRARY.ashApplyCorrectionsBulk(
                     corrections,
                     count,
                     mask,
                     mode,
-                    invQScale,
-                    qOffset,
-                    constantCorrection,
+                    query.scale(),
+                    query.bias(),
                     queryDotCentroid,
                     queryCentroidSqDist,
                     centroidNormSq,

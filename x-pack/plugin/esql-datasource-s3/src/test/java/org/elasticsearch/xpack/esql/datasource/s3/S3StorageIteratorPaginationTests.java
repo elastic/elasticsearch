@@ -17,9 +17,11 @@ import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
+import org.elasticsearch.xpack.esql.datasources.StorageRetryCancellation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -32,6 +34,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
@@ -367,6 +370,70 @@ public class S3StorageIteratorPaginationTests extends ESTestCase {
         }
 
         assertEquals(1L, io.requestCount());
+    }
+
+    public void testListObjectsPageCountsDispatchAttemptOnceIncludingAbortHealAndFailure() throws IOException {
+        ExternalPlanningIo preCancelledIo = new ExternalPlanningIo();
+        S3Client unusedClient = mock(S3Client.class);
+        S3StorageProvider preCancelledProvider = S3StorageProvider.forTesting(unusedClient, null);
+        try (Releasable ignored = ExternalPlanningIo.activate(preCancelledIo)) {
+            expectThrows(
+                TaskCancelledException.class,
+                () -> StorageRetryCancellation.runWithCancellation(
+                    () -> true,
+                    () -> preCancelledProvider.listObjectsPage(PREFIX, "", true, null)
+                )
+            );
+        }
+        verify(unusedClient, times(0)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals("pre-start cancellation must not count an S3 LIST", 0L, preCancelledIo.requestCount());
+
+        AtomicBoolean cancelled = new AtomicBoolean(false);
+        S3Client abortedClient = mock(S3Client.class);
+        when(abortedClient.listObjectsV2(any(ListObjectsV2Request.class))).thenAnswer(invocation -> {
+            cancelled.set(true);
+            throw new IOException("socket aborted");
+        });
+        S3StorageProvider abortedProvider = S3StorageProvider.forTesting(abortedClient, null);
+        ExternalPlanningIo abortedIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(abortedIo)) {
+            expectThrows(
+                TaskCancelledException.class,
+                () -> StorageRetryCancellation.runWithCancellation(
+                    cancelled::get,
+                    () -> abortedProvider.listObjectsPage(PREFIX, "", true, null)
+                )
+            );
+        }
+        verify(abortedClient, times(1)).listObjectsV2(any(ListObjectsV2Request.class));
+        assertEquals("started-then-aborted LIST must count the dispatched request once", 1L, abortedIo.requestCount());
+
+        S3Client failingClient = mock(S3Client.class);
+        when(failingClient.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(s3Failure(500));
+        S3StorageProvider failingProvider = S3StorageProvider.forTesting(failingClient, null);
+        ExternalPlanningIo failIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(failIo)) {
+            expectThrows(ExternalUnavailableException.class, () -> failingProvider.listObjectsPage(PREFIX, "", true, null));
+        }
+        assertEquals("ordinary failed LIST must count once", 1L, failIo.requestCount());
+
+        S3Client healClient = mock(S3Client.class);
+        when(healClient.listObjectsV2(any(ListObjectsV2Request.class))).thenThrow(s3Failure(301))
+            .thenReturn(lastPage(List.of("data/a.csv")));
+        AtomicBoolean healed = new AtomicBoolean(false);
+        S3StorageProvider healProvider = new S3StorageProvider(healClient, null, null) {
+            @Override
+            boolean healWrongRegion(String bucket, Throwable cause) {
+                return healed.compareAndSet(false, true);
+            }
+        };
+        ExternalPlanningIo healIo = new ExternalPlanningIo();
+        try (Releasable ignored = ExternalPlanningIo.activate(healIo)) {
+            ListingPage page = healProvider.listObjectsPage(PREFIX, "", true, null);
+            assertEquals(List.of("a.csv"), namesOf(page));
+        }
+        assertTrue(healed.get());
+        assertEquals("wrong-region heal retry must count both dispatched LISTs", 2L, healIo.requestCount());
     }
 
     private static List<String> namesOf(ListingPage page) {

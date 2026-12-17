@@ -637,7 +637,7 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         long footerStartNanos = System.nanoTime();
         Reader reader = openReaderCached(fs, path, counters);
         TypeDescription schema = reader.getSchema();
-        List<DatasetField> attributes = convertOrcSchemaToAttributes(schema);
+        List<DatasetField> attributes = context.readSchema() != null ? context.readSchema() : convertOrcSchemaToAttributes(schema);
 
         List<DatasetField> projectedAttributes = resolveProjection(attributes, projectedColumns);
         boolean[] include = buildIncludeMask(schema, projectedColumns);

@@ -1070,26 +1070,6 @@ public abstract class SimdVecLibrary {
         ashFastScanBulk_raw(codes, tables, pairs, scores);
     }
 
-    /** Applies the five big-endian ASH columns to selected scores and returns their maximum. */
-    @Function("vec_ash_apply_corrections_bulk")
-    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
-    abstract float ashApplyCorrectionsBulk(
-        @RawAddress @VectorSegment(
-            countParam = "count",
-            elementBits = AshScoreCorrections.BYTES_PER_VECTOR * Byte.SIZE
-        ) MemorySegment corrections,
-        int count,
-        int mask,
-        int mode,
-        float invQScale,
-        float qOffset,
-        float constantCorrection,
-        float queryDotCentroid,
-        float queryCentroidSqDist,
-        float centroidNormSq,
-        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
-    );
-
     // --- D4Q8: packed int4 documents x int8 query ---
     //
     // The documents are in the packed-nibble layout of vec_doti4, `documentBytes` bytes each, and the query is unpacked like
@@ -1131,6 +1111,22 @@ public abstract class SimdVecLibrary {
         assert BulkMask.validate(mask, count);
         dotProductD4Q8PackedBulkMasked_raw(dataset, query, documentBytes, pitch, mask, count, scores);
     }
+
+    /** Applies the two or four little-endian ASH columns to selected scores and returns their maximum. */
+    @Function("vec_ash_apply_corrections_bulk")
+    @Critical(fallbackAdapter = Critical.UnsupportedFallback.class)
+    abstract float ashApplyCorrectionsBulk(
+        @RawAddress MemorySegment corrections,
+        int count,
+        int mask,
+        int mode,
+        float queryScale,
+        float queryBias,
+        float queryDotCentroid,
+        float queryCentroidSqDist,
+        float centroidNormSq,
+        @VectorSegment(countParam = "count", elementBits = Float.SIZE) MemorySegment scores
+    );
 
     // --- Corrections (DiskBBQ) ---
     //

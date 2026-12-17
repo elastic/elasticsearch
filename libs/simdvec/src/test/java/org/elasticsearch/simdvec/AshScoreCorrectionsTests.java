@@ -22,16 +22,18 @@ import org.elasticsearch.lucene.store.IndexInputUtils;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 public class AshScoreCorrectionsTests extends BaseVectorizationTests {
 
-    private record Document(float scale, float offset, int sum, float centroidDot, float distance) {
-        void write(ByteBuffer buffer, int i, int count) {
+    private record Document(float scale, float offset, float centroidDot, float distance) {
+        void write(ByteBuffer buffer, int i, int count, boolean euclidean) {
             buffer.putFloat(i * Float.BYTES, scale);
             buffer.putFloat((count + i) * Float.BYTES, offset);
-            buffer.putInt((2 * count + i) * Integer.BYTES, sum);
-            buffer.putFloat((3 * count + i) * Float.BYTES, centroidDot);
-            buffer.putFloat((4 * count + i) * Float.BYTES, distance);
+            if (euclidean) {
+                buffer.putFloat((2 * count + i) * Float.BYTES, centroidDot);
+                buffer.putFloat((3 * count + i) * Float.BYTES, distance);
+            }
         }
 
         float score(VectorSimilarityFunction similarity, float centered, float queryDot, float queryDist, float norm) {
@@ -40,7 +42,7 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
                 case COSINE, DOT_PRODUCT -> VectorUtil.normalizeToUnitInterval(dot);
                 case MAXIMUM_INNER_PRODUCT -> VectorUtil.scaleMaxInnerProductScore(dot);
                 case EUCLIDEAN -> {
-                    float dist = queryDist + distance - 2 * (dot - centroidDot - queryDot + norm);
+                    float dist = Math.fma(-2, dot - centroidDot - queryDot + norm, queryDist + distance);
                     yield 1 / (1 + Math.max(0, dist));
                 }
             };
@@ -49,47 +51,55 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
 
     public void testCorrections() throws IOException {
         for (DirectoryType type : DirectoryType.values()) {
-            try (Directory directory = newParametrizedDirectory(type)) {
-                checkCorrections(directory);
+            // The searchable snapshot directory materializes a snapshot on the first file close.
+            for (VectorSimilarityFunction similarity : VectorSimilarityFunction.values()) {
+                try (Directory directory = newParametrizedDirectory(type)) {
+                    checkCorrections(directory, similarity);
+                }
             }
         }
     }
 
     public void testCorrectionsAcrossChunks() throws IOException {
-        try (Directory directory = new MMapDirectory(createTempDir(), 128)) {
-            checkCorrections(directory);
+        for (VectorSimilarityFunction similarity : VectorSimilarityFunction.values()) {
+            try (Directory directory = new MMapDirectory(createTempDir(), 128)) {
+                checkCorrections(directory, similarity);
+            }
         }
     }
 
-    private void checkCorrections(Directory directory) throws IOException {
+    private void checkCorrections(Directory directory, VectorSimilarityFunction similarity) throws IOException {
         Document[] docs = new Document[32];
         for (int i = 0; i < docs.length; i++) {
-            docs[i] = new Document(randomFloat(), randomFloat() - 0.5f, randomIntBetween(0, 8192), randomFloat() - 0.5f, randomFloat());
+            docs[i] = new Document(randomFloat(), randomFloat() - 0.5f, randomFloat() - 0.5f, randomFloat());
         }
-        try (IndexOutput out = directory.createOutput("blocks", IOContext.DEFAULT)) {
+        float[] q = new float[32];
+        for (int i = 0; i < q.length; i++) {
+            q[i] = randomFloat() - 0.5f;
+        }
+        boolean euclidean = similarity == VectorSimilarityFunction.EUCLIDEAN;
+        String file = similarity.name();
+        try (IndexOutput out = directory.createOutput(file, IOContext.DEFAULT)) {
             out.writeByte((byte) 0); // The packed codes need not end on a float boundary.
             for (int count = 1; count <= docs.length; count++) {
-                ByteBuffer buffer = ByteBuffer.allocate(count * AshScoreCorrections.BYTES_PER_VECTOR);
+                ByteBuffer buffer = ByteBuffer.allocate(count * (euclidean ? 4 : 2) * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
                 for (int i = 0; i < count; i++) {
-                    docs[i].write(buffer, i, count);
+                    docs[i].write(buffer, i, count, euclidean);
                 }
                 out.writeBytes(buffer.array(), buffer.capacity());
             }
             CodecUtil.writeFooter(out);
         }
-        try (IndexInput in = directory.openInput("blocks", IOContext.DEFAULT)) {
-            for (VectorSimilarityFunction similarity : VectorSimilarityFunction.values()) {
-                checkBlocks(in, docs, similarity, true);
-                checkBlocks(in, docs, similarity, false);
-            }
+        try (IndexInput in = directory.openInput(file, IOContext.DEFAULT)) {
+            checkBlocks(in, docs, similarity, AshFastScan.buildQuery(q, q.length, 1));
+            checkBlocks(in, docs, similarity, AshFastScan.buildQuery(q, q.length, 2));
+            checkBlocks(in, docs, similarity, AshD4Q8.buildQuery(q, q.length));
         }
     }
 
-    private void checkBlocks(IndexInput in, Document[] docs, VectorSimilarityFunction similarity, boolean quantized) throws IOException {
-        float invScale = quantized ? 0.03125f : 1;
-        float offset = quantized ? 0.0013f : 0;
-        float constant = quantized ? 5.2f : 0;
-        var corrections = AshScoreCorrections.create(in, similarity, invScale, offset, constant);
+    private void checkBlocks(IndexInput in, Document[] docs, VectorSimilarityFunction similarity, AshPreparedQuery query)
+        throws IOException {
+        var corrections = AshScoreCorrections.create(in, similarity, query);
         boolean useNative = ESVectorizationProvider.getInstance().getVectorScorerFactory().usesNative();
         assertEquals(useNative && IndexInputUtils.canUseSegmentSlices(in), corrections instanceof AshScoreCorrections.Native);
         in.seek(1);
@@ -101,7 +111,7 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
             float queryDist = randomFloat();
             float norm = randomFloat();
             for (int i = 0; i < count; i++) {
-                raw[i] = quantized ? randomIntBetween(0, 4096) : randomFloat() * 16 - 8;
+                raw[i] = randomIntBetween(-4096, 4096);
             }
             int all = BulkMask.all(count);
             for (int mask : new int[] { all, 0, 1 << (count - 1), randomInt() & all }) {
@@ -109,8 +119,7 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
                 float max = Float.NEGATIVE_INFINITY;
                 for (int i = 0; i < count; i++) {
                     if (BulkMask.isSelected(mask, i)) {
-                        float value = quantized ? Math.fma(invScale, raw[i], Math.fma(offset, docs[i].sum, -constant)) : raw[i];
-                        expected[i] = docs[i].score(similarity, value, queryDot, queryDist, norm);
+                        expected[i] = docs[i].score(similarity, query.dotProduct(raw[i]), queryDot, queryDist, norm);
                         max = Math.max(max, expected[i]);
                     }
                 }
@@ -118,7 +127,7 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
                 System.arraycopy(raw, 0, scores, 0, raw.length);
                 assertEquals(max, corrections.apply(scores, count, mask, queryDot, queryDist, norm), 0f);
                 assertArrayEquals(expected, scores, 0f);
-                assertEquals(start + count * AshScoreCorrections.BYTES_PER_VECTOR, in.getFilePointer());
+                assertEquals(start + count * AshScoreCorrections.bytesPerVector(similarity), in.getFilePointer());
             }
         }
     }
@@ -130,11 +139,15 @@ public class AshScoreCorrectionsTests extends BaseVectorizationTests {
         var library = SimdVecLibrary.instance().orElseThrow();
         try (var arena = GuardPageAllocator.ofConfined()) {
             for (int count = 1; count <= 32; count++) {
-                var columns = arena.allocateAtPageEnd((long) count * AshScoreCorrections.BYTES_PER_VECTOR).fill((byte) 0);
-                var scores = arena.allocateAtPageEnd((long) count * Float.BYTES).fill((byte) 0);
-                // Euclidean scoring reads through the last column. Zero squared distance gives a score of one.
-                int mode = AshScoreCorrections.Native.mode(VectorSimilarityFunction.EUCLIDEAN);
-                assertEquals(1f, library.ashApplyCorrectionsBulk(columns, count, -1, mode, 1, 0, 0, 0, 0, 0, scores), 0f);
+                for (VectorSimilarityFunction similarity : VectorSimilarityFunction.values()) {
+                    var columns = arena.allocateAtPageEnd((long) count * AshScoreCorrections.bytesPerVector(similarity)).fill((byte) 0);
+                    var scores = arena.allocateAtPageEnd((long) count * Float.BYTES).fill((byte) 0);
+                    int mode = AshScoreCorrections.Native.mode(similarity);
+                    float expected = similarity == VectorSimilarityFunction.COSINE || similarity == VectorSimilarityFunction.DOT_PRODUCT
+                        ? 0.5f
+                        : 1f;
+                    assertEquals(expected, library.ashApplyCorrectionsBulk(columns, count, -1, mode, 1, 0, 0, 0, 0, scores), 0f);
+                }
             }
         }
     }

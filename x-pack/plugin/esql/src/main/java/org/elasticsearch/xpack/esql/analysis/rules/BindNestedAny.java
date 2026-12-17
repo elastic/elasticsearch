@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -47,7 +48,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeMap;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -129,6 +129,14 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return found[0];
     }
 
+    /**
+     * Two paths, one for each source. A dataset's predicate is bound from the {@link NestedAttribute} in the plan. An index's
+     * is bound from the private nested schema, as its parent is no column yet.
+     * <p>
+     * TODO: Bind both from the {@link NestedAttribute}. What is missing is marked "One path" below: the index's parent as a
+     * column, this code asking the interface, a home for the rules only an index has, and the index's read starting from the
+     * children the column gives.
+     */
     private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
         if (readsDataset(nested, input)) {
@@ -150,6 +158,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * Each full-text function of {@code body} must search a field of the nested objects, which Lucene then searches in each child
      * document. Anything else, such as an expression over a child, is an error.
+     * <p>
+     * TODO: One path. Only an index has this rule, and a dataset refuses full-text search in {@link #bindDataset}. With one
+     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}.
      */
     private static void checkSearchesChildren(NestedAny nested, Expression body) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
@@ -170,6 +181,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * A name that one index maps as a child and another defines as a runtime field is not a nested field in every index. The
      * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it.
+     * <p>
+     * TODO: One path. Only an index has this rule, and it reads the private nested schema. With one path, the parent's
+     * {@code NestedEsField} says which names are runtime fields of the parent documents.
      */
     private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
@@ -283,6 +297,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** What the predicate loads from each child, and what its body reads in place of the attribute that named it. */
     private record Inputs(List<Attribute> channels, List<String> relativePaths, Map<NameId, Attribute> replacement) {}
 
+    /**
+     * TODO: One path. These are the hidden attributes of the private nested schema, which the read of the nested documents
+     * starts from. With one path they are the children the parent column gives, see {@link NestedAttribute#children}, and the
+     * read is planned from the column's field path and each child's path.
+     */
     private static Inputs inputs(NestedAny nested, LogicalPlan input, Reads reads, Schema schema) {
         List<Attribute> channels = new ArrayList<>();
         List<String> relativePaths = new ArrayList<>();
@@ -426,7 +445,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
     private static boolean holds(DatasetFieldAttribute column, Attribute name) {
         String relative = name.name().substring(column.name().length() + 1);
-        SortedMap<String, List<DatasetField>> leaves = leavesOf(column);
+        SortedMap<String, List<DatasetField>> leaves = column.childFields();
         return leaves.containsKey(relative) || leaves.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
     }
 
@@ -467,7 +486,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * path that two fields share is refused here, so only a query that reads it fails.
      */
     private static DatasetField datasetField(DatasetFieldAttribute column, String relative, Expression reader) {
-        List<DatasetField> fields = leavesOf(column).get(relative);
+        List<DatasetField> fields = column.childFields().get(relative);
         if (fields == null) {
             return null;
         }
@@ -477,21 +496,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return fields.getFirst();
     }
 
-    private static SortedMap<String, List<DatasetField>> leavesOf(DatasetFieldAttribute column) {
-        return listOfStructs(column) ? column.field().element().leaves() : new TreeMap<>();
-    }
-
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */
     private static DatasetFieldAttribute datasetColumn(Attribute attribute, LogicalPlan input) {
         if (attribute.getClass() != ReferenceAttribute.class || attribute.synthetic() == false) {
             return null;
         }
         return datasetOwner(attribute, input.output());
-    }
-
-    private static boolean listOfStructs(DatasetFieldAttribute column) {
-        DatasetField element = column.field().element();
-        return element != null && element.kind() == DatasetField.Kind.STRUCT;
     }
 
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
@@ -508,13 +518,16 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Binds a predicate over the elements of a dataset's list column. Each name it reads must be a field of the elements of one
      * column, and a value: a struct, a list or a map is not.
      * <p>
-     * TODO: When the index path resolves a collection alias to its owning source and mapped path (see the TODO in
-     * {@code FieldNameUtils#addNestedExpand}), find the dataset's list through that resolver. The predicate path stays the list
-     * field's own name, {@code column.field().name()}, which is the dataset's mapped path whatever the query renamed the column to.
+     * TODO: One path. Nothing here is about a dataset but the types. Take a {@link NestedAttribute} here, and ask its
+     * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
+     * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
+     * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. The path of
+     * the predicate is then the column's field path, which for a list below an element is not the field's own name.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
-        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column && listOfStructs(column) ? column : null;
+        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column && column.isExpandable() ? column : null;
         if (nested.collection() != null && named == null) {
             throw notACollection(nested);
         }

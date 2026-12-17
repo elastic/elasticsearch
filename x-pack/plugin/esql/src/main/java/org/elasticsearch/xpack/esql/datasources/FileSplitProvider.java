@@ -110,8 +110,10 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Les
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.util.AbstractList;
 import java.util.ArrayList;
@@ -1268,21 +1270,28 @@ public class FileSplitProvider implements SplitProvider {
             context.partitionInfo() == null ? Set.of() : context.partitionInfo().partitionColumns().keySet(),
             PartitionSpec.fromConfig(config)
         );
-        if (GlobExpander.partitionPruningHints(hints).isEmpty() == false
-            || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
-            LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
-            return false;
-        }
         FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
         if (folderRange != null) {
             LOGGER.debug("paged listing declined: folder range");
             return false;
         }
-        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints, partitionConfig, folderRange)) {
+        List<PartitionFilterHintExtractor.PartitionFilterHint> pruningHints = GlobExpander.partitionPruningHints(hints);
+        String listPattern = pattern;
+        if (pruningHints.isEmpty() == false || GlobExpander.effectivePattern(pattern, hints, partitionConfig).equals(pattern) == false) {
+            String rewritten = singlePrefixRewrittenPattern(pattern, hints, partitionConfig, folderRange);
+            if (rewritten == null || allPruningHintsRewritten(pattern, pruningHints, partitionConfig) == false) {
+                LOGGER.debug("paged listing declined: partition pruning or effective-pattern rewrite");
+                return false;
+            }
+            listPattern = rewritten;
+        }
+        StoragePath listPath = listPattern.equals(pattern) ? storagePath : StoragePath.of(listPattern);
+        String listGlob = listPath.globPart();
+        if (GlobExpander.wouldWalkOrFanOut(listPath.patternPrefix(), listGlob, hints, partitionConfig, folderRange)) {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
-        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(glob)) {
+        if (hints.isEmpty() == false && GlobExpander.needsRecursiveListing(listGlob)) {
             LOGGER.debug("paged listing declined: hinted recursive glob");
             return false;
         }
@@ -1295,6 +1304,50 @@ public class FileSplitProvider implements SplitProvider {
                 return false;
             }
             if (hasCompleteListing(context, "range-aware")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Nullable
+    private static String singlePrefixRewrittenPattern(
+        String pattern,
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        String effective = GlobExpander.effectivePattern(pattern, hints, partitionConfig);
+        if (effective.equals(pattern)) {
+            return null;
+        }
+        StoragePath effectivePath = StoragePath.of(effective);
+        if (effectivePath.isPattern() == false) {
+            return null;
+        }
+        String effectiveGlob = effectivePath.globPart();
+        if (GlobExpander.needsRecursiveListing(effectiveGlob)
+            || GlobExpander.wouldWalkOrFanOut(effectivePath.patternPrefix(), effectiveGlob, hints, partitionConfig, folderRange)) {
+            return null;
+        }
+        return effective;
+    }
+
+    private static boolean allPruningHintsRewritten(
+        String pattern,
+        List<PartitionFilterHintExtractor.PartitionFilterHint> pruningHints,
+        PartitionConfig partitionConfig
+    ) {
+        Map<String, Object> rewrittenValues = new HashMap<>();
+        for (PartitionFilterHintExtractor.PartitionFilterHint hint : pruningHints) {
+            if (hint.operator().canRewriteGlob() == false || hint.isSingleValue() == false) {
+                return false;
+            }
+            if (GlobExpander.effectivePattern(pattern, List.of(hint), partitionConfig).equals(pattern)) {
+                return false;
+            }
+            Object prev = rewrittenValues.putIfAbsent(hint.columnName(), hint.values().get(0));
+            if (prev != null && prev.equals(hint.values().get(0)) == false) {
                 return false;
             }
         }
@@ -1701,11 +1754,6 @@ public class FileSplitProvider implements SplitProvider {
         String pattern = listing.pattern();
         Map<String, Object> config = listing.config();
         StorageProvider provider = listing.provider();
-        StoragePath storagePath = StoragePath.of(pattern);
-        StoragePath prefix = storagePath.patternPrefix();
-        String glob = storagePath.globPart();
-        String namePrefix = storagePath.literalNamePrefix();
-        boolean recursive = GlobExpander.needsRecursiveListing(glob);
         ListingResume resume = handedContext.resume();
         String token = resume == null ? null : resume.token();
         long listedSoFar = resume == null ? 0L : resume.listedSoFar();
@@ -1714,6 +1762,13 @@ public class FileSplitProvider implements SplitProvider {
         boolean handedOff = false;
         try {
             PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+            String listPattern = GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig);
+            boolean rewritten = listPattern.equals(pattern) == false;
+            StoragePath storagePath = StoragePath.of(listPattern);
+            StoragePath prefix = storagePath.patternPrefix();
+            String glob = storagePath.globPart();
+            String namePrefix = storagePath.literalNamePrefix();
+            boolean recursive = GlobExpander.needsRecursiveListing(glob);
             ExternalSourceCacheService cache = listingService.cacheService();
             ListingCacheKey prefixKey = cache != null
                 && cache.isEnabled()
@@ -1731,6 +1786,11 @@ public class FileSplitProvider implements SplitProvider {
             } catch (InvalidListingContinuationException e) {
                 if (resume != null) {
                     maybeInvalidateRejectedToken(cache, prefixKey, token, chainId, listCancelled);
+                }
+                throw e;
+            } catch (IOException e) {
+                if (resume == null && rewritten && (e instanceof NoSuchFileException || e instanceof FileNotFoundException)) {
+                    throw new PagedListingUnsupported("empty rewrite fallback");
                 }
                 throw e;
             }
@@ -1763,6 +1823,9 @@ public class FileSplitProvider implements SplitProvider {
                 keptSoFar,
                 discoveredCapPrior
             );
+            if (resume == null && rewritten && filtered.kept().isEmpty()) {
+                throw new PagedListingUnsupported("empty rewrite fallback");
+            }
             FileList pageFiles = GlobExpander.pageFileListOf(
                 filtered.kept(),
                 pattern,
@@ -1788,8 +1851,8 @@ public class FileSplitProvider implements SplitProvider {
             boolean eligibleRoute = (resume == null && startGen >= 0) || (resume != null && token != null && chainId > 0);
             boolean eofNarrowingAllowed = listing.narrowing() == null
                 || (recursive == false
-                    && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty()
-                    && GlobExpander.effectivePattern(pattern, listing.narrowing(), partitionConfig).equals(pattern));
+                    && ((rewritten == false && GlobExpander.partitionPruningHints(listing.narrowing()).isEmpty())
+                        || (rewritten && filtered.keptCount() > 0)));
             ExternalSliceQueue.EofPromotion eof = filtered.nextToken() == null
                 && prefixKey != null
                 && eligibleRoute
@@ -3034,13 +3097,21 @@ public class FileSplitProvider implements SplitProvider {
         ActionListener<SplitDiscoveryResult> listener
     ) {
         String pattern = handedContext.metadata().location();
-        StoragePath storagePath = StoragePath.of(pattern);
+        Map<String, Object> config = handedContext.config();
+        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
+        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
+            handedContext.filterHints(),
+            handedContext.metadataColumnNames(),
+            handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
+            PartitionSpec.fromConfig(config)
+        );
+        String listPattern = GlobExpander.effectivePattern(pattern, hints, partitionConfig);
+        StoragePath storagePath = StoragePath.of(listPattern);
         String glob = storagePath.globPart();
         if (GlobExpander.needsRecursiveListing(glob) == false) {
             runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
             return;
         }
-        Map<String, Object> config = handedContext.config();
         StorageProvider provider = openProviderForPaging(pattern, config);
         if (provider == null) {
             discoverSplitsAsyncOnce(handedContext.withPagedListing(false), requestedExecutor, false, listener);
@@ -3075,13 +3146,6 @@ public class FileSplitProvider implements SplitProvider {
             runSinglePrefixPageOne(handedContext, requestedExecutor, listener);
             return;
         }
-        PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-        List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
-            handedContext.filterHints(),
-            handedContext.metadataColumnNames(),
-            handedContext.partitionInfo() == null ? Set.of() : handedContext.partitionInfo().partitionColumns().keySet(),
-            PartitionSpec.fromConfig(config)
-        );
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         Releasable slotTableReservation = scanMemory(handedContext).reservePage((long) slots.size() * FileList.LISTING_BYTES_PER_ENTRY);
         SlotListingCoordinator coordinator;

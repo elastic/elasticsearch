@@ -1278,25 +1278,4 @@ public final class NodeEnvironment implements Closeable {
         }
     }
 
-    /**
-     * Get a useful version string to direct a user's downgrade operation
-     * <p>
-     * Assuming that the index was compatible with {@code previousNodeVersion},
-     * the user should downgrade to that {@code previousNodeVersion},
-     * unless it's prior to the minimum compatible version,
-     * in which case the user should downgrade to that instead.
-     * (If the index version is so old that the minimum compatible version is incompatible with the index,
-     * then the cluster was already borked before the node upgrade began,
-     * and we can't probably help them without more info than we have here.)
-     *
-     * @return Version to downgrade to
-     */
-    // visible for testing
-    static BuildVersion getBestDowngradeVersion(BuildVersion previousNodeVersion) {
-        if (previousNodeVersion.onOrAfterMinimumCompatible()) {
-            return previousNodeVersion;
-        }
-        return BuildVersion.current().minimumCompatibilityVersion();
-    }
-
 }

@@ -562,41 +562,6 @@ public class NodeEnvironmentTests extends ESTestCase {
         env.close();
     }
 
-    public void testGetBestDowngradeVersion() {
-        int prev = Version.CURRENT.minimumCompatibilityVersion().major;
-        int last = Version.CURRENT.minimumCompatibilityVersion().minor;
-        int old = prev - 1;
-
-        assumeTrue("The current compatibility rules are active only from 8.x onward", prev >= 7);
-        assertEquals(Version.CURRENT.major - 1, prev);
-
-        assertEquals(
-            "From an old major, recommend prev.last",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(old + ".0.0")),
-            BuildVersion.fromString(prev + "." + last + ".0")
-        );
-
-        if (last >= 1) {
-            assertEquals(
-                "From an old minor of the previous major, recommend prev.last",
-                NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(prev + "." + (last - 1) + ".0")),
-                BuildVersion.fromString(prev + "." + last + ".0")
-            );
-        }
-
-        assertEquals(
-            "From an old patch of prev.last, return that version itself",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(prev + "." + last + ".1")),
-            BuildVersion.fromString(prev + "." + last + ".1")
-        );
-
-        assertEquals(
-            "From the first version of this major, return that version itself",
-            NodeEnvironment.getBestDowngradeVersion(BuildVersion.fromString(Version.CURRENT.major + ".0.0")),
-            BuildVersion.fromString(Version.CURRENT.major + ".0.0")
-        );
-    }
-
     private void verifyFailsOnShardData(Settings settings, Path indexPath, String shardDataDirName) {
         IllegalStateException ex = expectThrows(
             IllegalStateException.class,

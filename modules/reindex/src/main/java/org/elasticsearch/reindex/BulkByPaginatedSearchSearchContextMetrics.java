@@ -10,6 +10,7 @@
 package org.elasticsearch.reindex;
 
 import org.elasticsearch.telemetry.metric.LongCounter;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 
 import java.util.HashMap;
@@ -17,11 +18,18 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Telemetry when bulk-by-paginated-search tasks fail because the keep-alive of the underlying search contexts expire
+ * Telemetry for bulk-by-paginated-search tasks. It counts tasks that fail because the keep-alive of the underlying search contexts
+ * expired, and records how a page of search hits is split into bulks, as the number of bulks per page and the size of each bulk.
  */
 public class BulkByPaginatedSearchSearchContextMetrics {
 
     public static final String SEARCH_CONTEXT_KEEPALIVE_EXPIRED_COUNTER = "es.bulk_by_scroll.search_context.keepalive_expired.total";
+
+    /** The number of bulks a page of search hits was sent as, recorded once when the page's last bulk is sent. */
+    public static final String BULKS_PER_PAGE_HISTOGRAM = "es.bulk_by_paginated_search.bulks_per_page.histogram";
+
+    /** The estimated size in bytes of each bulk sent, recorded once per bulk and not per retry. */
+    public static final String BULK_SIZE_HISTOGRAM = "es.bulk_by_paginated_search.bulk_size.histogram";
 
     /**
      * The kind of async bulk-by-paginated-search operation running
@@ -36,12 +44,24 @@ public class BulkByPaginatedSearchSearchContextMetrics {
     public static final String ATTRIBUTE_VALUE_SEARCH_SOURCE_REMOTE = "remote";
 
     private final LongCounter searchContextKeepaliveExpiredCounter;
+    private final LongHistogram bulksPerPageHistogram;
+    private final LongHistogram bulkSizeHistogram;
 
     public BulkByPaginatedSearchSearchContextMetrics(MeterRegistry meterRegistry) {
         this.searchContextKeepaliveExpiredCounter = meterRegistry.registerLongCounter(
             SEARCH_CONTEXT_KEEPALIVE_EXPIRED_COUNTER,
             "Bulk-by-paginated-search tasks whose missing scroll/PIT contexts expired before the next refresh (heuristic)",
             "unit"
+        );
+        this.bulksPerPageHistogram = meterRegistry.registerLongHistogram(
+            BULKS_PER_PAGE_HISTOGRAM,
+            "Number of bulks a page of search hits was split into by the bulk max size",
+            "unit"
+        );
+        this.bulkSizeHistogram = meterRegistry.registerLongHistogram(
+            BULK_SIZE_HISTOGRAM,
+            "Estimated size of each bulk sent by a bulk-by-paginated-search task",
+            "bytes"
         );
     }
 
@@ -69,5 +89,20 @@ public class BulkByPaginatedSearchSearchContextMetrics {
             remoteSearch ? ATTRIBUTE_VALUE_SEARCH_SOURCE_REMOTE : ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL
         );
         searchContextKeepaliveExpiredCounter.incrementBy(1, attributes);
+    }
+
+    /**
+     * Records how many bulks a page of search hits was sent as, tagged with the {@link TaskKind}. Called once per page, when its last
+     * bulk is sent.
+     */
+    public void recordBulksPerPage(TaskKind taskKind, int bulks) {
+        throw new UnsupportedOperationException("not implemented yet");
+    }
+
+    /**
+     * Records the estimated size in bytes of one bulk, tagged with the {@link TaskKind} and whether the search source is remote.
+     */
+    public void recordBulkSize(TaskKind taskKind, boolean remoteSearch, long bytes) {
+        throw new UnsupportedOperationException("not implemented yet");
     }
 }

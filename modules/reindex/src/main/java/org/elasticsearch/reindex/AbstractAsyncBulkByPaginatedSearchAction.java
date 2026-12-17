@@ -1432,6 +1432,12 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
          * {@link AbstractAsyncBulkByPaginatedSearchAction#currentPaginatedSearchResponse} CAS, not on this field alone.
          */
         private volatile int consumedOffset = 0;
+        /**
+         * The number of bulks sent for this page. Only the prepare step that owns the page writes it, and it does so before handing
+         * its bulk to the send path, because the next prepare step can start as soon as that bulk completes. A plain increment is
+         * enough with a single writer, and {@code volatile} makes the value visible to the next step on another thread.
+         */
+        private volatile int bulksSent = 0;
         private final Releasable releaseRemainingHitsOnce;
 
         PaginatedSearchConsumableHitsResponse(PaginatedHitSource.AsyncResponse asyncResponse) {
@@ -1469,6 +1475,20 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
         boolean hasRemainingHits() {
             return remainingHits() > 0;
+        }
+
+        /**
+         * Counts a bulk about to be sent for this page and returns how many have been sent so far, including this one.
+         */
+        int countBulkSent() {
+            return ++bulksSent;
+        }
+
+        /**
+         * The number of bulks sent for this page so far.
+         */
+        int bulksSent() {
+            return bulksSent;
         }
 
         int remainingHits() {

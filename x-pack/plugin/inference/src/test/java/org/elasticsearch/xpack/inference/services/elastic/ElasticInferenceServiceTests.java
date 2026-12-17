@@ -1614,7 +1614,6 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                         }
                     ],
                     "model":"my-model-id",
-                    "n":1,
                     "stream":true,
                     "stream_options":{"include_usage":true}
                 }
@@ -1660,7 +1659,6 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                             "time_range": "24h"
                         }
                     },
-                    "n": 1,
                     "stream": true,
                     "stream_options": {
                         "include_usage": true
@@ -1716,7 +1714,6 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                             "time_range": "24h"
                         }
                     },
-                    "n": 1,
                     "stream": true,
                     "stream_options": {
                         "include_usage": true
@@ -1952,7 +1949,6 @@ public class ElasticInferenceServiceTests extends InferenceServiceTestCase {
                         "exclude": false,
                         "enabled": false
                     },
-                    "n": 1,
                     "stream": true,
                     "stream_options": {
                         "include_usage": true

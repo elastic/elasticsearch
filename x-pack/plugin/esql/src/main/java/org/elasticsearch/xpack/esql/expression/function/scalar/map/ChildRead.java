@@ -23,18 +23,21 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlScalarFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.FlattenedKeyExpression;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 import static org.elasticsearch.common.logging.LoggerMessageFormat.format;
 import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
@@ -52,9 +55,11 @@ import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isTyp
  *   <li>How one value is read is up to its type, see {@link MapLike}. This expression knows no type.</li>
  *   <li>The type of the child is part of the expression. That is redundant for {@code flattened}, whose children are all
  *   {@code keyword}, and needed for types whose children differ in type, like {@code nested} or a Parquet map.</li>
+ *   <li>Where the map is a {@code flattened} field of an index, the node that holds the index loads the child by its key
+ *   and makes a comparison with it a query, as for a {@code FIELD_EXTRACT}: see {@link FlattenedKeyExpression}.</li>
  * </ul>
  */
-public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
+public class ChildRead extends EsqlScalarFunction implements FlattenedKeyExpression, AnyNullIsNull {
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
         Expression.class,
         "ChildRead",
@@ -273,6 +278,21 @@ public class ChildRead extends EsqlScalarFunction implements AnyNullIsNull {
             boolean reopened = positions.reopenLastPositionEntry();
             assert reopened : "the last position is the value that this row appended";
         }
+    }
+
+    /**
+     * A child that a field of an index keeps by itself, see {@link MapLike#keyInIndex}. A map that the query computed has no
+     * index to read the child from.
+     */
+    @Override
+    public Optional<RootAndKey> flattenedRootAndKey() {
+        if (map instanceof FieldAttribute field) {
+            String key = MapLike.isMapLike(field.dataType()) ? MapLike.of(field.dataType()).keyInIndex(path) : null;
+            if (key != null) {
+                return Optional.of(new RootAndKey(field, key));
+            }
+        }
+        return Optional.empty();
     }
 
     @Override

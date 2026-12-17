@@ -73,6 +73,15 @@ public interface MapLike {
     }
 
     /**
+     * The key under which a field of this type keeps the child at {@code path} by itself in an index, so that the child can be
+     * loaded and queried without the rest of the map, or {@code null} when it does not keep that child by itself.
+     */
+    @Nullable
+    default String keyInIndex(String path) {
+        return null;
+    }
+
+    /**
      * Whether {@code type} is map-like, so that {@link #of} knows it.
      */
     static boolean isMapLike(DataType type) {

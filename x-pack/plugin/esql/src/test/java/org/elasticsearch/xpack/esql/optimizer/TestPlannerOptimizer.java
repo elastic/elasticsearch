@@ -25,6 +25,8 @@ import org.elasticsearch.xpack.esql.session.SubPlans;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
+import java.util.function.UnaryOperator;
+
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 
 public class TestPlannerOptimizer {
@@ -86,6 +88,16 @@ public class TestPlannerOptimizer {
     public PhysicalPlan plan(String query, SearchStats stats, @Nullable QueryBuilder esFilter) {
         PhysicalPlan plan = PlannerUtils.integrateEsFilterIntoFragment(physicalPlan(query), esFilter, TransportVersion.current());
         return optimizedPlan(plan, stats);
+    }
+
+    /**
+     * The plan of the query, with {@code afterAnalysis} applied to the analyzed plan before it is optimized. This is for plans
+     * with an expression that no query can write.
+     */
+    public PhysicalPlan plan(String query, UnaryOperator<LogicalPlan> afterAnalysis, SearchStats stats) {
+        LogicalPlan analyzed = afterAnalysis.apply(analyzer.analyze(TEST_PARSER.parseQuery(query, false)));
+        LogicalPlan logical = logicalOptimizer.optimize(analyzed);
+        return optimizedPlan(mapper.map(new Versioned<>(logical, analyzer.context().minimumVersion())), stats);
     }
 
     public PhysicalPlan plan(String query, SearchStats stats, EsqlFlags esqlFlags) {

@@ -242,9 +242,11 @@ public class NestedAnyFoldTests extends ComputeTestCase {
     private List<List<List<Boolean>>> randomRows() {
         List<List<Boolean>> shapes = List.of(TRUE, FALSE, NULL, MULTIVALUED);
         List<List<List<Boolean>>> rows = new ArrayList<>();
-        for (int row = 0; row < between(0, 20); row++) {
+        int rowCount = between(0, 20);
+        for (int row = 0; row < rowCount; row++) {
             List<List<Boolean>> elements = new ArrayList<>();
-            for (int element = 0; element < between(0, 5); element++) {
+            int elementCount = between(0, 5);
+            for (int element = 0; element < elementCount; element++) {
                 elements.add(randomFrom(shapes));
             }
             rows.add(elements);

@@ -325,7 +325,6 @@ public class IndexVersions {
     public static final IndexVersion COLUMNAR_MEMBERSHIP_FILTER = def(9_150_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS = def(9_151_0_00, Version.LUCENE_10_5_2);
 
-
     /*
      * STOP! READ THIS FIRST! No, really,
      *        ____ _____ ___  ____  _        ____  _____    _    ____    _____ _   _ ___ ____    _____ ___ ____  ____ _____ _

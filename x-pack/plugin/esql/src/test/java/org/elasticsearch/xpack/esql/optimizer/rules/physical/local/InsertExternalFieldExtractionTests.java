@@ -25,7 +25,6 @@ import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SyntheticColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
@@ -472,33 +471,6 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         ExternalSourceExec narrowed = (ExternalSourceExec) ((TopNExec) extract.child()).child();
         List<String> narrowedNames = narrowed.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("id", "STATION", ColumnExtractor.ROW_POSITION_COLUMN), narrowedNames);
-    }
-
-    public void testFieldsOfAnExpandedListAreNotDeferred() {
-        Attribute id = field("id", DataType.LONG);
-        List<Attribute> schema = List.of(
-            id,
-            field("items.qty", DataType.LONG),
-            field("a", DataType.KEYWORD),
-            field("b", DataType.KEYWORD),
-            field("c", DataType.INTEGER)
-        );
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
-        TopNExec topN = topN(id, 100, parquetSource(schema, null).withExpandedList(items));
-
-        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
-
-        assertEquals(List.of("a", "b", "c"), extract.attributesToExtract().stream().map(Attribute::name).toList());
-        ExternalSourceExec narrowed = (ExternalSourceExec) ((TopNExec) extract.child()).child();
-        assertEquals(
-            List.of("id", "items.qty", ColumnExtractor.ROW_POSITION_COLUMN),
-            narrowed.output().stream().map(Attribute::name).toList()
-        );
-        assertEquals(items, narrowed.expandedList());
     }
 
     public void testIdDoesNotPinDataColumn() {

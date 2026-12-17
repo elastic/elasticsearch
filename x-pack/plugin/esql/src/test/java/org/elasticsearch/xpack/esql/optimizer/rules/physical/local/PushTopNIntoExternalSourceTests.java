@@ -22,7 +22,6 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -66,34 +65,6 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
         assertTrue(def.primaryKey().asc());
         assertFalse(def.primaryKey().nullsFirst());
         assertEquals(10, def.limit());
-    }
-
-    /**
-     * The hint prunes groups in the aggregation, which sees the rows after the list is expanded, so a scan that expands a
-     * list takes it and keeps the list.
-     */
-    public void testTopNPushedToAScanThatExpandsAList() {
-        ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))
-        );
-        ExternalSourceExec expanding = new ExternalSourceExec(
-            Source.EMPTY,
-            "file:///test.parquet",
-            "parquet",
-            List.of(USER_ID, qty),
-            Map.of(),
-            Map.of(),
-            null
-        ).withExpandedList(items);
-        TopNExec topN = topN(qty, Order.OrderDirection.ASC, 10, aggregateExec(qty, expanding, countStarAlias()));
-
-        ExternalSourceExec ext = unwrap((TopNExec) applyRule(topN));
-
-        assertNotNull(ext.pushedTopN());
-        assertEquals(items, ext.expandedList());
     }
 
     public void testTopNPushedDescLimit5() {

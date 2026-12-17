@@ -77,7 +77,7 @@ public class CountPushdownWiringTests extends ESTestCase {
     private static final ReferenceAttribute AGE = referenceAttribute("age", DataType.INTEGER);
 
     /**
-     * Core scenario: FROM a dataset | STATS c = COUNT(*) with multiple row-group splits.
+     * Core scenario: EXTERNAL "file" | STATS c = COUNT(*) with multiple row-group splits.
      * Each split carries per-row-group statistics. The optimizer should replace the
      * AggregateExec → ExternalSourceExec subtree with a LocalSourceExec.
      */
@@ -422,17 +422,6 @@ public class CountPushdownWiringTests extends ESTestCase {
             "must still skip discovery for MIN of a servable column (fold serves from stats)",
             ComputeService.canSkipSplitDiscovery(fragment, buildParquetRegistry())
         );
-    }
-
-    /** The count is not folded for a relation that expands a list, so its files have to be discovered to be read. */
-    public void testCannotSkipSplitDiscoveryForAnExpandedList() {
-        Aggregate agg = countStarAggregate();
-        DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of()));
-        Aggregate expanding = agg.replaceChild(((ExternalRelation) agg.child()).withExpandedList(items));
-        assertTrue(ComputeService.canSkipSplitDiscovery(new FragmentExec(agg), buildParquetRegistry()));
-        assertFalse(ComputeService.canSkipSplitDiscovery(new FragmentExec(expanding), buildParquetRegistry()));
-        // The local plan keeps the aggregate too, which shows that the scan gets the list from the relation.
-        as(runLocalPlanWithSplits(expanding, createSplitsWithStats(2, 500L)), AggregateExec.class);
     }
 
     /**

@@ -14,11 +14,9 @@ import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
-import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
@@ -28,8 +26,6 @@ import java.util.Set;
 import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
-import static org.hamcrest.Matchers.containsString;
-import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * The lifecycle gate over {@link CsvFormatReader}'s mutable state — the CSV/TSV twin of
@@ -80,9 +76,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
          */
         SHARES_COUNTERS,
         /** SPI default that returns {@code this}: no copy, so no counter decision needed. */
-        IDENTITY_NO_COPY,
-        /** This reader cannot do what is asked and throws. */
-        REFUSES
+        IDENTITY_NO_COPY
     }
 
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
@@ -101,8 +95,8 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY),
-        Map.entry("withExpansion", WitherLifecycle.REFUSES)
+        Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
     public void testEveryInstanceFieldIsClassified() {
@@ -155,7 +149,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             "wither(s) "
                 + undeclared
                 + " with no declared lifecycle: decide how it treats state — SHARES_COUNTERS (all ordinary withers)"
-                + " or IDENTITY_NO_COPY (returns this) or REFUSES (throws) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
+                + " or IDENTITY_NO_COPY (returns this) — add it to WITHER_LIFECYCLE and to sampleArgsFor(), and"
                 + " add a pin to the status-snapshot suite",
             undeclared.isEmpty()
         );
@@ -169,13 +163,6 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         for (Method m : witherMethods()) {
             WitherLifecycle lifecycle = WITHER_LIFECYCLE.get(m.getName());
             assertNotNull("undeclared wither [" + m.getName() + "] — testEveryWitherDeclaresALifecycle reports these", lifecycle);
-            if (lifecycle == WitherLifecycle.REFUSES) {
-                Object[] args = sampleArgsFor(m.getName()).getFirst();
-                Throwable refusal = expectThrows(InvocationTargetException.class, () -> m.invoke(receiver, args)).getCause();
-                assertThat(refusal, instanceOf(UnsupportedOperationException.class));
-                assertThat(refusal.getMessage(), containsString("[items]"));
-                continue;
-            }
             Object product = invokeForcingACopy(m, receiver, lifecycle);
             switch (lifecycle) {
                 case IDENTITY_NO_COPY -> assertSame(
@@ -293,11 +280,9 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleShare" -> List.<Object[]>of(new Object[] { 8 });
             case "withSchemaSampleBytes" -> List.<Object[]>of(new Object[] { 4096L });
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
+            case "withExpansion" -> List.<Object[]>of(new Object[] { List.of() });
             case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
-            case "withExpansion" -> List.<Object[]>of(
-                new Object[] { DatasetField.list("items", true, DatasetField.struct("e", true, Map.of())) }
-            );
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };
     }

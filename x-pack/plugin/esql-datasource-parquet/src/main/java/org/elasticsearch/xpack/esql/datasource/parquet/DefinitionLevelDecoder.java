@@ -17,7 +17,7 @@ import java.nio.ByteOrder;
  * for nullable columns. Implements the Parquet RLE/BitPacked hybrid format directly so
  * runs of all-null or all-present values can be applied to the output bitmask in O(1) per run
  * instead of O(N) per value. With a threshold it marks the levels below that one instead, also of repetition levels, which have
- * the same format. With the four-argument {@code init}, and in {@link #checking}, it also refuses a level above the maximum.
+ * the same format. With the four-argument {@code init} it also refuses a level above the maximum.
  *
  * <p>For non-nullable columns ({@code maxDefLevel == 0}), no def-level section exists in the
  * page and all operations are no-ops.
@@ -33,9 +33,6 @@ final class DefinitionLevelDecoder {
     private int threshold;
     /** A level above this one fails the read. */
     private int largestLevel;
-    /** Whether the three-argument {@code init} refuses a level above the maximum too. */
-    private final boolean checks;
-    private final String messagePrefix;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -50,29 +47,12 @@ final class DefinitionLevelDecoder {
     private final int[] groupValues = new int[8];
     private int groupNext = 8;
 
-    DefinitionLevelDecoder() {
-        this(false, "");
-    }
-
-    private DefinitionLevelDecoder(boolean checks, String messagePrefix) {
-        this.checks = checks;
-        this.messagePrefix = messagePrefix;
-    }
-
-    /**
-     * A decoder of the definition levels of {@code column} that refuses a level above the maximum, which only a damaged
-     * file has. For a child of a list, where such a level would attach a value to the wrong element.
-     */
-    static DefinitionLevelDecoder checking(String column) {
-        return new DefinitionLevelDecoder(true, "definition levels of [" + column + "]: ");
-    }
+    DefinitionLevelDecoder() {}
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
         init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
-        if (checks == false) {
-            // Any level from the maximum on is a value here.
-            this.largestLevel = Integer.MAX_VALUE;
-        }
+        // Any level from the maximum on is a value here.
+        this.largestLevel = Integer.MAX_VALUE;
     }
 
     /**
@@ -400,7 +380,7 @@ final class DefinitionLevelDecoder {
 
     private void checkLevel(int level) {
         if (level > largestLevel) {
-            throw new IllegalArgumentException(messagePrefix + "level [" + level + "] is outside [0, " + largestLevel + "]");
+            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + largestLevel + "]");
         }
     }
 

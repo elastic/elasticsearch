@@ -1,0 +1,85 @@
+---
+setup:
+  - do:
+      cluster.health:
+        wait_for_events: languid
+
+---
+"RUM replay uses columnar indices and returns the original payload through the message alias":
+  - do:
+      indices.create_data_stream:
+        name: logs-rum.replay.otel-default
+
+  - do:
+      indices.get_data_stream:
+        name: logs-rum.replay.otel-default
+  - match: { data_streams.0.template: "logs-rum.replay.otel@template" }
+  - match: { data_streams.0.lifecycle.data_retention: 7d }
+  - set: { data_streams.0.indices.0.index_name: backing_index }
+
+  - do:
+      indices.get_settings:
+        index: $backing_index
+  - match: { .$backing_index.settings.index.mode: logsdb_columnar }
+  - match: { .$backing_index.settings.index.sort.field: ["resource.attributes.service.name", "attributes.session.id"] }
+  - match: { .$backing_index.settings.index.sort.order: ["asc", "asc"] }
+  - match: { .$backing_index.settings.index.lifecycle.name: logs-rum.replay.otel-default-policy }
+
+  - do:
+      ilm.get_lifecycle:
+        policy: logs-rum.replay.otel-default-policy
+  - match: { logs-rum\.replay\.otel-default-policy.policy.phases.hot.actions.rollover.max_primary_shard_size: 50gb }
+  - match: { logs-rum\.replay\.otel-default-policy.policy.phases.delete.min_age: 7d }
+
+  - do:
+      index:
+        index: logs-rum.replay.otel-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-01-01T00:00:00Z"
+          event_name: elastic.replay.event
+          resource:
+            attributes:
+              service.name: app
+              telemetry.sdk.language: webjs
+          attributes:
+            session.id: session-1
+            browser.tab.id: tab-1
+            elastic.replay.segment.id: segment-1
+            elastic.replay.sequence: 0
+            elastic.replay.event.type: 2
+            elastic.replay.chunk.index: 0
+            elastic.replay.chunk.count: 1
+            elastic.replay.packed: false
+          body:
+            text: '{"type":2,"timestamp":1767225600000,"data":{"text":"replay • payload"}}'
+
+  - do:
+      search:
+        index: logs-rum.replay.otel-default
+        body:
+          _source: false
+          fields: ["message", "attributes.elastic.replay.sequence"]
+          query:
+            bool:
+              filter:
+                - term: { "resource.attributes.service.name": app }
+                - term: { "attributes.session.id": session-1 }
+                - term: { "event_name": elastic.replay.event }
+                - term: { "telemetry.sdk.language": webjs }
+  - match: { hits.total.value: 1 }
+  - match: { hits.hits.0.fields.message.0: '{"type":2,"timestamp":1767225600000,"data":{"text":"replay • payload"}}' }
+  - match: { hits.hits.0.fields.attributes\.elastic\.replay\.sequence: [0] }
+
+  - do:
+      indices.rollover:
+        alias: logs-rum.replay.otel-default
+  - is_true: rolled_over
+  - set: { new_index: rolled_over_index }
+
+  - do:
+      indices.get_settings:
+        index: $rolled_over_index
+  - match: { .$rolled_over_index.settings.index.mode: logsdb_columnar }
+  - match: { .$rolled_over_index.settings.index.lifecycle.name: logs-rum.replay.otel-default-policy }

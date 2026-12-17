@@ -60,10 +60,10 @@ public final class NestedAnyFold {
 
     /**
      * Reduces the elements of {@code elements} onto the rows {@code rows} gives one position of per element. A body that reads
-     * no field takes a page of no block, whose positions are not read.
+     * no field takes a page of no block.
      */
     void add(ExpressionEvaluator body, Page elements, IntVector rows) {
-        assert elements.getBlockCount() == 0 || elements.getPositionCount() == rows.getPositionCount()
+        assert elements.getPositionCount() == rows.getPositionCount()
             : "NESTED_ANY got [" + elements.getPositionCount() + "] elements for [" + rows.getPositionCount() + "] rows";
         if (elements.getBlockCount() == 0) {
             try (Block constant = body.eval(new Page(1))) {

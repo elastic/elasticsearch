@@ -34,6 +34,7 @@ public class NestedAnyFoldTests extends ComputeTestCase {
     /** No value, as a body over a missing child field gives. */
     private static final List<Boolean> NULL = List.of();
     private static final List<Boolean> MULTIVALUED = List.of(true, false);
+    private static final List<Boolean> MULTIVALUED_FALSE = List.of(false, false);
 
     public void testATrueElementWinsOverAnUnknownOne() {
         assertFold(List.of(List.of(NULL, TRUE)), Arrays.asList(true));
@@ -44,8 +45,10 @@ public class NestedAnyFoldTests extends ComputeTestCase {
         assertFold(List.of(List.of(FALSE, NULL)), Arrays.asList((Boolean) null));
     }
 
+    /** Several values are unknown whatever they are, so a multivalued result without a true is not false either. */
     public void testAMultivaluedElementResultIsUnknown() {
         assertFold(List.of(List.of(FALSE, MULTIVALUED)), Arrays.asList((Boolean) null));
+        assertFold(List.of(List.of(FALSE, MULTIVALUED_FALSE)), Arrays.asList((Boolean) null));
     }
 
     public void testEveryElementFalseIsFalse() {
@@ -90,12 +93,13 @@ public class NestedAnyFoldTests extends ComputeTestCase {
     }
 
     public void testABodyThatReadsNoFieldIsEvaluatedOnce() {
-        for (Boolean result : Arrays.asList(true, false, null)) {
+        for (List<Boolean> shape : List.of(TRUE, FALSE, NULL, MULTIVALUED)) {
+            Boolean expected = shape.size() == 1 ? shape.getFirst() : null;
             BlockFactory blockFactory = blockFactory();
             int[] elementsPerRow = { 2, 0, 1 };
-            Constant body = new Constant(blockFactory, result);
+            Constant body = new Constant(blockFactory, shape);
             try (BooleanBlock folded = NestedAnyFold.fold(blockFactory, body, new Page(3), elementsPerRow)) {
-                assertThat(booleans(folded), equalTo(Arrays.asList(result, false, result)));
+                assertThat(booleans(folded), equalTo(Arrays.asList(expected, false, expected)));
             } finally {
                 body.close();
             }
@@ -105,7 +109,7 @@ public class NestedAnyFoldTests extends ComputeTestCase {
 
     public void testABodyThatReadsNoFieldIsNotEvaluatedForAnEmptyBatch() {
         BlockFactory blockFactory = blockFactory();
-        Constant body = new Constant(blockFactory, true);
+        Constant body = new Constant(blockFactory, TRUE);
         try (BooleanBlock folded = NestedAnyFold.fold(blockFactory, body, new Page(0), new int[] { 0, 0 })) {
             assertThat(booleans(folded), equalTo(Arrays.asList(false, false)));
         } finally {
@@ -240,7 +244,7 @@ public class NestedAnyFoldTests extends ComputeTestCase {
     }
 
     private List<List<List<Boolean>>> randomRows() {
-        List<List<Boolean>> shapes = List.of(TRUE, FALSE, NULL, MULTIVALUED);
+        List<List<Boolean>> shapes = List.of(TRUE, FALSE, NULL, MULTIVALUED, MULTIVALUED_FALSE);
         List<List<List<Boolean>>> rows = new ArrayList<>();
         int rowCount = between(0, 20);
         for (int row = 0; row < rowCount; row++) {
@@ -364,10 +368,10 @@ public class NestedAnyFoldTests extends ComputeTestCase {
     /** A body that reads no field, which the fold evaluates on a page of one position. */
     private static class Constant implements ExpressionEvaluator {
         private final BlockFactory blockFactory;
-        private final Boolean value;
+        private final List<Boolean> value;
         private int calls;
 
-        Constant(BlockFactory blockFactory, Boolean value) {
+        Constant(BlockFactory blockFactory, List<Boolean> value) {
             this.blockFactory = blockFactory;
             this.value = value;
         }
@@ -376,10 +380,7 @@ public class NestedAnyFoldTests extends ComputeTestCase {
         public Block eval(Page page) {
             assertThat(page.getPositionCount(), equalTo(1));
             calls++;
-            if (value == null) {
-                return blockFactory.newConstantNullBlock(1);
-            }
-            return blockFactory.newConstantBooleanBlockWith(value, 1);
+            return results(blockFactory, List.of(value));
         }
 
         @Override

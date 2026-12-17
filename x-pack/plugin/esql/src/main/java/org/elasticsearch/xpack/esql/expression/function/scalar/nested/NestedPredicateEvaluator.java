@@ -48,10 +48,6 @@ final class NestedPredicateEvaluator implements ExpressionEvaluator {
         if (parents == null) {
             throw new IllegalStateException("NESTED_ANY expected one parent position per child");
         }
-        if (fieldChannels.length == 0) {
-            fold.add(predicate, new Page(0), parents);
-            return;
-        }
         Page fields = loaded.projectBlocks(fieldChannels);
         try {
             fold.add(predicate, fields, parents);

@@ -75,7 +75,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -864,7 +863,6 @@ final class FileSourceFactory implements ExternalSourceFactory {
                             cont.planningIo(),
                             listed.listingReservation(),
                             wrapped,
-                            Function.identity(),
                             claimLease -> {
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
                                 claimLease.run();
@@ -937,7 +935,6 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     cont.planningIo(),
                     page.listingReservation(),
                     wrapped,
-                    Function.identity(),
                     claimLease -> {
                         files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
                         SplitDiscoveryContext refillCtx = cont.refillContext(cancelled, cont.seed().listingMemory());
@@ -992,8 +989,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
             cancelled,
             cont.planningIo(),
             null,
-            listener,
-            e -> SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e),
+            listener.delegateResponse((l, e) -> l.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))),
             claimLease -> body.run()
         );
     }

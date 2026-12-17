@@ -1655,8 +1655,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
         }
     }
 
-    public void testClosingBetweenPrefetchCompletionAndDemandSubmissionBindsCancellationToClose() throws Exception {
-        // 1. loadAndAppend after prefetch CBE: queue.close() between prefetch completion and queued LIST execution.
+    public void testClosingAfterPrefetchFallbackBindsCancellationAndSucceeds() throws Exception {
         ExternalSliceQueue loadQueue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
         CountDownLatch prefetchStarted = new CountDownLatch(1);
         CountDownLatch releasePrefetch = new CountDownLatch(1);
@@ -1701,11 +1700,12 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertNotNull(queuedLoad);
         loadQueue.close();
         queuedLoad.run();
-        assertTrue(loadFuture.isDone());
+        loadFuture.actionGet(10, TimeUnit.SECONDS);
         assertTrue("queued refill cancellation must observe queue.close()", loadSawClosed.get());
         assertEquals("closed queue must not execute LIST", 0, loadsStartedAfterClose.get());
+    }
 
-        // 2. consumePrefetch: queue.close() between prefetch completion and queued detached page planning.
+    public void testClosingBeforePrefetchPlanBindsCancellationAndSucceeds() throws Exception {
         ExternalSliceQueue planQueue = new ExternalSliceQueue(List.of(), continuation("tok-1"), 1, 0);
         BlockingQueue<Runnable> queuedPlans = new LinkedBlockingQueue<>();
         AtomicInteger plansStartedAfterClose = new AtomicInteger();
@@ -1731,7 +1731,7 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertNotNull(queuedPlan);
         planQueue.close();
         queuedPlan.run();
-        assertTrue(planFuture.isDone());
+        planFuture.actionGet(10, TimeUnit.SECONDS);
         assertTrue("queued detached page planning cancellation must observe queue.close()", planSawClosed.get());
         assertEquals("closed queue must not plan detached page", 0, plansStartedAfterClose.get());
     }

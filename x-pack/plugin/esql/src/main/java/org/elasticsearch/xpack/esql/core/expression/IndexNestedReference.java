@@ -74,19 +74,21 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
     }
 
     /**
-     * An attribute with the type the mapping gives the field. A field a query cannot use is the unsupported attribute an
-     * index's column of that field is, which says why: a type that is not supported, or one that conflicts across indices,
-     * see {@link FieldAttribute#flagTypeConflicts}. A nested object below this one is an {@link IndexNestedReference}. What a
-     * shard loads for a child, and how a conflicting type is cast, is for the planning of the read, from {@link #childField}
-     * and {@link #fieldPath}.
+     * An attribute with the type the mapping gives the field. A field of a type a query cannot use is the unsupported
+     * attribute an index's column of that field is, which says why. A field whose type conflicts across indices stays a
+     * {@link FieldAttribute} that holds the conflicting field, as an index's column of it does: a cast can then resolve it,
+     * and a use without one is reported with the types, see {@link FieldAttribute#flagTypeConflicts}. A nested object below
+     * this one is an {@link IndexNestedReference}.
+     * <p>
+     * What a shard loads for a child is for the planning of the read, from {@link #childField} and {@link #fieldPath}.
      */
     @Override
     public Attribute attributeOf(Source source, String name, String path, EsField child) {
         if (child instanceof NestedEsField inner) {
             return new IndexNestedReference(source, null, name, inner, fieldPath + "." + path, Nullability.TRUE, null, false);
         }
-        Attribute mapped = FieldAttribute.ofMappedField(source, null, name, child, false).flagTypeConflicts();
-        return mapped instanceof UnsupportedAttribute
+        FieldAttribute mapped = FieldAttribute.ofMappedField(source, null, name, child, false);
+        return mapped instanceof UnsupportedAttribute || mapped.hasTypeConflicts()
             ? mapped
             : new ReferenceAttribute(source, null, name, child.getDataType(), Nullability.TRUE, null, false);
     }

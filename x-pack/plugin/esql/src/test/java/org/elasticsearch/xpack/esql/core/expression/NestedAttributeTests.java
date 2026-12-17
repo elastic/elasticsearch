@@ -331,21 +331,23 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     /**
-     * A child whose type conflicts across indices is the unsupported attribute an index's column of that field is, with the
-     * types and the reason, and a field with conflicting time series roles is one too.
+     * A child whose type conflicts across indices stays a field attribute that holds the conflicting field, as an index's
+     * column of it does, so that a cast can resolve it. Used without one, it is reported with the types.
      */
-    public void testAChildWithConflictingTypesSaysSo() {
+    public void testAChildWithConflictingTypesCanStillBeCast() {
         InvalidMappedField conflict = new InvalidMappedField("v", Map.of("keyword", Set.of("a"), "long", Set.of("b")));
         NestedEsField field = nested(Map.of("v", conflict));
-        Attribute child = new Alias(Source.EMPTY, "i", attribute(field)).toAttribute() instanceof IndexNestedReference renamed
-            ? renamed.children(Source.EMPTY).get("v")
-            : null;
-        assertThat(child, instanceOf(UnsupportedAttribute.class));
-        UnsupportedAttribute unsupported = (UnsupportedAttribute) child;
-        assertThat(unsupported.name(), equalTo("i.v"));
-        assertThat(unsupported.field().getOriginalTypes(), containsInAnyOrder("keyword", "long"));
-        assertThat(unsupported.unresolvedMessage(), startsWith("Cannot use field [i.v] due to ambiguities being mapped as"));
-        assertThat(field.childType("v"), equalTo(DataType.UNSUPPORTED));
+        IndexNestedReference renamed = (IndexNestedReference) new Alias(Source.EMPTY, "i", attribute(field)).toAttribute();
+        Attribute child = renamed.children(Source.EMPTY).get("v");
+        assertThat(child.getClass(), equalTo(FieldAttribute.class));
+        assertThat(child.name(), equalTo("i.v"));
+        assertSame(conflict, ((FieldAttribute) child).field());
+        assertTrue(((FieldAttribute) child).hasTypeConflicts());
+        assertThat(field.childType("v"), equalTo(child.dataType()));
+
+        UnsupportedAttribute flagged = (UnsupportedAttribute) ((FieldAttribute) child).flagTypeConflicts();
+        assertThat(flagged.field().getOriginalTypes(), containsInAnyOrder("keyword", "long"));
+        assertThat(flagged.unresolvedMessage(), startsWith("Cannot use field [i.v] due to ambiguities being mapped as"));
     }
 
     /** The child fields are collected once, and what is given cannot be changed. */

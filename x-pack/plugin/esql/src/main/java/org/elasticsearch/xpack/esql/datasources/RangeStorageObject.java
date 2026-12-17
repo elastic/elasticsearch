@@ -158,6 +158,12 @@ class RangeStorageObject implements StorageObject, ResumeBypassingStorageObject 
         return ResumeBypassingStorageObject.withoutResume(delegate, stream);
     }
 
+    /** Streams pass through unwrapped, so an abort goes to the delegate: a layer below may treat an abort apart from a close. */
+    @Override
+    public void abortStream(InputStream stream) throws IOException {
+        delegate.abortStream(stream);
+    }
+
     @Override
     public void readBytesAsync(
         long position,

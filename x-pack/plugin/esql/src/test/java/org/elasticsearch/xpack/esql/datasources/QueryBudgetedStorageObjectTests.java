@@ -44,6 +44,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -242,7 +243,8 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
     public void testAbortStreamForwardsInnerStreamAndReleasesBudget() throws Exception {
         QueryConcurrencyBudget budget = new QueryConcurrencyBudget(3, 60_000L, null);
         StorageObject delegate = mock(StorageObject.class);
-        when(delegate.newStream()).thenReturn(new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8)));
+        InputStream inner = new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8));
+        when(delegate.newStream()).thenReturn(inner);
         when(delegate.path()).thenReturn(StoragePath.of("s3://bucket/key"));
 
         QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(delegate, budget);
@@ -251,7 +253,8 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
 
         obj.abortStream(wrapper);
 
-        assertEquals("permit must be released by close", 0, budget.inFlight());
+        verify(delegate).abortStream(inner);
+        assertEquals("permit must be released by the abort", 0, budget.inFlight());
     }
 
     /**
@@ -284,20 +287,17 @@ public class QueryBudgetedStorageObjectTests extends ESTestCase {
     public void testAbortStreamReleasesBudgetEvenIfDelegateThrows() throws Exception {
         QueryConcurrencyBudget budget = new QueryConcurrencyBudget(3, 60_000L, null);
         StorageObject delegate = mock(StorageObject.class);
-        when(delegate.newStream()).thenReturn(new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8)) {
-            @Override
-            public void close() throws IOException {
-                super.close();
-                throw new IOException("abort failed");
-            }
-        });
+        InputStream inner = new ByteArrayInputStream("hello".getBytes(StandardCharsets.UTF_8));
+        when(delegate.newStream()).thenReturn(inner);
+        doThrow(new IOException("abort failed")).when(delegate).abortStream(inner);
         when(delegate.path()).thenReturn(StoragePath.of("s3://bucket/key"));
         QueryBudgetedStorageObject obj = new QueryBudgetedStorageObject(delegate, budget);
         InputStream wrapper = obj.newStream();
         assertEquals(1, budget.inFlight());
 
         expectThrows(IOException.class, () -> obj.abortStream(wrapper));
-        assertEquals("permit must be released on close", 0, budget.inFlight());
+        verify(delegate).abortStream(inner);
+        assertEquals("permit must be released on abort", 0, budget.inFlight());
     }
 
     public void testBindRowGroupStampsQueryIdWhenBudgetIsUnlimited() {

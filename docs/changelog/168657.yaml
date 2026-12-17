@@ -1,0 +1,5 @@
+area: Distributed
+issues: []
+pr: 168657
+summary: Fix `tryReadUtf8StringFromBytes` fast-path
+type: bug

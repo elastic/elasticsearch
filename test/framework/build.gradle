@@ -18,19 +18,8 @@ dependencies {
   api project(":server")
   api project(":libs:cli")
   api project(":libs:entitlement:bridge")
-  api ("com.carrotsearch.randomizedtesting:randomizedtesting-runner:${versions.randomizedrunner}") {
-    exclude group: "junit", module: "junit"
-  }
 
-  // we do not want to expose a version conflict in transitive dependencies by
-  // bringing in different versions of dependencies.
-  // Therefore we exclude mismatches in our transitive dependencies explicitly.
-  // This also avoids jarHell issues with different hamcrest related dependencies
-  // like hamcrest and hamcrest-core
-  api "org.hamcrest:hamcrest:${versions.hamcrest}"
-  api("junit:junit:${versions.junit}") {
-    exclude group: 'org.hamcrest', module: 'hamcrest-core'
-  }
+  api project(":test:vintage-randomized-runner")
   api("org.apache.lucene:lucene-test-framework:${versions.lucene}") {
     exclude group: "junit", module: "junit"
     exclude group: 'com.carrotsearch.randomizedtesting', module: 'randomizedtesting-runner'
@@ -40,9 +29,9 @@ dependencies {
   api "commons-codec:commons-codec:${versions.commonscodec}"
 
   // mockito
-  api 'org.mockito:mockito-core:5.15.2'
-  api 'org.mockito:mockito-subclass:5.15.2'
-  api 'net.bytebuddy:byte-buddy:1.15.11'
+  api 'org.mockito:mockito-core:5.23.0'
+  api 'org.mockito:mockito-subclass:5.23.0'
+  api 'net.bytebuddy:byte-buddy:1.18.12'
   api 'org.objenesis:objenesis:3.3'
 
   api "org.elasticsearch:mocksocket:${versions.mocksocket}"
@@ -100,7 +89,6 @@ tasks.named("thirdPartyAudit").configure {
           'net.bytebuddy.agent.Installer',
           'net.bytebuddy.agent.ByteBuddyAgent',
           'org.mockito.internal.creation.bytebuddy.inject.MockMethodDispatcher',
-          'org.opentest4j.AssertionFailedError',
 
           // not using JNA
          'com.sun.jna.FunctionMapper',

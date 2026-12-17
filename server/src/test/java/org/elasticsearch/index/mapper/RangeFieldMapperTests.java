@@ -254,6 +254,15 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         }
     }
 
+    /** A range without one of its bounds leaves the field of that bound absent, which is read as unbounded. */
+    public final void testParseEscfSchemaFieldNamesWithoutABound() throws IOException {
+        Tuple<Object, Object> bounds = randomInclusiveBounds();
+        String lower = RangeEscfSchema.lowerField(randomBoolean());
+        String upper = RangeEscfSchema.upperField(randomBoolean());
+        assertNullBounds(b -> b.startObject("field").field(upper, bounds.v2()).endObject(), true, false);
+        assertNullBounds(b -> b.startObject("field").field(lower, bounds.v1()).endObject(), false, true);
+    }
+
     public final void testNullField() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         ParsedDocument doc = mapper.parse(source(b -> b.nullField("field")));

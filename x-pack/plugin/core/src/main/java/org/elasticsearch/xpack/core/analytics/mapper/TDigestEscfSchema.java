@@ -14,7 +14,8 @@ import org.elasticsearch.sourcebatch.SourceSchema;
  * "max": ...}</code>, within a {@link SourceSchema}. Writers that build source batches directly, rather than through
  * XContent, use it to share one definition of the layout {@link TDigestParser} parses.
  *
- * <p>The sum, the minimum and the maximum are optional: a value that does not have one leaves it absent.
+ * <p>The sum, the minimum and the maximum are optional: a value that does not have one leaves it absent, and the parser
+ * then works it out from the centroids. It cannot be written as a null, which the parser rejects.
  *
  * @param centroidsColIdx the leaf holding the array of centroids
  * @param countsColIdx the leaf holding the array of counts, one per centroid

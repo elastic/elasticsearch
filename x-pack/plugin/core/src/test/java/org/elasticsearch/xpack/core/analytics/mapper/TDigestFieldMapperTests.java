@@ -102,6 +102,52 @@ public class TDigestFieldMapperTests extends MapperTestCase {
         assertThat(doc.rootDoc().getField("field"), notNullValue());
     }
 
+    /** The sum, the minimum and the maximum are optional: a writer leaves the fields of the ones it does not have absent. */
+    public void testParseEscfSchemaFieldNamesWithoutOptionalFields() throws Exception {
+        SourceSchema schema = new SourceSchema();
+        TDigestEscfSchema digest = schema.getSubSchema(0, "field", TDigestEscfSchema.FACTORY);
+        boolean sum = randomBoolean();
+        boolean min = randomBoolean();
+        boolean max = sum && min ? false : randomBoolean();
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        ParsedDocument doc = mapper.parse(source(b -> {
+            b.startObject("field");
+            b.field(schema.getLeafName(digest.centroidsColIdx()), new double[] { 2, 3 });
+            b.field(schema.getLeafName(digest.countsColIdx()), new int[] { 1, 4 });
+            if (sum) {
+                b.field(schema.getLeafName(digest.sumColIdx()), 14.0);
+            }
+            if (min) {
+                b.field(schema.getLeafName(digest.minColIdx()), 2.0);
+            }
+            if (max) {
+                b.field(schema.getLeafName(digest.maxColIdx()), 3.0);
+            }
+            b.endObject();
+        }));
+        assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /** An optional field cannot be written as a null: it has to be left out. */
+    public void testParseEscfSchemaNullOptionalFieldIsRejected() throws Exception {
+        SourceSchema schema = new SourceSchema();
+        TDigestEscfSchema digest = schema.getSubSchema(0, "field", TDigestEscfSchema.FACTORY);
+        int optional = randomFrom(digest.sumColIdx(), digest.minColIdx(), digest.maxColIdx());
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        expectThrows(
+            DocumentParsingException.class,
+            () -> mapper.parse(
+                source(
+                    b -> b.startObject("field")
+                        .field(schema.getLeafName(digest.centroidsColIdx()), new double[] { 2, 3 })
+                        .field(schema.getLeafName(digest.countsColIdx()), new int[] { 1, 4 })
+                        .nullField(schema.getLeafName(optional))
+                        .endObject()
+                )
+            )
+        );
+    }
+
     public void testParseArrayValue() throws Exception {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         Exception e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> {

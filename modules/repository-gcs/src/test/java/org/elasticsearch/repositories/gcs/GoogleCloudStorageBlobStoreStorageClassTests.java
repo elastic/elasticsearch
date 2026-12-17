@@ -165,7 +165,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
     public void testDataStorageClassSentOnResumableUpload() throws IOException {
         final String dataStorageClass = randomAllowedStorageClass();
         // use a smaller large blob threshold than the blob size to force the resumable upload path
-        try (var blobStore = buildBlobStore(dataStorageClass, null, ByteSizeValue.ofMb(5).getBytes())) {
+        try (var blobStore = buildBlobStore(dataStorageClass, null, 128)) {
             var container = blobStore.blobContainer(BlobPath.EMPTY);
             final String blobName = randomIdentifier();
 
@@ -178,7 +178,7 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
     public void testMetaDataStorageClassSentOnResumableUpload() throws IOException {
         final String metadataStorageClass = randomAllowedStorageClass();
         // use a smaller large blob threshold than the blob size to force the resumable upload path
-        try (var blobStore = buildBlobStore(null, metadataStorageClass, ByteSizeValue.ofMb(5).getBytes())) {
+        try (var blobStore = buildBlobStore(null, metadataStorageClass, 128)) {
             var container = blobStore.blobContainer(BlobPath.EMPTY);
             final String blobName = randomIdentifier();
 

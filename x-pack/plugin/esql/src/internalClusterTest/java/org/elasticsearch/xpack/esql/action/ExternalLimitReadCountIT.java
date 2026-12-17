@@ -833,7 +833,6 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             assertThat(getValuesList(warm).get(0).get(0), equalTo(600L));
         }
         var breaker = internalCluster().getInstance(CircuitBreakerService.class, coordinator).getBreaker(CircuitBreaker.REQUEST);
-        long before = breaker.getUsed();
         for (int pass = 0; pass < 2; pass++) {
             CountingStorageProvider.reset();
             CountingStorageProvider.listPageSize(2);
@@ -851,7 +850,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 equalTo(0L)
             );
         }
-        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(before)));
+        assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
     }
 
     public void testWarmLimitSucceedsAfterLoweringMaxDiscoveredFilesWhenLivePageOneFits() throws Exception {

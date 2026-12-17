@@ -122,14 +122,15 @@ public class StatelessEscfBulkWriterIT extends AbstractStatelessPluginIntegTestC
             }
 
             @Override
-            public void append(EscfBatchBuilder batch) {
+            public void append(EscfBulkWriter.Batch batch) {
+                EscfBatchBuilder builder = batch.byRow();
                 for (int i = 0; i < count; i++) {
                     byte[] name = ("name-" + (first + i)).getBytes(StandardCharsets.UTF_8);
-                    EscfRowBuffer row = batch.beginRow();
+                    EscfRowBuffer row = builder.beginRow();
                     row.stringField("name", new XContentString.UTF8Bytes(name, 0, name.length));
                     row.longField("value", first + i);
                     row.finishRow();
-                    batch.commit(0);
+                    builder.commit(0);
                 }
             }
 

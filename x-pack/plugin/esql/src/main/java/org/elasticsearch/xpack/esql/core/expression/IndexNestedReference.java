@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
@@ -78,8 +79,7 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
         if (child instanceof NestedEsField inner) {
             return new IndexNestedReference(source, null, name, inner, childPath, Nullability.TRUE, null, false);
         }
-        String parent = childPath.substring(0, childPath.lastIndexOf('.'));
-        return FieldAttribute.ofMappedField(source, parent, childPath, child, false) instanceof UnsupportedAttribute unsupported
+        return FieldAttribute.ofMappedField(source, null, childPath, child, false) instanceof UnsupportedAttribute unsupported
             ? unsupported.withName(name)
             : new ReferenceAttribute(source, null, name, child.getDataType(), Nullability.TRUE, null, false);
     }
@@ -93,6 +93,11 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
     @Override
     public String fieldPath() {
         return fieldPath;
+    }
+
+    @Override
+    public ChildTypes childTypes() {
+        return field;
     }
 
     @Override

@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -128,6 +129,14 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return found[0];
     }
 
+    /**
+     * Two paths, one for each source. A dataset's predicate is bound from the {@link NestedAttribute} in the plan. An index's
+     * is bound from the private nested schema, as its parent is no column yet.
+     * <p>
+     * TODO: Bind both from the {@link NestedAttribute}. What is missing is marked "one path" below: the index's parent as a
+     * column, this code asking the interface, a home for the rules only an index has, and the index's read starting from the
+     * children the column gives.
+     */
     private static Expression bind(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
         if (readsDataset(nested, input)) {
@@ -149,6 +158,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * Each full-text function of {@code body} must search a field of the nested objects, which Lucene then searches in each child
      * document. Anything else, such as an expression over a child, is an error.
+     * <p>
+     * TODO (one path): Only an index has this rule, and a dataset refuses full-text search in {@link #bindDataset}. With one
+     * path, whether a child can be searched is a question for the source of the {@link NestedAttribute}.
      */
     private static void checkSearchesChildren(NestedAny nested, Expression body) {
         body.forEachDown(SingleFieldFullTextFunction.class, function -> {
@@ -169,6 +181,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * A name that one index maps as a child and another defines as a runtime field is not a nested field in every index. The
      * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it.
+     * <p>
+     * TODO (one path): Only an index has this rule, and it reads the private nested schema. With one path, the parent's
+     * {@code NestedEsField} says which names are runtime fields of the parent documents.
      */
     private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
@@ -282,6 +297,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** What the predicate loads from each child, and what its body reads in place of the attribute that named it. */
     private record Inputs(List<Attribute> channels, List<String> relativePaths, Map<NameId, Attribute> replacement) {}
 
+    /**
+     * TODO (one path): These are the hidden attributes of the private nested schema, which the read of the nested documents
+     * starts from. With one path they are the children the parent column gives, see {@link NestedAttribute#children}, and the
+     * read is planned from the column's field path and each child's path.
+     */
     private static Inputs inputs(NestedAny nested, LogicalPlan input, Reads reads, Schema schema) {
         List<Attribute> channels = new ArrayList<>();
         List<String> relativePaths = new ArrayList<>();
@@ -498,9 +518,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Binds a predicate over the elements of a dataset's list column. Each name it reads must be a field of the elements of one
      * column, and a value: a struct, a list or a map is not.
      * <p>
-     * TODO: When the index path resolves a collection alias to its owning source and mapped path (see the TODO in
-     * {@code FieldNameUtils#addNestedExpand}), find the dataset's list through that resolver. The predicate path stays the list
-     * field's own name, {@code column.field().name()}, which is the dataset's mapped path whatever the query renamed the column to.
+     * TODO (one path): Nothing here is about a dataset but the types: the column is asked whether it can be expanded and for
+     * its child fields, which every {@link NestedAttribute} answers. Take a {@link NestedAttribute} here, with one question in
+     * place of {@link DatasetField.Kind#VALUE} for whether a child is a value. The path of the predicate is then the column's
+     * field path, which for a list below an element is not the field's own name.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();

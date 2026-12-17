@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
@@ -27,7 +28,7 @@ import java.util.TreeMap;
  * {@link IndexNestedReference}; that parent as a relation gives it stays a {@link FieldAttribute} whose field is a
  * {@link NestedEsField}, and {@link #of} gives its nested view.
  * <p>
- * A source says four things: its field and where that is, whether the column can be expanded, the fields below one element,
+ * A source says its field and where that is, whether the column can be expanded, the fields below one element,
  * and how one of those becomes an attribute. What follows from them is the same for every source and is written here.
  *
  * @param <F> the field class of the source
@@ -46,6 +47,9 @@ public sealed interface NestedAttribute<F extends SchemaField<F>> permits IndexN
      * the query renamed either column to.
      */
     String fieldPath();
+
+    /** What answers for the types of the children, which is the field. */
+    ChildTypes childTypes();
 
     /** Whether the column holds elements with fields of their own, which is the column a query can expand. */
     boolean isExpandable();

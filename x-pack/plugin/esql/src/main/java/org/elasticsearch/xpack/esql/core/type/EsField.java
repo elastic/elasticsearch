@@ -355,7 +355,7 @@ public class EsField implements Writeable, SchemaField<EsField> {
                 continue;
             }
             String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
-            // The properties, as a field can give other children than the fields mapped below it
+            // The properties and not the children, which for the parent of nested objects are the fields of those objects
             Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
             field = field.withWidenedSmallNumeric();
             boolean walkInto = descend.test(field);

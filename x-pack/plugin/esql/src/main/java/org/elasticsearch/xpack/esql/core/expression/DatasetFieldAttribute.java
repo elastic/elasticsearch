@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
@@ -90,6 +91,11 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
     @Override
     public String fieldPath() {
         return fieldPath;
+    }
+
+    @Override
+    public ChildTypes childTypes() {
+        return field;
     }
 
     @Override

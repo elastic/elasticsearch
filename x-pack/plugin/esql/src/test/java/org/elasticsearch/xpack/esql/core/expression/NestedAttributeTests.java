@@ -276,25 +276,66 @@ public class NestedAttributeTests extends ESTestCase {
         assertThat(MapLike.childTypesOf(flattened).childType("any.key"), equalTo(DataType.KEYWORD));
     }
 
-    /** A nested object below another is one child, which is a nested column itself, and what is below it is its own. */
+    /**
+     * A nested object below another is one child, whatever type its field has, which is a nested column itself. What is below
+     * it is its own, and its properties are not children of the outer one.
+     */
     public void testANestedObjectBelowAnother() {
-        NestedEsField parts = new NestedEsField(
-            new EsField("parts", randomFrom(DataType.UNSUPPORTED, DataType.OBJECT), Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-            Map.of("id", leaf("id", DataType.KEYWORD))
-        );
-        NestedEsField field = nested(Map.of("qty", leaf("qty", DataType.LONG), "parts", parts));
-        IndexNestedReference items = attribute(field);
-        assertThat(items.childFields().keySet(), contains("parts", "qty"));
-        assertSame(parts, items.childField("parts"));
-        assertNull(items.childField("parts.id"));
+        for (DataType type : List.of(DataType.UNSUPPORTED, DataType.OBJECT)) {
+            NestedEsField parts = new NestedEsField(
+                new EsField("parts", type, Map.of("stray", leaf("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
+                Map.of("id", leaf("id", DataType.KEYWORD))
+            );
+            NestedEsField field = nested(Map.of("qty", leaf("qty", DataType.LONG), "parts", parts));
+            IndexNestedReference items = attribute(field);
+            assertThat(items.childFields().keySet(), contains("parts", "qty"));
+            assertSame(parts, items.childField("parts"));
+            assertNull(items.childField("parts.id"));
+            assertNull(items.childField("parts.stray"));
 
-        Attribute child = items.children(Source.EMPTY).get("parts");
-        assertThat(child.getClass(), equalTo(IndexNestedReference.class));
-        IndexNestedReference inner = (IndexNestedReference) child;
-        assertThat(inner.name(), equalTo("items.parts"));
-        assertThat(inner.fieldPath(), equalTo("items.parts"));
-        assertTrue(inner.isExpandable());
-        assertThat(inner.children(Source.EMPTY).get("id").name(), equalTo("items.parts.id"));
+            SortedMap<String, Attribute> children = items.children(Source.EMPTY);
+            assertThat(children.keySet(), contains("parts", "qty"));
+            Attribute child = children.get("parts");
+            assertThat(child.getClass(), equalTo(IndexNestedReference.class));
+            IndexNestedReference inner = (IndexNestedReference) child;
+            assertThat(inner.name(), equalTo("items.parts"));
+            assertThat(inner.fieldPath(), equalTo("items.parts"));
+            assertTrue(inner.isExpandable());
+            assertThat(inner.children(Source.EMPTY).keySet(), contains("id"));
+            assertThat(inner.children(Source.EMPTY).get("id").name(), equalTo("items.parts.id"));
+        }
+    }
+
+    /** The nested view of a parent keeps its qualifier, nullability, id and whether it is synthetic, and is at the field's path. */
+    public void testTheNestedViewKeepsWhatTheParentHas() {
+        NameId id = new NameId();
+        FieldAttribute parent = new FieldAttribute(Source.EMPTY, "orders", "q", "$$hidden", ITEMS, Nullability.FALSE, id, true);
+        IndexNestedReference view = (IndexNestedReference) NestedAttribute.of(parent);
+        assertThat(view.name(), equalTo("$$hidden"));
+        assertThat(view.qualifier(), equalTo("q"));
+        assertThat(view.nullable(), equalTo(Nullability.FALSE));
+        assertThat(view.id(), equalTo(id));
+        assertTrue(view.synthetic());
+        assertThat(view.fieldPath(), equalTo("orders.items"));
+        assertSame(ITEMS, view.childTypes());
+    }
+
+    /** As a schema field, the fields under the parent of nested objects are those of one nested object. */
+    public void testTheChildrenOfTheFieldAreTheNestedFields() {
+        NestedEsField field = new NestedEsField(
+            new EsField(
+                "items",
+                DataType.UNSUPPORTED,
+                Map.of("stray", leaf("stray", DataType.LONG)),
+                false,
+                EsField.TimeSeriesFieldType.NONE
+            ),
+            Map.of("qty", leaf("qty", DataType.LONG))
+        );
+        assertThat(field.children().keySet(), contains("qty"));
+        assertThat(field.getProperties().keySet(), contains("stray"));
+        assertThat(field.childFields().keySet(), contains("qty"));
+        assertNull(field.childType("stray"));
     }
 
     /** The field stays the parent of nested objects through what rebuilds a field, and two are equal by their nested fields. */

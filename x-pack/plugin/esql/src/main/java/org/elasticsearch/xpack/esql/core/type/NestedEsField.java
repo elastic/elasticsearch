@@ -42,9 +42,16 @@ public final class NestedEsField extends EsField implements ChildTypes {
         return nestedFields;
     }
 
+    /** The fields under this one are those of one nested object, and not the properties. */
+    @Override
+    public Map<String, EsField> children() {
+        return nestedFields;
+    }
+
     /**
      * The fields below one nested object that are columns, by their dotted path, as {@link EsField#forEachMappedField} gives
-     * the columns of an index. A nested object below this one is one field, and what is below it is its own.
+     * the columns of an index. A nested object below this one is one field: its nested fields are its own, and its
+     * properties are not walked.
      */
     public SortedMap<String, EsField> childFields() {
         SortedMap<String, EsField> fields = new TreeMap<>();

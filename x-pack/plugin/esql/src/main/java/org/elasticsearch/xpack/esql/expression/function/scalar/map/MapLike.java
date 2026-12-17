@@ -11,7 +11,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -85,14 +84,8 @@ public interface MapLike extends ChildTypes {
      */
     @Nullable
     static ChildTypes childTypesOf(Attribute attribute) {
-        if (attribute instanceof NestedAttribute<?> nested && nested.field() instanceof ChildTypes schema) {
-            return schema;
-        }
-        // The parent of an index's nested objects, as a relation gives it
-        if (attribute instanceof FieldAttribute field && field.field() instanceof ChildTypes schema) {
-            return schema;
-        }
-        return find(attribute.dataType());
+        NestedAttribute<?> nested = NestedAttribute.of(attribute);
+        return nested != null ? nested.childTypes() : find(attribute.dataType());
     }
 
     /**

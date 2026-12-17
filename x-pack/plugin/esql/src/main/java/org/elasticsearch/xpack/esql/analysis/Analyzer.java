@@ -771,6 +771,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * <p>
      *     Public for testing.
      * </p>
+     * TODO (one path): The parent of nested objects is no column here, and its children are the private nested schema. When
+     * its field is a {@code NestedEsField}, it is a column that a query can name, and the nested commands find it as they
+     * find a dataset's list, see {@code NestedAttribute#of}.
      */
     public static List<Attribute> mappingAsAttributes(Source source, Map<String, EsField> mapping) {
         var list = new ArrayList<Attribute>();

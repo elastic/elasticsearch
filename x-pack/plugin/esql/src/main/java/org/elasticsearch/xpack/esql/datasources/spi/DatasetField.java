@@ -152,7 +152,7 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
 
     /**
      * The fields below one element of a list of structs, see {@link #leaves}, and none for any other field. A path has more
-     * than one field when the element's fields share a name.
+     * than one field when two fields of the element share it.
      */
     public SortedMap<String, List<DatasetField>> childFields() {
         return isListOfStructs() ? element().leaves() : new TreeMap<>();

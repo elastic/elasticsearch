@@ -267,13 +267,44 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A child with a null where the reference has an element says whether it has the element too. */
+    public void testChildWithoutAnElementWhereTheReferenceHasOneFails() {
+        for (int def : new int[] { NULL_LIST, EMPTY_LIST, NULL_ELEMENT }) {
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                pages(page(reps(0, 0), defs(VALUE, randomFrom(VALUE, NULL_FIELD)), 1)),
+                "y",
+                pages(page(reps(0, 0), defs(VALUE, def), 1))
+            );
+            assertMalformed("[items.y] has no element in row [102] where [items.x] has one", pages, 2);
+        }
+        // The other way round, where the child has no value to give it away.
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0), defs(VALUE, NULL_ELEMENT), 1)),
+            "y",
+            pages(page(reps(0, 0), defs(VALUE, NULL_FIELD), 1))
+        );
+        assertMalformed("[items.x] has no element in row [102] where [items.y] has one", pages, 2);
+        // After entries that agree, in another word of bits and another batch.
+        int agreed = between(1, 200);
+        int[] reps = new int[agreed + 1];
+        int[] x = new int[agreed + 1];
+        Arrays.fill(x, VALUE);
+        int[] y = x.clone();
+        y[agreed] = NULL_ELEMENT;
+        pages = Map.of("x", pages(page(reps, x, 1)), "y", pages(page(reps, y, 1)));
+        assertMalformed("[items.y] has no element in row [" + (101 + agreed) + "] where [items.x] has one", pages, agreed + 1);
+    }
+
     /** A level no element can have, in a child that is not the reference, would bind the next value to the wrong element. */
     public void testLevelAboveTheMaximumInAChildFails() {
         PageReader x = pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1));
         PageReader y = pages(page(reps(0, 1, 0), defs(VALUE, VALUE + 1, VALUE), 1));
         Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(Map.of("x", x, "y", y), 2, 64));
         assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]"));
-        assertThat(e.getMessage(), containsString("definition levels of [items.y]: level [5] is outside [0, 4]"));
+        assertThat(e.getMessage(), containsString("Failed to read the levels of [items.y]"));
+        assertThat(e.getMessage(), containsString("definition levels: level [5] is outside [0, 4]"));
     }
 
     public void testRowGroupStartingInsideARowFails() {

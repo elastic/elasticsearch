@@ -54,10 +54,6 @@ final class MissingElements implements ChildPageReader.DefinitionLevels, Releasa
     }
 
     /** The first missing one in {@code [from, to)}, or {@code to}. */
-    int nextMissing(int from, int to) {
-        return missing.nextSet(from, to);
-    }
-
     /** The first of {@code count} entries that {@code other} does not say the same of, or a number from {@code count} on. */
     int firstDifference(MissingElements other, int count) {
         return missing.firstDifference(other.missing, count);

@@ -96,23 +96,42 @@ static inline int64_t dotd1qN_inner(const int8_t* a, const int8_t* q, const int3
     return sum;
 }
 
-// 2-bit doc x 4-bit query, both doc bit planes in one pass. The doc is two contiguous planes of
-// length/2 bytes (low bit, then high bit), the query four planes of length/2 bytes. Per byte, the doc
-// planes combine as popcnt(lo & q) + 2 * popcnt(hi & q) <= 24 and two query planes as p0 + 2 * p1 <= 72,
-// so the weighting happens in u8 before the SAD: two accumulators, two SADs per step, and a single
-// horizontal reduction per vector.
-static inline int64_t dotd2q4_inner_avx2(const int8_t* a, const int8_t* q, const int32_t length) {
-    constexpr int query_bits = 4;
+// The 256- and 128-bit steps leave at most 15 bytes in each plane.
+template <int doc_bits, int query_bits>
+static inline int64_t dot_striped_tail(int64_t sum, const int8_t* a, const int8_t* q, const int32_t bit_length, int r) {
+    constexpr int u64_bytes = sizeof(uint64_t);
+    constexpr int u32_bytes = sizeof(uint32_t);
+    constexpr int u16_bytes = sizeof(uint16_t);
+    if (bit_length - r >= u64_bytes) {
+        dot_striped_scalar<doc_bits, query_bits, u64_bytes>(sum, a, q, bit_length, r);
+        r += u64_bytes;
+    }
+    if (bit_length - r >= u32_bytes) {
+        dot_striped_scalar<doc_bits, query_bits, u32_bytes>(sum, a, q, bit_length, r);
+        r += u32_bytes;
+    }
+    if (bit_length - r >= u16_bytes) {
+        dot_striped_scalar<doc_bits, query_bits, u16_bytes>(sum, a, q, bit_length, r);
+        r += u16_bytes;
+    }
+    if (r < bit_length) {
+        dot_striped_scalar<doc_bits, query_bits, 1>(sum, a, q, bit_length, r);
+    }
+    return sum;
+}
+
+// Score both length/2-byte doc planes against a 2- or 4-bit query in one pass. Per byte, the doc
+// planes combine as popcnt(lo & q) + 2 * popcnt(hi & q) <= 24 and two query planes as p0 + 2 * p1 <= 72.
+// This fits in u8, so each pair needs only one SAD per step, with one final reduction per vector.
+template <int query_bits>
+static inline int64_t dotd2qN_inner_avx2(const int8_t* a, const int8_t* q, const int32_t length) {
+    static_assert(query_bits == 2 || query_bits == 4);
+    constexpr int query_pairs = query_bits / 2;
     constexpr int m128_bytes = sizeof(__m128i);
     const int32_t bit_length = length / 2;
     const int8_t* a_hi = a + bit_length;
-    const int8_t* q0 = q;
-    const int8_t* q1 = q + bit_length;
-    const int8_t* q2 = q + 2 * bit_length;
-    const int8_t* q3 = q + 3 * bit_length;
 
-    __m256i acc01 = _mm256_setzero_si256();
-    __m256i acc23 = _mm256_setzero_si256();
+    __m256i acc[query_pairs] = {};
 
     int r = 0;
     const int upperBound = bit_length & ~(sizeof(__m256i) - 1);
@@ -125,12 +144,12 @@ static inline int64_t dotd2q4_inner_avx2(const int8_t* a, const int8_t* q, const
             const __m256i ph = popcnt_bytes_256(_mm256_and_si256(doc_hi, q_val));
             return _mm256_add_epi8(pl, _mm256_add_epi8(ph, ph));
         };
-        const __m256i p0 = plane(q0);
-        const __m256i p1 = plane(q1);
-        const __m256i p2 = plane(q2);
-        const __m256i p3 = plane(q3);
-        acc01 = _mm256_add_epi64(acc01, _mm256_sad_epu8(_mm256_add_epi8(p0, _mm256_add_epi8(p1, p1)), _mm256_setzero_si256()));
-        acc23 = _mm256_add_epi64(acc23, _mm256_sad_epu8(_mm256_add_epi8(p2, _mm256_add_epi8(p3, p3)), _mm256_setzero_si256()));
+        apply_indexed<query_pairs>([&](auto P) {
+            const __m256i p0 = plane(q + 2 * P * bit_length);
+            const __m256i p1 = plane(q + (2 * P + 1) * bit_length);
+            const __m256i pair = _mm256_add_epi8(p0, _mm256_add_epi8(p1, p1));
+            acc[P] = _mm256_add_epi64(acc[P], _mm256_sad_epu8(pair, _mm256_setzero_si256()));
+        });
     }
 
     if (bit_length - r >= m128_bytes) {
@@ -142,37 +161,21 @@ static inline int64_t dotd2q4_inner_avx2(const int8_t* a, const int8_t* q, const
             const __m128i ph = popcnt_bytes_128(_mm_and_si128(doc_hi, q_val));
             return _mm_add_epi8(pl, _mm_add_epi8(ph, ph));
         };
-        const __m128i p0 = plane(q0);
-        const __m128i p1 = plane(q1);
-        const __m128i p2 = plane(q2);
-        const __m128i p3 = plane(q3);
-        acc01 = _mm256_add_epi64(acc01, _mm256_zextsi128_si256(_mm_sad_epu8(_mm_add_epi8(p0, _mm_add_epi8(p1, p1)), _mm_setzero_si128())));
-        acc23 = _mm256_add_epi64(acc23, _mm256_zextsi128_si256(_mm_sad_epu8(_mm_add_epi8(p2, _mm_add_epi8(p3, p3)), _mm_setzero_si128())));
+        apply_indexed<query_pairs>([&](auto P) {
+            const __m128i p0 = plane(q + 2 * P * bit_length);
+            const __m128i p1 = plane(q + (2 * P + 1) * bit_length);
+            const __m128i pair = _mm_add_epi8(p0, _mm_add_epi8(p1, p1));
+            acc[P] = _mm256_add_epi64(acc[P], _mm256_zextsi128_si256(_mm_sad_epu8(pair, _mm_setzero_si128())));
+        });
         r += m128_bytes;
     }
 
-    int64_t sum = mm256_reduce_epi64<_mm_add_epi64>(_mm256_add_epi64(acc01, _mm256_slli_epi64(acc23, 2)));
-
-    // switch to 32-bit ops
-    const int upperBound32 = bit_length & ~(sizeof(int32_t) - 1);
-    for (; r < upperBound32; r += sizeof(int32_t)) {
-        const int32_t value_lo = *((int32_t*)(a + r));
-        const int32_t value_hi = *((int32_t*)(a_hi + r));
-        apply_indexed<query_bits>([&](auto I) {
-            const int32_t bits = *((int32_t*)(q + r + I * bit_length));
-            sum += (int64_t)(__builtin_popcount(bits & value_lo) + (__builtin_popcount(bits & value_hi) << 1)) << I;
-        });
+    __m256i total = acc[0];
+    if constexpr (query_bits == 4) {
+        total = _mm256_add_epi64(total, _mm256_slli_epi64(acc[1], 2));
     }
-    // then single bytes
-    for (; r < bit_length; r++) {
-        const int8_t value_lo = *(a + r);
-        const int8_t value_hi = *(a_hi + r);
-        apply_indexed<query_bits>([&](auto I) {
-            const int32_t bits = *(q + r + I * bit_length);
-            sum += (int64_t)(__builtin_popcount(bits & value_lo & 0xFF) + (__builtin_popcount(bits & value_hi & 0xFF) << 1)) << I;
-        });
-    }
-    return sum;
+    int64_t sum = mm256_reduce_epi64<_mm_add_epi64>(total);
+    return dot_striped_tail<2, query_bits>(sum, a, q, bit_length, r);
 }
 
 // 4-bit doc x 4-bit query in one pass. The doc is four contiguous bit planes of length/4 bytes, the
@@ -182,9 +185,6 @@ static inline int64_t dotd2q4_inner_avx2(const int8_t* a, const int8_t* q, const
 static inline int64_t dotd4q4_inner_avx2(const int8_t* a, const int8_t* q, const int32_t length) {
     constexpr int doc_bits = 4;
     constexpr int query_bits = 4;
-    constexpr int u64_bytes = sizeof(uint64_t);
-    constexpr int u32_bytes = sizeof(uint32_t);
-    constexpr int u16_bytes = sizeof(uint16_t);
     constexpr int m128_bytes = sizeof(__m128i);
     const int32_t bit_length = length / 4;
 
@@ -244,24 +244,7 @@ static inline int64_t dotd4q4_inner_avx2(const int8_t* a, const int8_t* q, const
         total = _mm256_add_epi64(total, _mm256_slli_epi64(acc[Q], Q));
     });
     int64_t sum = mm256_reduce_epi64<_mm_add_epi64>(total);
-
-    // fewer than 16 bytes are left: at most one step each of 8, 4, 2 and 1 bytes
-    if (bit_length - r >= u64_bytes) {
-        dot_striped_scalar<doc_bits, query_bits, u64_bytes>(sum, a, q, bit_length, r);
-        r += u64_bytes;
-    }
-    if (bit_length - r >= u32_bytes) {
-        dot_striped_scalar<doc_bits, query_bits, u32_bytes>(sum, a, q, bit_length, r);
-        r += u32_bytes;
-    }
-    if (bit_length - r >= u16_bytes) {
-        dot_striped_scalar<doc_bits, query_bits, u16_bytes>(sum, a, q, bit_length, r);
-        r += u16_bytes;
-    }
-    if (r < bit_length) {
-        dot_striped_scalar<doc_bits, query_bits, 1>(sum, a, q, bit_length, r);
-    }
-    return sum;
+    return dot_striped_tail<doc_bits, query_bits>(sum, a, q, bit_length, r);
 }
 
 EXPORT int64_t vec_dotd1q4(
@@ -349,9 +332,7 @@ EXPORT int64_t vec_dotd2q2(
     const int8_t* query_ptr,
     const int32_t length
 ) {
-    int64_t lower = dotd1qN_inner<2>(a_ptr, query_ptr, length/2);
-    int64_t upper = dotd1qN_inner<2>(a_ptr + length/2, query_ptr, length/2);
-    return lower + (upper << 1);
+    return dotd2qN_inner_avx2<2>(a_ptr, query_ptr, length);
 }
 
 EXPORT void vec_dotd2q2_bulk(
@@ -360,7 +341,7 @@ EXPORT void vec_dotd2q2_bulk(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd2q_inner_bulk<int8_t, sequential_mapper, dotd1qN_inner<2>>(a, query, length, length, NULL, count, results);
+    dotd2q_inner_bulk<int8_t, sequential_mapper, dotd2qN_inner_avx2<2>>(a, query, length, length, NULL, count, results);
 }
 
 EXPORT void vec_dotd2q2_bulk_masked(
@@ -372,7 +353,7 @@ EXPORT void vec_dotd2q2_bulk_masked(
     const int32_t count,
     f32_t* results) {
     const int32_t block_mask = clamp_mask(mask, count);
-    dotd2q_inner_bulk<int8_t, masked_mapper, dotd1qN_inner<2>, masked_output>(
+    dotd2q_inner_bulk<int8_t, masked_mapper, dotd2qN_inner_avx2<2>, masked_output>(
         a, query, length, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
@@ -382,7 +363,7 @@ EXPORT void vec_dotd2q2_bulk_sparse(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd2q_inner_bulk<const int8_t*, sparse_mapper, dotd1qN_inner<2>>
+    dotd2q_inner_bulk<const int8_t*, sparse_mapper, dotd2qN_inner_avx2<2>>
         ((const int8_t* const*)addresses, query, length, 0, NULL, count, results);
 }
 
@@ -391,7 +372,7 @@ EXPORT int64_t vec_dotd2q4(
     const int8_t* query_ptr,
     const int32_t length
 ) {
-    return dotd2q4_inner_avx2(a_ptr, query_ptr, length);
+    return dotd2qN_inner_avx2<4>(a_ptr, query_ptr, length);
 }
 
 EXPORT void vec_dotd2q4_bulk(
@@ -400,7 +381,7 @@ EXPORT void vec_dotd2q4_bulk(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd_striped_inner_bulk<int8_t, sequential_mapper, dotd2q4_inner_avx2>(a, query, length, length, NULL, count, results);
+    dotd_striped_inner_bulk<int8_t, sequential_mapper, dotd2qN_inner_avx2<4>>(a, query, length, length, NULL, count, results);
 }
 
 EXPORT void vec_dotd2q4_bulk_masked(
@@ -412,7 +393,7 @@ EXPORT void vec_dotd2q4_bulk_masked(
     const int32_t count,
     f32_t* results) {
     const int32_t block_mask = clamp_mask(mask, count);
-    dotd_striped_inner_bulk<int8_t, masked_mapper, dotd2q4_inner_avx2, masked_output>(
+    dotd_striped_inner_bulk<int8_t, masked_mapper, dotd2qN_inner_avx2<4>, masked_output>(
         a, query, length, pitch, &block_mask, __builtin_popcount((uint32_t)block_mask), results);
 }
 
@@ -422,7 +403,7 @@ EXPORT void vec_dotd2q4_bulk_sparse(
     const int32_t length,
     const int32_t count,
     f32_t* results) {
-    dotd_striped_inner_bulk<const int8_t*, sparse_mapper, dotd2q4_inner_avx2>
+    dotd_striped_inner_bulk<const int8_t*, sparse_mapper, dotd2qN_inner_avx2<4>>
         ((const int8_t* const*)addresses, query, length, 0, NULL, count, results);
 }
 

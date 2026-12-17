@@ -3098,7 +3098,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * Refuses an object whose leading bytes are not text, naming the object rather than the data. The configured delimiter,
-     * quote and escape characters are part of the text even when they are control characters.
+     * quote and escape characters are part of the text even when they are control characters, and a control delimiter is the
+     * Hive convention, whose nested collection and map separators are the control characters {@code \u0001} to
+     * {@code \u0008}.
      */
     private InputStream requireText(InputStream stream, StorageObject object, long maxProbeBytes) throws IOException {
         return TextObjectCheck.require(
@@ -3107,8 +3109,15 @@ public class CsvFormatReader implements SegmentableFormatReader {
             object.path(),
             format.toUpperCase(Locale.ROOT),
             maxProbeBytes,
-            new String(new char[] { options.delimiter(), options.quoteChar(), options.escapeChar() })
+            allowedControls(),
+            true
         );
+    }
+
+    private String allowedControls() {
+        String configured = new String(new char[] { options.delimiter(), options.quoteChar(), options.escapeChar() });
+        boolean hive = options.delimiter() >= 0x01 && options.delimiter() <= 0x08;
+        return hive ? configured + "\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008" : configured;
     }
 
     /**

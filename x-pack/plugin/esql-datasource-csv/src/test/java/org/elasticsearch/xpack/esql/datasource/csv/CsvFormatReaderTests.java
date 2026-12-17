@@ -7416,8 +7416,8 @@ public class CsvFormatReaderTests extends ESTestCase {
      */
     public void testNonTextObjectIsRejectedAsNotCsv() {
         byte[] gzipWithColon = { 0x1f, (byte) 0x8b, 0x08, 0x00, ':', (byte) 0xff, (byte) 0xfe, '\n' };
-        byte[] colons = { (byte) 0xff, ':', (byte) 0xfe, ':', (byte) 0xfd, '\n' };
-        byte[] duplicates = { (byte) 0xff, ',', (byte) 0xff, '\n' };
+        byte[] colons = "\u00ff:\u00fe:\u00fd\n".repeat(20).getBytes(StandardCharsets.ISO_8859_1);
+        byte[] duplicates = "\u00ff,\u00ff\n".repeat(20).getBytes(StandardCharsets.ISO_8859_1);
         byte[] png = { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' };
         record Fixture(byte[] bytes, Map<String, Object> config) {}
         List<Fixture> fixtures = List.of(
@@ -7480,12 +7480,15 @@ public class CsvFormatReaderTests extends ESTestCase {
         byte[] withNul = { 'a', 0x01, 'b', '\n', '1', 0x00, '2', '\n' };
         ExternalClientException nul = expectThrows(ExternalClientException.class, () -> hive.metadata(createStorageObject(withNul)));
         assertThat(nul.getMessage(), containsString("is not a CSV file"));
-        byte[] hiveComplexTypes = "a\u0001b\n\u0002\u0003\u0002\u0003\u0001\u0002\u0003\u0002\u0003\n".getBytes(StandardCharsets.UTF_8);
-        ExternalClientException heavy = expectThrows(
-            ExternalClientException.class,
-            () -> hive.metadata(createStorageObject(hiveComplexTypes))
+        // The Hive nesting separators (\u0002 to \u0008) go with a control delimiter.
+        String hiveComplexTypes = "a\u0001b\n" + "\u0002\u0003\u0002\u0003\u0001\u0002\u0003\u0002\u0003\n".repeat(20);
+        assertEquals(2, hive.metadata(createStorageObject(hiveComplexTypes)).schema().size());
+        // Other control characters in bulk are still not text.
+        byte[] heavy = ("a\u0001b\n" + "\u0011\u0012\u0011\u0012\u0001\u0012\u0011\u0012\u0011\n".repeat(20)).getBytes(
+            StandardCharsets.UTF_8
         );
-        assertThat(heavy.getMessage(), containsString("is not a CSV file"));
+        ExternalClientException refused = expectThrows(ExternalClientException.class, () -> hive.metadata(createStorageObject(heavy)));
+        assertThat(refused.getMessage(), containsString("is not a CSV file"));
     }
 
     /** The header columns handed to every split come from the same bytes, so they are checked as well. */

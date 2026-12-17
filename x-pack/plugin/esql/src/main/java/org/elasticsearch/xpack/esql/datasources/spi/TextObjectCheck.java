@@ -29,12 +29,12 @@ import java.util.Arrays;
  * Decodability alone is not the test: ISO-8859-1 decodes every byte and a zero-filled object decodes as UTF-8. So a leading
  * window is decoded with the reader's own charset, whatever {@link Charset#forName} accepted. A NUL character refuses the
  * object outright: no text format holds one, and it is what a file in a 16 or 32 bit encoding looks like when read in the
- * wrong one. Otherwise the object is refused when more than a small share of the window (at least two, and more than one
- * character in sixteen) is bytes the decoder rejects or C0 control characters other than the ones text uses (tab, line
+ * wrong one. Otherwise, once the window holds at least 64 characters, the object is refused when at least two of them, and
+ * more than one in sixteen, are bytes the decoder rejects or C0 control characters other than the ones text uses (tab, line
  * feed, vertical tab, form feed, carriage return, escape), so that a stray byte or a stray control character in an otherwise
- * textual file is still read. A U+FFFD that the file really holds is text, not a decoding error. C1 controls are accepted:
- * Windows-1252 text labelled ISO-8859-1 is common and must keep working. A multi-byte character cut by the end of the
- * window is not an error.
+ * textual file is still read. Below 64 characters there is too little to judge, and only a NUL refuses the object. A U+FFFD
+ * that the file really holds is text, not a decoding error. C1 controls are accepted: Windows-1252 text labelled
+ * ISO-8859-1 is common and must keep working. A multi-byte character cut by the end of the window is not an error.
  * <p>
  * The failure is a property of the object, not of a row, so it is an {@link ExternalClientException} raised outside the
  * error policy: {@code error_mode} and the error budget never see it.
@@ -50,18 +50,29 @@ public final class TextObjectCheck {
     /** A lone bad character is never enough: a short Latin-1 file read as UTF-8 has one and is still text. */
     private static final int MIN_BAD = 2;
 
+    /**
+     * The fewest bytes the probe waits for (unless the object ends first), and the fewest characters that the share of bad
+     * ones is judged over: too little text says nothing about the object, so only a NUL refuses it.
+     */
+    private static final int MIN_WINDOW = 64;
+
     private static final byte[] NO_BYTES = new byte[0];
 
     private TextObjectCheck() {}
 
-    /** As {@link #require(InputStream, Charset, StoragePath, String, long, String)}, with the whole probe and no extra controls. */
-    public static InputStream require(InputStream in, Charset encoding, StoragePath path, String formatLabel) throws IOException {
-        return require(in, encoding, path, formatLabel, PROBE_BYTES, "");
+    /**
+     * As {@link #require(InputStream, Charset, StoragePath, String, long, String, boolean)}, with the whole probe and no extra
+     * controls.
+     */
+    public static InputStream require(InputStream in, Charset encoding, StoragePath path, String formatLabel, boolean encodingConfigurable)
+        throws IOException {
+        return require(in, encoding, path, formatLabel, PROBE_BYTES, "", encodingConfigurable);
     }
 
     /**
-     * Inspects the first bytes of {@code in}, up to {@code maxProbeBytes} (at most {@link #PROBE_BYTES}, and no more than one
-     * read returns, so a stream that is a bounded sample is not read past its budget), and returns a stream that yields the
+     * Inspects the first bytes of {@code in}, up to {@code maxProbeBytes} (at most {@link #PROBE_BYTES}; it reads on only
+     * until {@link #MIN_WINDOW} bytes or the end of the object, so a stream that is a bounded sample is not read past its
+     * budget), and returns a stream that yields the
      * same bytes from the start: {@code in} itself when it supports mark and reset (so a reader that recognises its concrete
      * type keeps its fast path), else a wrapper. Does not close {@code in} on failure: whoever owns it decides whether to
      * drain or abort it.
@@ -69,6 +80,8 @@ public final class TextObjectCheck {
      * @param formatLabel     the format the object was read as, e.g. {@code CSV}, {@code TSV} or {@code NDJSON}
      * @param allowedControls control characters that are part of the text, such as a delimiter, quote or escape character the
      *                        user configured ({@code \u0001}, the Hive default, or the ASCII unit separator); never NUL
+     * @param encodingConfigurable whether the user can choose the encoding with an {@code encoding} option, so that the failure
+     *                        may point at it; a format that is always read as {@code encoding} says so instead
      * @throws ExternalClientException if the leading bytes are not text in {@code encoding}
      */
     public static InputStream require(
@@ -77,7 +90,8 @@ public final class TextObjectCheck {
         StoragePath path,
         String formatLabel,
         long maxProbeBytes,
-        String allowedControls
+        String allowedControls,
+        boolean encodingConfigurable
     ) throws IOException {
         int probe = (int) Math.min(PROBE_BYTES, Math.max(0L, maxProbeBytes));
         InputStream result;
@@ -91,7 +105,7 @@ public final class TextObjectCheck {
             window = firstBytes(in, probe);
             result = new ReplayInputStream(in, window);
         }
-        String problem = problem(window, encoding, allowedControls);
+        String problem = problem(window, encoding, allowedControls, encodingConfigurable);
         if (problem != null) {
             ExternalClientException e = new ExternalClientException(ExternalException.Condition.MALFORMED_DATA, path, "", "");
             e.setDetail("the object is not " + article(formatLabel) + " " + formatLabel + " file: " + problem);
@@ -182,23 +196,30 @@ public final class TextObjectCheck {
     }
 
     /**
-     * The bytes one read call returns, at most {@code max}: what the source has ready, not a wait for a full window. A
-     * source that trickles or pauses (a slow store, a throttled read) must not be stalled by the check, and the schema read
-     * that follows would not have waited for more than one read either. What is checked therefore depends on how the source
-     * chunks its data: a first read of a single byte checks that byte only. Stores return kilobytes, and waiting for more
-     * would bring back the stall.
+     * The first bytes of the object, at most {@code max}: what the source has ready, and no wait for a full window beyond
+     * {@link #MIN_WINDOW} bytes (or the end of the object). A source that trickles or pauses (a slow store, a throttled
+     * read) must not be stalled by the check, and a source that hands out a short first chunk (a decompressor, a wrapper)
+     * must not decide the verdict on a byte or two. Stores return kilobytes, and the floor is a few lines of text.
      */
     private static byte[] firstBytes(InputStream in, int max) throws IOException {
         if (max == 0) {
-            return new byte[0];
+            return NO_BYTES;
         }
+        int floor = Math.min(MIN_WINDOW, max);
         byte[] buffer = new byte[max];
-        int n = in.read(buffer, 0, max);
-        return n <= 0 ? new byte[0] : Arrays.copyOf(buffer, n);
+        int n = 0;
+        while (n < floor) {
+            int read = in.read(buffer, n, max - n);
+            if (read <= 0) {
+                break;
+            }
+            n += read;
+        }
+        return n == 0 ? NO_BYTES : Arrays.copyOf(buffer, n);
     }
 
     /** {@code null} when {@code bytes} are text in {@code encoding}, else why not. Package-visible for testing. */
-    static String problem(byte[] bytes, Charset encoding, String allowedControls) {
+    static String problem(byte[] bytes, Charset encoding, String allowedControls, boolean encodingConfigurable) {
         if (bytes.length == 0) {
             return null;
         }
@@ -221,8 +242,10 @@ public final class TextObjectCheck {
         while (chars.hasRemaining()) {
             char c = chars.get();
             if (c == 0) {
-                return "its first bytes hold NUL characters; if the text is in a 16 or 32 bit encoding such as UTF-16, "
-                    + "set the [encoding] option";
+                return "its first bytes hold NUL characters"
+                    + (encodingConfigurable
+                        ? "; if the text is in a 16 or 32 bit encoding such as UTF-16, set the [encoding] option"
+                        : "; the text must be in encoding [" + encoding.name() + "]");
             }
             if (c < 0x20 && isTextControl(c) == false && allowedControls.indexOf(c) < 0) {
                 bad++;
@@ -230,10 +253,11 @@ public final class TextObjectCheck {
         }
         // A stray byte of another encoding, or a stray control character, in an otherwise textual file is the file's
         // business, and the read goes on. An object that is mostly not text in this encoding is not text.
-        if (bad >= MIN_BAD && bad * MAX_BAD_DENOMINATOR > total) {
+        if (total >= MIN_WINDOW && bad >= MIN_BAD && bad * MAX_BAD_DENOMINATOR > total) {
             return "its first bytes are mostly not text in encoding ["
                 + encoding.name()
-                + "]; if the text is in another encoding, set the [encoding] option";
+                + "]"
+                + (encodingConfigurable ? "; if the text is in another encoding, set the [encoding] option" : "");
         }
         return null;
     }

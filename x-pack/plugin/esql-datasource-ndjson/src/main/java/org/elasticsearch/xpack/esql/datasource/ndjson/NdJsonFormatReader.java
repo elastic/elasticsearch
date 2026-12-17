@@ -411,7 +411,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         try {
             CountingInputStream counted = new CountingInputStream(
                 firstSplit
-                    ? TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "")
+                    ? TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "", false)
                     : stream
             );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
@@ -646,7 +646,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         boolean drain = false;
         try {
             CountingInputStream counted = new CountingInputStream(
-                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "")
+                TextObjectCheck.require(stream, StandardCharsets.UTF_8, object.path(), "NDJSON", schemaSampleBytes, "", false)
             );
             InputStream limited = Streams.limitStream(counted, schemaSampleBytes);
             List<NdJsonSchemaInferrer.Widening> widenings = new ArrayList<>();

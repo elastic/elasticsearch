@@ -266,7 +266,7 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             // The split that owns the object's first bytes learns that it is not text, which a declared-mapping read,
             // never having sampled the body, would otherwise not. Later splits can start inside a multi-byte sequence.
             try {
-                inputStream = TextObjectCheck.require(inputStream, StandardCharsets.UTF_8, object.path(), "NDJSON");
+                inputStream = TextObjectCheck.require(inputStream, StandardCharsets.UTF_8, object.path(), "NDJSON", false);
             } catch (IOException | RuntimeException e) {
                 IOUtils.close(e, inputStream);
                 throw e;

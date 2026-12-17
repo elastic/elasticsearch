@@ -315,6 +315,8 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(page(reps(0, 1), defs(4, 4), 1))
         );
         assertMalformed("[items.y] has [2] entries in the row group after row [100] where [items.x] has [3]", pages, 1);
+        // The constructor fails, so nothing closes the expander: it has to release what it made itself.
+        assertEquals(0, breaker.getUsed());
     }
 
     public void testValueWhereTheReferenceHasNoElementFails() {

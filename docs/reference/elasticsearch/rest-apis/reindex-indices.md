@@ -347,6 +347,10 @@ POST _reindex
 ```
 % TEST[s/^/PUT source\n/]
 
+::::{note}
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` A [slice index](/reference/elasticsearch/index-settings/slice-indices.md) doesn't accept `routing`. Use `source._slice` to read one slice, and `dest._slice` or a script that sets `ctx._slice` to choose the destination slice. Between slice indices, each document keeps its slice when you set neither. Refer to [Reindex a slice index](/reference/elasticsearch/index-settings/slice-indices.md#slice-reindex).
+::::
+
 ## Reindex with an ingest pipeline [reindex-with-an-ingest-pipeline]
 
 Reindex can also use the [ingest pipelines](docs-content://manage-data/ingest/transform-enrich/ingest-pipelines.md) feature by specifying a `pipeline` like this:

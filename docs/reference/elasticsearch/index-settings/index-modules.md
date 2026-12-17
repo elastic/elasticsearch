@@ -96,6 +96,9 @@ $$$index-mode-setting$$$ `index.mode` {applies_to}`serverless: ga`
 $$$routing-partition-size$$$ `index.routing_partition_size`
 :   The number of shards a custom routing value can go to. Defaults to 1 and can only be set at index creation time. This value must be less than `index.number_of_shards` unless the value is also 1. For more details about how this setting is used, refer to [](/reference/elasticsearch/mapping-reference/mapping-routing-field.md#routing-index-partition).
 
+$$$index-slice-enabled$$$ `index.slice.enabled` {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview`
+:   Indicates whether the index is a [slice index](/reference/elasticsearch/index-settings/slice-indices.md), whose documents are partitioned into named slices. When `true`, every document belongs to one slice, its `_id` is unique within that slice, and reads, writes, and searches must name the slices they target. Defaults to `false` and can only be set at index creation time. Can't be used with `index.mode: time_series` or with an `index.routing_partition_size` greater than 1.
+
 $$$ccr-index-soft-deletes$$$
 
 `index.soft_deletes.enabled`

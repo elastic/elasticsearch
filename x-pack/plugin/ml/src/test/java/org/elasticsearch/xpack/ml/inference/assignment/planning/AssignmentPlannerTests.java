@@ -53,6 +53,19 @@ public class AssignmentPlannerTests extends ESTestCase {
         assertThat(assignmentPlan.totalAllocations(underAllocated), equalTo(2));
     }
 
+    public void testOverAllocatedDeploymentWithInsufficientCapacityShouldAllowMovingAnAllocation() {
+        Node firstNode = new Node("n_1", ByteSizeValue.ofGb(4).getBytes(), 4);
+        Node secondNode = new Node("n_2", ByteSizeValue.ofGb(4).getBytes(), 1);
+        Deployment overAllocated = new Deployment("m_1", "m_1", ByteSizeValue.ofMb(100).getBytes(), 2, 1, Map.of("n_1", 3), 3, null, 0, 0);
+        Deployment newDeployment = new Deployment("m_2", "m_2", ByteSizeValue.ofMb(100).getBytes(), 2, 3, Map.of(), 0, null, 0, 0);
+
+        AssignmentPlan assignmentPlan = new AssignmentPlanner(List.of(firstNode, secondNode), List.of(overAllocated, newDeployment))
+            .computePlan();
+
+        assertThat(assignmentPlan.assignments(overAllocated).orElseThrow(), equalTo(Map.of(firstNode, 1, secondNode, 1)));
+        assertThat(assignmentPlan.assignments(newDeployment).orElseThrow(), equalTo(Map.of(firstNode, 1)));
+    }
+
     public void testOverAllocatedDeploymentOnMultipleNodesShouldKeepAnAllocationOnEachNode() {
         Node firstNode = new Node("n_1", ByteSizeValue.ofGb(4).getBytes(), 2);
         Node secondNode = new Node("n_2", ByteSizeValue.ofGb(4).getBytes(), 2);

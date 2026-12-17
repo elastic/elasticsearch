@@ -337,7 +337,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     public void testListInsideTheElement() {
         Attribute parts = expand(analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i")).expanded().get(1);
         assertThat(parts.name(), equalTo("i.parts"));
-        assertThat(((DatasetNestedAttribute) parts).field(), sameInstance(ITEMS.element().children().get("parts")));
+        assertThat(((DatasetNestedAttribute) parts).field(), sameInstance(elementOf(ITEMS).children().get("parts")));
 
         assertError("FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts", equalTo("1:47: NESTED_EXPAND supports one nesting level"));
         assertError(
@@ -512,5 +512,10 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     private static List<DataType> types(List<Attribute> attributes) {
         return attributes.stream().map(Attribute::dataType).toList();
+    }
+
+    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
+    private static DatasetField elementOf(DatasetField list) {
+        return ((DatasetField.ListField) list).element();
     }
 }

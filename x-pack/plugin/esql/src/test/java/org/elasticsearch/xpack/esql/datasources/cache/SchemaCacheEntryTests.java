@@ -160,7 +160,8 @@ public class SchemaCacheEntryTests extends ESTestCase {
         SchemaCacheEntry one = entry(List.of(DatasetField.value("a", DataType.LONG, true)));
         SchemaCacheEntry two = entry(List.of(DatasetField.value("a", DataType.LONG, true), b));
         assertEquals(
-            SchemaCacheEntry.SLOT_BYTES + RamUsageEstimator.shallowSizeOfInstance(DatasetField.class) + HeapEstimates.stringBytes("b"),
+            SchemaCacheEntry.SLOT_BYTES + RamUsageEstimator.shallowSizeOfInstance(DatasetField.ValueField.class) + HeapEstimates
+                .stringBytes("b"),
             two.estimatedBytes() - one.estimatedBytes()
         );
     }
@@ -311,14 +312,13 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertEquals(schema, entry.withSafeMetadata(Map.of("k", "v")).schema());
     }
 
+    /** A list holds its element itself, without a map, so over a value of its name it costs its element and what its record adds. */
     public void testChildrenAreWeighed() {
-        DatasetField items = withChildren("items");
+        DatasetField.ListField items = (DatasetField.ListField) withChildren("items");
         SchemaCacheEntry withChildren = entry(List.of(items));
         SchemaCacheEntry without = entry(List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)));
-        long childBytes = HeapEstimates.mapShapeBytes(items.children());
-        for (DatasetField child : items.children().values()) {
-            childBytes += HeapEstimates.fieldBytes(child);
-        }
+        long childBytes = HeapEstimates.fieldBytes(items.element()) + RamUsageEstimator.shallowSizeOfInstance(DatasetField.ListField.class)
+            - RamUsageEstimator.shallowSizeOfInstance(DatasetField.ValueField.class);
         assertEquals(childBytes, withChildren.estimatedBytes() - without.estimatedBytes());
     }
 

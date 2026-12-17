@@ -2133,7 +2133,7 @@ public class SchemaReconciliationTests extends ESTestCase {
             metadata.put(path("s3://b/" + i + ".parquet"), meta(List.of(listOfStructs("x", fields))));
         }
         ExternalSchema merged = SchemaReconciliation.reconcileUnionByName(metadata, warning -> {}).unifiedSchema();
-        assertEquals(expected, merged.get(0).element().children());
+        assertEquals(expected, elementOf(merged.get(0)).children());
     }
 
     /** A struct field only one file has is nullable in the merged struct, and one both have is nullable if either is. */
@@ -2402,5 +2402,10 @@ public class SchemaReconciliationTests extends ESTestCase {
             new ExternalSchema(List.of(both)),
             SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(both)))).unifiedSchema()
         );
+    }
+
+    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
+    private static DatasetField elementOf(DatasetField list) {
+        return ((DatasetField.ListField) list).element();
     }
 }

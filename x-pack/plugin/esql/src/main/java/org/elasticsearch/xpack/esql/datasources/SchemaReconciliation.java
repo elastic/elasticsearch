@@ -481,43 +481,42 @@ public final class SchemaReconciliation {
         if (refAttr.children().equals(fileAttr.children())) {
             return;
         }
-        // By name, so the same files give the same message whatever order a map gives its fields in.
-        TreeSet<String> childNames = new TreeSet<>(refAttr.children().keySet());
-        childNames.addAll(fileAttr.children().keySet());
-        for (String childName : childNames) {
-            DatasetField refChild = refAttr.children().get(childName);
-            DatasetField fileChild = fileAttr.children().get(childName);
-            switch (refAttr.kind()) {
-                case VALUE -> throw new AssertionError("a value has no children");
-                case STRUCT -> {
-                    String fieldPath = withField(path, childName);
+        // The kinds were found equal above, so the file's field is of the class the reference's is.
+        switch (refAttr) {
+            case DatasetField.ValueField ref -> throw new AssertionError("a value has no children");
+            case DatasetField.StructField ref -> {
+                DatasetField.StructField file = (DatasetField.StructField) fileAttr;
+                // By name, so the same files give the same message whatever order a map gives its fields in.
+                TreeSet<String> fieldNames = new TreeSet<>(ref.fields().keySet());
+                fieldNames.addAll(file.fields().keySet());
+                for (String fieldName : fieldNames) {
+                    String fieldPath = withField(path, fieldName);
+                    DatasetField refField = ref.fields().get(fieldName);
+                    DatasetField fileField = file.fields().get(fieldName);
                     // Only a struct can have a field the other lacks.
-                    if (fileChild == null) {
+                    if (fileField == null) {
                         throw strictMissingField(filePath, refPath, fieldPath, label);
                     }
-                    if (refChild == null) {
+                    if (refField == null) {
                         throw strictMissingField(refPath, filePath, fieldPath, label);
                     }
-                    validateStrictTypeMatch(refPath, refChild, filePath, fileChild, fieldPath, false, label);
+                    validateStrictTypeMatch(refPath, refField, filePath, fileField, fieldPath, false, label);
                 }
-                case LIST -> validateStrictTypeMatch(
-                    refPath,
-                    refChild,
-                    filePath,
-                    fileChild,
-                    element ? path + " element" : path,
-                    true,
-                    label
-                );
-                case MAP -> validateStrictTypeMatch(
-                    refPath,
-                    refChild,
-                    filePath,
-                    fileChild,
-                    path + (element ? " element" : "") + (childName.equals(DatasetField.KEY_NAME) ? " key" : " value"),
-                    false,
-                    label
-                );
+            }
+            case DatasetField.ListField ref -> validateStrictTypeMatch(
+                refPath,
+                ref.element(),
+                filePath,
+                ((DatasetField.ListField) fileAttr).element(),
+                element ? path + " element" : path,
+                true,
+                label
+            );
+            case DatasetField.MapField ref -> {
+                DatasetField.MapField file = (DatasetField.MapField) fileAttr;
+                String mapPath = path + (element ? " element" : "");
+                validateStrictTypeMatch(refPath, ref.key(), filePath, file.key(), mapPath + " key", false, label);
+                validateStrictTypeMatch(refPath, ref.value(), filePath, file.value(), mapPath + " value", false, label);
             }
         }
     }

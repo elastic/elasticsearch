@@ -153,7 +153,7 @@ public class ExpansionPlanTests extends ESTestCase {
             String column = IntStream.range(0, listDepth - 1).mapToObj(i -> "s" + i + ".").collect(Collectors.joining()) + "items";
             assertEquals(listDepth, ExpansionPlan.find(schema, column, ExpansionPlan::isListOfStructs).length);
             if (listDepth == cap) {
-                assertEquals(DataType.UNSUPPORTED, inferred(schema, column).element().dataType());
+                assertEquals(DataType.UNSUPPORTED, elementOf(inferred(schema, column)).dataType());
                 assertNull(ExpansionPlan.resolve(schema, request(column, value("x", DataType.LONG)), FILE).plan());
             } else {
                 assertEquals(Map.of("x", value("x", DataType.UNSUPPORTED)), describedChildren(schema, column));
@@ -794,7 +794,7 @@ public class ExpansionPlanTests extends ESTestCase {
      * inference keeps a struct's fields under the struct, and a request names a leaf by its path.
      */
     private static Map<String, DatasetField> describedChildren(MessageType schema, String column) throws IOException {
-        DatasetField element = inferred(schema, column).element();
+        DatasetField element = elementOf(inferred(schema, column));
         assertEquals(DatasetField.Kind.STRUCT, element.kind());
         Map<String, DatasetField> byPath = new HashMap<>();
         collectByPath("", element.children(), byPath);
@@ -908,5 +908,10 @@ public class ExpansionPlanTests extends ESTestCase {
                 return 0;
             }
         };
+    }
+
+    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
+    private static DatasetField elementOf(DatasetField list) {
+        return ((DatasetField.ListField) list).element();
     }
 }

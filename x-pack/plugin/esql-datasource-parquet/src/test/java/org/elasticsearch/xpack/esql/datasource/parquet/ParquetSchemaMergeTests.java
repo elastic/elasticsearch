@@ -448,11 +448,11 @@ public class ParquetSchemaMergeTests extends ESTestCase {
     }
 
     private static String type(DatasetField field) {
-        String type = switch (field.kind()) {
-            case VALUE -> field.dataType().typeName().toLowerCase(Locale.ROOT);
-            case STRUCT -> "struct<" + print(new ArrayList<>(new TreeMap<>(field.children()).values())) + ">";
-            case LIST -> "list<" + type(field.element()) + ">";
-            case MAP -> "map<" + type(field.key()) + ", " + type(field.value()) + ">";
+        String type = switch (field) {
+            case DatasetField.ValueField value -> value.dataType().typeName().toLowerCase(Locale.ROOT);
+            case DatasetField.StructField struct -> "struct<" + print(new ArrayList<>(new TreeMap<>(struct.fields()).values())) + ">";
+            case DatasetField.ListField list -> "list<" + type(list.element()) + ">";
+            case DatasetField.MapField map -> "map<" + type(map.key()) + ", " + type(map.value()) + ">";
         };
         return field.nullable() ? type : type + "!";
     }

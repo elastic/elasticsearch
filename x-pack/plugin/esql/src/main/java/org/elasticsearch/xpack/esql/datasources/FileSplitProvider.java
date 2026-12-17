@@ -3449,11 +3449,33 @@ public class FileSplitProvider implements SplitProvider {
 
                 @Override
                 public void onFailure(Exception e) {
-                    ActionListener.releaseBefore(leaseRef.getAndSet(null), listener).onFailure(e);
+                    releaseAndFail(leaseRef, listener, e);
                 }
             });
         } catch (Exception e) {
-            ActionListener.releaseBefore(leaseRef.getAndSet(null), listener).onFailure(e);
+            releaseAndFail(leaseRef, listener, e);
+        }
+    }
+
+    private static <T> void releaseAndFail(AtomicReference<Releasable> leaseRef, ActionListener<T> listener, Exception e) {
+        Releasable lease = leaseRef.getAndSet(null);
+        Error fatal = null;
+        try {
+            if (lease != null) {
+                lease.close();
+            }
+        } catch (Throwable closeErr) {
+            if (closeErr instanceof Error err) {
+                fatal = err;
+            }
+            if (e != closeErr) {
+                e.addSuppressed(closeErr);
+            }
+        } finally {
+            listener.onFailure(e);
+        }
+        if (fatal != null) {
+            throw fatal;
         }
     }
 

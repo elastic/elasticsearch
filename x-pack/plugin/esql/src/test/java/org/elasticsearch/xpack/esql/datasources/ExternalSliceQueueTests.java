@@ -19,6 +19,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
@@ -1770,6 +1771,32 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(1, seen.getSuppressed().length);
         assertEquals("lease close boom", seen.getSuppressed()[0].getMessage());
         queue.close();
+    }
+
+    public void testClosedDemandRefillWithCancelledSeedFailsWithTaskCancelled() throws Exception {
+        AtomicBoolean seedCancelled = new AtomicBoolean(false);
+        ListingContinuation base = continuation("tok-1");
+        ListingContinuation seeded = new ListingContinuation(
+            base.seed().withLive(seedCancelled::get, PlanningMemory.NONE),
+            base.resume(),
+            base.planningIo(),
+            base.planningReservation(),
+            base.reducing()
+        );
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), seeded, 1, 0);
+        AtomicReference<ActionListener<SplitDiscoveryResult>> pendingListener = new AtomicReference<>();
+        queue.setRefill((cont, cancelled, listener) -> pendingListener.set(listener));
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(refillFuture);
+        ActionListener<SplitDiscoveryResult> listener = pendingListener.get();
+        assertNotNull(listener);
+
+        seedCancelled.set(true);
+        queue.close();
+        listener.onFailure(new TaskCancelledException("seed cancelled"));
+
+        expectThrows(TaskCancelledException.class, () -> refillFuture.actionGet(10, TimeUnit.SECONDS));
     }
 
     private static ExternalSliceQueue abortHookQueue(Throwable failure, AtomicInteger fanOut, AtomicInteger pageLease) {

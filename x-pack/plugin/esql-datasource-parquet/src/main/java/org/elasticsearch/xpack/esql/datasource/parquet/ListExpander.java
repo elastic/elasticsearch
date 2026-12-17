@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 
 /**
  * Reads the children of an expanded list in one row group: one output row per entry of the list. An entry is an element, null
@@ -450,6 +451,27 @@ final class ListExpander implements Releasable {
     /** Whether this batch holds more of the last batch's last row, and no other row. */
     boolean continuesRow() {
         return continuesRow;
+    }
+
+    /**
+     * How many entries of the batch are in the rows that {@code rows} takes, by their position among the {@link #rows} of the
+     * batch. A batch that continues a row has only entries of that row, which is position 0.
+     */
+    int entriesOfRows(IntPredicate rows) {
+        if (continuesRow) {
+            return rows.test(0) ? entries : 0;
+        }
+        EntryBits starts = reference.pages.rowStarts();
+        int count = 0;
+        int end = 0;
+        for (int row = 0; end < entries; row++) {
+            int start = end;
+            end = starts.nextSet(start + 1, entries);
+            if (rows.test(row)) {
+                count += end - start;
+            }
+        }
+        return count;
     }
 
     /**

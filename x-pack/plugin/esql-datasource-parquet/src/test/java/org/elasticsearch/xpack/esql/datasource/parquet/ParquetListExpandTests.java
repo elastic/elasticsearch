@@ -44,6 +44,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -589,6 +590,75 @@ public class ParquetListExpandTests extends ESTestCase {
             Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, batchSize, tooFew));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
         }
+    }
+
+    /**
+     * One batch that drops rows for a filter and rows for a value that cannot be converted, and elements for theirs. A row
+     * counts as an error where it does in a read without the expansion, and then once for each entry it has. That read
+     * converts {@code code} for every row of a batch, so a row whose {@code code} cannot be converted is an error there
+     * whether or not the filter rejects it, and whether or not the filter reads {@code code}.
+     */
+    public void testErrorsOfABatchThatAlsoFilters() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            int row = i;
+            // One element of a kept row has a value that cannot be converted.
+            rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem(row == 2 && e == 3 ? -1L : (long) e, "s")).toList());
+        }
+        byte[] file = write("standard", rows, 20_000, 50, i -> i == 1 || i == 4 || i == 7 ? "bad" : "1");
+        Expression code = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "code", DataType.LONG),
+            new Literal(Source.EMPTY, 100L, DataType.LONG),
+            null
+        );
+        // Rows 0, 2, 3 and 5 are kept. Rows 1, 4 and 7 have a code that cannot be converted; the filter on id rejects row 7.
+        List<Expression> onId = List.of(idIn(0, 6));
+        List<Expression> onIdAndCode = List.of(idIn(0, 6), code);
+        assertErrorsExactly(
+            3,
+            4,
+            policy -> readWithDeclaredCode(new ParquetFormatReader(blockFactory), List.of("id", "code"), file, 1000, onId, policy)
+        );
+        assertErrorsExactly(
+            3,
+            4,
+            policy -> readWithDeclaredCode(new ParquetFormatReader(blockFactory), List.of("id", "code"), file, 1000, onIdAndCode, policy)
+        );
+        FormatReader expanding = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
+        List<String> columns = List.of("id", "items.x", "code");
+        // With 3, a row goes over four batches, and so do the errors of a row that is dropped for one.
+        for (int batchSize : new int[] { 3, 1000 }) {
+            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onId, policy));
+            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onIdAndCode, policy));
+        }
+    }
+
+    /** The read gives {@code rows} rows when {@code errors} errors are allowed, and fails when one fewer is. */
+    private void assertErrorsExactly(int errors, int rows, CheckedFunction<ErrorPolicy, List<String>, IOException> read)
+        throws IOException {
+        assertEquals(rows, read.apply(new ErrorPolicy(errors, false)).size());
+        Exception e = expectThrows(Exception.class, () -> read.apply(new ErrorPolicy(errors - 1, false)));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+    }
+
+    /** Reads {@code id}, {@code code} declared as a long, and the children {@code reader} expands, under {@code filters}. */
+    private List<String> readWithDeclaredCode(
+        FormatReader reader,
+        List<String> columns,
+        byte[] file,
+        int batchSize,
+        List<Expression> filters,
+        ErrorPolicy policy
+    ) throws IOException {
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("code", DataType.LONG, true)
+        );
+        ParquetFormatReader filtered = (ParquetFormatReader) reader.withDeclaredTypeColumns(Set.of("code"))
+            .withPushedFilter(new ParquetPushedExpressions(filters));
+        RangeReadContext ctx = new RangeReadContext(columns, batchSize, 0, file.length, schema, policy, warnings::add);
+        return drain(filtered.readRange(storage(file), ctx));
     }
 
     /** The same when the whole file is dropped, because its {@code id} cannot be read as declared. */

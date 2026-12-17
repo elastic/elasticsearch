@@ -129,8 +129,8 @@ final class RowExpansion implements RowEmitter {
         /** The last row of the last batch, one position per column, while its list may go on in the next one and it is kept. */
         @Nullable
         private Block[] heldRow;
-        /** Whether the rows that the last batch did not keep were all dropped for an error. A row that goes on stays as it was. */
-        private boolean droppedForErrors;
+        /** Whether the last row of the last batch that started one was dropped for an error. A row that goes on stays as it was. */
+        private boolean lastRowFailed;
 
         ExpandedRows(int rowGroupOrdinal, ListExpander expander) {
             this.rowGroupOrdinal = rowGroupOrdinal;
@@ -175,26 +175,22 @@ final class RowExpansion implements RowEmitter {
                         blocks[col] = blockFactory.newConstantNullBlock(1);
                     }
                 }
-                return emit(blocks, new ReadRows(1, null, 1, droppedForErrors ? 1 : 0));
+                return emit(blocks, new ReadRows(1, null, 1, lastRowFailed ? 1 : 0, row -> lastRowFailed));
             } catch (RuntimeException | Error e) {
                 ParquetReadFailures.closePreservingCause(e, blocks);
                 throw e;
             }
         }
 
-        /**
-         * The adapter above sees only output rows and shares the error budget, so those are counted, and a row dropped for an
-         * error as its entries. A row that a filter rejected is no error. When a batch drops rows for both reasons, the entries
-         * of the two are not told apart, and each row dropped for an error counts once.
-         */
+        // An error is an element whose value cannot be converted, or an entry of a row that the read without the expansion
+        // counts as one, in this batch and in those the row goes on in. An entry of a row that only a filter rejected is none.
         @Override
         public Emitted emit(Block[] blocks, ReadRows rows) {
+            int failedEntries = rows.failed() == 0 ? 0 : entriesOfFailedRows(rows);
+            if (expander.continuesRow() == false) {
+                lastRowFailed = rows.failed() > 0 && rows.failedRow().test(rows.read() - 1);
+            }
             try (ListExpander.Expanded expanded = readChildren(rows)) {
-                int dropped = rows.read() - rows.keptCount();
-                boolean continues = expander.continuesRow();
-                if (continues == false) {
-                    droppedForErrors = rows.failed() > 0 && rows.failed() == dropped;
-                }
                 releaseHeldRow();
                 if (expanded.lastRowGoesOn()) {
                     holdRow(blocks, rows.keptCount() - 1);
@@ -211,8 +207,16 @@ final class RowExpansion implements RowEmitter {
                     row.close();
                 }
                 int emitted = expanded.rows().length;
-                int errors = expanded.failedElements() + (droppedForErrors ? expanded.removedEntries() : continues ? 0 : rows.failed());
+                int errors = expanded.failedElements() + failedEntries;
                 return new Emitted(new Page(emitted, blocks), emitted + expanded.removedEntries() + expanded.failedElements(), errors);
+            }
+        }
+
+        private int entriesOfFailedRows(ReadRows rows) {
+            try {
+                return expander.entriesOfRows(rows.failedRow());
+            } catch (RuntimeException e) {
+                throw failure(e);
             }
         }
 

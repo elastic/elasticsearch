@@ -14,6 +14,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 
 import java.util.Set;
+import java.util.function.IntPredicate;
 
 /**
  * How the rows that {@link OptimizedParquetColumnIterator} decodes become the rows of its pages: {@link #AS_READ as they are},
@@ -76,8 +77,9 @@ interface RowEmitter {
      *                         or when the emitter does not need them
      * @param failed           how many of the rows that were not kept held a value that could not be converted. A filter
      *                         rejected the others, which is no error.
+     * @param failedRow        which of the rows read those are, by position
      */
-    record ReadRows(int read, @Nullable int[] kept, int keptCount, int failed) {}
+    record ReadRows(int read, @Nullable int[] kept, int keptCount, int failed, IntPredicate failedRow) {}
 
     /**
      * A batch as it is emitted.

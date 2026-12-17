@@ -61,7 +61,6 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -119,14 +118,13 @@ import static org.elasticsearch.xpack.esql.expression.Foldables.literalValueOf;
  * Using ESQL's epoch millis directly against non-millis statistics would cause incorrect
  * row group skipping — a correctness issue, not just suboptimal performance.
  */
-final class ParquetPushedExpressions implements NestedPredicateFilter {
+final class ParquetPushedExpressions {
 
     private static final Logger logger = LogManager.getLogger(ParquetPushedExpressions.class);
 
     static final long MILLIS_PER_DAY = Duration.ofDays(1).toMillis();
 
     private final List<Expression> expressions;
-    private final List<ParquetNestedQuery> nestedQueries;
     /**
      * Cache of compiled {@link CompiledWildcard} forms per {@link WildcardLike} expression.
      * Building a {@link ByteRunAutomaton} from a wildcard pattern (in particular the determinize
@@ -233,30 +231,11 @@ final class ParquetPushedExpressions implements NestedPredicateFilter {
      *                    at the {@link ParquetFilterPushdownSupport#pushFilters} entry point (or by tests)
      */
     ParquetPushedExpressions(List<Expression> expressions) {
-        this(expressions, List.of());
-    }
-
-    private ParquetPushedExpressions(List<Expression> expressions, List<ParquetNestedQuery> nestedQueries) {
         this.expressions = expressions;
-        this.nestedQueries = nestedQueries;
     }
 
     List<Expression> expressions() {
         return expressions;
-    }
-
-    /** A copy holding the {@code NESTED_ANY} predicates the reader runs over the elements it decodes. */
-    ParquetPushedExpressions withNestedQueries(List<ParquetNestedQuery> queries) {
-        return new ParquetPushedExpressions(expressions, List.copyOf(queries));
-    }
-
-    List<ParquetNestedQuery> nestedQueries() {
-        return nestedQueries;
-    }
-
-    @Override
-    public int nestedPredicateCount() {
-        return nestedQueries.size();
     }
 
     @Override
@@ -265,19 +244,19 @@ final class ParquetPushedExpressions implements NestedPredicateFilter {
             return true;
         }
         if (o instanceof ParquetPushedExpressions other) {
-            return Objects.equals(expressions, other.expressions) && Objects.equals(nestedQueries, other.nestedQueries);
+            return Objects.equals(expressions, other.expressions);
         }
         return false;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(expressions, nestedQueries);
+        return Objects.hashCode(expressions);
     }
 
     @Override
     public String toString() {
-        return "ParquetPushedExpressions[expressions=" + expressions + ", nestedQueries=" + nestedQueries + "]";
+        return "ParquetPushedExpressions[expressions=" + expressions + "]";
     }
 
     record TranslatedFilter(

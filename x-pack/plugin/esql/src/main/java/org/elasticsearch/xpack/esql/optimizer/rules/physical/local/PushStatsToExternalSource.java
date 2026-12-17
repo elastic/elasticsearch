@@ -28,7 +28,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.NestedPredicateFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
@@ -410,9 +409,6 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         boolean hasPushedFilter = externalExec.pushedFilter() != null;
         if (hasPushedExpressions == false && hasPushedFilter == false) {
             return false;
-        }
-        if (externalExec.pushedFilter() instanceof NestedPredicateFilter nestedFilter && nestedFilter.nestedPredicateCount() > 0) {
-            return true;
         }
         if (filterCondition == null) {
             return true;

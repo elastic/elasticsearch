@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.PrunableSource;
@@ -183,6 +184,12 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      */
     private final boolean pagedListing;
     private final PruningConditions pruningConditions;
+    /**
+     * The {@code NESTED_ANY} filters the scan applies to file rows, moved here from the {@code FilterExec} that held them. Empty
+     * when the scan has none. A reader that ignores them returns rows the query excludes, so the file source refuses a reader
+     * that cannot apply them.
+     */
+    private final List<NestedFilter> nestedFilters;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -313,7 +320,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             null,
             false,
-            PruningConditions.EMPTY
+            PruningConditions.EMPTY,
+            List.of()
         );
     }
 
@@ -449,7 +457,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             null,
             false,
-            PruningConditions.EMPTY
+            PruningConditions.EMPTY,
+            List.of()
         );
     }
 
@@ -475,7 +484,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         @Nullable LocalSupplier matchInitialPage,
         @Nullable ListingContinuation listingContinuation,
         boolean pagedListing,
-        PruningConditions pruningConditions
+        PruningConditions pruningConditions,
+        List<NestedFilter> nestedFilters
     ) {
         super(source);
         if (sourcePath == null) {
@@ -508,6 +518,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.listingContinuation = listingContinuation;
         this.pagedListing = pagedListing || listingContinuation != null;
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
+        this.nestedFilters = List.copyOf(nestedFilters);
     }
 
     /**
@@ -613,13 +624,20 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             null,
             null,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            List.of()
         );
         return exec;
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
+        if (nestedFilters.isEmpty() == false) {
+            // The wire format has no slot for the filters. The receiving node would read every row.
+            throw new IllegalStateException(
+                "a scan that filters by NESTED_ANY over " + nestedFilterNames() + " cannot be sent to another node"
+            );
+        }
         Source.EMPTY.writeTo(out);
         out.writeString(sourcePath);
         out.writeString(sourceType);
@@ -846,7 +864,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             newMatchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -894,7 +913,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -926,7 +946,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -958,7 +979,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1004,7 +1026,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing || newPagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1037,7 +1060,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             newListingContinuation,
             pagedListing || newListingContinuation != null,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1064,7 +1088,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1091,7 +1116,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1118,7 +1144,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1157,7 +1184,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1187,7 +1215,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1230,7 +1259,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1277,7 +1307,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1310,7 +1341,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1350,7 +1382,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1387,7 +1420,46 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            next
+            next,
+            nestedFilters
+        );
+    }
+
+    /** The {@code NESTED_ANY} filters this scan applies to file rows. Never {@code null}; empty when the scan has none. */
+    public List<NestedFilter> nestedFilters() {
+        return nestedFilters;
+    }
+
+    private List<String> nestedFilterNames() {
+        return nestedFilters.stream().map(filter -> filter.list().name()).toList();
+    }
+
+    /** A copy of this scan that applies {@code newNestedFilters} to file rows. */
+    public ExternalSourceExec withNestedFilters(List<NestedFilter> newNestedFilters) {
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation,
+            pagedListing,
+            pruningConditions,
+            newNestedFilters
         );
     }
 
@@ -1421,7 +1493,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             matchInitialPage,
             listingContinuation,
             pagedListing,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1454,6 +1527,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // by matchInitialPage; adding a 16th arg would either bloat NodeInfo or leak planner state into
         // datasources.spi.DeclaredReadSpec) and preserved via the closure's withPruningConditions(...),
         // matching listingContinuation. PruningConditions stays opaque to Expression/Attribute traversals.
+        // nestedFilters: also excluded and preserved, by the closure's withNestedFilters(...). A filter's predicate reads element
+        // fields that no attribute of this scan names, so expression rewriting must not see it.
         return NodeInfo.create(
             this,
             (
@@ -1489,7 +1564,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
                     ds,
                     spec,
                     page
-                ).withListingContinuation(listingContinuation).withPruningConditions(pruningConditions.conditions()),
+                ).withListingContinuation(listingContinuation)
+                    .withPruningConditions(pruningConditions.conditions())
+                    .withNestedFilters(nestedFilters),
             sourcePath,
             sourceType,
             attributes,
@@ -1529,7 +1606,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             deferredExtraction,
             declaredReadSpec,
             matchInitialPage,
-            pruningConditions
+            pruningConditions,
+            nestedFilters
         );
     }
 
@@ -1564,7 +1642,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(matchInitialPage, other.matchInitialPage)
             && listingContinuation == other.listingContinuation
             && pagedListing == other.pagedListing
-            && Objects.equals(pruningConditions, other.pruningConditions);
+            && Objects.equals(pruningConditions, other.pruningConditions)
+            && Objects.equals(nestedFilters, other.nestedFilters);
     }
 
     @Override
@@ -1613,6 +1692,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         }
         if (pruningConditions.isEmpty() == false) {
             sb.append("[pruning=").append(mapper.opaque(pruningConditions.toString())).append("]");
+        }
+        for (NestedFilter nested : nestedFilters) {
+            sb.append("[nested=").append(mapper.column(nested.list().name())).append(nested.negated() ? ",negated" : "").append("]");
         }
         NodeUtils.toString(sb, attributes, format, mapper);
     }

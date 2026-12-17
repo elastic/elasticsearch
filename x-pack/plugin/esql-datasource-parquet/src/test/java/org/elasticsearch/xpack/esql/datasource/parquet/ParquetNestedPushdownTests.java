@@ -35,7 +35,6 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -52,29 +51,35 @@ public class ParquetNestedPushdownTests extends ESTestCase {
     private final Attribute question = new ReferenceAttribute(Source.EMPTY, "question", DataType.KEYWORD);
     private final Attribute hits = new ReferenceAttribute(Source.EMPTY, "answers.hits", DataType.INTEGER);
 
-    public void testExactPredicateIsTakenWithTheFieldsItReads() {
+    /** An exact predicate is answered {@code YES}, but it is never pushed: it stays in the filter until a rule moves it into the scan. */
+    public void testExactPredicateIsAnsweredYesAndStaysInTheRemainder() {
         NestedPredicate predicate = predicate(startsWithC(), type, ttl);
+        assertThat(pushdown.canPush(predicate), equalTo(Pushability.YES));
 
         PushdownResult result = pushdown.pushFilters(List.of(predicate));
 
-        ParquetPushedExpressions filter = filterOf(result);
-        assertThat(filter.expressions(), empty());
-        assertThat(filter.nestedQueries(), hasSize(1));
-        ParquetNestedQuery query = filter.nestedQueries().getFirst();
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.pushedExpressions(), empty());
+        assertThat(result.remainder(), equalTo(List.of(predicate)));
+    }
+
+    public void testExactTranslationNamesTheConjunctsAndTheFieldsItReads() {
+        ParquetNestedQuery query = ParquetNestedQuery.translate(predicate(startsWithC(), type, ttl), false).filter();
+
         assertThat(query.path(), equalTo("answers"));
         assertThat(query.negated(), equalTo(false));
         assertThat(query.conjuncts(), equalTo(List.of(startsWithC())));
         assertThat(query.fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
-        // The predicate stays out of the pushed expressions: those are re-translated per file and carry no element fields.
-        assertThat(result.pushedExpressions(), empty());
-        assertThat(result.remainder(), empty());
     }
 
-    public void testNegatedExactPredicateIsTaken() {
-        PushdownResult result = pushdown.pushFilters(List.of(new Not(Source.EMPTY, predicate(Literal.TRUE))));
+    public void testNegatedExactPredicateIsAnsweredYesAndStaysInTheRemainder() {
+        Expression negated = new Not(Source.EMPTY, predicate(Literal.TRUE));
+        assertThat(pushdown.canPush(negated), equalTo(Pushability.YES));
 
-        assertThat(filterOf(result).nestedQueries().getFirst().negated(), equalTo(true));
-        assertThat(result.remainder(), empty());
+        PushdownResult result = pushdown.pushFilters(List.of(negated));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(negated)));
     }
 
     /** One conjunct the source answers exactly and one it only rechecks make the whole predicate a recheck. */
@@ -164,47 +169,43 @@ public class ParquetNestedPushdownTests extends ESTestCase {
         assertThat(pushdown.canPush(new Not(Source.EMPTY, predicate(isCname(), type))), equalTo(Pushability.NO));
     }
 
-    public void testPredicateBesideAnOrdinaryConjunct() {
+    public void testOrdinaryConjunctIsPushedBesideAPredicateThatStays() {
         NestedPredicate predicate = predicate(startsWithC(), type);
         Expression ordinary = new LessThan(Source.EMPTY, question, keyword("q"), null);
 
         PushdownResult result = pushdown.pushFilters(List.of(predicate, ordinary));
 
         ParquetPushedExpressions filter = filterOf(result);
-        assertThat(filter.nestedQueries(), hasSize(1));
         assertThat(filter.expressions(), equalTo(List.of(ordinary)));
         assertThat(result.pushedExpressions(), equalTo(List.of(ordinary)));
-        // An ordinary comparison is a recheck, so it stays in the FilterExec while the nested predicate does not.
-        assertThat(result.remainder(), equalTo(List.of(ordinary)));
+        assertThat(result.remainder(), equalTo(List.of(predicate, ordinary)));
     }
 
-    public void testTakenConjunctsAndFieldsKeepTheirOrder() {
+    public void testTranslatedConjunctsAndFieldsKeepTheirOrder() {
         NestedPredicate predicate = predicate(new And(Source.EMPTY, startsWithC(), codeStartsWithA()), type, code);
 
-        ParquetNestedQuery query = filterOf(pushdown.pushFilters(List.of(predicate))).nestedQueries().getFirst();
+        ParquetNestedQuery query = ParquetNestedQuery.translate(predicate, false).filter();
 
         assertThat(query.conjuncts(), equalTo(List.of(startsWithC(), codeStartsWithA())));
         assertThat(query.fields().stream().map(ParquetNestedQuery.Field::attribute).toList(), equalTo(List.of(type, code)));
     }
 
     /** A body that is {@code TRUE} for every element reads no field, so the reader has nothing to decode for it. */
-    public void testATrueBodyTakesNoConjunctAndNoField() {
-        ParquetNestedQuery query = filterOf(pushdown.pushFilters(List.of(predicate(Literal.TRUE)))).nestedQueries().getFirst();
+    public void testATrueBodyTranslatesToNoConjunctAndNoField() {
+        ParquetNestedQuery query = ParquetNestedQuery.translate(predicate(Literal.TRUE), false).filter();
 
         assertThat(query.conjuncts(), empty());
         assertThat(query.fields(), empty());
     }
 
-    /** The guard in the planner counts what reached the source, so two taken predicates have to be two queries, in order. */
-    public void testTwoPredicatesAreBothCountedAndKeptInOrder() {
-        PushdownResult result = pushdown.pushFilters(List.of(predicate(startsWithC(), type), predicate(codeStartsWithA(), code)));
+    public void testTwoPredicatesBothStayInTheRemainderInOrder() {
+        NestedPredicate answers = predicate(startsWithC(), type);
+        NestedPredicate other = predicate(codeStartsWithA(), code);
 
-        ParquetPushedExpressions filter = filterOf(result);
-        assertThat(filter.nestedPredicateCount(), equalTo(2));
-        assertThat(
-            filter.nestedQueries().stream().flatMap(query -> query.fields().stream()).map(ParquetNestedQuery.Field::attribute).toList(),
-            equalTo(List.of(type, code))
-        );
+        PushdownResult result = pushdown.pushFilters(List.of(answers, other));
+
+        assertThat(result.pushedFilter(), nullValue());
+        assertThat(result.remainder(), equalTo(List.of(answers, other)));
     }
 
     /**

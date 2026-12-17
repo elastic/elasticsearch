@@ -281,8 +281,8 @@ public interface FormatReader extends Closeable {
      *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
      * </ul>
      * <p>
-     * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, with the path from
-     * {@link DatasetField#leaves()}. It never names the column itself; a read whose projection does is refused with an
+     * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as
+     * {@link ExpansionRequest#children()} lists them. It never names the column itself; a read whose projection does is refused with an
      * {@link IllegalStateException}. A projected name below the column that {@code columns} does not describe, such as
      * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
      * below an expanded column never binds to a top-level file column of the same dotted name.

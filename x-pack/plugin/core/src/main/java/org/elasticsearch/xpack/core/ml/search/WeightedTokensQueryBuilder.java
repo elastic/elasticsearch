@@ -21,6 +21,7 @@ import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.vectors.TokenPruningConfig;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.LeafQueryBuilder;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.WeightedToken;
 import org.elasticsearch.inference.WeightedTokensUtils;
@@ -108,28 +109,33 @@ public class WeightedTokensQueryBuilder extends LeafQueryBuilder<WeightedTokensQ
     }
 
     @Override
+    protected QueryBuilder doSearchRewrite(SearchExecutionContext context) {
+        validateFieldType(context.getFieldType(fieldName));
+        return this;
+    }
+
+    @Override
     protected Query doToQuery(SearchExecutionContext context) throws IOException {
         final MappedFieldType ft = context.getFieldType(fieldName);
         if (ft == null) {
             return new MatchNoDocsQuery("The \"" + getName() + "\" query is against a field that does not exist");
         }
-
-        final String fieldTypeName = ft.typeName();
-        if (ALLOWED_FIELD_TYPES.contains(fieldTypeName) == false) {
-            throw new ElasticsearchParseException(
-                "["
-                    + fieldTypeName
-                    + "]"
-                    + " is not an appropriate field type for this query. "
-                    + "Allowed field types are ["
-                    + String.join(", ", ALLOWED_FIELD_TYPES)
-                    + "]."
-            );
-        }
+        validateFieldType(ft);
 
         return (this.tokenPruningConfig == null)
             ? WeightedTokensUtils.queryBuilderWithAllTokens(fieldName, tokens, ft, context)
             : WeightedTokensUtils.queryBuilderWithPrunedTokens(fieldName, tokenPruningConfig, tokens, ft, context);
+    }
+
+    private void validateFieldType(@Nullable MappedFieldType fieldType) {
+        if (fieldType != null && ALLOWED_FIELD_TYPES.contains(fieldType.typeName()) == false) {
+            throw new ElasticsearchParseException(
+                "[{}] is not an appropriate field type for this query. Allowed field types are [{}]. Field [{}].",
+                fieldType.typeName(),
+                String.join(", ", ALLOWED_FIELD_TYPES),
+                fieldName
+            );
+        }
     }
 
     @Override

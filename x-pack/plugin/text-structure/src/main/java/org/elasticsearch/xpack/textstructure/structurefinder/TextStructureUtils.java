@@ -340,22 +340,6 @@ public final class TextStructureUtils {
         return guessMappingsAndCalculateFieldStats(explanation, sampleRecords, overrides, timeoutChecker, 1);
     }
 
-    static Tuple<SortedMap<String, Object>, SortedMap<String, FieldStats>> guessMappingsAndCalculateFieldStats(
-        List<String> explanation,
-        List<Map<String, ?>> sampleRecords,
-        TimeoutChecker timeoutChecker,
-        String timestampFormatOverride,
-        int mappingDepthLimit
-    ) {
-        return guessMappingsAndCalculateFieldStats(
-            explanation,
-            sampleRecords,
-            TextStructureOverrides.builder().setTimestampFormat(timestampFormatOverride).build(),
-            timeoutChecker,
-            mappingDepthLimit
-        );
-    }
-
     /**
      * Flattens a map with nested objects into a flat map with dot-notation keys.
      * For example, {"host": {"id": 1}, "name": "test", "tags": [{"tag": "dev"}, {"tag": "test"}]}

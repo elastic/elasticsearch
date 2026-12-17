@@ -74,5 +74,17 @@ public class NdJsonTextStructureFinderTests extends TextStructureTestCase {
         assertEquals("@timestamp", structure.getTimestampField());
         assertThat(XContentMapValues.extractValue("properties.@timestamp.type", structure.getMappings()), equalTo("date"));
         assertThat(XContentMapValues.extractValue("properties.otherdate.type", structure.getMappings()), equalTo("date"));
+
+        // Control: with ECS compatibility off, the same value is not recognised as a date.
+        TextStructure controlStructure = factory.createFromSample(
+            explanation,
+            sample,
+            "UTF-8",
+            null,
+            TextStructureFinderManager.DEFAULT_LINE_MERGE_SIZE_LIMIT,
+            TextStructureOverrides.EMPTY_OVERRIDES,
+            NOOP_TIMEOUT_CHECKER
+        ).getStructure();
+        assertThat(XContentMapValues.extractValue("properties.otherdate.type", controlStructure.getMappings()), equalTo("keyword"));
     }
 }

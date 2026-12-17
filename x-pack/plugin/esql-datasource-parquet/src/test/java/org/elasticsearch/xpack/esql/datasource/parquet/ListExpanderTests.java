@@ -469,6 +469,18 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.y] starts the row group after row [100] inside a row", pages, 2);
     }
 
+    /** A row group with no rows has no batch, and that is not a damaged file. */
+    public void testRowGroupWithoutRows() {
+        Map<String, PageReader> pages = Map.of("x", pages(), "y", pages());
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), 0, 100, blockFactory)) {
+            if (randomBoolean()) {
+                assertFalse(expander.hasMore());
+            }
+            assertFalse(expander.nextBatch(64));
+        }
+        assertMalformed("[items.x] has [0] rows in the row group after row [100], which has [1]", pages, 1);
+    }
+
     public void testRowCountDifferentFromMetadataFails() {
         Map<String, PageReader> pages = Map.of("x", pages(page(reps(0, 0), defs(4, 4), 1)), "y", pages(page(reps(0, 0), defs(4, 4), 1)));
         assertMalformed("[items.x] has [2] rows in the row group after row [100], which has [3]", pages, 3);

@@ -526,10 +526,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.pruningConditions = Objects.requireNonNull(pruningConditions);
         this.expandedColumns = List.copyOf(expandedColumns);
         ExpandedColumns.check(this.expandedColumns, attributes, this.declaredReadSpec.renames());
-        ExpandedColumns.checkNoneBelow(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
-        if (this.expandedColumns.isEmpty() == false && matchInitialPage != null) {
-            throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
-        }
     }
 
     /**
@@ -1452,11 +1448,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      */
     public boolean isBelowExpandedColumns(String columnName) {
         return ExpandedColumns.isBelow(expandedColumns, columnName, declaredReadSpec.renames());
-    }
-
-    /** True when {@code expression} reads a field of a column this scan expands. The reader cannot filter on such a field. */
-    public boolean referencesBelowExpandedColumns(Expression expression) {
-        return ExpandedColumns.referencesBelow(expandedColumns, expression, declaredReadSpec.renames());
     }
 
     /** A copy of this scan that expands {@code newExpandedColumns}. The constructor checks them against the scan. */

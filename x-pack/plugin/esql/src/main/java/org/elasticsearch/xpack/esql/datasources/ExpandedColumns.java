@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.ArrayList;
@@ -77,28 +76,6 @@ public final class ExpandedColumns {
     }
 
     /**
-     * Fails when a filter pushed to the reader reads an element field, such as {@code items.qty}. The reader matches pushed
-     * filters against the file's own columns and statistics. Element fields are not among them.
-     *
-     * @throws IllegalStateException when {@code pushed} has such a filter
-     */
-    public static void checkNoneBelow(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
-        for (Expression filter : pushed) {
-            if (referencesBelow(expandedColumns, filter, renames)) {
-                throw new IllegalStateException(
-                    "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
-                );
-            }
-        }
-    }
-
-    /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
-    private static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
-        return expandedColumns.isEmpty() == false
-            && expression.references().stream().anyMatch(a -> isBelow(expandedColumns, a.name(), renames));
-    }
-
-    /**
      * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs. Each
      * element field it reads needs a scan column. The scan cannot also read the column to expand itself as a column.
      * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
@@ -144,9 +121,5 @@ public final class ExpandedColumns {
                     + columns.stream().map(Attribute::name).toList()
             );
         }
-    }
-
-    private static List<String> names(List<DatasetField> expandedColumns) {
-        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 }

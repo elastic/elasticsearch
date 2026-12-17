@@ -596,8 +596,3 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFirstErrorAbortsHangingSiblingSegmentStreams
-  issue: https://github.com/elastic/elasticsearch/issues/170784

@@ -385,21 +385,34 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         assertDenied("the jobs of a node do not fit together on any single other node");
     }
 
-    public void testInferenceThatRunsOnAnotherNodeStaysThere() {
-        // As the test before, but the model also runs on node-2, so removing node-0 moves nothing to node-1: the job alone fits.
-        // Node-2 keeps room for the job of node-1 (0.6 free for 0.55) and node-0 for the job of node-2.
+    public void testInferenceOnAThirdNodeIsStillCounted() {
+        // As the test before, but the model also runs on node-2. It stays up there, yet the rebalancer may restore the lost
+        // allocation on node-1 before the job of node-0 is placed, so the guard keeps the conservative count and denies.
         nodesWithOldConfigVersion.add("node-2");
-        var job = JobTests.buildJobBuilder("node-0-job")
-            .setModelSnapshotId("snapshot")
-            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
-            .build();
-        var params = new OpenJobAction.JobParams("node-0-job");
-        params.setJob(job);
-        anomalyDetectionJob("node-0-job", "node-0", fraction(0.18), params);
+        snapshotBoundJob("node-0-job", "node-0", 0.18);
         deployModelOn(fraction(0.3), "node-0", "node-2");
         jobs("node-1", 1, 0.55);
         jobs("node-2", 1, 0.1);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
+    public void testInferenceAlreadyOnTheSurvivorIsNotCountedAgain() {
+        // The model runs on node-0 and node-1, so removing node-0 loads nothing on node-1. Node-1 has 0.25 free after its own
+        // job and model: the job of node-0 needs 0.18, which fits. Counting the model again (0.48) would deny it.
+        nodesWithOldConfigVersion.add("node-2");
+        snapshotBoundJob("node-0-job", "node-0", 0.18);
+        deployModelOn(fraction(0.3), "node-0", "node-1");
+        jobs("node-1", 1, 0.45);
+        jobs("node-2", 1, 0.2);
         assertRemovalAllowed();
+    }
+
+    /** A job that only a node with a recent config version accepts, so that nodes marked old cannot take it. */
+    private void snapshotBoundJob(String id, String nodeId, double share) {
+        var job = JobTests.buildJobBuilder(id).setModelSnapshotId("snapshot").setModelSnapshotMinVersion(MlConfigVersion.V_11).build();
+        var params = new OpenJobAction.JobParams(id);
+        params.setJob(job);
+        anomalyDetectionJob(id, nodeId, fraction(share), params);
     }
 
     public void testJobsNextToInferenceAreChecked() {

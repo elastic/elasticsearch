@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.core.ml.inference;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.common.Numbers;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -411,15 +412,31 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
     }
 
     public long getPerDeploymentMemoryBytes() {
-        return metadata != null && metadata.containsKey(PER_DEPLOYMENT_MEMORY_BYTES.getPreferredName())
-            ? ((Number) metadata.get(PER_DEPLOYMENT_MEMORY_BYTES.getPreferredName())).longValue()
-            : 0L;
+        return getMemoryBytes(PER_DEPLOYMENT_MEMORY_BYTES);
     }
 
     public long getPerAllocationMemoryBytes() {
-        return metadata != null && metadata.containsKey(PER_ALLOCATION_MEMORY_BYTES.getPreferredName())
-            ? ((Number) metadata.get(PER_ALLOCATION_MEMORY_BYTES.getPreferredName())).longValue()
-            : 0L;
+        return getMemoryBytes(PER_ALLOCATION_MEMORY_BYTES);
+    }
+
+    private long getMemoryBytes(ParseField field) {
+        // Treat invalid estimates in stored models as absent so callers can use the default estimate.
+        return metadata == null ? 0L : Math.max(0L, parseMemoryBytes(metadata.get(field.getPreferredName())));
+    }
+
+    private static long parseMemoryBytes(Object value) {
+        if (value instanceof Number number) {
+            // Floating-point conversion to long saturates for values at or above 2^63.
+            if ((number instanceof Float || number instanceof Double) && number.doubleValue() >= 0x1.0p63) {
+                return -1L;
+            }
+            try {
+                return Numbers.toLongExact(number);
+            } catch (IllegalArgumentException | ArithmeticException e) {
+                return -1L;
+            }
+        }
+        return -1L;
     }
 
     public String getPlatformArchitecture() {
@@ -952,6 +969,8 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
                         METADATA.getPreferredName() + "." + MODEL_ALIASES,
                         validationException
                     );
+                    validationException = validateMemoryEstimate(PER_DEPLOYMENT_MEMORY_BYTES, validationException);
+                    validationException = validateMemoryEstimate(PER_ALLOCATION_MEMORY_BYTES, validationException);
                 }
 
                 // packaged model validation
@@ -995,6 +1014,20 @@ public class TrainedModelConfig implements ToXContentObject, Writeable {
             }
 
             return this;
+        }
+
+        private ActionRequestValidationException validateMemoryEstimate(
+            ParseField field,
+            ActionRequestValidationException validationException
+        ) {
+            String name = field.getPreferredName();
+            if (metadata.containsKey(name) && parseMemoryBytes(metadata.get(name)) < 0L) {
+                return addValidationError(
+                    "[" + METADATA.getPreferredName() + "." + name + "] must be a non-negative integer number of bytes",
+                    validationException
+                );
+            }
+            return validationException;
         }
 
         private static ActionRequestValidationException checkIllegalSetting(

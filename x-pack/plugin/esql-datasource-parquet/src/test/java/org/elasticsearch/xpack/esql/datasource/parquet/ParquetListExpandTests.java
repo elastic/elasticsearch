@@ -145,7 +145,11 @@ public class ParquetListExpandTests extends ESTestCase {
             List<List<Elem>> rows = randomRows(between(1, 300), encoding.equals("standard") || encoding.equals("wrapper"));
             byte[] file = write(encoding, rows, randomFrom(2, 6, 20_000), between(30, 200), i -> "c" + i);
             // The children read are the ones inference describes.
-            assertEquals(encoding, Map.of("x", X, "s", S), inferredItems(storage(file)).children().get(DatasetField.ELEMENT_NAME).children());
+            assertEquals(
+                encoding,
+                Map.of("x", X, "s", S),
+                inferredItems(storage(file)).children().get(DatasetField.ELEMENT_NAME).children()
+            );
             List<String> columns = new ArrayList<>(randomSubsetOf(List.of("id", "code", "items.x", "items.s")));
             Collections.shuffle(columns, random());
             int from = between(0, rows.size());

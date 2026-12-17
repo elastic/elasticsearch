@@ -198,7 +198,6 @@ public class FireworksAiServiceTests extends InferenceServiceTestCase {
                         }
                     ],
                     "model":"%s",
-                    "n":1,
                     "stream":true,
                     "stream_options":{"include_usage":true}
                 }

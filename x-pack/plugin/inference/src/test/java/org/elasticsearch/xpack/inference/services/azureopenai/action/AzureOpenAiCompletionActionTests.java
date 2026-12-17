@@ -122,10 +122,9 @@ public class AzureOpenAiCompletionActionTests extends ESTestCase {
             );
 
             var requestMap = entityAsMap(request.getBody());
-            assertThat(requestMap.size(), is(3));
+            assertThat(requestMap.size(), is(2));
             assertThat(getContentOfMessageInRequestMap(requestMap), is(completionInput));
             assertThat(requestMap.get("user"), is(user));
-            assertThat(requestMap.get("n"), is(1));
         }
     }
 

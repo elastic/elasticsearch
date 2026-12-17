@@ -163,10 +163,9 @@ public class GroqActionCreatorTests extends ESTestCase {
         assertThat(request.getHeader("X-Test"), equalTo("1"));
 
         var payload = entityAsMap(request.getBody());
-        assertThat(payload, aMapWithSize(5));
+        assertThat(payload, aMapWithSize(4));
         assertThat(payload.get("model"), is(MODEL_ID));
         assertThat(payload.get("user"), is(USER_ID));
-        assertThat(payload.get("n"), is(1));
         assertThat(payload.get("stream"), is(false));
         assertNull(payload.get("stream_options"));
         assertThat(payload.get("messages"), is(List.of(Map.of("role", "user", "content", "hello"))));

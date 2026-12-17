@@ -96,16 +96,6 @@ class ProjectEncryptionKeyService implements AesGcmEncryptionService.KeyProvider
     }
 
     /**
-     * Returns whether this node can wrap the PEK for its next on-disk cluster-state persist, i.e., an active password id is configured
-     * and the matching password material is present in the current settings snapshot.
-     */
-    boolean canWrapForDisk() {
-        Settings s = settingsSupplier.get();
-        String id = ProjectEncryptionKeyPasswordSettings.getActivePasswordId(s);
-        return ProjectEncryptionKeyPasswordSettings.hasPassword(s, id);
-    }
-
-    /**
      * Returns the current {@link EncryptionServiceState} of this node based on the cached cluster-state metadata and secure settings.
      * This is a read-only snapshot — it does not trigger key unwrapping.
      */
@@ -222,6 +212,12 @@ class ProjectEncryptionKeyService implements AesGcmEncryptionService.KeyProvider
         if (inState == false && missingKeyIdWarnings.add(id)) {
             logger.warn("project encryption key [{}] is not in cluster state (active key is [{}])", id, metadata.getActiveKeyId());
         }
+    }
+
+    @Nullable
+    ProjectEncryptionKeyMetadata metadataIn(ClusterState state) {
+        ProjectMetadata project = state.metadata().projects().get(projectResolver.getProjectId());
+        return project == null ? null : project.custom(ProjectEncryptionKeyMetadata.TYPE);
     }
 
     private record KeyCache(

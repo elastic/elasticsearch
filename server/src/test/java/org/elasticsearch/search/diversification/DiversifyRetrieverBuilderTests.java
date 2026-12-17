@@ -34,6 +34,7 @@ import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.RootObjectMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
@@ -41,7 +42,10 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.rank.RankDoc;
 import org.elasticsearch.search.retriever.CompoundRetrieverBuilder;
 import org.elasticsearch.search.retriever.RetrieverBuilder;
+import org.elasticsearch.search.retriever.StandardRetrieverBuilder;
 import org.elasticsearch.search.retriever.TestRetrieverBuilder;
+import org.elasticsearch.search.sort.FieldSortBuilder;
+import org.elasticsearch.search.sort.ScoreSortBuilder;
 import org.elasticsearch.search.vectors.TestQueryVectorBuilderPlugin;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.test.ESTestCase;
@@ -257,6 +261,36 @@ public class DiversifyRetrieverBuilderTests extends ESTestCase {
                 fail(e);
             }
         });
+    }
+
+    /**
+     * With {@code _score} in the sort the coordinator takes hit scores from the sort values, so the sub-search must not set
+     * {@code track_scores}: that would make the fetch phase re-run the query to re-score every hit.
+     */
+    public void testSubSearchDoesNotTrackScoresWhenSortedByScore() {
+        SearchSourceBuilder source = new SearchSourceBuilder().sort(new ScoreSortBuilder())
+            .sort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
+        assertFalse(newRetrieverForSourceTests().finalizeSourceBuilder(source).trackScores());
+    }
+
+    /** Without {@code _score} in the sort, scores are only available if tracked. */
+    public void testSubSearchTracksScoresWhenNotSortedByScore() {
+        SearchSourceBuilder source = new SearchSourceBuilder().sort(new FieldSortBuilder("price"))
+            .sort(new FieldSortBuilder(FieldSortBuilder.SHARD_DOC_FIELD_NAME));
+        assertTrue(newRetrieverForSourceTests().finalizeSourceBuilder(source).trackScores());
+    }
+
+    private static DiversifyRetrieverBuilder newRetrieverForSourceTests() {
+        return new DiversifyRetrieverBuilder(
+            new CompoundRetrieverBuilder.RetrieverSource(new StandardRetrieverBuilder(new MatchAllQueryBuilder()), null),
+            ResultDiversificationType.MMR,
+            "dense_vector_field",
+            10,
+            3,
+            new VectorData(getRandomFloatQueryVector(256)),
+            null,
+            0.3f
+        );
     }
 
     public void testMmrResultDiversification() {

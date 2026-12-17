@@ -2956,7 +2956,7 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
     }
 
     /** Random access over a dense range encoded column, where {@code startDocs} holds the first document of every value. */
-    private record RangeEncodedRandomAccess(DirectMonotonicReader startDocs, long maxOrd) implements RandomAccessNumericValues {
+    record RangeEncodedRandomAccess(DirectMonotonicReader startDocs, long maxOrd) implements RandomAccessNumericValues {
 
         @Override
         public long valueAt(int docID) {

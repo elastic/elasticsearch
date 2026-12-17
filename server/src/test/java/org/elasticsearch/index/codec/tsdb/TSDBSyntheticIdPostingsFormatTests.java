@@ -696,17 +696,16 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
         for (int i = 2; i < layout.length; i++) {
             layout[i] = randomIntBetween(1, 5);
         }
-        doTestSeekCeilWithTimestampGaps(layout);
+        doTestSeekCeilWithTimestampGaps(layout, false);
     }
 
     public void testSeekCeilMatchesLinearScanWithTimestampGapsAndRangeEncodedOrdinals() throws IOException {
         // A few long series make the _tsid ordinals range encoded, which stores the first document of every ordinal.
-        doTestSeekCeilWithTimestampGaps(new int[] { randomIntBetween(3_500, 4_000), 1, randomIntBetween(8_500, 9_000) });
+        doTestSeekCeilWithTimestampGaps(new int[] { randomIntBetween(3_500, 4_000), 1, randomIntBetween(8_500, 9_000) }, true);
     }
 
-    /** Seeks to timestamps inside gaps of an existing series, at its edges and in its neighbours, comparing with a linear scan. */
-    private void doTestSeekCeilWithTimestampGaps(int[] docsPerSeries) throws IOException {
-        // We rely on skippers being enabled
+    private void doTestSeekCeilWithTimestampGaps(int[] docsPerSeries, boolean rangeEncoded) throws IOException {
+        // Seeks inside timestamp gaps and at series edges, and compares with a linear scan. We rely on skippers being enabled
         runTest(false, (writer, parser) -> {
             writer.getConfig().setRAMBufferSizeMB(64);
             final int routing = randomNonNegativeInt();
@@ -731,7 +730,9 @@ public class TSDBSyntheticIdPostingsFormatTests extends ESTestCase {
                 final var leaf = reader.leaves().getFirst().reader();
                 final var ordinals = leaf.getSortedDocValues(TSDBSyntheticIdPostingsFormat.TS_ID);
                 assertThat(ordinals, instanceOf(RandomAccessNumericValues.Provider.class));
-                assertThat(((RandomAccessNumericValues.Provider) ordinals).tryRandomAccess(), notNullValue());
+                final var randomAccess = ((RandomAccessNumericValues.Provider) ordinals).tryRandomAccess();
+                assertThat(randomAccess, notNullValue());
+                assertThat(randomAccess instanceof AbstractTSDBDocValuesProducer.RangeEncodedRandomAccess, equalTo(rangeEncoded));
 
                 final var terms = new ArrayList<BytesRef>();
                 final var allTerms = leaf.terms(IdFieldMapper.NAME).iterator();

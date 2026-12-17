@@ -364,7 +364,9 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** A column whose pages hold more entries than it says it has: the page after its last one by the count is not data. */
     public void testPagesThatGoOnAfterTheEntriesOfTheColumnFail() {
-        String tooMany = "Failed to read the levels of [items.x] in [" + FILE + "]: the pages hold more than the [2] entries of the column";
+        String tooMany = "Failed to read Parquet column [items.x] in file ["
+            + FILE
+            + "]: Failed to read the levels: the pages hold more than the [2] entries of the column";
         for (boolean v2 : new boolean[] { false, true }) {
             for (int maxEntries : new int[] { 1, 64 }) {
                 // Both children go on with the last row in a page after their count, and then only the reference does.
@@ -374,7 +376,7 @@ public class ListExpanderTests extends ListReadTestCase {
                         IllegalArgumentException.class,
                         () -> expand(plan(), pages::get, 1, 100, maxEntries, blockFactory)
                     );
-                    assertThat(e.getMessage(), containsString(tooMany));
+                    assertEquals(tooMany, e.getMessage().substring(e.getMessage().indexOf("Failed to read Parquet column")));
                 }
             }
         }
@@ -384,10 +386,7 @@ public class ListExpanderTests extends ListReadTestCase {
             IllegalArgumentException.class,
             () -> expand(plan(), child::get, 1, 100, 64, blockFactory)
         );
-        assertThat(
-            e.getMessage(),
-            containsString("levels of [items.y] in [" + FILE + "]: the pages hold more than the [2] entries of the column")
-        );
+        assertThat(e.getMessage(), containsString(tooMany.replace("items.x", "items.y")));
     }
 
     /** Two entries of one row, by the count and in the first page; {@code more} adds a page that goes on with the row. */
@@ -445,7 +444,7 @@ public class ListExpanderTests extends ListReadTestCase {
         PageReader y = pages(page(reps(0, 1, 0), defs(VALUE, VALUE + 1, VALUE), 1));
         Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(Map.of("x", x, "y", y), 2, 64));
         assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]"));
-        assertThat(e.getMessage(), containsString("Failed to read the levels of [items.y]"));
+        assertThat(e.getMessage(), containsString("Failed to read the levels: definition levels"));
         assertThat(e.getMessage(), containsString("definition levels: level [5] is outside [0, 4]"));
     }
 

@@ -798,3 +798,55 @@ order:keyword
 1
 3
 ;
+
+// A node below NESTED_ANY that is unresolved until an unmapped field is loaded must not make a name under the collection look like one.
+dropUnmappedBeforeNestedAnyNullify
+required_capability: fn_nested_any
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+dropUnmappedBeforeNestedAnyLoad
+required_capability: fn_nested_any
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+dropUnmappedBeforeNestedAnyLoadAll
+required_capability: fn_nested_any
+required_capability: optional_fields_load_all_single_source_column
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM nested_orders
+| DROP does_not_exist
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;

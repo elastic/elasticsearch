@@ -41,6 +41,7 @@ import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.hamcrest.Matchers;
+import org.jspecify.annotations.NonNull;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -933,6 +934,82 @@ public class IndexSettingsTests extends ESTestCase {
 
         Settings defaulted = Settings.builder().put(IndexSettings.MODE.getKey(), nonColumnarMode.getName()).build();
         assertThat(IndexSettings.NON_INDEXED_FIELD_MAX_VALUE_LENGTH_SETTING.get(defaulted), equalTo(ByteSizeValue.ofMb(1)));
+    }
+
+    public void testDocValuesFormatSettingsRejectedWhenExplicitInStrictColumnarMode() {
+        for (IndexMode columnarMode : strictColumnarIndexModes()) {
+            for (Setting<Boolean> setting : docValuesFormatSettings()) {
+                Settings explicit = Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), columnarMode.getName())
+                    .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+                    .put(setting.getKey(), randomBoolean())
+                    .build();
+                IllegalArgumentException error = expectThrows(IllegalArgumentException.class, () -> setting.get(explicit));
+                var expectedErrorMessage = String.format(
+                    Locale.ROOT,
+                    "The setting [%s] cannot be used with [index.mode=%s], " + "which always uses the columnar doc values format.",
+                    setting.getKey(),
+                    columnarMode.getName()
+                );
+                assertThat(error.getMessage(), equalTo(expectedErrorMessage));
+            }
+        }
+    }
+
+    public void testDocValuesFormatSettingsDefaultAllowedInStrictColumnarMode() {
+        for (IndexMode columnarMode : strictColumnarIndexModes()) {
+            Settings defaulted = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), columnarMode.getName())
+                .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+                .build();
+            for (Setting<Boolean> setting : docValuesFormatSettings()) {
+                setting.get(defaulted);
+            }
+            assertTrue(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.get(defaulted));
+        }
+    }
+
+    public void testDocValuesFormatSettingsAllowedOutsideStrictColumnarMode() {
+        for (IndexMode mode : List.of(IndexMode.STANDARD, IndexMode.LOGSDB, IndexMode.TIME_SERIES)) {
+            for (Setting<Boolean> setting : docValuesFormatSettings()) {
+                Settings.Builder builder = Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), mode.getName())
+                    .put(SETTING_INDEX_VERSION_CREATED.getKey(), IndexVersion.current())
+                    .put(setting.getKey(), randomBoolean());
+                if (mode == IndexMode.TIME_SERIES) {
+                    builder.put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "dim");
+                }
+                assertNotNull(setting.get(builder.build()));
+            }
+        }
+    }
+
+    public void testDocValuesFormatSettingsAllowedInStrictColumnarModeOnOlderIndices() {
+        for (IndexMode columnarMode : strictColumnarIndexModes()) {
+            IndexVersion olderVersion = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_REJECTS_DOC_VALUES_FORMAT_SETTINGS);
+            for (Setting<Boolean> setting : docValuesFormatSettings()) {
+                Settings explicit = Settings.builder()
+                    .put(IndexSettings.MODE.getKey(), columnarMode.getName())
+                    .put(SETTING_INDEX_VERSION_CREATED.getKey(), olderVersion)
+                    .put(setting.getKey(), randomBoolean())
+                    .build();
+                assertNotNull(setting.get(explicit));
+            }
+        }
+    }
+
+    private static @NonNull List<IndexMode> strictColumnarIndexModes() {
+        return List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR);
+    }
+
+    private static List<Setting<Boolean>> docValuesFormatSettings() {
+        return List.of(
+            IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING,
+            IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_LARGE_BLOCK_SIZE,
+            IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_LARGE_BINARY_BLOCK_SIZE,
+            IndexSettings.TIME_SERIES_ES95_CODEC_ENABLED_SETTING,
+            IndexSettings.TIME_SERIES_ES87TSDB_CODEC_ENABLED_SETTING
+        );
     }
 
     public void testSoftDeletesDefaultSetting() {

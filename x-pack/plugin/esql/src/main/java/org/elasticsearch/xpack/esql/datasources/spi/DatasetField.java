@@ -121,19 +121,10 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     /**
-     * The values, lists and maps below this field by their dotted path, going through structs only: {@code price.amount} for a
-     * value inside the struct {@code price}. A path has more than one of them when a field has a dot in its name, as
-     * {@code a.b} next to {@code b} inside {@code a}.
-     */
-    public SortedMap<String, List<DatasetField>> leaves() {
-        SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();
-        collectLeaves("", leaves);
-        return leaves;
-    }
-
-    /**
-     * {@link #leaves()} by the name a query uses for each: {@code name}, a dot, and the path. The name is given, because the
-     * walk starts at a list's element, which does not have the list's name, and a column can be renamed.
+     * The values, lists and maps below this field by the name a query uses for each: {@code name}, a dot, and the dotted path
+     * through structs, as {@code items.price.amount} for a value inside the struct {@code price}. The name is given, because
+     * the walk starts at a list's element, which does not have the list's name, and a column can be renamed. A name has more
+     * than one field when a field has a dot in its name, as {@code a.b} next to {@code b} inside {@code a}.
      */
     public SortedMap<String, List<DatasetField>> qualifiedLeaves(String name) {
         SortedMap<String, List<DatasetField>> leaves = new TreeMap<>();

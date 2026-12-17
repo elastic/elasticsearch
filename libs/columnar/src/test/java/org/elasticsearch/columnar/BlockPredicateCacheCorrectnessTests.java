@@ -26,9 +26,6 @@ import org.apache.lucene.util.automaton.Automata;
 import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
-import org.elasticsearch.test.ESTestCase;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -49,18 +46,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * against brute force over the slots, with the cache the segment's producer built, so the default block size is the
  * one under test.
  */
-public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
-
-    /** A segment's cache is off until a node turns it on, and these tests read through the cache a segment opens with. */
-    @Before
-    public void turnTheCacheOn() {
-        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
-    }
-
-    @After
-    public void turnTheCacheOff() {
-        BlockPredicateCache.setDefaultBlockShift(0);
-    }
+public class BlockPredicateCacheCorrectnessTests extends BlockPredicateCacheTestCase {
 
     private static final String FIELD = "kw";
     private static final String[] TERMS = { "alpha", "alpine", "bravo", "charlie", "delta", "hot", "warm" };
@@ -168,7 +154,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
                 s -> s.utf8ToString().equals("hot")
             )
         );
-        // The same bounds with each combination of inclusive ends.
         for (boolean lower : new boolean[] { true, false }) {
             for (boolean upper : new boolean[] { true, false }) {
                 cases.add(
@@ -276,7 +261,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         return ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).predicateCache();
     }
 
-    /** Queries that differ in any input are answered separately, and equal ones share an entry. */
     public void testQueriesThatDifferGetSeparateEntries() throws IOException {
         final BytesRef[][] docs = documents(between(9000, 20000));
         try (Directory dir = newDirectory(); DirectoryReader reader = open(dir, docs)) {
@@ -299,7 +283,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         }
     }
 
-    /** Past the entry limit the least recently used go, and a query whose entry went is answered as before. */
     public void testEvictionKeepsAnswersRight() throws IOException {
         final BytesRef[][] docs = documents(between(6000, 12000));
         try (Directory dir = newDirectory(); DirectoryReader reader = open(dir, docs)) {
@@ -321,7 +304,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         }
     }
 
-    /** Several threads running the same and different queries over one segment, so they fill and read the same entries. */
     public void testConcurrentSearchesOfOneSegment() throws IOException {
         final BytesRef[][] docs = documents(between(9000, 20000));
         try (Directory dir = newDirectory(); DirectoryReader reader = open(dir, docs)) {
@@ -363,7 +345,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         }
     }
 
-    /** Several slots a document, nulls and empty values, and absent documents. */
     public void testMultiValuedDocuments() throws IOException {
         final BytesRef[][] docs = documents(between(9000, 20000));
         try (Directory dir = newDirectory(); DirectoryReader reader = open(dir, docs)) {
@@ -401,7 +382,6 @@ public class BlockPredicateCacheCorrectnessTests extends ESTestCase {
         }
     }
 
-    /** With the cache off a segment has none, and every query is answered by its own scan. */
     public void testSwitchedOff() throws IOException {
         final BytesRef[][] docs = documents(between(9000, 20000));
         BlockPredicateCache.setDefaultBlockShift(0);

@@ -173,7 +173,6 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
         }
     }
 
-    /** A segment opened after the limits are set holds no more queries, and no more bytes, than they allow. */
     public void testSegmentLimitsApplyToSegmentsOpenedAfterwards() {
         // Set while running, so that clearing it goes back to the default and not to a value the node started with.
         final ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
@@ -186,13 +185,11 @@ public class ColumnarPredicateCacheSettingsTests extends ESTestCase {
             assertEquals("the oldest made room for the third", 2, cache.size());
         }
 
-        // A segment too small to hold one entry remembers nothing.
         clusterSettings.applySettings(Settings.builder().put(ColumnarPredicateCacheSettings.SEGMENT_SIZE.getKey(), "0b").build());
         try (BlockPredicateCache cache = BlockPredicateCache.createDefault(MAX_DOC)) {
             assertNull(cache.states("a"));
         }
 
-        // Back to the defaults, which hold more than two.
         clusterSettings.applySettings(Settings.EMPTY);
         try (BlockPredicateCache cache = BlockPredicateCache.createDefault(MAX_DOC)) {
             for (String key : new String[] { "a", "b", "c" }) {

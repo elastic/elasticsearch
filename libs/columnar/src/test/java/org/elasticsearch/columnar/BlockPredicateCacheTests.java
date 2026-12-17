@@ -26,9 +26,6 @@ import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringColumnReader;
-import org.elasticsearch.test.ESTestCase;
-import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,35 +41,9 @@ import static org.elasticsearch.columnar.ColumnarTestUtils.columnarCodec;
  * the cache holds, however the iterator is driven, so the same queries are run again and again against one
  * cache and every run is checked against a brute-force answer.
  */
-public class BlockPredicateCacheTests extends ESTestCase {
-
-    /** A segment's cache is off until a node turns it on, and these tests read through the cache a segment opens with. */
-    @Before
-    public void turnTheCacheOn() {
-        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
-    }
-
-    @After
-    public void turnTheCacheOff() {
-        BlockPredicateCache.setDefaultBlockShift(0);
-    }
+public class BlockPredicateCacheTests extends BlockPredicateCacheTestCase {
 
     private static final String FIELD = "kw";
-
-    /** Caches a test made, closed after it, since what one holds is charged to the node until it is. */
-    private final List<BlockPredicateCache> caches = new ArrayList<>();
-
-    private BlockPredicateCache newCache(int maxDoc, int blockShift, int maxEntries) {
-        final BlockPredicateCache cache = new BlockPredicateCache(maxDoc, blockShift, maxEntries);
-        caches.add(cache);
-        return cache;
-    }
-
-    @After
-    public void closeCaches() {
-        caches.forEach(BlockPredicateCache::close);
-        caches.clear();
-    }
 
     private static final String HOT = "hot";
     private static final String WARM = "warm";
@@ -163,7 +134,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8, BlockPredicateCache.DEFAULT_MAX_BYTES);
                 final TwoPhaseIterator twoPhase = TwoPhaseIterator.unwrap(
                     BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT)))
                 );
@@ -184,7 +155,6 @@ public class BlockPredicateCacheTests extends ESTestCase {
                     states.blockCount() - decidedBlocks,
                     histogram[BlockStates.UNKNOWN]
                 );
-                // A later query is answered in full, and decides the rest.
                 driveNextDoc(BlockCachingTwoPhase.wrap(cache, HOT, column.matchTerm(new BytesRef(HOT))), expected(values, HOT));
                 assertEquals(0, cache.states(HOT).histogram()[BlockStates.UNKNOWN]);
             }
@@ -224,10 +194,6 @@ public class BlockPredicateCacheTests extends ESTestCase {
         }
     }
 
-    /**
-     * Small blocks, one cache, and every way of driving the iterator: the answer is the same every time and
-     * whatever the cache has learned from the runs before.
-     */
     public void testEveryAccessPatternAgainstBruteForce() throws IOException {
         final int maxDoc = between(2000, 9000);
         final List<String> values = runs(maxDoc);
@@ -236,7 +202,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 10), 8, BlockPredicateCache.DEFAULT_MAX_BYTES);
                 final String[] terms = { HOT, WARM, "absent" };
                 final boolean[][] expected = new boolean[terms.length][];
                 for (int t = 0; t < terms.length; t++) {
@@ -294,7 +260,7 @@ public class BlockPredicateCacheTests extends ESTestCase {
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 final LeafReader leaf = reader.leaves().get(0).reader();
                 final StringColumnReader column = ((ColumnarStringBinaryDocValues) leaf.getBinaryDocValues(FIELD)).reader();
-                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 12), 8);
+                final BlockPredicateCache cache = newCache(leaf.maxDoc(), between(7, 12), 8, BlockPredicateCache.DEFAULT_MAX_BYTES);
                 final boolean[] hot = expected(values, HOT);
                 for (int round = 0; round < 6; round++) {
                     final int step = between(1, 200);
@@ -395,7 +361,6 @@ public class BlockPredicateCacheTests extends ESTestCase {
             if (doc == DocIdSetIterator.NO_MORE_DOCS) {
                 break;
             }
-            // A match is never lost by a skip, whichever candidates the approximation hands out.
             for (int skipped = target; skipped < doc; skipped++) {
                 assertFalse("skipped a match at " + skipped, expected[skipped]);
             }
@@ -406,7 +371,6 @@ public class BlockPredicateCacheTests extends ESTestCase {
             }
         }
         assertExhausted(approximation);
-        // It ran out, so no document from the last place it was asked for is a match.
         for (int skipped = target; skipped < expected.length; skipped++) {
             assertFalse("skipped a match at " + skipped, expected[skipped]);
         }

@@ -20,9 +20,7 @@ import org.elasticsearch.columnar.predicatecache.BlockPredicateCache;
 import org.elasticsearch.columnar.predicatecache.BlockStates;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringColumnReader;
-import org.elasticsearch.test.ESTestCase;
 import org.junit.After;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -42,34 +40,16 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * back when a segment is closed. Everything is measured against what the node held before, since the count is shared by
  * every cache of the JVM.
  */
-public class BlockPredicateCacheMemoryTests extends ESTestCase {
-
-    /** A segment's cache is off until a node turns it on, and these tests read through the cache a segment opens with. */
-    @Before
-    public void turnTheCacheOn() {
-        BlockPredicateCache.setDefaultBlockShift(BlockPredicateCache.DEFAULT_BLOCK_SHIFT);
-    }
-
-    @After
-    public void turnTheCacheOff() {
-        BlockPredicateCache.setDefaultBlockShift(0);
-    }
+public class BlockPredicateCacheMemoryTests extends BlockPredicateCacheTestCase {
 
     private static final String FIELD = "kw";
     private static final int MAX_DOC = 20_000;
 
     private final long totalBefore = BlockPredicateCache.totalRamBytesUsed();
-    private final List<BlockPredicateCache> caches = new ArrayList<>();
-
-    private BlockPredicateCache newCache(int blockShift, int maxEntries, long maxBytes) {
-        final BlockPredicateCache cache = new BlockPredicateCache(MAX_DOC, blockShift, maxEntries, maxBytes);
-        caches.add(cache);
-        return cache;
-    }
 
     @After
     public void closeCachesAndRestoreCeiling() {
-        caches.forEach(BlockPredicateCache::close);
+        closeCaches();
         BlockPredicateCache.setMaxTotalBytes(BlockPredicateCache.DEFAULT_MAX_TOTAL_BYTES);
         assertEquals("everything charged to the node was given back", totalBefore, BlockPredicateCache.totalRamBytesUsed());
     }
@@ -85,12 +65,11 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
         }
     }
 
-    /** The bytes of a segment's cache bound it as the entry count does, and the least recently used entry is the one to go. */
     public void testSegmentByteLimitEvictsLeastRecentlyUsed() {
         final int shift = between(7, 10);
         final long entry = entryBytes(shift);
         final int fits = between(2, 5);
-        final BlockPredicateCache cache = newCache(shift, 1000, entry * fits + entry / 2);
+        final BlockPredicateCache cache = newCache(MAX_DOC, shift, 1000, entry * fits + entry / 2);
         // Kept from when they were made, since asking the cache for one counts as using it.
         final BlockStates[] made = new BlockStates[fits];
         for (int i = 0; i < fits; i++) {
@@ -107,10 +86,9 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
         assertNotSame("k1 was least recently used, so it went", made[1], cache.states("k1"));
     }
 
-    /** An entry larger than a segment's cache may hold is never made, and a query runs as if there were no cache. */
     public void testAnEntryThatCannotFitIsRefused() throws IOException {
         final int shift = between(7, 10);
-        final BlockPredicateCache cache = newCache(shift, 128, entryBytes(shift) - 1);
+        final BlockPredicateCache cache = newCache(MAX_DOC, shift, 128, entryBytes(shift) - 1);
         assertNull(cache.states("k"));
         assertEquals(0, cache.size());
         assertEquals(0, cache.ramBytesUsed());
@@ -130,13 +108,12 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
         }
     }
 
-    /** The ceiling is shared: a cache at it makes room from its own entries first, and refuses only when it has none. */
     public void testNodeCeilingIsSharedAndGivenBack() {
         final int shift = between(7, 10);
         final long entry = entryBytes(shift);
         BlockPredicateCache.setMaxTotalBytes(totalBefore + entry * 3);
-        final BlockPredicateCache first = newCache(shift, 128, Long.MAX_VALUE);
-        final BlockPredicateCache second = newCache(shift, 128, Long.MAX_VALUE);
+        final BlockPredicateCache first = newCache(MAX_DOC, shift, 128, Long.MAX_VALUE);
+        final BlockPredicateCache second = newCache(MAX_DOC, shift, 128, Long.MAX_VALUE);
         for (int i = 0; i < 3; i++) {
             assertNotNull(first.states("a" + i));
         }
@@ -154,7 +131,6 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
         assertNull("a closed cache takes no more", first.states("a0"));
     }
 
-    /** Closing the segment gives back what its cache held, and its searches are answered all the same. */
     public void testClosingASegmentReleasesItsEntries() throws IOException {
         final List<String> values = new ArrayList<>();
         for (int d = 0; d < MAX_DOC; d++) {
@@ -191,7 +167,7 @@ public class BlockPredicateCacheMemoryTests extends ESTestCase {
      * by a real lookup, whose key takes its time computing its hash, as a key of many terms or a large automaton does.
      */
     public void testALookupDoesNotWaitForABusyLock() throws Exception {
-        final BlockPredicateCache cache = newCache(between(7, 10), 128, Long.MAX_VALUE);
+        final BlockPredicateCache cache = newCache(MAX_DOC, between(7, 10), 128, Long.MAX_VALUE);
         final CountDownLatch inside = new CountDownLatch(1);
         final CountDownLatch release = new CountDownLatch(1);
         final Object slowKey = new Object() {

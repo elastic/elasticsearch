@@ -62,6 +62,10 @@ class TSDBSyntheticIdDocValuesHolder {
     private boolean randomAccessTimestampsResolved;
     private RandomAccessNumericValues randomAccessTsIdOrds;
     private boolean randomAccessTsIdOrdsResolved;
+    // The skipper interval of the latest ordinal looked up, see seekTsIdInterval.
+    private int tsIdIntervalOrd = -1;
+    private int tsIdIntervalStart;
+    private int tsIdIntervalEnd;
     // tsids in the same segment have the same length
     private int tsidFixedLength = -1;
     // Keep around the latest tsId ordinal and value
@@ -217,32 +221,49 @@ class TSDBSyntheticIdDocValuesHolder {
         if (hasTsIdSkipper == false) {
             return 0;
         }
+        seekTsIdInterval(tsIdOrd);
+        return tsIdIntervalStart;
+    }
+
+    /**
+     * Sets {@code tsIdIntervalStart} and {@code tsIdIntervalEnd} to the first skipper interval that holds a _tsid ordinal of at least
+     * {@code tsIdOrd}, both {@link DocIdSetIterator#NO_MORE_DOCS} if the ordinal is outside the segment range. The first document with
+     * such an ordinal lies in that interval. The latest ordinal is cached, as lookups ask for it more than once.
+     */
+    private void seekTsIdInterval(int tsIdOrd) throws IOException {
+        if (tsIdIntervalOrd == tsIdOrd) {
+            return;
+        }
         final TsIdSkipIndex index = tsIdSkipIndex.get();
         if (index != null) {
             final int interval = index.intervalFor(tsIdOrd);
-            return interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.minDocID(interval);
-        }
-        var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
-        assert skipper != null;
-        if (skipper.minValue() > tsIdOrd || tsIdOrd > skipper.maxValue()) {
-            return DocIdSetIterator.NO_MORE_DOCS;
-        }
-        skipper.advance(tsIdOrd, Long.MAX_VALUE);
-        return skipper.minDocID(0);
-    }
-
-    /** Exclusive upper bound for the first document with an ordinal of at least {@code tsIdOrd}; {@code maxDocs} if unknown. */
-    private int findEndDocIDForTsIdOrd(int tsIdOrd) throws IOException {
-        if (hasTsIdSkipper) {
-            final TsIdSkipIndex index = tsIdSkipIndex.get();
-            if (index != null) {
-                final int interval = index.intervalFor(tsIdOrd);
-                if (interval >= 0) {
-                    return (int) Math.min(maxDocs, index.maxDocID(interval) + 1L);
-                }
+            tsIdIntervalStart = interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.minDocID(interval);
+            tsIdIntervalEnd = interval < 0 ? DocIdSetIterator.NO_MORE_DOCS : index.maxDocID(interval);
+        } else {
+            var skipper = docValuesProducer.getSkipper(tsIdFieldInfo);
+            assert skipper != null;
+            if (skipper.minValue() > tsIdOrd || tsIdOrd > skipper.maxValue()) {
+                tsIdIntervalStart = DocIdSetIterator.NO_MORE_DOCS;
+                tsIdIntervalEnd = DocIdSetIterator.NO_MORE_DOCS;
+            } else {
+                skipper.advance(tsIdOrd, Long.MAX_VALUE);
+                tsIdIntervalStart = skipper.minDocID(0);
+                tsIdIntervalEnd = skipper.maxDocID(0);
             }
         }
-        return maxDocs;
+        tsIdIntervalOrd = tsIdOrd;
+    }
+
+    /**
+     * Returns the first document ID whose _tsid ordinal is greater than {@code tsIdOrd}, or {@code maxDocs} if there is none. When the
+     * column does not support random access this is only a lower bound.
+     */
+    int findEndDocIDForTsIdOrd(int tsIdOrd) throws IOException {
+        final int end = bisectFirstDocWithTsIdOrdinalAtLeast(tsIdOrd + 1);
+        if (end >= 0) {
+            return end == DocIdSetIterator.NO_MORE_DOCS ? maxDocs : end;
+        }
+        return Math.min(maxDocs, findStartDocIDForTsIdOrd(tsIdOrd + 1));
     }
 
     /**
@@ -265,7 +286,7 @@ class TSDBSyntheticIdDocValuesHolder {
         assert 0 <= tsIdOrd : tsIdOrd;
         assert tsIdOrd < tsIdDocValues.getValueCount() : tsIdOrd;
 
-        final int bisected = bisectFirstDocWithTsIdOrdinalAtLeast(startDocId, tsIdOrd);
+        final int bisected = bisectFirstDocWithTsIdOrdinalAtLeast(tsIdOrd);
         if (bisected == DocIdSetIterator.NO_MORE_DOCS) {
             cachedTsIdOrd = -1;
             cachedTsId = null;
@@ -315,7 +336,7 @@ class TSDBSyntheticIdDocValuesHolder {
         assert 0 <= tsIdOrd : tsIdOrd;
         assert tsIdOrd < tsIdDocValues.getValueCount() : tsIdOrd;
 
-        final int bisected = bisectFirstDocWithTsIdOrdinalAtLeast(startDocId, tsIdOrd);
+        final int bisected = bisectFirstDocWithTsIdOrdinalAtLeast(tsIdOrd);
         if (bisected == DocIdSetIterator.NO_MORE_DOCS) {
             cachedTsIdOrd = -1;
             cachedTsId = null;
@@ -384,35 +405,26 @@ class TSDBSyntheticIdDocValuesHolder {
     }
 
     /**
-     * Returns the first document at or after {@code startDocID} whose _tsid ordinal is at least {@code tsIdOrd}, found by
-     * bisection since ordinals ascend with document id, or {@code -1} when the column only supports iteration.
+     * Returns the first document whose _tsid ordinal is at least {@code tsIdOrd}, found by bisection since ordinals ascend with
+     * document id, or {@code -1} when the column only supports iteration. The skipper narrows the search to one interval.
      */
-    private int bisectFirstDocWithTsIdOrdinalAtLeast(int startDocID, int tsIdOrd) throws IOException {
+    private int bisectFirstDocWithTsIdOrdinalAtLeast(int tsIdOrd) throws IOException {
         final var ords = randomAccessTsIdOrdinals();
         if (ords == null) {
             return -1;
         }
-        final int endDocID = Math.max(startDocID, findEndDocIDForTsIdOrd(tsIdOrd));
-        int lo = bisectOrdinals(ords, startDocID, endDocID, tsIdOrd);
-        if (lo == endDocID && endDocID < maxDocs) {
-            // Not expected; the interval holds the document.
-            lo = bisectOrdinals(ords, endDocID, maxDocs, tsIdOrd);
-        }
-        return lo == maxDocs ? DocIdSetIterator.NO_MORE_DOCS : lo;
-    }
-
-    private static int bisectOrdinals(RandomAccessNumericValues ords, int fromDocID, int toDocID, int tsIdOrd) throws IOException {
-        int lo = fromDocID;
-        int hi = toDocID;
-        while (lo < hi) {
-            final int mid = (lo + hi) >>> 1;
-            if (ords.valueAt(mid) < tsIdOrd) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        int from = 0;
+        int to = maxDocs;
+        if (hasTsIdSkipper) {
+            seekTsIdInterval(tsIdOrd);
+            if (tsIdIntervalStart == DocIdSetIterator.NO_MORE_DOCS) {
+                return DocIdSetIterator.NO_MORE_DOCS;
             }
+            from = tsIdIntervalStart;
+            to = Math.min(maxDocs, tsIdIntervalEnd + 1);
         }
-        return lo;
+        final int first = ords.firstDocWithValueAtLeast(tsIdOrd, from, to);
+        return first == maxDocs ? DocIdSetIterator.NO_MORE_DOCS : first;
     }
 
     int getTsIdValueCount() throws IOException {

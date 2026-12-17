@@ -297,7 +297,6 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
             // Use doc values skipper on timestamp to early exit or skip to the first document matching the timestamp
             int nextDocID;
-            int nextTsIdStartDocID = -1;
             var skipper = docValues.docValuesSkipperForTimestamp();
             if (skipper != null) {
                 if (timestamp > skipper.maxValue()) {
@@ -329,7 +328,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                 // Within the _tsid, documents are sorted by descending timestamp, so blocks whose minimum timestamp is greater than the
                 // one we're looking for only contain documents that precede the ceiling and can be skipped. Blocks that may contain
                 // documents of the next _tsid must not be skipped: the ceiling might be their first document, whatever its timestamp.
-                nextTsIdStartDocID = docValues.findStartDocIDForTsIdOrd(tsIdOrd + 1);
+                final int nextTsIdStartDocID = docValues.findStartDocIDForTsIdOrd(tsIdOrd + 1);
                 while (skipper.minDocID(0) != DocIdSetIterator.NO_MORE_DOCS
                     && skipper.maxDocID(0) < nextTsIdStartDocID
                     && skipper.minValue(0) > timestamp) {
@@ -350,10 +349,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             final var randomAccessTimestamps = docValues.randomAccessTimestamps();
             if (randomAccessTimestamps != null) {
                 int lo = nextDocID;
-                if (nextTsIdStartDocID == -1) {
-                    nextTsIdStartDocID = docValues.findStartDocIDForTsIdOrd(tsIdOrd + 1);
-                }
-                int hi = Math.min(maxDocs, nextTsIdStartDocID);
+                int hi = docValues.findEndDocIDForTsIdOrd(tsIdOrd);
                 while (lo < hi) {
                     final int mid = (lo + hi) >>> 1;
                     if (randomAccessTimestamps.valueAt(mid) > timestamp) {

@@ -17,6 +17,7 @@ import org.apache.lucene.queries.intervals.Intervals;
 import org.apache.lucene.queries.intervals.IntervalsSource;
 import org.apache.lucene.search.MatchesIterator;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.ParsingException;
@@ -1732,20 +1733,16 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
     /**
      * Keeps the intervals of a source that start at or after {@code start} and end before {@code end}, see {@link Between}.
      */
-    static class BetweenIntervalsSource extends FilteredIntervalsSource {
+    static class BetweenIntervalsSource extends IntervalsSource {
 
+        private final IntervalsSource in;
         private final int start;
         private final int end;
 
         BetweenIntervalsSource(IntervalsSource in, int start, int end) {
-            super("BETWEEN/" + start + "/" + end, in);
+            this.in = Objects.requireNonNull(in);
             this.start = start;
             this.end = end;
-        }
-
-        @Override
-        protected boolean accept(IntervalIterator it) {
-            return it.start() >= start && it.end() < end;
         }
 
         @Override
@@ -1782,6 +1779,34 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
                 pulledUp.add(new BetweenIntervalsSource(source, start, end));
             }
             return pulledUp;
+        }
+
+        @Override
+        public void visit(String field, QueryVisitor visitor) {
+            in.visit(field, visitor);
+        }
+
+        @Override
+        public int minExtent() {
+            return in.minExtent();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (o == null || getClass() != o.getClass()) return false;
+            BetweenIntervalsSource that = (BetweenIntervalsSource) o;
+            return start == that.start && end == that.end && in.equals(that.in);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(in, start, end);
+        }
+
+        @Override
+        public String toString() {
+            return "BETWEEN/" + start + "/" + end + "(" + in + ")";
         }
     }
 

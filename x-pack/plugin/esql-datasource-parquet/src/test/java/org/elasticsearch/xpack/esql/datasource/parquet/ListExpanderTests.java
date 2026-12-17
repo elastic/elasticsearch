@@ -14,6 +14,7 @@ import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
+import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.column.values.plain.PlainValuesWriter;
 import org.apache.parquet.compression.CompressionCodecFactory.BytesInputCompressor;
@@ -400,6 +401,41 @@ public class ListExpanderTests extends ListReadTestCase {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, expander::hasMore);
             assertThat(e.getMessage(), containsString("the pages of [items.x] end before the [2] entries"));
         }
+    }
+
+    /** A column whose pages hold more entries than it says it has: the page after its last one by the count is not data. */
+    public void testPagesThatGoOnAfterTheEntriesOfTheColumnFail() {
+        String tooMany = "Failed to read the levels of [items.x] in [" + FILE + "]: the pages hold more than the [2] entries of the column";
+        for (boolean v2 : new boolean[] { false, true }) {
+            for (int maxEntries : new int[] { 1, 64 }) {
+                // Both children go on with the last row in a page after their count, and then only the reference does.
+                for (boolean both : new boolean[] { true, false }) {
+                    Map<String, PageReader> pages = Map.of("x", pastTheCount(v2, true), "y", pastTheCount(v2, both));
+                    IllegalArgumentException e = expectThrows(
+                        IllegalArgumentException.class,
+                        () -> expand(plan(), pages::get, 1, 100, maxEntries, row -> true, blockFactory)
+                    );
+                    assertThat(e.getMessage(), containsString(tooMany));
+                }
+            }
+        }
+        // A child that is not the reference, with a page of its own after its count.
+        Map<String, PageReader> child = Map.of("x", pastTheCount(false, false), "y", pastTheCount(false, true));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan(), child::get, 1, 100, 64, row -> true, blockFactory)
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("levels of [items.y] in [" + FILE + "]: the pages hold more than the [2] entries of the column")
+        );
+    }
+
+    /** Two entries of one row, by the count and in the first page; {@code more} adds a page that goes on with the row. */
+    private static PageReader pastTheCount(boolean v2, boolean more) {
+        DataPage first = v2 ? v2(reps(0, 1), defs(4, 4), 1) : v1(reps(0, 1), defs(4, 4), 1);
+        DataPage extra = v2 ? v2(reps(1), defs(4), 1) : v1(reps(1), defs(4), 1);
+        return more ? pagesSaying(2, first, extra) : pages(first);
     }
 
     public void testValueWhereTheReferenceHasNoElementFails() {
@@ -1164,6 +1200,52 @@ public class ListExpanderTests extends ListReadTestCase {
             assertEquals(held, limited.getUsed());
         }
         assertEquals(0, limited.getUsed());
+    }
+
+    /** An {@code Error} while the children are read gives back what the rows of the batch were charged, and closing twice once. */
+    public void testRowsChargeIsReleasedOnceOnEveryExit() {
+        ExpansionPlan plan = plan();
+        int[] reps = reps(0, 1, 1, 1);
+        int[] defs = defs(VALUE, VALUE, VALUE, VALUE);
+        boolean[] noRoom = { false };
+        Function<ColumnDescriptor, PageReader> failing = leaf -> {
+            PageReader pages = pages(v1(reps, defs, 0));
+            return new PageReader() {
+                @Override
+                public DictionaryPage readDictionaryPage() {
+                    return pages.readDictionaryPage();
+                }
+
+                @Override
+                public long getTotalValueCount() {
+                    return pages.getTotalValueCount();
+                }
+
+                @Override
+                public DataPage readPage() {
+                    if (noRoom[0]) {
+                        throw new OutOfMemoryError("no room for the page");
+                    }
+                    return pages.readPage();
+                }
+            };
+        };
+        try (ListExpander expander = expander(plan, failing, true, 1, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(4));
+            long held = breaker.getUsed();
+            // The child that does not end the batches reads its first page now.
+            noRoom[0] = true;
+            expectThrows(OutOfMemoryError.class, () -> expander.read(null, expander.rows(), blockFactory));
+            assertEquals(held, breaker.getUsed());
+        }
+        long before = breaker.getUsed();
+        try (ListExpander expander = expander(plan, leaf -> pages(v1(reps, defs, 0)), true, 1, 0, blockFactory)) {
+            assertTrue(expander.nextBatch(4));
+            Expanded expanded = expander.read(null, expander.rows(), blockFactory);
+            expanded.rowsCharge().close();
+            expanded.close();
+        }
+        assertEquals(before, breaker.getUsed());
     }
 
     /** Damage in a later page of a batch is found as in its first: one child has no element where the other has one. */

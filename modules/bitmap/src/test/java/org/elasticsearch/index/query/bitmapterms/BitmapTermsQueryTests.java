@@ -18,6 +18,7 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.NumericDocValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
@@ -56,6 +57,7 @@ import java.util.stream.LongStream;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
@@ -363,6 +365,44 @@ public class BitmapTermsQueryTests extends ESTestCase {
                 assertThat(searcher.count(query(NumberType.LONG, 1L << 32, Long.MAX_VALUE)), equalTo(2));
                 assertThat(searcher.count(query(NumberType.LONG, 1L << 32, 1L << 34)), equalTo(1));
                 assertThat(searcher.count(query(NumberType.LONG, (1L << 32) + 5)), equalTo(0));
+            }
+        }
+    }
+
+    /**
+     * Long-only: each segment holds values from one high-32-bit bucket, as ids with a time prefix do, while
+     * the bitmap spreads values over many buckets below, between and above them. Every segment must seek
+     * past the buckets it cannot match without losing any of its own hits.
+     */
+    public void testLongSegmentsInSeparateBucketsAgreeWithTermInSetQuery() throws IOException {
+        int segments = randomIntBetween(2, 6);
+        IndexWriterConfig config = newIndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+        try (Directory dir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), dir, config)) {
+            List<Long> indexed = new ArrayList<>();
+            for (int segment = 0; segment < segments; segment++) {
+                long high = 10L * (segment + 1);
+                for (int i = 0; i < 50; i++) {
+                    long value = (high << 32) | (randomInt() & 0xFFFFFFFFL);
+                    indexed.add(value);
+                    Document doc = new Document();
+                    NumberType.LONG.addField(doc, value);
+                    w.addDocument(doc);
+                }
+                w.commit();
+            }
+            long[] queried = new long[indexed.size() / 2 + 500];
+            for (int i = 0; i < queried.length; i++) {
+                queried[i] = i < indexed.size() / 2
+                    ? randomFrom(indexed)
+                    : ((long) randomIntBetween(0, 10 * (segments + 1)) << 32) | (randomInt() & 0xFFFFFFFFL);
+            }
+            try (IndexReader reader = w.getReader()) {
+                assertThat(reader.leaves().size(), greaterThanOrEqualTo(segments));
+                IndexSearcher searcher = newSearcher(reader);
+                assertThat(
+                    matchingDocs(searcher, query(NumberType.LONG, queried), reader.maxDoc()),
+                    equalTo(matchingDocs(searcher, NumberType.LONG.termInSetQuery(queried), reader.maxDoc()))
+                );
             }
         }
     }

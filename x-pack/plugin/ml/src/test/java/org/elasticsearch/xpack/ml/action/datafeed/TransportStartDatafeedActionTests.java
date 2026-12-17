@@ -10,6 +10,9 @@ package org.elasticsearch.xpack.ml.action.datafeed;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -32,6 +35,7 @@ import org.elasticsearch.persistent.PersistentTasksService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.crossproject.NoMatchingProjectException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -47,6 +51,7 @@ import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.DataDescription;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobState;
+import org.elasticsearch.xpack.core.rollup.action.GetRollupIndexCapsAction;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialsExtension;
 import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedRunner;
@@ -330,12 +335,62 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             invocation.<ActionListener<List<String>>>getArgument(8).onFailure(probeFailure);
             return null;
         }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
+        PersistentTasksService persistentTasksService = mock(PersistentTasksService.class);
+
+        Exception failure = runMasterOperation(
+            newEsqlDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig()),
+            validator,
+            mock(Client.class),
+            persistentTasksService
+        );
+
+        assertThat(failure, sameInstance(probeFailure));
+        verifyNoInteractions(persistentTasksService);
+    }
+
+    /** Runs the real start action, so it fails if the start callback stops wording a missing-project failure with the start verb. */
+    public void testMasterOperationGivenSourceProjectMissingShouldFailWithTheStartAction() {
+        Client client = mock(Client.class);
+        ThreadPool clientThreadPool = mock(ThreadPool.class);
+        when(clientThreadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        when(client.threadPool()).thenReturn(clientThreadPool);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<GetRollupIndexCapsAction.Response>>getArgument(2)
+                .onResponse(new GetRollupIndexCapsAction.Response());
+            return null;
+        }).when(client).execute(same(GetRollupIndexCapsAction.INSTANCE), any(GetRollupIndexCapsAction.Request.class), any());
+        doAnswer(invocation -> {
+            invocation.<ActionListener<FieldCapabilitiesResponse>>getArgument(2).onFailure(new NoMatchingProjectException("remote1", null));
+            return null;
+        }).when(client).execute(same(TransportFieldCapabilitiesAction.TYPE), any(FieldCapabilitiesRequest.class), any());
+        PersistentTasksService persistentTasksService = mock(PersistentTasksService.class);
+
+        Exception failure = runMasterOperation(
+            new DatafeedConfig.Builder("dsl-datafeed", "job_id").setIndices(List.of("logs")),
+            mock(EsqlDatafeedQueryValidator.class),
+            client,
+            persistentTasksService
+        );
+
+        assertThat(failure, instanceOf(NoMatchingProjectException.class));
+        assertThat(((NoMatchingProjectException) failure).status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(failure.getMessage(), containsString("Cannot start datafeed [dsl-datafeed]."));
+        assertThat(failure.getMessage(), containsString("(No such project: [remote1])"));
+        assertThat(failure.getCause().getMessage(), equalTo("No such project: [remote1]"));
+        verifyNoInteractions(persistentTasksService);
+    }
+
+    private Exception runMasterOperation(
+        DatafeedConfig.Builder datafeed,
+        EsqlDatafeedQueryValidator validator,
+        Client client,
+        PersistentTasksService persistentTasksService
+    ) {
         DatafeedConfigProvider datafeedConfigProvider = mock(DatafeedConfigProvider.class);
         doAnswer(invocation -> {
-            invocation.<ActionListener<DatafeedConfig.Builder>>getArgument(2)
-                .onResponse(newEsqlDatafeed().setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig()));
+            invocation.<ActionListener<DatafeedConfig.Builder>>getArgument(2).onResponse(datafeed);
             return null;
-        }).when(datafeedConfigProvider).getDatafeedConfig(eq("esql-datafeed"), isNull(), any());
+        }).when(datafeedConfigProvider).getDatafeedConfig(eq(datafeed.getId()), isNull(), any());
         JobConfigProvider jobConfigProvider = mock(JobConfigProvider.class);
         doAnswer(invocation -> {
             invocation.<ActionListener<Job.Builder>>getArgument(2).onResponse(new Job.Builder(newJob()));
@@ -347,7 +402,6 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
         MockLicenseState licenseState = mock(MockLicenseState.class);
         when(licenseState.isAllowed(MachineLearningField.ML_API_FEATURE)).thenReturn(true);
-        PersistentTasksService persistentTasksService = mock(PersistentTasksService.class);
         TransportStartDatafeedAction action = new TransportStartDatafeedAction(
             Settings.builder().putList(NodeRoleSettings.NODE_ROLES_SETTING.getKey(), "master", "ml").build(),
             mock(TransportService.class),
@@ -356,7 +410,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             licenseState,
             persistentTasksService,
             mock(ActionFilters.class),
-            mock(Client.class),
+            client,
             jobConfigProvider,
             datafeedConfigProvider,
             mock(AnomalyDetectionAuditor.class),
@@ -373,13 +427,11 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         AtomicReference<Exception> failure = new AtomicReference<>();
         action.masterOperation(
             new Task(1L, "transport", StartDatafeedAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
-            new StartDatafeedAction.Request("esql-datafeed", 0L),
+            new StartDatafeedAction.Request(datafeed.getId(), 0L),
             state,
             ActionTestUtils.assertNoSuccessListener(failure::set)
         );
-
-        assertThat(failure.get(), sameInstance(probeFailure));
-        verifyNoInteractions(persistentTasksService);
+        return failure.get();
     }
 
     public void testDatafeedTaskShouldExposeDatafeedIndicesFromParams() {

@@ -10,7 +10,6 @@
 package org.elasticsearch.test;
 
 import org.elasticsearch.bootstrap.BootstrapContext;
-import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexVersion;
@@ -22,10 +21,10 @@ public abstract class AbstractBootstrapCheckTestCase extends ESTestCase {
 
     @SuppressWarnings("this-escape")
     public AbstractBootstrapCheckTestCase() {
-        emptyContext = createTestContext(Settings.EMPTY, Metadata.EMPTY_METADATA);
+        emptyContext = createTestContext(Settings.EMPTY);
     }
 
-    protected BootstrapContext createTestContext(Settings settings, Metadata metadata) {
+    protected BootstrapContext createTestContext(Settings settings) {
         Path homePath = createTempDir();
         Environment environment = new Environment(
             ESTestCase.settings(IndexVersion.current())
@@ -34,6 +33,6 @@ public abstract class AbstractBootstrapCheckTestCase extends ESTestCase {
                 .build(),
             null
         );
-        return new BootstrapContext(environment, metadata);
+        return new BootstrapContext(environment);
     }
 }

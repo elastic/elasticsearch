@@ -66,6 +66,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.operator.comparison.BinaryComparison;
 import org.elasticsearch.xpack.esql.core.querydsl.query.ExistsQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NotQuery;
@@ -10538,7 +10539,6 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
                 QueryWarnings.EMIT
             ),
             null,  // OperatorFactoryRegistry - not needed for these tests
-            true,  // snapshotBuild - bare external sources are planned without a registered dataset
             FetchOperatorProvider.UNSUPPORTED,
             null,  // parallelWorkerExecutor - not needed for these tests
             0,     // esqlWorkerPoolSize - not needed for these tests
@@ -10650,6 +10650,23 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var reductionPlan = ((PlannerUtils.TopNReduction) PlannerUtils.reductionPlan(plans.v2())).plan();
         var topN = as(reductionPlan, TopNExec.class);
         assertThat(topN.limit(), equalTo(new Literal(Source.EMPTY, limit, DataType.INTEGER)));
+    }
+
+    /**
+     * A query that returns unlimited results has no implicit Limit, so a plan without a pipeline breaker maps to a bare
+     * {@link FragmentExec}, which has nothing to run on a data node. {@link Mapper#ensureExchangeForSubPlan} gives it the
+     * exchange that splits it into a coordinator plan and a data node plan.
+     */
+    public void testUnlimitedResultsPlanWithoutPipelineBreakerSplitsIntoCoordinatorAndDataNodePlans() {
+        var data = testDataWithConfig(config.withUnlimitedResults(true));
+        var plan = physicalPlan("FROM test | WHERE emp_no > 10 | KEEP emp_no", data);
+        as(plan, FragmentExec.class);
+        assertNull(PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(plan, config).v2());
+
+        var withExchange = Mapper.ensureExchangeForSubPlan(plan);
+        as(withExchange, ExchangeExec.class);
+        ExchangeSinkExec sink = as(PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(withExchange, config).v2(), ExchangeSinkExec.class);
+        as(sink.child(), FragmentExec.class);
     }
 
     /**
@@ -11161,9 +11178,22 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var physical = mapper.map(new Versioned<>(logical, dataSource.minimumVersion()));
         // System.out.println("Physical\n" + physical);
         if (assertSerialization) {
-            assertSerialization(physical, config);
+            assertSerialization(withoutAlwaysNull(physical), config);
         }
         return physical;
+    }
+
+    /**
+     * {@link UnsupportedAttribute#isAlwaysNull()} is not serialized, so the plan is compared without it.
+     */
+    private static PhysicalPlan withoutAlwaysNull(PhysicalPlan plan) {
+        PhysicalPlan stripped = plan.transformExpressionsDown(UnsupportedAttribute.class, attribute -> attribute.withAlwaysNull(false));
+        return stripped.transformDown(
+            FragmentExec.class,
+            fragmentExec -> fragmentExec.withFragment(
+                fragmentExec.fragment().transformExpressionsDown(UnsupportedAttribute.class, attribute -> attribute.withAlwaysNull(false))
+            )
+        );
     }
 
     private LogicalPlanOptimizer logicalOptimizer() {

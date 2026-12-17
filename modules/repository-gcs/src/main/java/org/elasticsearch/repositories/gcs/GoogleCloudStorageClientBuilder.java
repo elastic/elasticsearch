@@ -51,16 +51,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public class GoogleCloudStorageClientBuilder {
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageClientBuilder.class);
 
-    /**
-     * Creates a client that can be used to manage Google Cloud Storage objects. The client is thread-safe.
-     *
-     * @param gcsClientSettings client settings to use, including secure settings
-     * @return a new client storage instance that can be used to manage objects
-     *         (blobs)
-     */
-    public MeteredStorage createClient(GoogleCloudStorageClientSettings gcsClientSettings, GcsRepositoryStatsCollector statsCollector)
-        throws IOException {
-
+    public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
         final NetHttpTransport.Builder builder = new NetHttpTransport.Builder();
         // requires java.lang.RuntimePermission "setFactory"
         // Pin the TLS trust certificates.
@@ -84,27 +75,50 @@ public class GoogleCloudStorageClientBuilder {
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
+        return httpTransport;
+    }
 
-        final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
-            HttpTransportOptions.newBuilder()
-                .setConnectTimeout(toTimeout(gcsClientSettings.getConnectTimeout()))
-                .setReadTimeout(toTimeout(gcsClientSettings.getReadTimeout()))
-                .setHttpTransportFactory(() -> httpTransport)
-        ) {
+    /**
+     * Creates a client that can be used to manage Google Cloud Storage objects. The client is thread-safe.
+     *
+     * @param gcsClientSettings client settings to use, including secure settings
+     * @return a new client storage instance that can be used to manage objects
+     *         (blobs)
+     */
+    public MeteredStorage createClient(
+        HttpTransport httpTransport,
+        GoogleCloudStorageClientSettings gcsClientSettings,
+        GcsRepositoryStatsCollector statsCollector
+    ) {
+        try {
+            final HttpTransportOptions httpTransportOptions = new HttpTransportOptions(
+                HttpTransportOptions.newBuilder()
+                    .setConnectTimeout(toTimeout(gcsClientSettings.getConnectTimeout()))
+                    .setReadTimeout(toTimeout(gcsClientSettings.getReadTimeout()))
+                    .setHttpTransportFactory(() -> httpTransport)
+            ) {
 
-            @Override
-            public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
-                HttpRequestInitializer requestInitializer = super.getHttpRequestInitializer(serviceOptions);
+                @Override
+                public HttpRequestInitializer getHttpRequestInitializer(ServiceOptions<?, ?> serviceOptions) {
+                    HttpRequestInitializer requestInitializer = super.getHttpRequestInitializer(serviceOptions);
 
-                return (httpRequest) -> {
-                    if (requestInitializer != null) requestInitializer.initialize(httpRequest);
-                    httpRequest.setResponseInterceptor(GcsRepositoryStatsCollector.METERING_INTERCEPTOR);
-                };
+                    return (httpRequest) -> {
+                        if (requestInitializer != null) requestInitializer.initialize(httpRequest);
+                        httpRequest.setResponseInterceptor(GcsRepositoryStatsCollector.METERING_INTERCEPTOR);
+                    };
+                }
+            };
+
+            final StorageOptions storageOptions = createStorageOptions(gcsClientSettings, httpTransportOptions);
+            return new MeteredStorage(storageOptions.getService(), statsCollector);
+        } catch (RuntimeException e) {
+            try {
+                httpTransport.shutdown();
+            } catch (IOException shutdownException) {
+                e.addSuppressed(shutdownException);
             }
-        };
-
-        final StorageOptions storageOptions = createStorageOptions(gcsClientSettings, httpTransportOptions);
-        return new MeteredStorage(storageOptions.getService(), statsCollector);
+            throw e;
+        }
     }
 
     protected StorageOptions createStorageOptions(

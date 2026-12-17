@@ -248,6 +248,22 @@ public class EqlRequestsTests extends ESTestCase {
         assertThat(fields.get(0).field, equalTo("process.name"));
     }
 
+    public void testSourceIsFetchedOnlyForMetadataSource() {
+        Attribute name = fieldAttribute("process.name", KEYWORD);
+        Attribute id = MetadataAttribute.create(EMPTY, "_id").toAttribute();
+        Attribute source = MetadataAttribute.create(EMPTY, "_source").toAttribute();
+        assertFalse(build("process where true", "logs", List.of(name), Map.of()).fetchSource());
+        assertFalse(build("process where true", "logs", List.of(name, id), Map.of()).fetchSource());
+        assertFalse(build("process where true", "logs", NO_SCHEMA, Map.of()).fetchSource());
+        assertTrue(build("process where true", "logs", List.of(name, id, source), Map.of()).fetchSource());
+        assertTrue(build("process where true", "logs", List.of(source), Map.of()).fetchSource());
+    }
+
+    public void testLoadColumnFetchesTheSource() {
+        FieldAttribute loaded = new FieldAttribute(EMPTY, "foo", new PotentiallyUnmappedKeywordEsField("foo"));
+        assertTrue(build("process where true", "logs", List.of(loaded), Map.of()).fetchSource());
+    }
+
     public void testNoFetchFieldsWhenSchemaHasNoMappedFields() {
         List<Attribute> schema = List.of(new ReferenceAttribute(EMPTY, "_sequence", LONG));
         EqlSearchRequest request = build("process where true", "logs", schema, Map.of());

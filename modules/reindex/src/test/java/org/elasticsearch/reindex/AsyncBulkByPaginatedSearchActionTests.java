@@ -10,6 +10,8 @@
 package org.elasticsearch.reindex;
 
 import org.apache.lucene.search.TotalHits;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.BytesRefIterator;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.Version;
@@ -56,6 +58,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
+import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -63,7 +66,6 @@ import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
-import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.reindex.AbstractBulkByPaginatedSearchRequest;
@@ -567,16 +569,56 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         configurePitOrScroll();
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
-        testRequest.getSearchRequest().source().size(100);
 
-        // when receiving bulk response
-        var responses = randomArray(0, maxDocs, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
-        new DummyAsyncBulkByPaginatedSearchAction().onBulkResponse(new BulkResponse(responses, 0), () -> fail("should not be called"));
+        // Stay under maxDocs so only the no-cursor check can finish the job
+        var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
+        var action = new DummyAsyncBulkByPaginatedSearchAction();
+        var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+        action.onBulkResponse(new BulkResponse(responses, 0), () -> action.notifyDone(System.nanoTime(), usedUpPage, responses.length));
 
         // then should refresh and finish
         assertThat(listener.isDone(), equalTo(true));
         var status = listener.actionGet().getStatus();
         assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) responses.length));
+    }
+
+    /**
+     * Assert a no-scroll page that is used up finishes the job with no resume info when relocation is requested and a node is available.
+     */
+    public void testNoScrollPageFinishesInsteadOfRelocatingWhenRelocationIsRequested() {
+        configurePitOrScroll();
+        testTask.requestRelocation();
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        final var action = new DummyAsyncBulkByPaginatedSearchAction();
+        final var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+
+        action.notifyDone(System.nanoTime(), usedUpPage, 0);
+
+        assertFalse(safeGet(listener).getTaskResumeInfo().isPresent());
     }
 
     public void testHandlesBulkWhenMaxDocsIsReached() {
@@ -858,6 +900,34 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         assertBusy(() -> assertEquals(1, client.bulksAttempts.get()));
         assertEquals(client.lastBulk.get().estimatedSizeInBytes() - sharedBytes, bulkReserved.get());
+    }
+
+    /**
+     * A source rewritten by a script is stored in small pages, not one large byte array. Large arrays waste heap that the circuit
+     * breaker does not account for, which can lead to an OOM on large documents.
+     */
+    public void testScriptRewrittenSourceIsPaged() throws Exception {
+        AbstractAsyncBulkByPaginatedSearchAction.RequestWrapper<IndexRequest> request = AbstractAsyncBulkByPaginatedSearchAction.wrap(
+            new IndexRequest("test").id("1")
+        );
+        // Any source larger than one page is enough: stored as a single array, it would be one chunk larger than a page
+        int size = randomIntBetween(PageCacheRecycler.BYTE_PAGE_SIZE + 1, 4 * PageCacheRecycler.BYTE_PAGE_SIZE);
+        Map<String, Object> source = Map.of("f", "x".repeat(size));
+
+        request.setSource(source);
+
+        BytesReference serialized = request.self().source();
+        assertThat(serialized.length(), greaterThan(size));
+        // The iterator returns the underlying storage chunk by chunk: one chunk per page, or a single chunk for a single array
+        BytesRefIterator iterator = serialized.iterator();
+        for (BytesRef ref = iterator.next(); ref != null; ref = iterator.next()) {
+            assertThat(
+                "source must be split into pages, not stored as one array",
+                ref.length,
+                lessThanOrEqualTo(PageCacheRecycler.BYTE_PAGE_SIZE)
+            );
+        }
+        assertEquals(source, request.self().sourceAsMap());
     }
 
     /**
@@ -1652,7 +1722,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     public void testCopyRoutingPropagatesSliceRoutingProvenanceToWriteRequests() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction();
 
         // the hit decides, so one request can write back plain routing and slices side by side
@@ -2383,8 +2452,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * When PIT relocation is requested but search_after values are missing (the action has no pagination state),
-     * verifies that an {@link IllegalStateException} is thrown with an appropriate message.
+     * Assert an {@link IllegalStateException} is thrown when PIT relocation is requested and the response has no search_after values. The
+     * state is set up directly because a real page copies its search_after values onto the source, so this proves a defensive guard.
      */
     public void testNotifyDoneRelocationWithPITFailsWhenSearchAfterMissing() {
         configurePitOrScroll(true);
@@ -2392,6 +2461,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction();
+        // The source has a next page, so relocation is reached, but the response carries no search_after values to resume from.
+        action.setSearchAfterValues(new Object[] { "search_after" });
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
@@ -2449,13 +2520,15 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction(TimeValue.timeValueHours(1));
+        final String nextScrollId = scrollId();
+        action.setScroll(nextScrollId);
 
         final AtomicBoolean doneCalled = new AtomicBoolean();
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
                 public PaginatedHitSource.Response response() {
-                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), scrollId());
+                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), nextScrollId);
                 }
 
                 @Override

@@ -19,8 +19,15 @@ import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
@@ -28,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
 import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
+import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractorAware;
 import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
@@ -46,6 +54,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -56,12 +65,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import java.io.Closeable;
 import java.io.IOException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.BooleanSupplier;
@@ -612,9 +623,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Enforce the file:// allowlist confinement at execution time on the data node, before either branch.
-            // The bare-read branch (provider(path)) checks this internally, but the config-bearing branch goes through
-            // createProvider, which only enforces the scheme-level on/off gate; checking here keeps both paths uniform.
+            // Check the source path against the file:// allowlist before either branch. The bare-read branch (provider(path))
+            // checks it internally, but the config-bearing branch goes through createProvider, which only enforces the
+            // scheme-level on/off gate; checking here keeps both paths uniform. The splits' own paths are not checked: this
+            // node runs the read as the coordinator planned it, after the coordinator checked this same source path, and only
+            // a sender holding this cluster's transport certificate can send other splits (see ReceivedExternalPlans).
             localFileAccess.check(path);
 
             StorageProvider storage;
@@ -637,7 +650,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 );
                 FormatReader format = prototype.withConfig(config)
                     .withPushedFilter(context.pushedFilter())
-                    .withSchema(context.attributes())
+                    .withSchema(ExternalSchema.fieldsOf(context.attributes()))
                     // Declared per-column date formats: the spec keys them by logical name, but the reader sees physical
                     // (file) column names, so physicalize the keys through the same `path` renames here at the last mile.
                     .withDeclaredDateFormats(physicalDateFormats(context.declaredReadSpec()))
@@ -651,6 +664,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     // coordinator keeps such files whole, but an older coordinator does not): bind a headered file as it
                     // does, so one result never mixes rows bound by name with rows bound by position.
                     .withHeaderBindingByProvenance(bindsHeaderByProvenance(context.minTransportVersion()));
+                List<Expression> pruningConditions = physicalPruningConditions(context);
+                if (pruningConditions.isEmpty() == false) {
+                    format = format.withPruningConditions(pruningConditions);
+                }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
 
                 Map<String, Object> partitionValues = Map.of();
@@ -792,19 +809,126 @@ final class FileSourceFactory implements ExternalSourceFactory {
         final Executor io = fileIo != null ? fileIo : Runnable::run;
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
-        queue.setRefill((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-            SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
-            listener.onResponse(result);
-        }));
+        queue.setRefill((cont, cancelled, listener) -> {
+            if (cont.resume().hasFanOut() && provider instanceof FileSplitProvider files) {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                files.listListingPageAsync(
+                    ctx,
+                    discoveredCapPrior(queue),
+                    io,
+                    restorable,
+                    cont.planningIo(),
+                    ActionListener.wrap(listed -> {
+                        Releasable listingReservation = listed.listingReservation();
+                        try {
+                            ActionListener<SplitDiscoveryResult> ioListener = ActionListener.wrap(listener::onResponse, e -> {
+                                Releasables.close(listingReservation);
+                                listener.onFailure(e);
+                            });
+                            runPagedIo(io, restorable, cancelled, cont, ioListener, () -> {
+                                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
+                                ioListener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                            });
+                        } catch (Exception e) {
+                            Releasables.close(listingReservation);
+                            listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+                        }
+                    }, e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e)))
+                );
+                return;
+            }
+            runPagedIo(io, restorable, cancelled, cont, listener, () -> {
+                SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+                if (provider instanceof FileSplitProvider files) {
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
+                    listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+                } else {
+                    listener.onResponse(provider.discoverSplits(ctx));
+                }
+            });
+        });
         if (provider instanceof FileSplitProvider files) {
-            queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()));
-                listener.onResponse(listed.toPrefetch(cont.resume()));
-            }));
+            queue.setPrefetch((cont, abortBeforeList, listener) -> {
+                if (cont.resume().hasFanOut()) {
+                    if (abortBeforeList.getAsBoolean()) {
+                        listener.onFailure(new TaskCancelledException("cancelled"));
+                        return;
+                    }
+                    SplitDiscoveryContext ctx = cont.refillContext(abortBeforeList, cont.seed().listingMemory());
+                    files.listListingPageAsync(
+                        ctx,
+                        prefetchCapPrior(queue),
+                        io,
+                        restorable,
+                        cont.planningIo(),
+                        ActionListener.wrap(
+                            listed -> listener.onResponse(listed.toPrefetch(cont.resume())),
+                            e -> listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e))
+                        )
+                    );
+                    return;
+                }
+                List<Releasable> hooks = new CopyOnWriteArrayList<>();
+                Releasable registration = queue.registerPrefetchCancel(() -> hooks.forEach(StorageRetryCancellation::closeAbortBestEffort));
+                ActionListener<ExternalSliceQueue.PrefetchedPage> cleanupListener = ActionListener.runAfter(listener, registration::close);
+                runPagedIo(
+                    io,
+                    restorable,
+                    abortBeforeList,
+                    cont,
+                    cleanupListener,
+                    () -> StorageRetryCancellation.callWithCancelHooks(hooks, () -> {
+                        // LIMIT keeps cumulative keptSoFar. Streamed reducers LIST with prior 0 (files are
+                        // not resident until planned); planPage checks remainder plus this page.
+                        FileSplitProvider.ListedPage listed = files.listListingPage(
+                            cont.refillContext(abortBeforeList, cont.seed().listingMemory()),
+                            prefetchCapPrior(queue),
+                            abortBeforeList
+                        );
+                        cleanupListener.onResponse(listed.toPrefetch(cont.resume()));
+                        return null;
+                    })
+                );
+            });
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                listener.onResponse(files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));
+                files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), page.files().fileCount());
+                listener.onResponse(
+                    coalesceRefillPage(
+                        files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
+                        queue.coalesceFloor()
+                    )
+                );
             }));
+            queue.setPrefetchPublisher(files::publishPrefetchedPage);
         }
+    }
+
+    /**
+     * Streamed reducers ({@code lowWater > 0}) count resident unclaimed files. Paged LIMIT keeps
+     * the cumulative {@code keptSoFar} counter.
+     */
+    private static int discoveredCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Prefetch LIST for LIMIT uses the cumulative cap. Reducers LIST with prior 0 so page N's
+     * remainder does not trip before the page is planned; {@link FileSplitProvider#enforceResidentDiscoveredCap}
+     * then checks remainder plus the prefetched page.
+     */
+    static int prefetchCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? 0 : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Per-page coalescing for a reducing scan. Floor is {@code task_concurrency}. Paged LIMIT
+     * keeps {@code floor = 0} so listing order is preserved.
+     */
+    static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor) {
+        if (floor < 1 || SplitCoalescer.shouldCoalesce(result.splits().size()) == false) {
+            return result;
+        }
+        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
     }
 
     private static void runPagedIo(
@@ -868,6 +992,50 @@ final class FileSourceFactory implements ExternalSourceFactory {
             physical.add(PhysicalNames.translate(col, renames));
         }
         return physical;
+    }
+
+    private static List<Expression> physicalPruningConditions(SourceOperatorContext context) {
+        List<Expression> conditions = context.pruningConditions();
+        List<Attribute> attrs = context.attributes();
+        if (conditions.isEmpty() || attrs == null || attrs.isEmpty()) {
+            return List.of();
+        }
+        Set<String> partitionCols = context.partitionColumnNames();
+        Map<NameId, Attribute> bindings = new HashMap<>(attrs.size());
+        for (Attribute attr : attrs) {
+            if (isDataFieldBinding(attr) && (partitionCols == null || partitionCols.contains(attr.name()) == false)) {
+                bindings.put(attr.id(), attr);
+            }
+        }
+        if (bindings.isEmpty()) {
+            return List.of();
+        }
+        List<Expression> bound = new ArrayList<>(conditions.size());
+        for (Expression expr : conditions) {
+            Set<Attribute> refs = expr.references();
+            if (refs.isEmpty()) {
+                continue;
+            }
+            boolean valid = true;
+            for (Attribute ref : refs) {
+                Attribute current = ref.id() == null ? null : bindings.get(ref.id());
+                if (current == null || current.dataType().equals(ref.dataType()) == false || isDataFieldBinding(ref) == false) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                bound.add(expr.transformDown(Attribute.class, a -> bindings.get(a.id())));
+            }
+        }
+        return bound.isEmpty() ? List.of() : PhysicalNames.translateExpressionNames(bound, context.declaredReadSpec().renames());
+    }
+
+    private static boolean isDataFieldBinding(Attribute attr) {
+        return attr.id() != null
+            && attr.synthetic() == false
+            && PushdownPredicates.isVirtualColumn(attr) == false
+            && (attr instanceof ReferenceAttribute || (attr instanceof FieldAttribute && attr instanceof UnsupportedAttribute == false));
     }
 
     /** Delegates to {@link ErrorPolicy#forReader(Map, FormatReader)}, the one resolution the plan-time rules use too.

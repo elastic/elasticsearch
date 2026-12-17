@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
-import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
@@ -43,8 +42,9 @@ import java.util.Set;
  * <ul>
  *   <li>MISS ({@link StatisticsFilter#canDrop}): the leaf cannot keep the group; bloom does not
  *       help.</li>
- *   <li>MATCH (same null-safe min/max rules as {@link TriviallyPassesChecker}): every row already
- *       satisfies the leaf, so bloom cannot drop the group.</li>
+ *   <li>STORED (null-free {@code min == max == literal}, via {@link NonNullableMinMax}): the literal is a
+ *       value in the column, so bloom cannot reject it. Hidden NaN rows do not matter here, unlike for
+ *       {@link TriviallyPassesChecker}, which must prove every row matches.</li>
  *   <li>AMBIGUOUS or missing stats: bloom is useful when the chunk records a bloom offset and
  *       length and the op is {@code Eq} / {@code In}. Null-valued {@code Eq}/{@code NotEq} and
  *       {@code In}/{@code NotIn} sets that contain null are not useful: parquet-mr answers
@@ -121,27 +121,6 @@ final class FilterLevelUsefulness {
             return columns.get(col.getColumnPath());
         }
 
-        /**
-         * Returns column statistics suitable for MATCH reasoning on a comparison whose semantics
-         * fail on null rows. Same contract as {@code TriviallyPassesChecker.Visitor#nonNullableStats}:
-         * populated min/max, observed non-null values, and {@code getNumNulls() == 0}.
-         */
-        @SuppressWarnings("rawtypes")
-        private Statistics nonNullableStats(Operators.Column<?> col) {
-            ColumnChunkMetaData chunk = column(col);
-            if (chunk == null) {
-                return null;
-            }
-            Statistics<?> stats = chunk.getStatistics();
-            if (stats == null || stats.isEmpty() || stats.isNumNullsSet() == false) {
-                return null;
-            }
-            if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
-                return null;
-            }
-            return stats;
-        }
-
         private boolean miss(FilterPredicate leaf) {
             try {
                 return StatisticsFilter.canDrop(leaf, columnsList);
@@ -158,13 +137,12 @@ final class FilterLevelUsefulness {
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.Eq<T> eq) {
             if (miss(eq) || eq.getValue() == null) {
                 return false;
             }
-            Statistics stats = nonNullableStats(eq.getColumn());
-            if (stats != null && stats.compareMinToValue(eq.getValue()) == 0 && stats.compareMaxToValue(eq.getValue()) == 0) {
+            NonNullableMinMax rules = NonNullableMinMax.of(column(eq.getColumn()));
+            if (rules != null && rules.storesConstant(eq.getValue())) {
                 return false;
             }
             return bloom(eq.getColumn());
@@ -196,20 +174,15 @@ final class FilterLevelUsefulness {
         }
 
         @Override
-        @SuppressWarnings({ "unchecked", "rawtypes" })
         public <T extends Comparable<T>> Boolean visit(Operators.In<T> in) {
-            if (miss(in) || containsNull(in.getValues())) {
+            Set<T> values = in.getValues();
+            if (miss(in) || containsNull(values)) {
                 return false;
             }
-            Set<T> values = in.getValues();
             if (values != null && values.isEmpty() == false) {
-                Statistics stats = nonNullableStats(in.getColumn());
-                if (stats != null) {
-                    for (T candidate : values) {
-                        if (stats.compareMinToValue(candidate) == 0 && stats.compareMaxToValue(candidate) == 0) {
-                            return false;
-                        }
-                    }
+                NonNullableMinMax rules = NonNullableMinMax.of(column(in.getColumn()));
+                if (rules != null && rules.storesConstantIn(values)) {
+                    return false;
                 }
             }
             return bloom(in.getColumn());

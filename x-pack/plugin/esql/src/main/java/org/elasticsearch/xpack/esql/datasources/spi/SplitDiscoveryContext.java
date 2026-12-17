@@ -89,7 +89,14 @@ public record SplitDiscoveryContext(
     // Token and counters for the next listing page. Null on the first page and on the eager path.
     @Nullable ListingResume resume,
     // True when this call should list one page and return a resume rather than drain the iterator.
-    boolean pagedListing
+    boolean pagedListing,
+    // True when the enclosing plan carries a reducing operator (STATS, SORT/TopN, LIMIT BY). Used to
+    // distinguish paged reducers from unpushed LIMIT plans (e.g. MV_EXPAND | LIMIT).
+    boolean reducingScan,
+    // Optional, system-derived pruning conditions from PrunableSource#pruningConditions().
+    // Isolated from filterHints so they never trigger listing hints, suppress paged listing, or
+    // fracture raw listing cache keys.
+    List<Expression> filePruningHints
 ) {
     /**
      * As the canonical constructor, with {@link TransportVersion#current()} as the minimum transport version.
@@ -135,7 +142,9 @@ public record SplitDiscoveryContext(
             TransportVersion.current(),
             false,
             null,
-            false
+            false,
+            false,
+            List.of()
         );
     }
 
@@ -184,7 +193,9 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             false,
             null,
-            false
+            false,
+            false,
+            List.of()
         );
     }
 
@@ -232,7 +243,9 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             null,
-            false
+            false,
+            false,
+            List.of()
         );
     }
 
@@ -322,7 +335,9 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            pagedListing
+            pagedListing,
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -348,7 +363,9 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             newResume,
-            pagedListing
+            pagedListing,
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -374,7 +391,36 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            newPagedListing
+            newPagedListing,
+            reducingScan,
+            filePruningHints
+        );
+    }
+
+    public SplitDiscoveryContext withReducingScan(boolean newReducingScan) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing,
+            newReducingScan,
+            filePruningHints
         );
     }
 
@@ -403,7 +449,9 @@ public record SplitDiscoveryContext(
             minTransportVersion,
             filteredLimit,
             resume,
-            pagedListing
+            pagedListing,
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -599,5 +647,6 @@ public record SplitDiscoveryContext(
         if (minTransportVersion == null) {
             throw new IllegalArgumentException("minTransportVersion cannot be null");
         }
+        filePruningHints = filePruningHints != null ? List.copyOf(filePruningHints) : List.of();
     }
 }

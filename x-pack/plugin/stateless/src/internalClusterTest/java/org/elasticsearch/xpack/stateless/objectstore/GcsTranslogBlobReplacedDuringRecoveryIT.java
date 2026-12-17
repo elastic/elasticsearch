@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.stateless.objectstore;
 
 import fixture.gcs.FakeOAuth2HttpHandler;
 import fixture.gcs.GoogleCloudStorageHttpHandler;
+import fixture.gcs.GoogleCloudStorageHttpHandler.ListFieldsMode;
 import fixture.gcs.TestUtils;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -70,7 +71,7 @@ public class GcsTranslogBlobReplacedDuringRecoveryIT extends AbstractStatelessPl
 
     @Before
     public void setUpHandlers() {
-        handler = new UnresumableTranslogReadHandler(new GoogleCloudStorageHttpHandler(BUCKET));
+        handler = new UnresumableTranslogReadHandler(new GoogleCloudStorageHttpHandler(BUCKET, ListFieldsMode.REQUIRED));
         testServer.setUp(Map.of("/", handler, "/token", new FakeOAuth2HttpHandler()));
     }
 

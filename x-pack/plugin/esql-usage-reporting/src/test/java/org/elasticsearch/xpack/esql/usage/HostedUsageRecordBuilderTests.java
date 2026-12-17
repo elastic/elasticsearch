@@ -260,4 +260,90 @@ public class HostedUsageRecordBuilderTests extends ESTestCase {
             assertThat("errors containing [" + text + "]", count.get(), equalTo(expected));
         }
     }
+
+    /** The local flavor is complete with the node id alone, and the store needs nothing else to attribute a record. */
+    public void testLocalIdentityBuildsRecordsFromTheNodeIdAlone() {
+        SourceIdentity local = SourceIdentity.local("node-1");
+        assertThat(local.isComplete(), equalTo(true));
+        UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
+        List<UsageRecord> records = builder.build(snapshot, local, PERIOD, CREATION_TIME);
+        assertThat(records, hasSize(1));
+        assertThat(records.get(0).id(), equalTo("es-node-1_es_esql_external_sources_cpu_2026-11-23T10:05:00.123Z"));
+        assertThat(records.get(0).quantityMillis(), equalTo(5L));
+        assertThat(records.get(0).exemption(), nullValue());
+        assertThat(records.get(0).source(), equalTo(local));
+    }
+
+    public void testLocalIdentityNeedsTheNodeId() {
+        assertThat(SourceIdentity.local(null).isComplete(), equalTo(false));
+        assertThat(SourceIdentity.local(" ").isComplete(), equalTo(false));
+    }
+
+    /** A hosted identity with only a node id is not a local one: the flavor is explicit, so a missing Cloud value is still caught. */
+    public void testHostedIdentityWithOnlyTheNodeIdIsStillIncomplete() {
+        assertThat(new SourceIdentity("node-1", null, null, null, null).isComplete(), equalTo(false));
+        assertThat(new SourceIdentity("node-1", null, null, null, null).local(), equalTo(false));
+        UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
+        try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "identity incomplete",
+                    HostedUsageRecordBuilder.class.getCanonicalName(),
+                    Level.ERROR,
+                    "usage-reporting identity-incomplete:*"
+                )
+            );
+            assertThat(builder.build(snapshot, new SourceIdentity("node-1", null, null, null, null), PERIOD, CREATION_TIME), empty());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    /** The store has no exemption field, so failed and cancelled usage is not built for it, billed usage still is. */
+    public void testLocalIdentityNeverBuildsExemptRecords() {
+        SourceIdentity local = SourceIdentity.local("node-1");
+        Map<Outcome, CpuComponents> usage = Map.of(
+            Outcome.SUCCESS,
+            execution(5_000_000),
+            Outcome.FAILED,
+            execution(6_000_000),
+            Outcome.CANCELLED,
+            execution(7_000_000)
+        );
+        List<UsageRecord> records = builder.build(new UsageSnapshot(DRAIN_TIME, usage), local, PERIOD, CREATION_TIME);
+        assertThat(records, hasSize(1));
+        assertThat(records.get(0).exemption(), nullValue());
+        assertThat(
+            builder.build(
+                new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.FAILED, execution(6_000_000), Outcome.CANCELLED, execution(7_000_000))),
+                local,
+                PERIOD,
+                CREATION_TIME
+            ),
+            empty()
+        );
+    }
+
+    /** The label of the log lines is the deployment id when hosted and the node id when local, so a node's lines join. */
+    public void testLogLabel() {
+        assertThat(IDENTITY.logLabel(), equalTo("deployment-1"));
+        assertThat(SourceIdentity.local("node-1").logLabel(), equalTo("node-1"));
+    }
+
+    /** A local identity has no Cloud values, so a blank node id is the only thing that can be missing, and the line says so. */
+    public void testIncompleteLocalIdentityListsOnlyTheNodeId() {
+        UsageSnapshot snapshot = new UsageSnapshot(DRAIN_TIME, Map.of(Outcome.SUCCESS, execution(5_000_000)));
+        try (MockLog mockLog = MockLog.capture(HostedUsageRecordBuilder.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "identity incomplete",
+                    HostedUsageRecordBuilder.class.getCanonicalName(),
+                    Level.ERROR,
+                    "usage-reporting identity-incomplete: deployment=\"unknown\" missing=\"node id\" quantity_ms=\"5\" "
+                        + "detail=\"usage records are not built and the usage of this drain is lost\""
+                )
+            );
+            assertThat(builder.build(snapshot, SourceIdentity.local(" "), PERIOD, CREATION_TIME), empty());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
 }

@@ -1013,6 +1013,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         Set<SnapshotId> snapshotIds,
         long repositoryDataGeneration,
         IndexVersion minimumNodeVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> repositoryDataUpdateListener,
         Runnable onCompletion
     ) {
@@ -1020,6 +1021,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             snapshotIds,
             repositoryDataGeneration,
             minimumNodeVersion,
+            repositoryDataPublicationHandler,
             repositoryDataUpdateListener.delegateFailureAndWrap((l, snapshotsDeletion) -> snapshotsDeletion.runDelete(l, onCompletion))
         );
     }
@@ -1043,6 +1045,10 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             Set.of(),
             repositoryDataGeneration,
             repositoryFormatIndexVersion,
+            // Snapshot creation is blocked during cleanup, and any claim still queued afterward checks the safe generation before use.
+            // Revisit this when restores use the cache, since restores can overlap cleanup. If cleanup moves onto the deletion path
+            // (https://github.com/elastic/elasticsearch/issues/166848), it can reuse the deletion publication callback.
+            RepositoryDataPublicationHandler.NO_OP,
             listener.delegateFailureAndWrap((delegate, snapshotsDeletion) -> snapshotsDeletion.runCleanup(delegate))
         );
     }
@@ -1051,6 +1057,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         Set<SnapshotId> snapshotIds,
         long repositoryDataGeneration,
         IndexVersion minimumNodeVersion,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<SnapshotsDeletion> listener
     ) {
         if (isReadOnly()) {
@@ -1068,7 +1075,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                     SnapshotsServiceUtils.minCompatibleVersion(minimumNodeVersion, originalRepositoryData, snapshotIds),
                     originalRootBlobs,
                     blobStore().blobContainer(indicesPath()).children(OperationPurpose.SNAPSHOT_DATA),
-                    originalRepositoryData
+                    originalRepositoryData,
+                    repositoryDataPublicationHandler
                 );
             }));
         }
@@ -1139,6 +1147,12 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         private final RepositoryData originalRepositoryData;
 
         /**
+         * Notified when the new {@link RepositoryData} is published. If legacy shard generations are in use then this happens before
+         * updating the shard paths, whereas the final listener is notified after all that work completes.
+         */
+        private final RepositoryDataPublicationHandler repositoryDataPublicationHandler;
+
+        /**
          * Executor to use for all repository interactions.
          */
         private final Executor snapshotExecutor = threadPool.executor(ThreadPool.Names.SNAPSHOT);
@@ -1166,7 +1180,8 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             IndexVersion repositoryFormatIndexVersion,
             Map<String, BlobMetadata> originalRootBlobs,
             Map<String, BlobContainer> originalIndexContainers,
-            RepositoryData originalRepositoryData
+            RepositoryData originalRepositoryData,
+            RepositoryDataPublicationHandler repositoryDataPublicationHandler
         ) {
             this.snapshotIds = snapshotIds;
             this.originalRepositoryDataGeneration = originalRepositoryDataGeneration;
@@ -1175,6 +1190,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
             this.originalRootBlobs = originalRootBlobs;
             this.originalIndexContainers = originalIndexContainers;
             this.originalRepositoryData = originalRepositoryData;
+            this.repositoryDataPublicationHandler = repositoryDataPublicationHandler;
         }
 
         // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1586,7 +1602,14 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         // Updating the root RepositoryData blob
 
         private void updateRepositoryData(RepositoryData newRepositoryData, ActionListener<RepositoryData> listener) {
-            writeIndexGen(newRepositoryData, originalRepositoryDataGeneration, repositoryFormatIndexVersion, Function.identity(), listener);
+            writeIndexGen(
+                newRepositoryData,
+                originalRepositoryDataGeneration,
+                repositoryFormatIndexVersion,
+                Function.identity(),
+                repositoryDataPublicationHandler,
+                listener
+            );
         }
 
         // ---------------------------------------------------------------------------------------------------------------------------------
@@ -2118,6 +2141,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                             return "finalizing snapshot [" + metadata.name() + "][" + snapshotId + "]";
                         }
                     },
+                    finalizeSnapshotContext.repositoryDataPublicationHandler(),
                     l.map(newRepositoryData -> new RootBlobUpdateResult(existingRepositoryData, newRepositoryData))
                 );
                 // NB failure of writeIndexGen doesn't guarantee the update failed, so we cannot safely clean anything up on failure
@@ -2720,15 +2744,14 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         if (repoMetadata.generation() != RepositoryData.UNKNOWN_REPO_GEN) {
             throw new RepositoryException(repoMetadata.name(), "Found unexpected initialized repo metadata [" + repoMetadata + "]");
         }
+        var repositoriesMetadata = RepositoriesMetadata.get(project)
+            .withUpdatedGeneration(repoMetadata.name(), repoData.getGenId(), repoData.getGenId());
+        if (repoData.getGenId() == RepositoryData.EMPTY_REPO_GEN && repoMetadata.uuid().equals(RepositoryData.MISSING_UUID) == false) {
+            // Registration can carry over a UUID from the previous location. An empty destination has no UUID yet.
+            repositoriesMetadata = repositoriesMetadata.withUuid(repoMetadata.name(), RepositoryData.MISSING_UUID);
+        }
         return ClusterState.builder(currentState)
-            .putProjectMetadata(
-                ProjectMetadata.builder(project)
-                    .putCustom(
-                        RepositoriesMetadata.TYPE,
-                        RepositoriesMetadata.get(project)
-                            .withUpdatedGeneration(repoMetadata.name(), repoData.getGenId(), repoData.getGenId())
-                    )
-            )
+            .putProjectMetadata(ProjectMetadata.builder(project).putCustom(RepositoriesMetadata.TYPE, repositoriesMetadata))
             .build();
     }
 
@@ -2777,10 +2800,7 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 } else {
                     final RepositoryData loaded = getRepositoryData(genToLoad);
                     if (cached == null || cached.getGenId() < genToLoad) {
-                        // We can cache in the most recent version here without regard to the actual repository metadata version since
-                        // we're only caching the information that we just wrote and thus won't accidentally cache any information that
-                        // isn't safe
-                        cacheRepositoryData(loaded, IndexVersion.current());
+                        cacheRepositoryData(loaded);
                     }
                     if (loaded.getUuid().equals(metadata.uuid())) {
                         listener.onResponse(loaded);
@@ -2840,31 +2860,18 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * Cache repository data if repository data caching is enabled.
      *
      * @param repositoryData repository data to cache
-     * @param version        repository metadata version used when writing the data to the repository
      */
-    private void cacheRepositoryData(RepositoryData repositoryData, IndexVersion version) {
+    private void cacheRepositoryData(RepositoryData repositoryData) {
         if (cacheRepositoryData == false) {
             return;
         }
-        final RepositoryData toCache;
-        if (SnapshotsServiceUtils.useShardGenerations(version)) {
-            toCache = repositoryData;
-        } else {
-            // don't cache shard generations here as they may be unreliable
-            toCache = repositoryData.withoutShardGenerations();
-            assert repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
-                : "repository data should not contain index generations at version ["
-                    + version.toReleaseVersion()
-                    + "] but saw ["
-                    + repositoryData.indexMetaDataGenerations()
-                    + "]";
-        }
-        assert toCache.getGenId() >= 0 : "No need to cache abstract generations but attempted to cache [" + toCache.getGenId() + "]";
+        assert repositoryData.getGenId() >= 0
+            : "No need to cache abstract generations but attempted to cache [" + repositoryData.getGenId() + "]";
         latestKnownRepositoryData.updateAndGet(known -> {
-            if (known.getGenId() > toCache.getGenId()) {
+            if (known.getGenId() > repositoryData.getGenId()) {
                 return known;
             }
-            return toCache;
+            return repositoryData;
         });
     }
 
@@ -2986,6 +2993,20 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
         return readOnly;
     }
 
+    /// Lets consumers refresh their [RepositoryData] when a new safe generation is published.
+    @FunctionalInterface
+    public interface RepositoryDataPublicationHandler {
+        RepositoryDataPublicationHandler NO_OP = ignoredRepositoryData -> {};
+
+        /// Called after a new safe [RepositoryData] generation is published. Runs on the master thread. Implementations must not throw.
+        ///
+        /// The repository registration or its safe generation can change before the handler runs. Cache consumers validate both against
+        /// the current cluster state before refreshing queued claims.
+        ///
+        /// @param repositoryData The new safe [RepositoryData] generation.
+        void onPublication(RepositoryData repositoryData);
+    }
+
     /**
      * Writing a new index generation (root) blob is a three-step process. Typically, it starts from a stable state where the pending
      * generation {@link RepositoryMetadata#pendingGeneration()} is equal to the safe generation {@link RepositoryMetadata#generation()},
@@ -3016,19 +3037,22 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
      * We therefore cannot safely clean up apparently-dangling blobs after a failure here. Instead, we defer any cleanup until after the
      * next successful root-blob write, which may happen on a different master node or possibly even in a different cluster.
      *
-     * @param repositoryData RepositoryData to write
-     * @param expectedGen    expected repository generation at the start of the operation
-     * @param version        version of the repository metadata to write
-     * @param stateFilter    filter for the last cluster state update executed by this method
-     * @param listener       completion listener
+     * @param repositoryData                   repository data to write
+     * @param expectedGen                      expected repository generation at the start of the operation
+     * @param version                          version of the repository metadata to write
+     * @param stateFilter                      transforms the cluster state that publishes the safe generation
+     * @param repositoryDataPublicationHandler receives the new repository data when the safe generation is published
+     * @param listener                         receives the written {@link RepositoryData} on success, or the failure
      */
     protected void writeIndexGen(
         RepositoryData repositoryData,
         long expectedGen,
         IndexVersion version,
         Function<ClusterState, ClusterState> stateFilter,
+        RepositoryDataPublicationHandler repositoryDataPublicationHandler,
         ActionListener<RepositoryData> listener
     ) {
+        Objects.requireNonNull(repositoryDataPublicationHandler);
         logger.trace("[{}] writing repository data on top of expected generation [{}]", metadata.name(), expectedGen);
         assert isReadOnly() == false; // can not write to a read only repository
         final long currentGen = repositoryData.getGenId();
@@ -3266,8 +3290,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
                 @Override
                 public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
                     logger.trace("[{}] successfully set safe repository generation to [{}]", metadata.name(), newGen);
-                    cacheRepositoryData(newRepositoryData, version);
-                    delegate.onResponse(newRepositoryData);
+                    // Legacy root blobs omit shard generations, so expose the same generations a reader would see.
+                    final RepositoryData writtenRepositoryData = SnapshotsServiceUtils.useShardGenerations(version)
+                        ? newRepositoryData
+                        : newRepositoryData.withoutShardGenerations();
+                    cacheRepositoryData(writtenRepositoryData);
+                    repositoryDataPublicationHandler.onPublication(writtenRepositoryData);
+                    delegate.onResponse(writtenRepositoryData);
                 }
 
                 @Override
@@ -3284,6 +3313,13 @@ public abstract class BlobStoreRepository extends AbstractLifecycleComponent imp
     }
 
     private RepositoryData updateRepositoryData(RepositoryData repositoryData, IndexVersion repositoryMetaversion, long newGen) {
+        assert SnapshotsServiceUtils.useShardGenerations(repositoryMetaversion)
+            || repositoryData.indexMetaDataGenerations().equals(IndexMetaDataGenerations.EMPTY)
+            : "repository data should not contain index generations at version ["
+                + repositoryMetaversion.toReleaseVersion()
+                + "] but saw ["
+                + repositoryData.indexMetaDataGenerations()
+                + "]";
         if (SnapshotsServiceUtils.includesUUIDs(repositoryMetaversion)) {
             final String clusterUUID = clusterService.state().metadata().clusterUUID();
             if (repositoryData.getClusterUUID().equals(clusterUUID) == false) {

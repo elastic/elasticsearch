@@ -949,7 +949,7 @@ public final class RestoreService implements ClusterStateApplier {
      * is validated before anything is deleted, so a conflict on any one target leaves every destination unchanged.
      * <p>
      * Unlike {@link #restoreSnapshot}, this does not resolve indices or data streams by name against a {@link RestoreSnapshotRequest}:
-     * the caller has already completed recovery-point lookup, source expansion, destination mapping, and preflight, and supplies the
+     * the caller has already completed backup lookup, source expansion, destination mapping, and preflight, and supplies the
      * exact resolved {@link DataStream} identity and snapshot metadata for every target directly. Renaming, feature states, global state
      * restore, and partial restore are not supported here.
      * <p>
@@ -1518,6 +1518,29 @@ public final class RestoreService implements ClusterStateApplier {
     }
 
     public static class RestoreInProgressUpdater implements RoutingChangesObserver {
+
+        /**
+         * Records nothing and leaves {@link RestoreInProgress} unchanged. Used for allocation simulation.
+         */
+        public static final RestoreInProgressUpdater NOOP = new RestoreInProgressUpdater() {
+            @Override
+            public void shardStarted(ShardRouting initializingShard, ShardRouting startedShard) {}
+
+            @Override
+            public void shardFailed(ShardRouting failedShard, UnassignedInfo unassignedInfo) {}
+
+            @Override
+            public void shardInitialized(ShardRouting unassignedShard, ShardRouting initializedShard) {}
+
+            @Override
+            public void unassignedInfoUpdated(ShardRouting unassignedShard, UnassignedInfo newUnassignedInfo) {}
+
+            @Override
+            public RestoreInProgress applyChanges(RestoreInProgress oldRestore) {
+                return oldRestore;
+            }
+        };
+
         // Map of RestoreUUID to a of changes to the shards' restore statuses
         private final Map<String, Map<ShardId, ShardRestoreStatus>> shardChanges = new HashMap<>();
 

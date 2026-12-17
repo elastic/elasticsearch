@@ -885,6 +885,31 @@ public class SourceRowXContentParserTests extends ESTestCase {
         }
     }
 
+    /** An array element keeps the client's spelling for text consumers too; a value exact as a float still renders canonically. */
+    public void testArrayElementsKeepSpelling() throws IOException {
+        BytesReference source = new BytesArray("{\"arr\": [12.40, 2.5, 123.41999816894531]}");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+            try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+                assertToken(parser, Token.START_OBJECT);
+                assertFieldName(parser, "arr");
+                assertToken(parser, Token.START_ARRAY);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals(XContentParser.NumberType.DOUBLE, parser.numberType());
+                assertEquals("12.40", parser.text());
+                assertEquals(12.4, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("2.5", parser.text());
+                assertToken(parser, Token.VALUE_NUMBER);
+                assertEquals("123.41999816894531", parser.text());
+                assertEquals(123.41999816894531, parser.doubleValue(), 0.0);
+                assertToken(parser, Token.END_ARRAY);
+                assertToken(parser, Token.END_OBJECT);
+                assertNull(parser.nextToken());
+            }
+        }
+    }
+
     private static void assertToken(SourceRowXContentParser parser, Token expected) throws IOException {
         assertEquals(expected, parser.nextToken());
     }

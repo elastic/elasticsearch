@@ -192,6 +192,7 @@ public class NumericColumnTests extends ESTestCase {
             0L,
             0L,
             0L,
+            0L,
             new byte[0],
             0L,
             0L,

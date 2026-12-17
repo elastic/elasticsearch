@@ -12,6 +12,8 @@ import org.elasticsearch.persistent.PersistentTasksCustomMetadata.PersistentTask
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.action.StartDataFrameAnalyticsAction;
+import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
+import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignment;
 import org.elasticsearch.xpack.core.ml.job.snapshot.upgrade.SnapshotUpgradeState;
 import org.elasticsearch.xpack.core.ml.utils.MemoryTrackedTaskState;
 import org.elasticsearch.xpack.core.ml.utils.MlTaskParams;
@@ -63,6 +65,8 @@ final class RemovalGuard {
      * Checks that the jobs of each ML node can move to one other node.
      * Tiers without anomaly detection, data frame analytics or snapshot upgrade work return {@link Denial#NONE}:
      * inference allocations may be spread over several nodes, so they are left to the legacy check.
+     * On a mixed node the inference deployments of the victim also have to move, and they compete with its jobs for the memory
+     * of the survivor. They are counted in full against the one survivor, which is conservative: the allocator may split them.
      *
      * @param shuttingDownNodeIds ids of the nodes with a shutdown registered
      * @param nodeLoadOf          the allocator's view of a node's load
@@ -113,31 +117,55 @@ final class RemovalGuard {
 
         for (DiscoveryNode victim : context.mlNodes) {
             List<JobDemand> jobs = jobsByNodeId.getOrDefault(victim.getId(), List.of());
-            if (jobs.isEmpty() == false && hasCommonSurvivor(victim, jobs, context.mlNodes, loadByNodeId) == false) {
+            if (jobs.isEmpty() == false && hasCommonSurvivor(victim, jobs, context, loadByNodeId) == false) {
                 return Denial.NO_COMMON_SURVIVOR;
             }
         }
         return Denial.NONE;
     }
 
-    /** Capacity is the allocator's: a permanent job slot per job and the free memory after the native code overhead. */
+    /**
+     * Capacity is the allocator's: a permanent job slot per job and the free memory after the native code overhead.
+     * The memory of the trained model deployments that the victim hosts and the survivor does not is taken off as well.
+     */
     private static boolean hasCommonSurvivor(
         DiscoveryNode victim,
         List<JobDemand> jobs,
-        List<DiscoveryNode> nodes,
+        MlAutoscalingContext context,
         Map<String, NodeLoad> loadByNodeId
     ) {
         long batchMemory = jobs.stream().mapToLong(JobDemand::memoryBytes).sum();
-        for (DiscoveryNode survivor : nodes) {
+        for (DiscoveryNode survivor : context.mlNodes) {
             NodeLoad load = loadByNodeId.get(survivor.getId());
             if (survivor.equals(victim) == false
                 && jobs.stream().allMatch(job -> job.nodeFilter().apply(survivor) == null)
                 && load.remainingJobs() >= jobs.size()
-                && batchMemory <= load.getFreeMemoryExcludingPerNodeOverhead()) {
+                && batchMemory + inferenceMemoryToMove(victim, survivor, context.modelAssignments.values()) <= load
+                    .getFreeMemoryExcludingPerNodeOverhead()) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** The memory of the deployments that use memory on the victim and not yet on the survivor, as the allocator estimates it. */
+    private static long inferenceMemoryToMove(
+        DiscoveryNode victim,
+        DiscoveryNode survivor,
+        Collection<TrainedModelAssignment> assignments
+    ) {
+        long memory = 0L;
+        for (TrainedModelAssignment assignment : assignments) {
+            if (consumesMemoryOn(assignment, victim) && consumesMemoryOn(assignment, survivor) == false) {
+                memory += assignment.getTaskParams().estimateMemoryUsageBytes();
+            }
+        }
+        return memory;
+    }
+
+    private static boolean consumesMemoryOn(TrainedModelAssignment assignment, DiscoveryNode node) {
+        RoutingInfo routing = assignment.getNodeRoutingTable().get(node.getId());
+        return routing != null && routing.getState().consumesMemory();
     }
 
     private static boolean consumesMemory(PersistentTask<?> task) {

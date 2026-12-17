@@ -361,6 +361,24 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         assertDenied("the jobs of a node do not fit together on any single other node");
     }
 
+    public void testInferenceMemoryOfTheVictimIsCounted() {
+        // The job of node-0 needs a node that supports its model snapshot, and node-2 is too old, so node-1 is its only survivor.
+        // Node-1 has 0.45 free: the job needs 0.18, but the model of node-0 needs 0.3 more, together 0.48.
+        // The jobs of node-1 and node-2 fit elsewhere (node-1 moves to node-2, node-2 to node-0), so only node-0 can be denied.
+        nodesWithOldConfigVersion.add("node-2");
+        var job = JobTests.buildJobBuilder("node-0-job")
+            .setModelSnapshotId("snapshot")
+            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
+            .build();
+        var params = new OpenJobAction.JobParams("node-0-job");
+        params.setJob(job);
+        anomalyDetectionJob("node-0-job", "node-0", fraction(0.18), params);
+        deployModel("node-0", fraction(0.3));
+        jobs("node-1", 1, 0.55);
+        jobs("node-2", 1, 0.2);
+        assertDenied("the jobs of a node do not fit together on any single other node");
+    }
+
     public void testJobsNextToInferenceAreChecked() {
         // node-0 has a job and a model. The model is left to the legacy check, the job fits on both other nodes.
         jobs("node-0", 1, 0.1);

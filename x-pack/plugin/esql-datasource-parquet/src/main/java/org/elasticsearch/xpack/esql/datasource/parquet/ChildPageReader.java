@@ -30,8 +30,8 @@ import java.util.ArrayDeque;
  * {@link PageColumnReader} can decode them. The repetition levels are taken out of each page and kept as one bit per entry:
  * whether it starts a row.
  * <p>
- * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the list whose entries are the positions, but
- * its pages have one position per value of the inner list.
+ * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the list whose entries
+ * are the positions, but its pages have one position per value of the inner list.
  */
 final class ChildPageReader implements PageReader, Releasable {
 

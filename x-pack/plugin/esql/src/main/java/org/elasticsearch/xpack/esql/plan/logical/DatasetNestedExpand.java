@@ -43,7 +43,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         this.column = column;
     }
 
-    /** The list whose elements become the rows. */
+    /** The column to expand, a list of structs whose elements become the rows. */
     public DatasetFieldAttribute column() {
         return column;
     }

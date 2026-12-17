@@ -138,6 +138,55 @@ public class SingletonOrdinalsBuilderTests extends ComputeTestCase {
         assertMap(Arrays.stream(sortedOrds).mapToObj(Integer::valueOf).limit(uniqueLength).toList(), matchesList(expected));
     }
 
+    public void testRegularBlockSizesDistinctContiguousOrdinals() throws IOException {
+        assertDistinctOrdinals(4, 2, 3);
+    }
+
+    public void testRegularBlockSizesDistinctOrdinalsWithGaps() throws IOException {
+        assertDistinctOrdinals(4, 1, 3);
+    }
+
+    private void assertDistinctOrdinals(int... ords) throws IOException {
+        var terms = List.of(
+            new BytesRef("apple"),
+            new BytesRef("banana"),
+            new BytesRef("fig"),
+            new BytesRef("pear"),
+            new BytesRef("watermelon")
+        );
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+            for (BytesRef term : terms) {
+                writer.addDocument(List.of(new SortedDocValuesField("f", term)));
+            }
+            try (
+                IndexReader reader = DirectoryReader.open(writer);
+                var builder = new SingletonOrdinalsBuilder(
+                    blockFactory(),
+                    reader.leaves().getFirst().reader().getSortedDocValues("f"),
+                    ords.length,
+                    true
+                )
+            ) {
+                int expectedBytes = 0;
+                for (int ord : ords) {
+                    builder.appendOrd(ord);
+                    expectedBytes += terms.get(ord).length;
+                }
+                try (BytesRefBlock block = builder.build(); BytesRefBlock rebuilt = builder.build()) {
+                    BytesRefVector values = block.asVector();
+                    assertNotNull(values);
+                    assertThat(values.getPositionCount(), equalTo(ords.length));
+                    BytesRef scratch = new BytesRef();
+                    for (int i = 0; i < ords.length; i++) {
+                        assertThat(values.getBytesRef(i, scratch), equalTo(terms.get(ords[i])));
+                    }
+                    assertThat(scratch.bytes.length, equalTo(expectedBytes));
+                    assertThat(rebuilt, equalTo(block));
+                }
+            }
+        }
+    }
+
     public void testRegularBlockSizesRepeatedOrdinalsAndNulls() throws IOException {
         BytesRef shortValue = new BytesRef("apple");
         BytesRef longValue = new BytesRef("watermelon");

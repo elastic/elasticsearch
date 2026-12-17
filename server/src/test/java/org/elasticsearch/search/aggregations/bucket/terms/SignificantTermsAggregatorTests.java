@@ -65,6 +65,7 @@ import java.util.TreeSet;
 
 import static org.elasticsearch.search.aggregations.AggregationBuilders.significantTerms;
 import static org.elasticsearch.search.aggregations.bucket.terms.TermsAggregatorTests.doc;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class SignificantTermsAggregatorTests extends AggregatorTestCase {
@@ -332,6 +333,35 @@ public class SignificantTermsAggregatorTests extends AggregatorTestCase {
                 assertNull(terms.getBucketByKey("common"));
                 assertNull(terms.getBucketByKey("odd"));
 
+            }
+        }
+    }
+
+    /**
+     * An unmapped field builds no filter, so the include/exclude regex is validated before the aggregator is built: a
+     * malformed pattern is rejected on it as on a mapped field.
+     */
+    public void testIncludeExcludeRegexIsValidated() throws IOException {
+        TextFieldType textFieldType = new TextFieldType("text", randomBoolean());
+        textFieldType.setFielddata(true);
+        try (Directory dir = newDirectory(); IndexWriter w = new IndexWriter(dir, newIndexWriterConfig(new StandardAnalyzer()))) {
+            addMixedTextDocs(w);
+            try (DirectoryReader reader = DirectoryReader.open(w)) {
+                for (String field : List.of("text", "unmapped_field")) {
+                    SignificantTermsAggregationBuilder sigAgg = new SignificantTermsAggregationBuilder("sig_text").field(field)
+                        .executionHint(randomExecutionHint())
+                        .includeExclude(
+                            randomBoolean() ? new IncludeExclude("[", null, null, null) : new IncludeExclude(null, "[", null, null)
+                        );
+                    IllegalArgumentException e = expectThrows(
+                        IllegalArgumentException.class,
+                        () -> searchAndReduce(
+                            reader,
+                            new AggTestConfig(sigAgg, textFieldType).withQuery(new TermQuery(new Term("text", "odd")))
+                        )
+                    );
+                    assertThat(e.getMessage(), containsString("unexpected end-of-string"));
+                }
             }
         }
     }

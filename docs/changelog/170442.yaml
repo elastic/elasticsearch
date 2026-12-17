@@ -1,0 +1,5 @@
+area: Aggregations
+issues: []
+pr: 170442
+summary: Return an error for a deeply nested regex in aggregation include/exclude
+type: bug

@@ -234,26 +234,27 @@ public class ManyRequestsIT extends HeapAttackTestCase {
         client().performRequest(new Request("POST", "/_pause_field/unblock"));
     }
 
-    @SuppressWarnings("unchecked")
     private List<Integer> workersPerNode() throws IOException {
-        Response response = client().performRequest(new Request("GET", "/_nodes/thread_pool"));
+        return dataNodeThreadPoolValues("esql_worker.size");
+    }
+
+    /** One value per data node: only those hold the shards the tests park queries on. */
+    @SuppressWarnings("unchecked")
+    private List<Integer> dataNodeThreadPoolValues(String path) throws IOException {
+        Response response = client().performRequest(new Request("GET", "/_nodes/data:true/thread_pool"));
         Map<String, Object> nodes = (Map<String, Object>) entityAsMap(response).get("nodes");
-        List<Integer> workers = new ArrayList<>();
+        List<Integer> values = new ArrayList<>();
         for (Object node : nodes.values()) {
-            workers.add((int) XContentMapValues.extractValue("thread_pool.esql_worker.size", (Map<String, Object>) node));
+            values.add((int) XContentMapValues.extractValue("thread_pool." + path, (Map<String, Object>) node));
         }
-        return workers;
+        return values;
     }
 
     private int parkedWorkers() throws IOException {
         return (int) entityAsMap(client().performRequest(new Request("GET", "/_pause_field/status"))).get("parked");
     }
 
-    @SuppressWarnings("unchecked")
     private int getSearchQueueSize() throws IOException {
-        Response response = client().performRequest(new Request("GET", "/_nodes/thread_pool"));
-        Map<String, Object> nodes = (Map<String, Object>) entityAsMap(response).get("nodes");
-        Map<String, Object> firstNode = (Map<String, Object>) nodes.values().iterator().next();
-        return (int) XContentMapValues.extractValue("thread_pool.search.queue_size", firstNode);
+        return dataNodeThreadPoolValues("search.queue_size").get(0);
     }
 }

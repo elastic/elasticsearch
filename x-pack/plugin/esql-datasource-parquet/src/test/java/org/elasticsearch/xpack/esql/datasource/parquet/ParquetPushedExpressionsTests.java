@@ -63,6 +63,7 @@ import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -3584,8 +3585,8 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
 
     /**
      * <b>Guard test</b>: invalid/non-foldable CIDR blocks, {@code NOT(CIDR_MATCH)},
-     * {@code OR} with {@code CIDR_MATCH}, {@code FLBA(16)} / {@code LIST<string>}, and
-     * {@code toPruningFilterPredicate} ({@code allowBinary == false}) decline the CIDR UDP arm,
+     * {@code OR} with {@code CIDR_MATCH}, {@code FLBA(8)} / {@code LIST<string>}, and
+     * {@code toPruningFilterPredicate} ({@code allowBinary == false}) decline the CIDR arm,
      * while {@code AND} and {@code OR(AND(..., CIDR_MATCH), ...)} translate with
      * {@code allConjunctsExact == false} and stay in sync with {@code predicateColumnNames()}.
      */
@@ -3674,9 +3675,9 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), andNotCidrPred);
         assertEquals(Set.of("id"), andNotCidrPushed.predicateColumnNames());
 
-        // Non-string physical leaf and LIST<string> decline
-        MessageType flbaSchema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test");
-        assertNull(predicateFor(flbaSchema, validCidr));
+        // Unsupported FLBA width (e.g. FLBA(8)) and LIST<string> decline
+        MessageType flba8Schema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(8).named("src_ip").named("test");
+        assertNull(predicateFor(flba8Schema, validCidr));
         MessageType listSchema = Types.buildMessage()
             .optionalList()
             .element(Types.optional(BINARY).as(stringType()).named("element"))
@@ -3765,7 +3766,7 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
             assertTrue("Expected UserDefined IN for " + schema, predicateFor(schema, inExpr) instanceof Operators.UserDefined<?, ?>);
         }
 
-        List<MessageType> declinedSchemas = List.of(
+        List<MessageType> nativeIpSchemas = List.of(
             Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test"),
             Types.buildMessage()
                 .optional(FIXED_LEN_BYTE_ARRAY)
@@ -3773,6 +3774,16 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
                 .as(LogicalTypeAnnotation.uuidType())
                 .named("src_ip")
                 .named("test"),
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(4).named("src_ip").named("test")
+        );
+        for (MessageType schema : nativeIpSchemas) {
+            assertTrue("Expected native Eq for " + schema, predicateFor(schema, eqExpr) instanceof Operators.Eq<?>);
+            assertTrue("Expected native In for " + schema, predicateFor(schema, inExpr) instanceof Operators.In<?>);
+        }
+
+        List<MessageType> declinedSchemas = List.of(
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(8).named("src_ip").named("test"),
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).as(decimalType(0, 38)).named("src_ip").named("test"),
             Types.buildMessage().optional(BINARY).as(decimalType(2, 5)).named("src_ip").named("test"),
             Types.buildMessage().optional(BINARY).as(LogicalTypeAnnotation.bsonType()).named("src_ip").named("test"),
             Types.buildMessage()
@@ -3802,15 +3813,20 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
         BytesRef minIp = StringUtils.parseIP("::");
         BytesRef maxIp = StringUtils.parseIP("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff");
 
-        // IS NULL and NOT(IS NOT NULL) decline; IS NOT NULL pushes on BINARY, declines on FLBA16 / LIST / REPEATED
+        // IS NULL and NOT(IS NOT NULL) decline on BINARY; IS NOT NULL pushes on BINARY; all three push on FLBA(16);
+        // LIST / REPEATED decline
         assertNull(predicateFor(schema, new IsNull(Source.EMPTY, srcIp)));
         assertNull(predicateFor(schema, new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, srcIp))));
         assertEquals(FilterApi.notEq(FilterApi.binaryColumn("src_ip"), null), predicateFor(schema, new IsNotNull(Source.EMPTY, srcIp)));
-        assertNull(
-            predicateFor(
-                Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test"),
-                new IsNotNull(Source.EMPTY, srcIp)
-            )
+        MessageType flba16Schema = Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test");
+        assertEquals(
+            FilterApi.notEq(FilterApi.binaryColumn("src_ip"), null),
+            predicateFor(flba16Schema, new IsNotNull(Source.EMPTY, srcIp))
+        );
+        assertEquals(FilterApi.eq(FilterApi.binaryColumn("src_ip"), null), predicateFor(flba16Schema, new IsNull(Source.EMPTY, srcIp)));
+        assertEquals(
+            FilterApi.eq(FilterApi.binaryColumn("src_ip"), null),
+            predicateFor(flba16Schema, new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, srcIp)))
         );
         assertNull(
             predicateFor(
@@ -4044,5 +4060,305 @@ public class ParquetPushedExpressionsTests extends ESTestCase {
 
     private static Literal datetimeLit(long millis) {
         return new Literal(Source.EMPTY, millis, DataType.DATETIME);
+    }
+
+    public void testRawBinaryIpFlba16AndUuidFilterAndCidrPushdown() {
+        Attribute srcIp = attr("src_ip", DataType.IP);
+        Attribute id = attr("id", DataType.LONG);
+        Attribute label = attr("label", DataType.KEYWORD);
+        BytesRef ip1 = StringUtils.parseIP("10.0.0.1");
+        BytesRef ip2 = StringUtils.parseIP("10.0.0.2");
+        BytesRef v6a = StringUtils.parseIP("2001:db8::1");
+        BytesRef v6b = StringUtils.parseIP("fe80::1");
+
+        List<MessageType> schemas = List.of(
+            Types.buildMessage()
+                .optional(INT64)
+                .named("id")
+                .optional(FIXED_LEN_BYTE_ARRAY)
+                .length(16)
+                .named("src_ip")
+                .optional(BINARY)
+                .as(stringType())
+                .named("label")
+                .named("test"),
+            Types.buildMessage()
+                .optional(INT64)
+                .named("id")
+                .optional(FIXED_LEN_BYTE_ARRAY)
+                .length(16)
+                .as(LogicalTypeAnnotation.uuidType())
+                .named("src_ip")
+                .optional(BINARY)
+                .as(stringType())
+                .named("label")
+                .named("test")
+        );
+
+        for (MessageType schema : schemas) {
+            var ipCol = FilterApi.binaryColumn("src_ip");
+            Binary b1 = Binary.fromConstantByteArray(ip1.bytes, ip1.offset, ip1.length);
+            Binary b2 = Binary.fromConstantByteArray(ip2.bytes, ip2.offset, ip2.length);
+            Binary bv6a = Binary.fromConstantByteArray(v6a.bytes, v6a.offset, v6a.length);
+            Binary bv6b = Binary.fromConstantByteArray(v6b.bytes, v6b.offset, v6b.length);
+
+            List<Map.Entry<Expression, FilterPredicate>> scalarCases = List.of(
+                Map.entry(new Equals(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null), FilterApi.eq(ipCol, b1)),
+                Map.entry(new NotEquals(Source.EMPTY, srcIp, lit(v6a, DataType.IP), null), FilterApi.notEq(ipCol, bv6a)),
+                Map.entry(new GreaterThan(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null), FilterApi.gt(ipCol, b1)),
+                Map.entry(new GreaterThanOrEqual(Source.EMPTY, srcIp, lit(v6a, DataType.IP), null), FilterApi.gtEq(ipCol, bv6a)),
+                Map.entry(new LessThan(Source.EMPTY, srcIp, lit(ip2, DataType.IP), null), FilterApi.lt(ipCol, b2)),
+                Map.entry(new LessThanOrEqual(Source.EMPTY, srcIp, lit(v6b, DataType.IP), null), FilterApi.ltEq(ipCol, bv6b)),
+                Map.entry(new IsNull(Source.EMPTY, srcIp), FilterApi.eq(ipCol, null)),
+                Map.entry(new IsNotNull(Source.EMPTY, srcIp), FilterApi.notEq(ipCol, null)),
+                Map.entry(new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, srcIp)), FilterApi.eq(ipCol, null)),
+                Map.entry(
+                    new Not(Source.EMPTY, new Equals(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)),
+                    FilterApi.not(FilterApi.eq(ipCol, b1))
+                ),
+                Map.entry(new MvContains(Source.EMPTY, srcIp, lit(ip1, DataType.IP)), FilterApi.eq(ipCol, b1)),
+                Map.entry(new MvGreater(Source.EMPTY, srcIp, lit(ip1, DataType.IP)), FilterApi.gtEq(ipCol, b1)),
+                Map.entry(new MvLess(Source.EMPTY, srcIp, lit(ip2, DataType.IP)), FilterApi.ltEq(ipCol, b2))
+            );
+            for (var c : scalarCases) {
+                assertEquals(c.getValue(), predicateFor(schema, c.getKey()));
+            }
+
+            Expression inExpr = new In(Source.EMPTY, srcIp, List.of(lit(ip1, DataType.IP), lit(v6a, DataType.IP)));
+            assertEquals(FilterApi.in(ipCol, Set.of(b1, bv6a)), predicateFor(schema, inExpr));
+            assertEquals(FilterApi.not(FilterApi.in(ipCol, Set.of(b1, bv6a))), predicateFor(schema, new Not(Source.EMPTY, inExpr)));
+            assertEquals(
+                FilterApi.in(ipCol, Set.of(b1, bv6a)),
+                predicateFor(schema, new MvIntersects(Source.EMPTY, srcIp, lit(List.of(ip1, v6a), DataType.IP)))
+            );
+
+            // CIDR_MATCH: range, single IP, adjacent merge, balanced multi-interval OR, and bound guard
+            Expression singleBlock = new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD)));
+            Binary lo10 = Binary.fromConstantByteArray(StringUtils.parseIP("10.0.0.0").bytes);
+            Binary hi10 = Binary.fromConstantByteArray(StringUtils.parseIP("10.255.255.255").bytes);
+            var cidrTranslated = new ParquetPushedExpressions(List.of(singleBlock)).toTranslatedFilter(schema, Map.of());
+            assertEquals(FilterApi.and(FilterApi.gtEq(ipCol, lo10), FilterApi.ltEq(ipCol, hi10)), cidrTranslated.predicate());
+            assertFalse(cidrTranslated.allConjunctsExact());
+
+            assertEquals(
+                FilterApi.eq(ipCol, Binary.fromConstantByteArray(StringUtils.parseIP("10.0.0.7").bytes)),
+                predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.7"), DataType.KEYWORD))))
+            );
+            assertEquals(
+                FilterApi.and(
+                    FilterApi.gtEq(ipCol, lo10),
+                    FilterApi.ltEq(ipCol, Binary.fromConstantByteArray(StringUtils.parseIP("10.0.0.255").bytes))
+                ),
+                predicateFor(
+                    schema,
+                    new CIDRMatch(
+                        Source.EMPTY,
+                        srcIp,
+                        List.of(lit(new BytesRef("10.0.0.0/25"), DataType.KEYWORD), lit(new BytesRef("10.0.0.128/25"), DataType.KEYWORD))
+                    )
+                )
+            );
+
+            // 4 disjoint CIDRs build a balanced Or(Or(...), Or(...)) tree
+            FilterPredicate balancedFour = predicateFor(schema, disjointCidrExpr(srcIp, 4));
+            assertTrue(balancedFour instanceof Operators.Or);
+            Operators.Or rootOr = (Operators.Or) balancedFour;
+            assertTrue(rootOr.getLeft() instanceof Operators.Or);
+            assertTrue(rootOr.getRight() instanceof Operators.Or);
+
+            // Within cap (64) translates; above cap (65 and 512) declines without StackOverflowError
+            assertTrue(
+                predicateFor(schema, disjointCidrExpr(srcIp, ParquetPushedExpressions.MAX_NATIVE_CIDR_INTERVALS)) instanceof Operators.Or
+            );
+            assertNull(predicateFor(schema, disjointCidrExpr(srcIp, ParquetPushedExpressions.MAX_NATIVE_CIDR_INTERVALS + 1)));
+            assertNull(predicateFor(schema, disjointCidrExpr(srcIp, 512)));
+
+            // NOT(CIDR_MATCH), Range, MvInRange, allowBinary=false decline; OR(AND(id >= 0, CIDR_MATCH), label == "web") translates
+            assertNull(predicateFor(schema, new Not(Source.EMPTY, singleBlock)));
+            assertNull(
+                predicateFor(
+                    schema,
+                    new Range(Source.EMPTY, srcIp, lit(ip1, DataType.IP), true, lit(ip2, DataType.IP), true, ZoneOffset.UTC)
+                )
+            );
+            assertNull(predicateFor(schema, new MvInRange(Source.EMPTY, srcIp, lit(ip1, DataType.IP), lit(ip2, DataType.IP))));
+            assertNull(
+                new ParquetPushedExpressions(List.of(singleBlock)).toPruningFilterPredicate(
+                    schema,
+                    Map.of(),
+                    Set.of("src_ip"),
+                    Map.of("src_ip", new String[] { "src_ip" })
+                )
+            );
+            Expression orAnd = new Or(
+                Source.EMPTY,
+                new And(Source.EMPTY, new GreaterThanOrEqual(Source.EMPTY, id, lit(0L, DataType.LONG), null), singleBlock),
+                new Equals(Source.EMPTY, label, lit(new BytesRef("web"), DataType.KEYWORD), null)
+            );
+            ParquetPushedExpressions orAndPushed = new ParquetPushedExpressions(List.of(orAnd));
+            assertEquals(
+                FilterApi.or(
+                    FilterApi.and(
+                        FilterApi.gtEq(FilterApi.longColumn("id"), 0L),
+                        FilterApi.and(FilterApi.gtEq(ipCol, lo10), FilterApi.ltEq(ipCol, hi10))
+                    ),
+                    FilterApi.eq(FilterApi.binaryColumn("label"), Binary.fromString("web"))
+                ),
+                orAndPushed.toFilterPredicate(schema)
+            );
+            assertEquals(Set.of("src_ip", "id", "label"), orAndPushed.predicateColumnNames());
+        }
+
+        // Unsupported FLBA lengths / DECIMAL annotations / list / repeated decline
+        for (MessageType badSchema : List.of(
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(8).named("src_ip").named("test"),
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(16).as(decimalType(0, 38)).named("src_ip").named("test"),
+            Types.buildMessage().optional(FIXED_LEN_BYTE_ARRAY).length(4).as(decimalType(0, 9)).named("src_ip").named("test"),
+            Types.buildMessage()
+                .optionalList()
+                .element(Types.optional(FIXED_LEN_BYTE_ARRAY).length(16).named("element"))
+                .named("src_ip")
+                .named("test"),
+            Types.buildMessage().repeated(FIXED_LEN_BYTE_ARRAY).length(16).named("src_ip").named("test")
+        )) {
+            assertNull(predicateFor(badSchema, new Equals(Source.EMPTY, srcIp, lit(ip1, DataType.IP), null)));
+            assertNull(
+                predicateFor(badSchema, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD))))
+            );
+        }
+    }
+
+    public void testRawBinaryIpFlba4FilterAndCidrPushdown() {
+        MessageType schema = Types.buildMessage()
+            .optional(INT64)
+            .named("id")
+            .optional(FIXED_LEN_BYTE_ARRAY)
+            .length(4)
+            .named("src_ip")
+            .optional(BINARY)
+            .as(stringType())
+            .named("label")
+            .named("test");
+        Attribute srcIp = attr("src_ip", DataType.IP);
+        Attribute id = attr("id", DataType.LONG);
+        var ipCol = FilterApi.binaryColumn("src_ip");
+
+        BytesRef v4Low = StringUtils.parseIP("10.0.0.1");
+        BytesRef v4HighBit = StringUtils.parseIP("192.168.1.1");
+        BytesRef v6Only = StringUtils.parseIP("2001:db8::1");
+        Binary b4Low = Binary.fromConstantByteArray(Arrays.copyOfRange(v4Low.bytes, v4Low.offset + 12, v4Low.offset + 16));
+        Binary b4High = Binary.fromConstantByteArray(Arrays.copyOfRange(v4HighBit.bytes, v4HighBit.offset + 12, v4HighBit.offset + 16));
+
+        List<Map.Entry<Expression, FilterPredicate>> flba4Cases = List.of(
+            Map.entry(new Equals(Source.EMPTY, srcIp, lit(v4HighBit, DataType.IP), null), FilterApi.eq(ipCol, b4High)),
+            Map.entry(new NotEquals(Source.EMPTY, srcIp, lit(v4Low, DataType.IP), null), FilterApi.notEq(ipCol, b4Low)),
+            Map.entry(new GreaterThan(Source.EMPTY, srcIp, lit(v4Low, DataType.IP), null), FilterApi.gt(ipCol, b4Low)),
+            Map.entry(new GreaterThanOrEqual(Source.EMPTY, srcIp, lit(v4HighBit, DataType.IP), null), FilterApi.gtEq(ipCol, b4High)),
+            Map.entry(new LessThan(Source.EMPTY, srcIp, lit(v4HighBit, DataType.IP), null), FilterApi.lt(ipCol, b4High)),
+            Map.entry(new LessThanOrEqual(Source.EMPTY, srcIp, lit(v4Low, DataType.IP), null), FilterApi.ltEq(ipCol, b4Low)),
+            Map.entry(new IsNull(Source.EMPTY, srcIp), FilterApi.eq(ipCol, null)),
+            Map.entry(new IsNotNull(Source.EMPTY, srcIp), FilterApi.notEq(ipCol, null)),
+            Map.entry(new Not(Source.EMPTY, new IsNotNull(Source.EMPTY, srcIp)), FilterApi.eq(ipCol, null))
+        );
+        for (var c : flba4Cases) {
+            assertEquals(c.getValue(), predicateFor(schema, c.getKey()));
+        }
+
+        // Pure-IPv6 literals decline (including under NOT)
+        for (Expression v6Expr : List.of(
+            new Equals(Source.EMPTY, srcIp, lit(v6Only, DataType.IP), null),
+            new LessThan(Source.EMPTY, srcIp, lit(v6Only, DataType.IP), null),
+            new Not(Source.EMPTY, new Equals(Source.EMPTY, srcIp, lit(v6Only, DataType.IP), null)),
+            new Not(Source.EMPTY, new LessThan(Source.EMPTY, srcIp, lit(v6Only, DataType.IP), null))
+        )) {
+            assertNull(predicateFor(schema, v6Expr));
+        }
+
+        // IN: all-IPv4, mixed IPv4 + pure-IPv6, all-pure-IPv6, and NOT(...) guards
+        Expression allV4In = new In(Source.EMPTY, srcIp, List.of(lit(v4Low, DataType.IP), lit(v4HighBit, DataType.IP)));
+        assertEquals(FilterApi.in(ipCol, Set.of(b4Low, b4High)), predicateFor(schema, allV4In));
+        assertEquals(FilterApi.not(FilterApi.in(ipCol, Set.of(b4Low, b4High))), predicateFor(schema, new Not(Source.EMPTY, allV4In)));
+
+        Expression mixedIn = new In(Source.EMPTY, srcIp, List.of(lit(v4HighBit, DataType.IP), lit(v6Only, DataType.IP)));
+        assertEquals(FilterApi.in(ipCol, Set.of(b4High)), predicateFor(schema, mixedIn));
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, mixedIn)));
+
+        Expression pureV6In = new In(Source.EMPTY, srcIp, List.of(lit(v6Only, DataType.IP)));
+        assertNull(predicateFor(schema, pureV6In));
+        assertNull(predicateFor(schema, new Not(Source.EMPTY, pureV6In)));
+
+        // CIDR_MATCH clipped to 4-byte IPv4, wide list declined, zero-overlap under AND/OR
+        assertEquals(
+            FilterApi.and(
+                FilterApi.gtEq(ipCol, Binary.fromConstantByteArray(new byte[] { (byte) 192, (byte) 168, 0, 0 })),
+                FilterApi.ltEq(ipCol, Binary.fromConstantByteArray(new byte[] { (byte) 192, (byte) 168, (byte) 255, (byte) 255 }))
+            ),
+            predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("192.168.0.0/16"), DataType.KEYWORD))))
+        );
+        assertEquals(
+            FilterApi.eq(ipCol, b4High),
+            predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("192.168.1.1"), DataType.KEYWORD))))
+        );
+        assertEquals(
+            FilterApi.and(
+                FilterApi.gtEq(ipCol, Binary.fromConstantByteArray(new byte[] { 10, 0, 0, 0 })),
+                FilterApi.ltEq(ipCol, Binary.fromConstantByteArray(new byte[] { 10, (byte) 255, (byte) 255, (byte) 255 }))
+            ),
+            predicateFor(
+                schema,
+                new CIDRMatch(
+                    Source.EMPTY,
+                    srcIp,
+                    List.of(lit(new BytesRef("2001:db8::/32"), DataType.KEYWORD), lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD))
+                )
+            )
+        );
+        assertEquals(
+            FilterApi.and(
+                FilterApi.gtEq(ipCol, Binary.fromConstantByteArray(new byte[] { 0, 0, 0, 0 })),
+                FilterApi.ltEq(ipCol, Binary.fromConstantByteArray(new byte[] { (byte) 255, (byte) 255, (byte) 255, (byte) 255 }))
+            ),
+            predicateFor(schema, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("::/0"), DataType.KEYWORD))))
+        );
+        assertNull(predicateFor(schema, disjointCidrExpr(srcIp, 512)));
+        assertNull(
+            predicateFor(
+                schema,
+                new Not(Source.EMPTY, new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("10.0.0.0/8"), DataType.KEYWORD))))
+            )
+        );
+
+        // Zero-overlap FLBA(4) CIDR: AND keeps sibling, OR declines whole OR
+        Expression zeroOverlap = new CIDRMatch(Source.EMPTY, srcIp, List.of(lit(new BytesRef("2001:db8::/32"), DataType.KEYWORD)));
+        Expression idGeZero = new GreaterThanOrEqual(Source.EMPTY, id, lit(0L, DataType.LONG), null);
+        assertNull(predicateFor(schema, zeroOverlap));
+        ParquetPushedExpressions andZeroOverlap = new ParquetPushedExpressions(List.of(new And(Source.EMPTY, idGeZero, zeroOverlap)));
+        assertEquals(FilterApi.gtEq(FilterApi.longColumn("id"), 0L), andZeroOverlap.toFilterPredicate(schema));
+        assertEquals(Set.of("src_ip", "id"), andZeroOverlap.predicateColumnNames());
+        assertNull(predicateFor(schema, new Or(Source.EMPTY, idGeZero, zeroOverlap)));
+        assertNull(
+            predicateFor(
+                schema,
+                new Or(
+                    Source.EMPTY,
+                    eq("label", DataType.KEYWORD, new BytesRef("web")),
+                    new And(
+                        Source.EMPTY,
+                        zeroOverlap,
+                        new WildcardLike(Source.EMPTY, attr("label", DataType.KEYWORD), new WildcardPattern("w*"))
+                    )
+                )
+            )
+        );
+    }
+
+    private static Expression disjointCidrExpr(Attribute srcIp, int count) {
+        List<Expression> blocks = new java.util.ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int third = (i * 2) & 0xFF;
+            int second = (i * 2) >>> 8;
+            blocks.add(lit(new BytesRef("10." + second + "." + third + ".0/24"), DataType.KEYWORD));
+        }
+        return new CIDRMatch(Source.EMPTY, srcIp, blocks);
     }
 }

@@ -70,6 +70,8 @@ import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.lookup.LookupQueryOperator;
 import org.elasticsearch.compute.operator.topn.DocVectorEncoder;
 import org.elasticsearch.compute.operator.topn.NumericTopNOperator;
+import org.elasticsearch.compute.operator.topn.SharedMinCompetitive;
+import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.compute.operator.topn.TopNOperator;
 import org.elasticsearch.compute.operator.topn.TopNPreFilterOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
@@ -652,14 +654,47 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         };
     }
 
-    public void testNoThresholdOnAFieldOfAnExpandedColumn() {
-        ExternalSourceExec scan = scanThatExpandsItems();
-        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "id"));
-        assertFalse(LocalExecutionPlanner.thresholdMatchesFileColumn(scan, "items.qty"));
-        assertTrue(LocalExecutionPlanner.thresholdMatchesFileColumn(scan.withExpandedColumns(List.of()), "items.qty"));
+    /**
+     * A Top-N sorted on an element field, such as {@code items.qty}, gives the reader no threshold. The reader would compare
+     * it with the file's values, and {@code items.qty} is not a column of the file. A sort on a file column, such as
+     * {@code id}, still gives one, and so does a sort on {@code items.qty} when the scan does not expand {@code items}.
+     */
+    public void testNoThresholdOnAFieldOfAnExpandedColumn() throws IOException {
+        LocalExecutionPlanner testPlanner = expandingExternalTestPlanner();
+        Attribute id = longField("id");
+        Attribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);
+        Attribute rowPosition = SyntheticColumns.newRowPositionMetadataAttribute(Source.EMPTY);
+        List<ExternalSplit> splits = List.of(fileSplit("s3://bucket/a.parquet", List.of(id)));
 
-        ExternalSourceExec renamed = scan.withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("amount", "items.qty")));
-        assertFalse("the file's name for it", LocalExecutionPlanner.thresholdMatchesFileColumn(renamed, "amount"));
+        // The generic Top-N, which shares its bound with the readers through SharedMinCompetitive
+        ExternalSourceExec plain = externalParquetSource(List.of(id, qty), splits);
+        ExternalSourceExec expanding = plain.withExpandedColumns(List.of(ITEMS));
+        assertThat(minCompetitive(testPlanner, ascTopN(expanding, qty, 10)), nullValue());
+        assertThat(minCompetitive(testPlanner, ascTopN(expanding, id, 10)), notNullValue());
+        assertThat(minCompetitive(testPlanner, ascTopN(plain, qty, 10)), notNullValue());
+        // A declared rename: the column amount is items.qty in the file
+        Attribute amount = new ReferenceAttribute(Source.EMPTY, "amount", DataType.LONG);
+        ExternalSourceExec renamed = externalParquetSource(List.of(id, amount), splits).withDeclaredReadSpec(
+            DeclaredReadSpec.of(Map.of("amount", "items.qty"))
+        ).withExpandedColumns(List.of(ITEMS));
+        assertThat(minCompetitive(testPlanner, ascTopN(renamed, amount, 10)), nullValue());
+
+        // The numeric Top-N, which shares its bound through SharedNumericThreshold
+        ExternalSourceExec narrowed = externalParquetSource(List.of(qty, rowPosition), splits);
+        assertThat(numericThreshold(testPlanner, ascTopN(narrowed.withExpandedColumns(List.of(ITEMS)), qty, 10)), nullValue());
+        assertThat(numericThreshold(testPlanner, ascTopN(narrowed, qty, 10)), notNullValue());
+        ExternalSourceExec onId = externalParquetSource(List.of(id, rowPosition), splits).withExpandedColumns(
+            List.of(ITEMS.pruneLeaves(path -> false))
+        );
+        assertThat(numericThreshold(testPlanner, ascTopN(onId, id, 10)), notNullValue());
+    }
+
+    private static SharedMinCompetitive.Supplier minCompetitive(LocalExecutionPlanner testPlanner, TopNExec topN) {
+        return planSingleDriverOperator(testPlanner, topN, TopNOperator.TopNOperatorFactory.class).minCompetitive();
+    }
+
+    private static SharedNumericThreshold.Supplier numericThreshold(LocalExecutionPlanner testPlanner, TopNExec topN) {
+        return planSingleDriverOperator(testPlanner, topN, NumericTopNOperator.NumericTopNOperatorFactory.class).thresholdSupplier();
     }
 
     /**
@@ -4205,6 +4240,26 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             Runnable::run
         ).build();
         OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run);
+        return planner(registry, true, null);
+    }
+
+    /** {@link #externalTestPlanner()} whose source type counts as the file source, the only one that expands. */
+    private LocalExecutionPlanner expandingExternalTestPlanner() throws IOException {
+        SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
+            new NoopStorageProvider(),
+            new NoopFormatReader(),
+            StoragePath.of("s3://bucket/*.parquet"),
+            context.attributes(),
+            100,
+            10,
+            Runnable::run
+        ).build();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(Map.of(), Map.of("file", provider), Runnable::run) {
+            @Override
+            public boolean isFileSourceFactory(String sourceType) {
+                return true;
+            }
+        };
         return planner(registry, true, null);
     }
 

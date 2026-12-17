@@ -268,10 +268,6 @@ public class ValidateIndexVersionsTaskTests {
         assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch, patch + 1), target), empty());
         // ids before 8.11 are never the id new indices get, like 9.0 adding V_8_5_3 = 8_05_03_99
         assertThat(checkAddedIds(Set.of(8_05_03_99, older, base, patch), target), empty());
-        // without a merge base the target's head is used, which may have ids the change lacks; adding only an older id still fails
-        assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch), Set.of(older, base, patch, patch + 1)), contains(containsString(expected)));
-        // an id the change lacks below the kept ids, such as an older branch's patch id the target's head gained, cancels out no added id
-        assertThat(checkAddedIds(Set.of(older, olderPatch, base, patch), Set.of(older, older + 1, base, patch)), contains(containsString(expected)));
     }
 
     @Test
@@ -279,30 +275,28 @@ public class ValidateIndexVersionsTaskTests {
         int base = 9_000_0_00 + ThreadLocalRandom.current().nextInt(1, 100) * 1000;
         int patch = base + ThreadLocalRandom.current().nextInt(1, 99);
         Map<Integer, String> target = new TreeMap<>(Map.of(base - 1000, "OLDER", base, "BASE", patch, "PATCH"));
-        assertThat(checkRemovedIds(target.keySet(), target, "main"), empty());
+        assertThat(checkRemovedIds(target.keySet(), target), empty());
         // the branch may add ids
-        assertThat(checkRemovedIds(Set.of(base - 1000, base, patch, patch + 1), target, "main"), empty());
+        assertThat(checkRemovedIds(Set.of(base - 1000, base, patch, patch + 1), target), empty());
 
         // a revert of the highest id, or any other id, would let main reuse it for a different change, as it did with 9_091_0_00
         int removed = randomFrom(target.keySet());
         Set<Integer> branch = new TreeSet<>(target.keySet());
         branch.remove(removed);
-        String releaseBranch = "9." + ThreadLocalRandom.current().nextInt(1, 10);
-        List<String> errors = checkRemovedIds(branch, target, releaseBranch);
+        List<String> errors = checkRemovedIds(branch, target);
         assertThat("removed [" + removed + "]", errors, hasSize(1));
         assertThat(errors.get(0), containsString("Index version [" + target.get(removed) + " = " + format(removed) + "] was removed."));
-        assertThat(errors.get(0), containsString("merge [" + releaseBranch + "] into this change"));
         // renumbering is a removal too, like 9.2 replacing a copied 9_040_0_00 with 9_039_0_03
         branch.add(removed + 1);
         assertThat(
-            checkRemovedIds(branch, target, releaseBranch),
+            checkRemovedIds(branch, target),
             contains(containsString("Index version [" + target.get(removed) + " = " + format(removed) + "] was removed."))
         );
 
         // ids before 8.11's format are never the id new indices get, so unused ones may be cleaned up, like V_8_9_2
         Set<Integer> cleanedUp = new TreeSet<>(target.keySet());
         target.put(8_09_02_99, "V_8_9_2");
-        assertThat(checkRemovedIds(cleanedUp, target, "main"), empty());
+        assertThat(checkRemovedIds(cleanedUp, target), empty());
     }
 
     @Test
@@ -358,16 +352,9 @@ public class ValidateIndexVersionsTaskTests {
         errors = check(Version.fromString("9.6.0"), source(afterPatch), "", "9.6", null, () -> elastic.get("main"), () -> elastic.get("9.6"), () -> false);
         assertThat(errors, contains(containsString("[9_112_0_00] cannot follow patch id [9_111_0_01]")));
 
-        // without a merge base the target's head is used: an older patch id it gained after the change branched off is not reported as
-        // removed, and does not cancel out the different one the change adds without raising its highest id
-        List<Integer> mainWithOlderPatches = new ArrayList<>(main);
-        mainWithOlderPatches.addAll(List.of(9_107_0_01, 9_107_0_02));
-        List<Integer> targetHead = new ArrayList<>(on96);
-        targetHead.add(9_107_0_01);
-        List<Integer> change = new ArrayList<>(on96);
-        change.add(9_107_0_02);
-        errors = check(Version.fromString("9.6.0"), source(change), "", "9.6", null, () -> source(mainWithOlderPatches), () -> source(targetHead), () -> true);
-        assertThat(errors, contains(containsString("Index versions [9_107_0_02] do not raise this branch's highest id")));
+        // without the commit the change branched from, git only has the target's head, which cannot tell a removed id from one the target
+        // gained since, so nothing is read or compared with the target, even for a change that would otherwise fail
+        assertThat(check(Version.fromString("9.6.0"), source(afterPatch), "", "9.6", null, ValidateIndexVersionsTaskTests::unread, ValidateIndexVersionsTaskTests::unread, () -> true), empty());
 
         // a PR to main is checked for removed ids against main where it branched off, without reading main's head
         List<Integer> mainChange = new ArrayList<>(main);

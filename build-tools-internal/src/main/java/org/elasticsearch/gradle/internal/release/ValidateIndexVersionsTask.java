@@ -23,6 +23,8 @@ import org.elasticsearch.gradle.VersionProperties;
 import org.elasticsearch.gradle.internal.transport.TransportVersionResourcesService;
 import org.gradle.api.DefaultTask;
 import org.gradle.api.GradleException;
+import org.gradle.api.logging.Logger;
+import org.gradle.api.logging.Logging;
 import org.gradle.api.provider.Property;
 import org.gradle.api.services.ServiceReference;
 import org.gradle.api.tasks.Input;
@@ -59,14 +61,18 @@ import static org.elasticsearch.gradle.internal.release.AbstractVersionsTask.IND
  *   than the id {@code x.y.0} shipped with, so the branch can only add patch ids.</li>
  *   <li>The branch's own patch ids, those above its highest base id, must follow each other without a gap.</li>
  *   <li>In a PR build whose target branch is main, a release branch or the serverless patch branch, no id the target had at the commit the
- *   change branched from may be removed. Skipped when git cannot find that commit, since ids the target gained since would read as removed.</li>
+ *   change branched from may be removed.</li>
  *   <li>In a PR build whose target branch is a release branch or the serverless patch branch, every id the change adds or changes must exist
  *   on main with the same name and Lucene version, and every main base id below the branch's highest id must exist on the branch.
  *   A base id the change adds must not follow a patch id, and a change that adds ids must raise the branch's highest id. Reads main, and
  *   the target branch at the commit the change branched from, from git.</li>
  * </ul>
+ * The last two checks are skipped when git cannot find the commit the change branched from, such as in a clone too shallow to have it. The
+ * target's head is all git has then, and it cannot tell an id the change removed from one the target gained after the change branched off.
  */
 public abstract class ValidateIndexVersionsTask extends DefaultTask {
+
+    private static final Logger logger = Logging.getLogger(ValidateIndexVersionsTask.class);
 
     // 9.5.2 shipped 9_111_0_00 without main's 9_108_0_00 to 9_110_0_00. IndexSettings#createdInStateful95 on main relies on 9.5 never
     // defining an id above 9_111_0_99, and main reads 9.5 indices wrongly if 9.5 defines any id between 9.5.0's 9_107_0_00 and 9_111_0_00.
@@ -159,11 +165,13 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
         boolean followsMain = comparedWithMain(target, patchBranch);
         // main is included since serverless creates indices with main's highest id, and main has reused the id of a reverted change
         if (followsMain || "main".equals(target)) {
-            Map<Integer, String> onTarget = readDefinitions(targetBase.get());
             // the target's head would report every id it gained after the change branched off as removed, so PRs behind it would fail
-            if (targetBaseIsHead.getAsBoolean() == false) {
-                errors.addAll(checkRemovedIds(branch.keySet(), onTarget, target));
+            if (targetBaseIsHead.getAsBoolean()) {
+                logger.warn("Could not find the commit this change branched from [{}], so index versions are not compared with it", target);
+                return errors;
             }
+            Map<Integer, String> onTarget = readDefinitions(targetBase.get());
+            errors.addAll(checkRemovedIds(branch.keySet(), onTarget));
             if (followsMain) {
                 errors.addAll(checkAgainstMain(branch, onTarget, readDefinitions(main.get()), on95 ? MISSING_FROM_MAIN_ON_9_5 : Set.of()));
                 errors.addAll(checkAddedIds(branch.keySet(), onTarget.keySet()));
@@ -177,7 +185,7 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
      * removed can later be reused for a different change, as main did with {@code 9_091_0_00}. Ids before 8.11's format are exempt, since
      * they are never the id new indices get. A wrong id that must go, such as one pushed without this check, needs this task changed.
      */
-    static List<String> checkRemovedIds(Set<Integer> branch, Map<Integer, String> targetBase, String target) {
+    static List<String> checkRemovedIds(Set<Integer> branch, Map<Integer, String> targetBase) {
         List<String> errors = new ArrayList<>();
         for (var definition : targetBase.entrySet()) {
             if (definition.getKey() >= FIRST_DETACHED_ID && branch.contains(definition.getKey()) == false) {
@@ -186,11 +194,8 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                         Locale.ROOT,
                         "Index version [%s] was removed. Builds that had it may have created indices with it, so it must stay and its id"
                             + " cannot be reused. To revert its change, keep this line and add a new index version, see REVERTING AN INDEX"
-                            + " VERSION in IndexVersions.java. If this change did not remove it, [%s] gained it after this change branched"
-                            + " off: merge [%s] into this change.",
-                        label(definition),
-                        target,
-                        target
+                            + " VERSION in IndexVersions.java.",
+                        label(definition)
                     )
                 );
             }
@@ -308,7 +313,7 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
 
     /**
      * Only ids the change adds or changes relative to {@code onTarget} must match main, so a rename on main does not fail every PR to a
-     * release branch until it is backported. Unchanged ids cannot be reused differently, since {@link #checkRemovedIds} keeps main's ids.
+     * release branch until it is backported. Unchanged ids are skipped even if main changed them in place: {@link #checkRemovedIds} only keeps main's ids present.
      * Ids before 8.11's format are exempt, as in {@link #checkRemovedIds}.
      */
     static List<String> checkAgainstMain(
@@ -373,10 +378,8 @@ public abstract class ValidateIndexVersionsTask extends DefaultTask {
                 );
             }
         }
-        // Compared with the kept ids rather than the target's, since the target may have ids the change lacks when the merge base is
-        // unknown and the target's head is used. checkRemovedIds reports those.
         List<Integer> added = branch.stream().filter(id -> id >= FIRST_DETACHED_ID && targetBase.contains(id) == false).sorted().toList();
-        int targetHighest = branch.stream().filter(targetBase::contains).max(Integer::compare).orElse(0);
+        int targetHighest = targetBase.stream().max(Integer::compare).orElse(0);
         if (added.isEmpty() == false && Collections.max(added) < targetHighest) {
             errors.add(
                 String.format(

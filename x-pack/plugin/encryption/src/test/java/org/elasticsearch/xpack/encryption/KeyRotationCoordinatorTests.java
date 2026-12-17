@@ -995,6 +995,17 @@ public class KeyRotationCoordinatorTests extends ESTestCase {
         );
     }
 
+    /** A rotation while the master holds no key would replace the keys the other nodes still hold with only the new one. */
+    public void testTickDoesNotRotateWhileMasterHoldsNoKey() {
+        long now = TimeValue.timeValueDays(30).millis() + 1;
+        ProjectEncryptionKeyMetadata degraded = ProjectEncryptionKeyMetadata.degraded("k1", PASSWORD_ID, NO_OP_ENCRYPTION, "no key");
+        setup(clusterStateWith(degraded, true), now, TimeValue.timeValueDays(30));
+
+        coordinator.tick();
+
+        verify(taskQueue, never()).submitTask(anyString(), any(), any());
+    }
+
     public void testTickDefersKeyLifecycleWhenHandlerApplyTaskSubmitted() {
         long generatedAt = 1_000_000_000L;
         long now = generatedAt + TimeValue.timeValueDays(30).millis() + 1;

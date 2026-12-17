@@ -871,6 +871,32 @@ public class ExpansionPlanTests extends ESTestCase {
         assertNullReasons(resolved);
     }
 
+    /** Children that share a struct are paired within their own list, and each is measured from its own list's element. */
+    public void testSharedStructsOfEachListOfAChain() {
+        String text = "message m { optional group items (LIST) { repeated group list { optional group element { "
+            + "optional group s { optional int64 a; optional int64 b; } "
+            + "optional group parts (LIST) { repeated group list { optional group element { "
+            + "optional group t { optional int64 c; optional int64 d; } } } } } } } }";
+        DatasetField s = DatasetField.struct("s", true, Map.of("a", value("a", DataType.LONG), "b", value("b", DataType.LONG)));
+        DatasetField t = DatasetField.struct("t", true, Map.of("c", value("c", DataType.LONG), "d", value("d", DataType.LONG)));
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(text), request("items", s, parts(t)), FILE).plan();
+        assertEquals(List.of(new ExpansionPlan.Step("items", 1, 3, true), new ExpansionPlan.Step("items.parts", 2, 6, true)), plan.steps());
+        assertEquals(
+            List.of("items.s.a", "items.s.b", "items.parts.t.c", "items.parts.t.d"),
+            plan.fields().stream().map(ExpansionPlan.Field::name).toList()
+        );
+        // The struct s is one level above the outer element, and t one above the inner one.
+        assertEquals(
+            List.of(new ExpansionPlan.SharedStruct("items.s", 0, 1, 4), new ExpansionPlan.SharedStruct("items.parts.t", 2, 3, 7)),
+            plan.sharedStructs()
+        );
+        assertEquals(List.of(4, 4, 7, 7), IntStream.range(0, 4).mapToObj(plan::structDefLevel).toList());
+        for (int slot = 0; slot < 4; slot++) {
+            ExpansionPlan.Step list = plan.steps().get(plan.fields().get(slot).step());
+            MissingElements.of(list, plan.structDefLevel(slot), new NoopCircuitBreaker("test")).close();
+        }
+    }
+
     public void testCountsTheInnerListWhenNoChildOfItIsRead() {
         String text = listInList(TAGS.replace("%s", "tags") + " optional int64 n;");
         ExpansionPlan plan = resolve(text, "items", value("x", DataType.LONG), parts());

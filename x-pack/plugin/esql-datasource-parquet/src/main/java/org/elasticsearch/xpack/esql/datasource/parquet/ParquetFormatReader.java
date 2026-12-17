@@ -134,6 +134,7 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -4672,9 +4673,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
         if (pushedExpressions != null) {
-            for (String name : pushedExpressions.predicateColumnNames()) {
+            for (String name : new TreeSet<>(pushedExpressions.predicateColumnNames())) {
                 if (expansion.covers(name)) {
-                    throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands it");
+                    throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands [" + list + "]");
                 }
             }
         }
@@ -4682,7 +4683,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
                 if (expansion.covers(column.toDotString())) {
                     throw new IllegalStateException(
-                        "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands it"
+                        "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands [" + list + "]"
                     );
                 }
             }
@@ -4690,7 +4691,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (dynamicThreshold != null) {
             String name = dynamicThreshold.columnName();
             if (expansion.covers(name)) {
-                throw new IllegalStateException("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it");
+                throw new IllegalStateException(
+                    "a sort's threshold on [" + name + "] cannot be pushed to a read that expands [" + list + "]"
+                );
             }
         }
     }

@@ -48,17 +48,18 @@ final class MissingElements implements Releasable {
     }
 
     static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
-        return of(plan, plan.elementDefLevel(), breaker);
+        return of(plan.innermost(), plan.elementDefLevel(), breaker);
     }
 
     /**
+     * @param list           the list the leaf is a child of
      * @param structDefLevel the definition level of the innermost struct of the element that the leaf shares with another
      *                       leaf read, or the element's when it shares none
      */
-    static MissingElements of(ExpansionPlan plan, int structDefLevel, CircuitBreaker breaker) {
+    static MissingElements of(ExpansionPlan.Step list, int structDefLevel, CircuitBreaker breaker) {
         // A null element is one level below an element; without null elements an entry without one has no list.
-        int listLevel = plan.innermost().elementOptional() ? plan.elementDefLevel() - 1 : plan.elementDefLevel();
-        return new MissingElements(plan.elementDefLevel(), listLevel, structDefLevel, breaker);
+        int listLevel = list.elementOptional() ? list.elementDefLevel() - 1 : list.elementDefLevel();
+        return new MissingElements(list.elementDefLevel(), listLevel, structDefLevel, breaker);
     }
 
     void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {

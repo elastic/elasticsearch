@@ -69,7 +69,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, plan.innermost().depth(), breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, plan.innermost().depth(), breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -125,7 +125,13 @@ final class ListExpander implements Releasable {
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan, plan.structDefLevel(slot), breaker));
+            super(
+                name,
+                info.descriptor(),
+                pages,
+                breaker,
+                MissingElements.of(plan.steps().get(plan.fields().get(slot).step()), plan.structDefLevel(slot), breaker)
+            );
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);

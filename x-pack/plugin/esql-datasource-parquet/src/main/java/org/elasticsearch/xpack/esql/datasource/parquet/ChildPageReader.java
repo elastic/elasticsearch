@@ -30,7 +30,7 @@ import java.util.ArrayDeque;
  * {@link PageColumnReader} can decode them. The repetition levels are taken out of each page and kept as one bit per entry:
  * whether it starts a row.
  * <p>
- * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the outer list, but
+ * A leaf of a list inside the element can only be used to count elements: its bits are one per entry of the list whose entries are the positions, but
  * its pages have one position per value of the inner list.
  */
 final class ChildPageReader implements PageReader, Releasable {
@@ -40,8 +40,6 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final ReadAheadPages pages;
     private final ColumnDescriptor descriptor;
-    private final String name;
-    private final String fileLocation;
     private final long totalLevels;
     private long levelsRead;
 
@@ -61,7 +59,6 @@ final class ChildPageReader implements PageReader, Releasable {
         PageReader pages,
         ColumnDescriptor descriptor,
         String name,
-        String fileLocation,
         int listDepth,
         CircuitBreaker breaker,
         MissingElements missing
@@ -69,8 +66,6 @@ final class ChildPageReader implements PageReader, Releasable {
         assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
         this.pages = ReadAheadPages.of(pages);
         this.descriptor = descriptor;
-        this.name = name;
-        this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
@@ -153,7 +148,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 default -> throw new IllegalArgumentException("Unexpected page type: " + page.getClass().getName());
             };
         } catch (IOException | IllegalArgumentException e) {
-            throw ParquetReadFailures.wrap(e, "Failed to read the levels of [" + name + "] in [" + fileLocation + "]");
+            throw ParquetReadFailures.wrap(e, "Failed to read the levels");
         }
     }
 
@@ -242,7 +237,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 return -1L >>> -count;
             }
         },
-        /** A level above 1 continues an element's inner list, and is no entry of the expanded one. */
+        /** A level above the list's depth continues an element's inner list, and is no entry of the expanded one. */
         AROUND_AN_INNER_LIST {
             @Override
             long word(Levels repetition, int index, int count) {

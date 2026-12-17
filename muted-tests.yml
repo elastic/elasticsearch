@@ -75,9 +75,6 @@ tests:
   - :x-pack:plugin:ml:internalClusterTest
   method: testDatafeedWithCcsRemoteUnavailable
   issue: https://github.com/elastic/elasticsearch/issues/150541
-- class: org.elasticsearch.xpack.eql.qa.ccs_rolling_upgrade.EqlCcsRollingUpgradeIT
-  method: testSequences
-  issue: https://github.com/elastic/elasticsearch/issues/150762
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Double test}
   issue: https://github.com/elastic/elasticsearch/issues/151793
@@ -159,11 +156,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUploadedCommitPrefetchNeverHitsIndexingNode
   issue: https://github.com/elastic/elasticsearch/issues/157813
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testMixedOperationsDuringSplit
-  issue: https://github.com/elastic/elasticsearch/issues/157847
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:generativeTests
@@ -189,11 +181,6 @@ tests:
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testMixedOperationsDuringSplitWithDisruption
-  issue: https://github.com/elastic/elasticsearch/issues/159143
 - class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:generativeTests
@@ -245,11 +232,6 @@ tests:
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   method: test {yaml=aggregations/terms/Basic test}
   issue: https://github.com/elastic/elasticsearch/issues/161650
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardDisruptionIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testReshardWithDisruption
-  issue: https://github.com/elastic/elasticsearch/issues/161494
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -373,16 +355,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsRemoteOnlyMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166258
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166260
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -461,6 +433,7 @@ tests:
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
+  - :qa:mixed-cluster:v9.5.9#yamlRestTest
   - :qa:mixed-cluster:v9.6.0#yamlRestTest
   - :qa:mixed-cluster:v9.6.1#yamlRestTest
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
@@ -547,28 +520,11 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyManualExecution
   issue: https://github.com/elastic/elasticsearch/issues/169983
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_expand.renameParentBeforeExpand}
-  issue: https://github.com/elastic/elasticsearch/issues/170044
-- class: org.elasticsearch.xpack.esql.CsvLoadAllUnmappedKeywordIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: test {csv-spec:nested_any.dropParentBeforeNestedAny}
-  issue: https://github.com/elastic/elasticsearch/issues/170050
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAsyncStopWhileParkedCompletesGracefullyWithout429
   issue: https://github.com/elastic/elasticsearch/issues/170158
-# The two ip entries below have no public issue here: the batch path does not yet support ip fields that index points.
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=true,*}"
-  issue: ""
-- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
-  method: "testBatchPathParitySingle {*type=ip,*field.index=absent,*index.index_disabled_by_default=false,*}"
-  issue: ""
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
@@ -595,10 +551,6 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
-- class: org.elasticsearch.escf.EscfEncoderMapTests
-  tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170276
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest
@@ -609,37 +561,11 @@ tests:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
   method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
   issue: https://github.com/elastic/elasticsearch/issues/168351
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testRequestFilterOnDatasetAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170367
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testExternalSourceWireCompatibilityInBothDirections
-  issue: https://github.com/elastic/elasticsearch/issues/170370
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterExternalSourceIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.9#javaRestTest
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#javaRestTest
-  method: testDatasetSchemaAcrossVersions
-  issue: https://github.com/elastic/elasticsearch/issues/170377
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testFanOutPagingHonorsCapChangeBetweenPages
-  issue: https://github.com/elastic/elasticsearch/issues/170474
 - class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
   tasks:
   - :x-pack:plugin:encryption:internalClusterTest
@@ -655,18 +581,23 @@ tests:
   - :x-pack:qa:rolling-upgrade:v9.7.0#yamlBwcTest
   method: test {upgradedNodes=3 yaml=upgraded_cluster/10_basic/Continue scroll after upgrade}
   issue: https://github.com/elastic/elasticsearch/issues/170505
-- class: org.elasticsearch.xpack.stateless.engine.SearchEngineTests
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
   tasks:
-  - :x-pack:plugin:stateless:test
-  method: testSegmentGenerationListenerNotLeakedOnConcurrentClose
-  issue: https://github.com/elastic/elasticsearch/issues/170510
-- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardIT
-  tasks:
-  - :x-pack:plugin:stateless:internalClusterTest
-  method: testCancellationOfSplitRightBeforeHandoff
-  issue: https://github.com/elastic/elasticsearch/issues/170524
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
+  issue: https://github.com/elastic/elasticsearch/issues/170644
 - class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
-  method: testLimitTenListsOnePage
-  issue: https://github.com/elastic/elasticsearch/issues/170527
+  method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
+  issue: https://github.com/elastic/elasticsearch/issues/170716
+- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
+  tasks:
+  - :x-pack:plugin:slm:javaRestTest
+  method: testStartStopStatus
+  issue: https://github.com/elastic/elasticsearch/issues/170740
+- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFirstErrorAbortsHangingSiblingSegmentStreams
+  issue: https://github.com/elastic/elasticsearch/issues/170784

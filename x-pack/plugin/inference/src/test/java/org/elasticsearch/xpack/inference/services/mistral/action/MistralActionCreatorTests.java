@@ -47,7 +47,6 @@ import static org.elasticsearch.xpack.inference.external.http.Utils.entityAsMap;
 import static org.elasticsearch.xpack.inference.external.http.Utils.getUrl;
 import static org.elasticsearch.xpack.inference.external.http.retry.RetrySettingsTests.buildSettingsWithRetryFields;
 import static org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests.createSender;
-import static org.elasticsearch.xpack.inference.external.unified.UnifiedChatCompletionRequestEntity.NUMBER_OF_RETURNED_CHOICES_FIELD;
 import static org.elasticsearch.xpack.inference.logging.ThrottlerManagerTests.mockThrottlerManager;
 import static org.elasticsearch.xpack.inference.services.ServiceComponentsTests.createWithEmptySettings;
 import static org.hamcrest.Matchers.equalTo;
@@ -222,10 +221,9 @@ public class MistralActionCreatorTests extends ESTestCase {
         assertThat(webServer.requests().get(0).getHeader(HttpHeaders.AUTHORIZATION), equalTo("Bearer " + TEST_API_KEY));
 
         var requestMap = entityAsMap(webServer.requests().get(0).getBody());
-        assertThat(requestMap.size(), is(4));
+        assertThat(requestMap.size(), is(3));
         assertThat(requestMap.get(MESSAGES_FIELD), is(List.of(Map.of("role", "user", "content", TEST_CHAT_COMPLETION_INPUT))));
         assertThat(requestMap.get(MistralConstants.MODEL_FIELD), is(TEST_COMPLETION_MODEL_ID));
-        assertThat(requestMap.get(NUMBER_OF_RETURNED_CHOICES_FIELD), is(1));
         assertThat(requestMap.get(UnifiedChatCompletionRequestEntity.STREAM_FIELD), is(false));
     }
 }

@@ -339,6 +339,45 @@ public abstract sealed class StringColumnReader implements ColumnPrefetcher.Colu
         SummaryFormat.read(summary, inputs, source, size, terms, counts);
     }
 
+    /**
+     * The dictionary's terms in byte order for bisection, or null without a dictionary; escaped values are absent.
+     * Each call opens a fresh single-threaded reader whose terms are valid until its next read; reuse one per scan.
+     */
+    public ValueStream.Reader dictionaryTerms() throws IOException {
+        return null;
+    }
+
+    /**
+     * The summary's own terms in byte order, or null if none (including when the summary is the dictionary, see
+     * {@link #dictionaryTerms}). Only frequent terms are kept, so rare values may be missing.
+     * Each call opens a fresh single-threaded reader whose terms are valid until its next read, as for
+     * {@link #dictionaryTerms}, so a caller merging the two lists holds terms from both readers.
+     */
+    public ValueStream.Reader summaryTerms() throws IOException {
+        final StringColumnMetadata.Summary summary = meta.summary();
+        if (summary == null || summary.terms() == null) {
+            return null;
+        }
+        return summary.terms().open(inputs);
+    }
+
+    /**
+     * Whether {@link #dictionaryTerms} and {@link #summaryTerms} together name every non-null value (they may overlap).
+     * True if a dictionary names every value, there are no non-null values, or the summary's counts were recorded as
+     * adding up to the non-null values. False means "not proven", not that a value is missing; it is also what a column
+     * written before the format recorded the proof reports for its summary.
+     */
+    public boolean namesEveryValue() {
+        if (hasDictionary() && escapeCount() == 0) {
+            return true;
+        }
+        if (meta.numValues() - meta.numNullSlots() == 0) {
+            return true;
+        }
+        final StringColumnMetadata.Summary summary = meta.summary();
+        return summary != null && summary.hasTerms() && summary.countsEveryValue();
+    }
+
     /** What a summary that stored no terms of its own is read from, which only a dictionary column has. */
     protected ValueStream.Reader summarisedTerms() {
         return null;

@@ -180,7 +180,8 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                         recorded.countsOffset(),
                         recorded.countsLength(),
                         recorded.numValues(),
-                        BestCoverage.UNKNOWN
+                        BestCoverage.UNKNOWN,
+                        recorded.countsEveryValue()
                     )
                 );
                 final StringColumnMetadata read = roundTrip(metadataWithUnknownBound, docValues.length);
@@ -194,6 +195,33 @@ public class StringColumnMetadataTests extends ColumnarStringTestCase {
                     "and an unknown bound rules no later dictionary out",
                     StringColumnOptions.DEFAULT_DICTIONARY.rulesOut(read.summary().bestCoverage())
                 );
+            }
+        );
+    }
+
+    /** The proof a summary records is written from {@link FormatVersion#VERSION_SUMMARY_COUNTS_EVERY_VALUE}, and unknown before it. */
+    public void testTheSummaryProofIsRecordedFromTheVersionThatAddedIt() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("value-" + (d / 2));
+        }
+        withColumn(
+            docValues,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            new DictionaryPolicy(64, 0.5, 0.2),
+            (m, r) -> {
+                assertTrue("a summary of every term counts every value", m.summary().countsEveryValue());
+                final FormatVersion recording = FormatVersion.VERSION_SUMMARY_COUNTS_EVERY_VALUE;
+                assertTrue(roundTrip(m, docValues.length, recording).summary().countsEveryValue());
+                for (int v = FormatVersion.BASELINE.version(); v < recording.version(); v++) {
+                    final FormatVersion older = new FormatVersion(v);
+                    assertFalse(
+                        "version " + v + " has no room for the proof",
+                        roundTrip(m, docValues.length, older).summary().countsEveryValue()
+                    );
+                }
             }
         );
     }

@@ -42,7 +42,7 @@ final class SummaryFormat {
         final IndexOutput data = outputs.data();
         final int size = vocabulary.summarySize();
         if (size == 0) {
-            return new StringColumnMetadata.Summary(null, 0, 0, numValues, vocabulary.bestCoverage());
+            return new StringColumnMetadata.Summary(null, 0, 0, numValues, vocabulary.bestCoverage(), numValues == 0);
         }
         ValueStream.Metadata terms = null;
         if (dictionaryHoldsTheTerms == false) {
@@ -61,15 +61,20 @@ final class SummaryFormat {
             terms = writer.finish();
         }
         final long countsOffset = data.getFilePointer();
+        long counted = 0;
         for (int ordinal = 0; ordinal < size; ordinal++) {
-            data.writeVLong(vocabulary.summaryCountOf(ordinal));
+            final long count = vocabulary.summaryCountOf(ordinal);
+            data.writeVLong(count);
+            counted += count;
         }
         return new StringColumnMetadata.Summary(
             terms,
             countsOffset,
             data.getFilePointer() - countsOffset,
             numValues,
-            vocabulary.bestCoverage()
+            vocabulary.bestCoverage(),
+            // The counts are lower bounds, so where they add up to the values each one is exactly its term's.
+            counted == numValues
         );
     }
 

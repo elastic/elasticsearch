@@ -38,12 +38,14 @@ import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.string.SummaryPolicy;
+import org.elasticsearch.columnar.string.ValueStream;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -172,6 +174,192 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
             flushSegments(dir, segments, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
             forceMerge(dir, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
             assertEquals("everything the inputs held", List.of("head", "shared", "tail0", "tail1"), summaryTerms(dir));
+        }
+    }
+
+    // NOTE: a merged summary's counts are its inputs' counts added together, not a recount of the values, so they can
+    // fall short of the values the column holds. namesEveryValue proves completeness only where they add up exactly, and
+    // a merge must never turn a column with a truncated summary into one that looks proven.
+    public void testMergedPlainColumnWithTruncatedSummariesDoesNotNameEveryValue() throws IOException {
+        // A dictionary of 64 bytes cannot hold what the summaries record, so the merge settles from them, not the values.
+        final DictionaryPolicy noDictionary = new DictionaryPolicy(64, 0.5, StringColumnOptions.DEFAULT_DICTIONARY.maxShareOfColumn());
+        final SummaryPolicy cap = SummaryPolicy.sized(between(64, 512));
+        try (Directory dir = newDirectory()) {
+            flushSegments(dir, unreachableSegments(3, 2_000), noDictionary, cap);
+            assertEquals(MergedVocabulary.Source.SUMMARY_REFUSAL, settledBy(dir, noDictionary, cap));
+            forceMerge(dir, noDictionary, cap);
+            withMergedColumn(dir, column -> {
+                assertFalse("plain, so nothing is named by a dictionary", column.hasDictionary());
+                assertTrue("the merged column still records terms for the next merge", column.hasSummaryTerms());
+                assertFalse("but they are not every value", column.namesEveryValue());
+            });
+        }
+    }
+
+    public void testMergedEscapingColumnWithTruncatedSummariesDoesNotNameEveryValue() throws IOException {
+        final SummaryPolicy cap = SummaryPolicy.sized(between(64, 128));
+        final List<List<String>> segments = new ArrayList<>();
+        for (int segment = 0; segment < 3; segment++) {
+            final List<String> values = new ArrayList<>(repeated(STEADY_HEAD_TERM, 1_000));
+            for (int i = 0; i < 50; i++) {
+                values.add(identifier(segment * 50 + i));
+            }
+            segments.add(values);
+        }
+        try (Directory dir = newDirectory()) {
+            flushSegments(dir, segments, StringColumnOptions.DEFAULT_DICTIONARY, cap);
+            forceMerge(dir, StringColumnOptions.DEFAULT_DICTIONARY, cap);
+            withMergedColumn(dir, column -> {
+                assertTrue("a dictionary names the head", column.hasDictionary());
+                assertThat("and the identifiers escape it", column.escapeCount(), greaterThan(0L));
+                assertTrue("the merged column still records terms for the next merge", column.hasSummaryTerms());
+                assertFalse("but the identifiers the summary dropped leave its counts short", column.namesEveryValue());
+            });
+        }
+    }
+
+    /**
+     * Whatever the lists name are values the column holds, and where the column says they name every value they do. Checked
+     * on each segment as flushed and on the column a merge writes from them.
+     */
+    public void testTheTermListsAgreeWithTheStoredValues() throws IOException {
+        final DictionaryPolicy dictionaryPolicy = randomFrom(
+            StringColumnOptions.DEFAULT_DICTIONARY,
+            new DictionaryPolicy(64, 0.5, 1.0),
+            new DictionaryPolicy(1, 0.5, 0.2),
+            new DictionaryPolicy(1 << 16, 0.5, 1.0)
+        );
+        final SummaryPolicy summaryPolicy = randomFrom(StringColumnOptions.DEFAULT_SUMMARY, SummaryPolicy.sized(between(64, 4_000)));
+        try (Directory dir = newDirectory()) {
+            flushSegments(dir, randomSegments(), dictionaryPolicy, summaryPolicy);
+            assertTermListsAgree(dir, true);
+            forceMerge(dir, dictionaryPolicy, summaryPolicy);
+            assertTermListsAgree(dir, true);
+        }
+    }
+
+    /**
+     * A merge that reads deletions rebuilds the column from the live values, and one that does not may name a deleted term,
+     * so only the proof is checked: when the column claims to name every value, it does.
+     */
+    public void testTheTermListsStillNameEveryValueAfterDeletions() throws IOException {
+        final DictionaryPolicy dictionaryPolicy = randomFrom(
+            StringColumnOptions.DEFAULT_DICTIONARY,
+            new DictionaryPolicy(64, 0.5, 1.0),
+            new DictionaryPolicy(1 << 16, 0.5, 1.0)
+        );
+        final SummaryPolicy summaryPolicy = StringColumnOptions.DEFAULT_SUMMARY;
+        final List<List<String>> segments = randomSegments();
+        for (List<String> values : segments) {
+            for (int i = 0; i < values.size(); i += between(2, 9)) {
+                values.set(i, "tail-" + values.get(i));
+            }
+        }
+        try (Directory dir = newDirectory()) {
+            flushMarked(dir, segments, dictionaryPolicy, summaryPolicy);
+            deleteTails(dir, dictionaryPolicy, summaryPolicy);
+            assertTermListsAgree(dir, false);
+            forceMerge(dir, dictionaryPolicy, summaryPolicy);
+            assertTermListsAgree(dir, false);
+        }
+    }
+
+    private List<List<String>> randomSegments() {
+        final int vocabulary = between(1, 400);
+        final List<List<String>> segments = new ArrayList<>();
+        for (int segment = between(1, 4); segment > 0; segment--) {
+            final List<String> values = new ArrayList<>();
+            for (int i = between(1, 1_500); i > 0; i--) {
+                // Skewed, so a head repeats enough to earn a dictionary and a tail escapes it.
+                final int rank = (int) (vocabulary * Math.pow(random().nextDouble(), 3));
+                values.add(identifier(rank));
+            }
+            segments.add(values);
+        }
+        return segments;
+    }
+
+    private static void assertTermListsAgree(Directory dir, boolean namedTermsAreValues) throws IOException {
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+            for (LeafReaderContext leaf : reader.leaves()) {
+                final StringColumnReader column = stringColumn(leaf.reader());
+                final Set<String> actual = new HashSet<>();
+                for (long address = 0; address < column.numValues(); address++) {
+                    final BytesRef value = column.valueAt(address);
+                    if (value != null) {
+                        actual.add(value.utf8ToString());
+                    }
+                }
+                final Set<String> named = new HashSet<>();
+                for (ValueStream.Reader list : new ValueStream.Reader[] { column.dictionaryTerms(), column.summaryTerms() }) {
+                    if (list != null) {
+                        final BytesRef term = new BytesRef();
+                        for (long i = 0; i < list.numValues(); i++) {
+                            list.get(i, term);
+                            named.add(term.utf8ToString());
+                        }
+                    }
+                }
+                if (namedTermsAreValues) {
+                    assertTrue("every named term is a stored value", actual.containsAll(named));
+                }
+                if (column.namesEveryValue()) {
+                    assertTrue("a column that names every value leaves none out", named.containsAll(actual));
+                }
+            }
+        }
+    }
+
+    // NOTE: the union names every value between its inputs' dictionaries, so a merge that takes it proves completeness
+    // without any summary to add up.
+    public void testMergedUnionOfCompleteDictionariesNamesEveryValueWithNoSummary() throws IOException {
+        final DictionaryPolicy policy = new DictionaryPolicy(64, 0.5, 1.0);
+        final List<String> segment = repeated("head", 100);
+        segment.addAll(repeated("tail", 50));
+        try (Directory dir = newDirectory()) {
+            flushSegments(dir, List.of(segment, segment), policy, SummaryPolicy.NONE);
+            assertEquals(MergedVocabulary.Source.DICTIONARY_UNION, settledBy(dir, policy, SummaryPolicy.NONE));
+            forceMerge(dir, policy, SummaryPolicy.NONE);
+            withMergedColumn(dir, column -> {
+                assertTrue(column.hasDictionary());
+                assertEquals("no escapes, so a dictionary is the whole proof", 0L, column.escapeCount());
+                assertFalse("and there is no summary", column.hasSummary());
+                assertTrue(column.namesEveryValue());
+            });
+        }
+    }
+
+    public void testMergedPlainColumnWithCompleteSummariesNamesEveryValue() throws IOException {
+        final DictionaryPolicy noDictionary = new DictionaryPolicy(1024, 0.5, StringColumnOptions.DEFAULT_DICTIONARY.maxShareOfColumn());
+        try (Directory dir = newDirectory()) {
+            final SummaryPolicy roomy = SummaryPolicy.sized(1 << 20);
+            // NOTE: each term twice, as a merge keeps a term seen once only up to a small tail quota of its own.
+            final List<List<String>> segments = new ArrayList<>();
+            for (List<String> once : unreachableSegments(3, 200)) {
+                final List<String> twice = new ArrayList<>(once);
+                twice.addAll(once);
+                segments.add(twice);
+            }
+            flushSegments(dir, segments, noDictionary, roomy);
+            forceMerge(dir, noDictionary, roomy);
+            withMergedColumn(dir, column -> {
+                assertFalse("plain, so nothing is named by a dictionary", column.hasDictionary());
+                assertTrue("the summary holds the terms", column.hasSummaryTerms());
+                assertTrue("and its summed counts cover every value", column.namesEveryValue());
+            });
+        }
+    }
+
+    public void testMergedEscapingColumnWithCompleteSummariesNamesEveryValue() throws IOException {
+        try (Directory dir = newDirectory()) {
+            flushSegments(dir, headAndOneTailPerSegment(3), StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
+            forceMerge(dir, StringColumnOptions.DEFAULT_DICTIONARY, StringColumnOptions.DEFAULT_SUMMARY);
+            withMergedColumn(dir, column -> {
+                assertTrue("a dictionary names the head", column.hasDictionary());
+                assertThat("and the tails escape it", column.escapeCount(), greaterThan(0L));
+                assertTrue("the summary names the tails", column.hasSummaryTerms());
+                assertTrue("and its summed counts cover every value", column.namesEveryValue());
+            });
         }
     }
 
@@ -393,8 +581,12 @@ public class StringColumnMergeVocabularyTests extends ESTestCase {
     }
 
     private static List<List<String>> unreachableSegments(int termsPerSegment) {
-        final List<List<String>> segments = new ArrayList<>(SEGMENTS);
-        for (int segment = 0; segment < SEGMENTS; segment++) {
+        return unreachableSegments(SEGMENTS, termsPerSegment);
+    }
+
+    private static List<List<String>> unreachableSegments(int segmentCount, int termsPerSegment) {
+        final List<List<String>> segments = new ArrayList<>(segmentCount);
+        for (int segment = 0; segment < segmentCount; segment++) {
             final List<String> values = new ArrayList<>(termsPerSegment);
             for (int i = 0; i < termsPerSegment; i++) {
                 values.add(identifier(segment * termsPerSegment + i));

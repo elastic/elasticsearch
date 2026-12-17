@@ -620,6 +620,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         final Map<IndexVersion, FormatVersion> formats = Map.of(
             IndexVersion.current(),
             FormatVersion.CURRENT,
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
             IndexVersions.COLUMNAR_NO_NULL_SLOTS,
             FormatVersion.VERSION_NO_NULL_SLOTS,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_NO_NULL_SLOTS),

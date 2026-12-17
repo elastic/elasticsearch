@@ -80,8 +80,15 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
+    /**
+     * A string column's summary records whether its counts add up to the non-null values it was taken over, which is what
+     * proves that its terms, with the dictionary's, name every value. Metadata of an older version has no such byte, and
+     * a summary read from it is reported as not proven.
+     */
+    public static final FormatVersion VERSION_SUMMARY_COUNTS_EVERY_VALUE = new FormatVersion(5);
+
     /** The layout a new segment is written in. */
-    public static final FormatVersion CURRENT = VERSION_MEMBERSHIP_FILTER;
+    public static final FormatVersion CURRENT = VERSION_SUMMARY_COUNTS_EVERY_VALUE;
 
     public FormatVersion {
         if (version < 0) {

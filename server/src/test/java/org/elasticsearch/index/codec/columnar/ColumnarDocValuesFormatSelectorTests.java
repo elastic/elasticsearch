@@ -93,11 +93,27 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
                 IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, beforeFilter)
             )
         );
-        assertEquals(FormatVersion.CURRENT, ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER));
+        assertEquals(
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        assertEquals(
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
+            ColumnarDocValuesFormatSelector.writeVersion(
+                IndexVersionUtils.randomVersionBetween(
+                    IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE)
+                )
+            )
+        );
+        assertEquals(
+            FormatVersion.CURRENT,
+            ColumnarDocValuesFormatSelector.writeVersion(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE)
+        );
         assertEquals(
             FormatVersion.CURRENT,
             ColumnarDocValuesFormatSelector.writeVersion(
-                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_SUMMARY_COUNTS_EVERY_VALUE, IndexVersion.current())
             )
         );
     }

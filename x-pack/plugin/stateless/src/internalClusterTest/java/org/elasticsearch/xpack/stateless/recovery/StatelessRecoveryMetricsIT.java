@@ -465,6 +465,22 @@ public class StatelessRecoveryMetricsIT extends AbstractStatelessPluginIntegTest
             readBytes = metric.getLong() > 0;
             assertRecoveryMetricAttributes(metric, false);
         }
+        {
+            var metric = getSingleRecordedMetric(
+                plugin::getLongCounterMeasurement,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC
+            );
+            assertThat(metric.getLong(), equalTo(0L));
+            assertRecoveryMetricAttributes(metric, false);
+        }
+        {
+            var metric = getSingleRecordedMetric(
+                plugin::getLongCounterMeasurement,
+                StatelessSearchNodeRecoveryMetricsCollector.RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC
+            );
+            assertThat(metric.getLong(), equalTo(0L));
+            assertRecoveryMetricAttributes(metric, false);
+        }
         assertThat("No bytes read or warmed from indexing", warmedBytes || readBytes, equalTo(true));
     }
 

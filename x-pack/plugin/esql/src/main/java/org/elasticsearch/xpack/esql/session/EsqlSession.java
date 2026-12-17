@@ -2973,6 +2973,7 @@ public class EsqlSession {
             specsRequiringStats,
             specsReadingNoRows,
             folderRanges.isEmpty() ? null : folderRanges,
+            configuration.pragmas().externalPagedReducers(),
             listener.map(result::withExternalSourceResolution)
         );
     }

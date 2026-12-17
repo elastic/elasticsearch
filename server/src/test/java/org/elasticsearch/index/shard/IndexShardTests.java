@@ -27,6 +27,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
 import org.elasticsearch.ElasticsearchException;
@@ -123,6 +124,7 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
@@ -286,6 +288,21 @@ public class IndexShardTests extends IndexShardTestCase {
             shardStateMetadata = load(logger, env.availableShardPaths(id));
             assertEquals(shardStateMetadata, state3);
             assertEquals("fooUUID", state3.indexUUID);
+        }
+    }
+
+    public void testSegmentStatsIncludeShardCodecStateOnce() throws Exception {
+        IndexShard shard = newStartedShard();
+        try {
+            var directory = shard.store().directory();
+            long before = shard.segmentStats(false, false).getCodecMemoryInBytes();
+            ShardCodecStateDirectory.getOrCreate(directory, Accountable.class, () -> () -> 1024L);
+            long expected = ShardCodecStateDirectory.ramBytesUsed(directory);
+            assertTrue(expected >= before + 1024);
+            assertEquals(expected, shard.segmentStats(false, false).getCodecMemoryInBytes());
+            assertEquals(expected, shard.segmentStats(true, true).getCodecMemoryInBytes());
+        } finally {
+            closeShards(shard);
         }
     }
 

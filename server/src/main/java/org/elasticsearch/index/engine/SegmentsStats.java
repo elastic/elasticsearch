@@ -9,6 +9,7 @@
 
 package org.elasticsearch.index.engine;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -26,11 +27,14 @@ import java.util.Objects;
 
 public class SegmentsStats implements Writeable, ToXContentFragment {
 
+    public static final TransportVersion SEGMENTS_CODEC_MEMORY = TransportVersion.fromName("segments_codec_memory");
+
     private long count;
     private long indexWriterMemoryInBytes;
     private long versionMapMemoryInBytes;
     private long maxUnsafeAutoIdTimestamp = Long.MIN_VALUE;
     private long bitsetMemoryInBytes;
+    private long codecMemoryInBytes;
     private final Map<String, FileStats> files;
 
     public SegmentsStats() {
@@ -44,6 +48,9 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         bitsetMemoryInBytes = in.readLong();
         maxUnsafeAutoIdTimestamp = in.readLong();
         files = in.readMapValues(FileStats::new, FileStats::getExt);
+        if (in.getTransportVersion().supports(SEGMENTS_CODEC_MEMORY)) {
+            codecMemoryInBytes = in.readVLong();
+        }
     }
 
     public void add(long count) {
@@ -66,6 +73,11 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         this.bitsetMemoryInBytes += bitsetMemoryInBytes;
     }
 
+    /** Adds the heap held by codec state, including projections shared across segments. */
+    public void addCodecMemoryInBytes(long bytes) {
+        codecMemoryInBytes += bytes;
+    }
+
     public void addFiles(Map<String, FileStats> newFiles) {
         newFiles.forEach((k, v) -> files.merge(k, v, FileStats::merge));
     }
@@ -79,6 +91,7 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         addIndexWriterMemoryInBytes(mergeStats.indexWriterMemoryInBytes);
         addVersionMapMemoryInBytes(mergeStats.versionMapMemoryInBytes);
         addBitsetMemoryInBytes(mergeStats.bitsetMemoryInBytes);
+        addCodecMemoryInBytes(mergeStats.codecMemoryInBytes);
         addFiles(mergeStats.files);
     }
 
@@ -123,6 +136,18 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
     }
 
     /**
+     * Estimated heap used by shard codec state and loaded query projections, in bytes. Shards sharing the same
+     * projection on a node each report an equal share of its size, rounded down to whole bytes.
+     */
+    public long getCodecMemoryInBytes() {
+        return codecMemoryInBytes;
+    }
+
+    public ByteSizeValue getCodecMemory() {
+        return ByteSizeValue.ofBytes(codecMemoryInBytes);
+    }
+
+    /**
      * Returns a mapping of file extension to statistics about files of that type.
      *
      * Note: This should only be used by tests.
@@ -153,6 +178,7 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         builder.humanReadableField(Fields.INDEX_WRITER_MEMORY_IN_BYTES, Fields.INDEX_WRITER_MEMORY, getIndexWriterMemory());
         builder.humanReadableField(Fields.VERSION_MAP_MEMORY_IN_BYTES, Fields.VERSION_MAP_MEMORY, getVersionMapMemory());
         builder.humanReadableField(Fields.FIXED_BIT_SET_MEMORY_IN_BYTES, Fields.FIXED_BIT_SET, getBitsetMemory());
+        builder.humanReadableField(Fields.CODEC_MEMORY_IN_BYTES, Fields.CODEC_MEMORY, getCodecMemory());
         builder.field(Fields.MAX_UNSAFE_AUTO_ID_TIMESTAMP, maxUnsafeAutoIdTimestamp);
         builder.startObject(Fields.FILE_SIZES);
         for (Map.Entry<String, FileStats> entry : files.entrySet()) {
@@ -173,12 +199,21 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
             && versionMapMemoryInBytes == that.versionMapMemoryInBytes
             && maxUnsafeAutoIdTimestamp == that.maxUnsafeAutoIdTimestamp
             && bitsetMemoryInBytes == that.bitsetMemoryInBytes
+            && codecMemoryInBytes == that.codecMemoryInBytes
             && Objects.equals(files, that.files);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(count, indexWriterMemoryInBytes, versionMapMemoryInBytes, maxUnsafeAutoIdTimestamp, bitsetMemoryInBytes, files);
+        return Objects.hash(
+            count,
+            indexWriterMemoryInBytes,
+            versionMapMemoryInBytes,
+            maxUnsafeAutoIdTimestamp,
+            bitsetMemoryInBytes,
+            codecMemoryInBytes,
+            files
+        );
     }
 
     static final class Fields {
@@ -205,6 +240,8 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         static final String MAX_UNSAFE_AUTO_ID_TIMESTAMP = "max_unsafe_auto_id_timestamp";
         static final String FIXED_BIT_SET = "fixed_bit_set";
         static final String FIXED_BIT_SET_MEMORY_IN_BYTES = "fixed_bit_set_memory_in_bytes";
+        static final String CODEC_MEMORY = "codec_memory";
+        static final String CODEC_MEMORY_IN_BYTES = "codec_memory_in_bytes";
         static final String FILE_SIZES = "file_sizes";
     }
 
@@ -217,6 +254,9 @@ public class SegmentsStats implements Writeable, ToXContentFragment {
         out.writeLong(maxUnsafeAutoIdTimestamp);
 
         out.writeCollection(files.values());
+        if (out.getTransportVersion().supports(SEGMENTS_CODEC_MEMORY)) {
+            out.writeVLong(codecMemoryInBytes);
+        }
     }
 
     public void clearFiles() {

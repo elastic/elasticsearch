@@ -81,6 +81,12 @@ public final class ShardCodecStateDirectory extends DelegatingByteSizeDirectory 
         return type.cast(stateDirectory.states.computeIfAbsent(type, k -> Objects.requireNonNull(factory.get())));
     }
 
+    /** Returns the heap held by this shard's codecs, or zero for a directory without shard state. */
+    public static long ramBytesUsed(Directory directory) {
+        ShardCodecStateDirectory stateDirectory = unwrap(directory, ShardCodecStateDirectory.class);
+        return stateDirectory == null ? 0L : stateDirectory.ramBytesUsed();
+    }
+
     @Override
     public long ramBytesUsed() {
         long ramBytesUsed = BASE_RAM_BYTES_USED;

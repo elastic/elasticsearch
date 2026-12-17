@@ -295,11 +295,7 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         for (Expression conjunct : nested) {
             if (kept.contains(conjunct)) {
                 throw new IllegalArgumentException(
-                    "NESTED_ANY over ["
-                        + pathOf(conjunct)
-                        + "] cannot be pushed to the ["
-                        + externalExec.sourceType()
-                        + "] source, and nothing else evaluates it over a dataset"
+                    "NESTED_ANY over [" + pathOf(conjunct) + "] cannot be pushed to the [" + externalExec.sourceType() + "] source"
                 );
             }
         }
@@ -312,11 +308,11 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // A filter does not carry a predicate it was not given, so the count has to reach the number dropped.
         if (nestedPredicateCount(plannedSource(planned)) < nested.size()) {
             throw new IllegalArgumentException(
-                "NESTED_ANY over ["
-                    + pathOf(nested.getFirst())
-                    + "] left the plan without reaching the ["
+                "the ["
                     + externalExec.sourceType()
-                    + "] source"
+                    + "] pushdown dropped NESTED_ANY over ["
+                    + pathOf(nested.getFirst())
+                    + "] from the plan without putting it on its filter"
             );
         }
     }

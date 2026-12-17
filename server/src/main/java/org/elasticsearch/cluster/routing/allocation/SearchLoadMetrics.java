@@ -210,7 +210,7 @@ public class SearchLoadMetrics {
                 if (perShardDemands.containsKey(shardId) == false) {
                     shardsMissingDemand.add(shardId);
                 }
-                final SearchCopyDemand share = RoutingAllocation.perReplicaDemand(metadata, perShardDemands, shardId);
+                final SearchCopyDemand share = SearchCopyDemand.perReplicaDemand(metadata, perShardDemands, shardId);
                 nodeDeflection.addAllocatedShare(share);
                 final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(routingNode.nodeId(), shardId));
                 if (measured == null) {

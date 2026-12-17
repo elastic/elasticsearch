@@ -518,10 +518,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * Binds a predicate over the elements of a dataset's list column. Each name it reads must be a field of the elements of one
      * column, and a value: a struct, a list or a map is not.
      * <p>
-     * TODO (one path): Nothing here is about a dataset but the types: the column is asked whether it can be expanded and for
-     * its child fields, which every {@link NestedAttribute} answers. Take a {@link NestedAttribute} here, with one question in
-     * place of {@link DatasetField.Kind#VALUE} for whether a child is a value. The path of the predicate is then the column's
-     * field path, which for a list below an element is not the field's own name.
+     * TODO (one path): Nothing here is about a dataset but the types. Take a {@link NestedAttribute} here, and ask its
+     * {@code ChildTypes} for the type of each name the predicate reads, so that the same binding also serves a column whose
+     * children cannot be listed, as those of {@code flattened} and of a map are. The child fields are for
+     * {@code NESTED_EXPAND}, which needs all of them. {@code ChildTypes} cannot yet tell a struct from a path that does not
+     * exist, nor say that a child is a list, a map, or a path two fields share, and this binding asks all three. The path of
+     * the predicate is then the column's field path, which for a list below an element is not the field's own name.
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();

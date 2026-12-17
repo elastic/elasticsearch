@@ -1897,7 +1897,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 awaitQuietly(capChanged.get());
             }
         });
-        ExecutorService io = Executors.newFixedThreadPool(2);
+        ExecutorService io = Executors.newFixedThreadPool(4);
         try (StorageProviderRegistry registry = registry(harness, startup)) {
             FileSplitProvider provider = new FileSplitProvider(
                 FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,

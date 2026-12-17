@@ -101,6 +101,41 @@ public class OtelSdkExportTracerSupplierTests extends ESTestCase {
         }
     }
 
+    /** Updates made before SDK initialization and after it must reach the same tracer. */
+    public void testSampleRateUpdates() {
+        Settings settings = Settings.builder()
+            .put(OtelSdkSettings.TELEMETRY_EXPORT_ENDPOINT.getKey(), "http://127.0.0.1:9")
+            .put(OtelSdkSettings.TELEMETRY_EXPORT_SEND_TIMEOUT.getKey(), "200ms")
+            .put(OtelSdkSettings.TELEMETRY_EXPORT_INTERVAL.getKey(), "300ms")
+            .put(OtelSdkSettings.TELEMETRY_TRACING_SAMPLE_RATE.getKey(), 1.0)
+            .build();
+        try (var supplier = new OtelSdkExportTracerSupplier(settings, MeterProvider::noop)) {
+            supplier.setSampleRate(0.0);
+            var tracer = supplier.get().getTracer("test");
+            var dropped = tracer.spanBuilder("dropped").setNoParent().startSpan();
+            assertFalse(dropped.getSpanContext().isSampled());
+            dropped.end();
+
+            supplier.setSampleRate(1.0);
+            var root = tracer.spanBuilder("root").setNoParent().startSpan();
+            try {
+                assertTrue(root.getSpanContext().isSampled());
+                assertThat(root.getSpanContext().getTraceState().get("ot"), equalTo("p:0"));
+                supplier.setSampleRate(0.0);
+                try (var scope = root.makeCurrent()) {
+                    var child = tracer.spanBuilder("child").startSpan();
+                    assertTrue(child.getSpanContext().isSampled());
+                    child.end();
+                }
+                var nextRoot = tracer.spanBuilder("next").setNoParent().startSpan();
+                assertFalse(nextRoot.getSpanContext().isSampled());
+                nextRoot.end();
+            } finally {
+                root.end();
+            }
+        }
+    }
+
     public void testSampledRootSpanCarriesLegacyOtTracestate() {
         Settings settings = Settings.builder()
             .put(OtelSdkSettings.TELEMETRY_EXPORT_ENDPOINT.getKey(), "http://127.0.0.1:9")

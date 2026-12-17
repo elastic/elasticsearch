@@ -212,6 +212,7 @@ public final class OtelSdkSettings {
         "telemetry.tracing.sample_rate",
         settings -> settings.get("telemetry.agent.transaction_sample_rate", "0.001"),
         s -> Setting.parseDouble(s, 0.0, 1.0, "telemetry.tracing.sample_rate", false),
+        OperatorDynamic,
         NodeScope
     );
 

@@ -31,12 +31,22 @@ import java.util.Objects;
  */
 final class ElasticTracestateSampler implements Sampler {
 
-    private final Sampler delegate;
-    private final String localRootOt;
+    // Publish the sampling decision policy and its tracestate together so a concurrent update cannot mix rates.
+    // TODO: emit the modern th: tracestate instead of ot=p: once exporting to EDOT gateway
+    private record Policy(Sampler delegate, String localRootOt) {
+        Policy(double sampleRate) {
+            this(Sampler.parentBased(Sampler.traceIdRatioBased(sampleRate)), sampleRate > 0 ? pValueForRate(sampleRate) : null);
+        }
+    }
+
+    private volatile Policy policy;
 
     ElasticTracestateSampler(double sampleRate) {
-        this.delegate = Sampler.parentBased(Sampler.traceIdRatioBased(sampleRate));
-        this.localRootOt = sampleRate > 0 ? pValueForRate(sampleRate) : null;
+        policy = new Policy(sampleRate);
+    }
+
+    void setSampleRate(double sampleRate) {
+        policy = new Policy(sampleRate);
     }
 
     @Override
@@ -48,15 +58,16 @@ final class ElasticTracestateSampler implements Sampler {
         Attributes attributes,
         List<LinkData> parentLinks
     ) {
-        SamplingResult result = delegate.shouldSample(parentContext, traceId, name, spanKind, attributes, parentLinks);
+        Policy current = policy;
+        SamplingResult result = current.delegate().shouldSample(parentContext, traceId, name, spanKind, attributes, parentLinks);
         if (result.getDecision() == SamplingDecision.DROP) {
             return result;
         }
-        String ot = resolveOt(Span.fromContext(parentContext).getSpanContext());
+        String ot = resolveOt(Span.fromContext(parentContext).getSpanContext(), current.localRootOt());
         return ot == null ? result : withOt(result, ot);
     }
 
-    private String resolveOt(SpanContext parent) {
+    private static String resolveOt(SpanContext parent, String localRootOt) {
         String existing = Objects.requireNonNullElse(parent.getTraceState().get("ot"), "");
         if (existing.contains("p:")) {
             return null;
@@ -109,6 +120,6 @@ final class ElasticTracestateSampler implements Sampler {
 
     @Override
     public String getDescription() {
-        return "ElasticTracestateSampler{" + delegate.getDescription() + "}";
+        return "ElasticTracestateSampler{" + policy.delegate().getDescription() + "}";
     }
 }

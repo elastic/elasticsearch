@@ -72,11 +72,6 @@ tests:
   - :x-pack:plugin:ml:qa:ml-with-security:yamlRestTest
   method: test {yaml=ml/jobs_get_result_buckets/Test get buckets with paging in body}
   issue: https://github.com/elastic/elasticsearch/issues/165072
-- class: org.elasticsearch.xpack.sql.qa.mixed_node.SqlCompatIT
-  tasks:
-  - :x-pack:plugin:sql:qa:mixed-node:v8.17.10#javaRestTest
-  method: testNullsOrderWithMissingOrderSupportQueryingOldNode
-  issue: https://github.com/elastic/elasticsearch/issues/165074
 - class: org.elasticsearch.action.RejectionActionIT
   tasks:
   - :server:internalClusterTest
@@ -102,11 +97,6 @@ tests:
   - :libs:native:test
   method: testPreallocateNonExistingFile
   issue: https://github.com/elastic/elasticsearch/issues/167820
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v8.9.2#yamlRestTest
-  method: test {yaml=aggregations/terms/Unmapped doubles}
-  issue: https://github.com/elastic/elasticsearch/issues/167957
 - class: org.elasticsearch.xpack.security.transport.netty4.SimpleSecurityNetty4ServerTransportTests
   tasks:
   - :x-pack:plugin:security:test
@@ -122,11 +112,11 @@ tests:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   method: testTransformMigrationFromRcs1ToRcs2AndBack
   issue: https://github.com/elastic/elasticsearch/issues/169988
-- class: org.elasticsearch.xpack.sql.qa.mixed_node.SqlCompatIT
+- class: org.elasticsearch.xpack.migrate.action.ReindexDatastreamIndexTransportActionIT
   tasks:
-  - :x-pack:plugin:sql:qa:mixed-node:v8.14.3#javaRestTest
-  method: testNullsOrderWithMissingOrderSupportQueryingNewNode
-  issue: https://github.com/elastic/elasticsearch/issues/170038
+  - :x-pack:plugin:migrate:internalClusterTest
+  method: testSettingsAndMappingsFromTemplate
+  issue: https://github.com/elastic/elasticsearch/issues/170737
 
 # Examples:
 #

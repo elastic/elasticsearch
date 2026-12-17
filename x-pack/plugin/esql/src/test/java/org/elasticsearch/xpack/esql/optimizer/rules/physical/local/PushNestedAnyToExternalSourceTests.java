@@ -120,7 +120,10 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
 
         FilterExec filterExec = new FilterExec(SRC, externalSource(), predicate());
         Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(e.getMessage(), containsString("NESTED_ANY over [answers] left the plan without reaching the [parquet] source"));
+        assertThat(
+            e.getMessage(),
+            containsString("[parquet] pushdown dropped NESTED_ANY over [answers] from the plan without putting it on its filter")
+        );
     }
 
     /**
@@ -150,7 +153,7 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         registry.registerLazy("parquet", (settings, blockFactory) -> reader, null, null);
 
         Exception e = expectThrows(IllegalArgumentException.class, () -> applyRule(filterExec, registry));
-        assertThat(e.getMessage(), containsString("left the plan without reaching the [parquet] source"));
+        assertThat(e.getMessage(), containsString("[parquet] pushdown dropped NESTED_ANY over [answers] from the plan"));
     }
 
     /**

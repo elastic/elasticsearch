@@ -19,7 +19,7 @@ import java.util.Objects;
  *
  *
  * @param type usage type
- * @param id deduplication id; prefixed with usage type by the REST usage api; otherwise the obligation of the producer to isolate / namespace
+ * @param id deduplication id; prefixed with type by the REST api; otherwise the obligation of the producer
  * @param usageTimestamp usage timestamp
  * @param quantity metered quantity
  */

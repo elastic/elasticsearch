@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.pushdown.PatternPrefixBound;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.Range;
@@ -520,15 +521,29 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         @Nullable LucenePushdownPredicates bestEffortPredicates
     ) {
         List<Expression> conjuncts = splitAnd(condition);
-
-        List<Expression> pushable = new ArrayList<>();
-        List<Expression> nonPushable = new ArrayList<>();
-        List<QueryBuilder> bestEffort = new ArrayList<>();
+        List<Expression> resolved = new ArrayList<>(conjuncts.size());
+        List<FinishedTranslatable> translatables = new ArrayList<>(conjuncts.size());
         for (Expression exp : conjuncts) {
             Expression resExp = aliasReplacedBy.isEmpty()
                 ? exp
                 : exp.transformUp(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
-            switch (translatable(resExp, pushdownPredicates).finish()) {
+            resolved.add(resExp);
+            translatables.add(translatable(resExp, pushdownPredicates).finish());
+        }
+        boolean keepsFilter = translatables.contains(FinishedTranslatable.NO);
+
+        List<Expression> pushable = new ArrayList<>();
+        List<Expression> nonPushable = new ArrayList<>();
+        List<QueryBuilder> bestEffort = new ArrayList<>();
+        for (int i = 0; i < conjuncts.size(); i++) {
+            Expression exp = conjuncts.get(i);
+            Expression resExp = resolved.get(i);
+            FinishedTranslatable finished = translatables.get(i);
+            if (keepsFilter && finished != FinishedTranslatable.NO && searchesNearestNeighbors(resExp, pushdownPredicates)) {
+                nonPushable.add(exp);
+                continue;
+            }
+            switch (finished) {
                 case NO -> {
                     if (bestEffortPredicates != null && translatable(resExp, bestEffortPredicates).finish() != FinishedTranslatable.NO) {
                         bestEffort.add(bestEffortQuery(resExp, bestEffortPredicates));
@@ -543,6 +558,15 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
             }
         }
         return new PushdownClassification(pushable, nonPushable, bestEffort);
+    }
+
+    /**
+     * Whether {@code filter} holds a {@link Match} that runs as an approximate nearest neighbor search. Pushed to Lucene beside a
+     * filter that stays in the compute engine, the search has already dropped documents that filter keeps; in the compute engine
+     * it scores every document that filter keeps instead.
+     */
+    private static boolean searchesNearestNeighbors(Expression filter, LucenePushdownPredicates pushdownPredicates) {
+        return filter.anyMatch(e -> e instanceof Match match && match.searchesNearestNeighbors(pushdownPredicates));
     }
 
     /**

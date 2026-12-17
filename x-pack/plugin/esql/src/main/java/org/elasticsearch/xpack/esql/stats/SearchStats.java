@@ -193,6 +193,14 @@ public interface SearchStats {
     }
 
     /**
+     * Does any field with the matching name hold dense vector embeddings, as a {@code semantic_text} field with a text embedding
+     * endpoint does? A full text search on such a field runs as an approximate nearest neighbor search.
+     */
+    default boolean hasDenseEmbeddings(FieldName field) {
+        return false;
+    }
+
+    /**
      * Do all fields with the matching name support this loader config?
      */
     boolean supportsLoaderConfig(FieldName name, BlockLoaderFunctionConfig config, MappedFieldType.FieldExtractPreference preference);

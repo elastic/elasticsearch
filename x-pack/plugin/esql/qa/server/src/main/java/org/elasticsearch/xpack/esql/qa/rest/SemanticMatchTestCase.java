@@ -140,6 +140,29 @@ public abstract class SemanticMatchTestCase extends ESRestTestCase {
         );
     }
 
+    public void testDenseSemanticTextWithNonPushableFilter() throws IOException {
+        assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
+
+        indexLabeledDenseDocs();
+
+        String query = """
+            FROM test-semantic2 METADATA _score
+            | WHERE CONCAT(keyword_field, "x") == "label_1x"
+            | WHERE MATCH(semantic_text_field, "violins")
+            | SORT _score DESC
+            | KEEP keyword_field, semantic_text_field
+            | LIMIT 10
+            """;
+
+        Map<String, Object> result = runEsqlQuery(query);
+        assertResultMap(
+            result,
+            matchesList().item(matchesMap().entry("name", "keyword_field").entry("type", "keyword"))
+                .item(matchesMap().entry("name", "semantic_text_field").entry("type", "text")),
+            List.of(List.of("label_1", "violins"), List.of("label_1", "pianos"))
+        );
+    }
+
     public void testDenseSemanticTextInNonPushableDisjunction() throws IOException {
         assumeTrue("semantic text capability not available", EsqlCapabilities.Cap.SEMANTIC_TEXT_FIELD_CAPS.isEnabled());
 

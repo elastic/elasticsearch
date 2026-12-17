@@ -490,6 +490,15 @@ public class Match extends SingleFieldFullTextFunction implements OptionalArgume
         return super.translatable(pushdownPredicates);
     }
 
+    /**
+     * Whether some shard runs this match as an approximate nearest neighbor search, as on a {@code semantic_text} field holding
+     * dense vector embeddings. Pushed to Lucene, such a match keeps only the nearest documents.
+     */
+    public boolean searchesNearestNeighbors(LucenePushdownPredicates pushdownPredicates) {
+        FieldAttribute fieldAttribute = fieldAsFieldAttribute();
+        return fieldAttribute != null && pushdownPredicates.hasDenseEmbeddings(fieldAttribute);
+    }
+
     @Override
     protected void fieldVerifier(
         LogicalPlan plan,

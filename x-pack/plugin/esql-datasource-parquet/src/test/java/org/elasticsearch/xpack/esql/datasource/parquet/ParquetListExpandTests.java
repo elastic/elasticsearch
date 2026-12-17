@@ -375,6 +375,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 );
                 Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
+                assertThat(e.getMessage(), containsString("Failed to expand [items] at row group [" + (start == 0 ? 2 : 1) + "] in file ["));
                 // The row is counted in the file; the row group among those this read covers, as for a list column.
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("row group [" + (start == 0 ? 2 : 1) + "]: "));
             }

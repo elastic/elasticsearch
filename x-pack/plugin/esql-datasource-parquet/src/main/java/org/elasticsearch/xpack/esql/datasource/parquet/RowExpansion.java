@@ -88,7 +88,11 @@ final class RowExpansion implements RowEmitter {
 
     @Override
     public boolean owesRows() {
-        return expander != null && expander.hasMore();
+        try {
+            return expander != null && expander.hasMore();
+        } catch (RuntimeException e) {
+            throw failure(e);
+        }
     }
 
     @Override
@@ -113,13 +117,13 @@ final class RowExpansion implements RowEmitter {
             return emit(blocks, 1);
         } catch (RuntimeException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
-            throw failure(e);
+            throw e;
         }
     }
 
     @Override
     public Page emit(Block[] blocks, int rows) {
-        try (ListExpander.Expanded expanded = expander.read(blockFactory)) {
+        try (ListExpander.Expanded expanded = readChildren()) {
             releaseHeldRow();
             if (expanded.lastRowGoesOn()) {
                 holdRow(blocks, rows - 1);
@@ -136,6 +140,14 @@ final class RowExpansion implements RowEmitter {
                 row.close();
             }
             return new Page(expanded.rows().length, blocks);
+        }
+    }
+
+    private ListExpander.Expanded readChildren() {
+        try {
+            return expander.read(blockFactory);
+        } catch (RuntimeException e) {
+            throw failure(e);
         }
     }
 

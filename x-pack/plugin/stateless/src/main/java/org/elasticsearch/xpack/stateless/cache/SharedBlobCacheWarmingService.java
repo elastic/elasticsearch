@@ -506,11 +506,9 @@ public class SharedBlobCacheWarmingService {
         .newConcurrentMap();
 
     /// Per-recovery offline-warming completion listener when [#SEARCH_OFFLINE_WARMING_OPEN_ENGINE_DURING_WARMING_ENABLED_SETTING]
-    /// is enabled. Populated by [#startSearchRecoveryWarmingWithEarlyEngineOpen], awaited by [#awaitSearchRecoveryOfflineWarming], and
-    /// always removed automatically when offline warming completes (or times out). There is intentionally no explicit abort path: if
-    /// opening the engine or another step fails before `awaitSearchRecoveryOfflineWarming`, recovery failure closes the shard, warmers
-    /// stop scheduling new work via `isStoreClosing` / `isRecoveryCancelledWhileAwaitingWarming`, and the entry is removed once in-flight
-    /// tasks finish or time out.
+    /// is enabled. Populated by [#startSearchRecoveryWarmingWithEarlyEngineOpen] and awaited by [#awaitSearchRecoveryOfflineWarming].
+    /// Entries are removed automatically whenever the warming listener completes — normally, on timeout, on failure, or when the shard
+    /// closes — so there is intentionally no separate abort path if recovery fails before `awaitSearchRecoveryOfflineWarming`.
     // package-private for tests
     final ConcurrentMap<IndexShard, SubscribableListener<Void>> pendingOfflineWarmings = ConcurrentCollections.newConcurrentMap();
 

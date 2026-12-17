@@ -5321,7 +5321,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
     public void notifyEngineOpenedForUnpromotableRecovery() {
         assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
-        assert getEngineOrNull() != null || state == IndexShardState.CLOSED
+        assert withEngineOrNull(Objects::nonNull) || state == IndexShardState.CLOSED
             : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
         checkAndCallWaitForEngineOrClosedShardListeners();
     }

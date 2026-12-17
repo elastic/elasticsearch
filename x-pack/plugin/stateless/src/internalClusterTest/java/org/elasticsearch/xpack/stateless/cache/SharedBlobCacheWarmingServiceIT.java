@@ -112,6 +112,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -154,7 +155,6 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -1661,20 +1661,16 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             final var index = resolveIndex(indexName);
             final var targetShardRef = new AtomicReference<IndexShard>();
             assertBusy(() -> {
-                final var indicesService = internalCluster().getInstance(IndicesService.class, targetSearchNode);
-                final var indexService = indicesService.indexService(index);
-                assertNotNull(indexService);
-                final var shard = indexService.getShardOrNull(0);
-                assertNotNull(shard);
+                final var shard = findSearchShard(index, 0, targetSearchNode);
                 assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
-                assertThat(shard.getEngineOrNull(), instanceOf(SearchEngine.class));
+                getShardEngine(shard, SearchEngine.class);
                 targetShardRef.set(shard);
             });
 
             safeGet(offlineWarmingCompleted);
 
             final IndexShard targetShard = targetShardRef.get();
-            final SearchEngine targetEngine = asInstanceOf(SearchEngine.class, targetShard.getEngineOrNull());
+            final SearchEngine targetEngine = getShardEngine(targetShard, SearchEngine.class);
             final SearchDirectory targetDirectory = SearchDirectory.unwrapDirectory(targetShard.store().directory());
             final long generationBeforeCommits = targetDirectory.getCurrentCommit().generation();
             final long checkpointBeforeCommits = targetEngine.getLastSyncedGlobalCheckpoint();
@@ -1763,13 +1759,11 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             updateIndexSettings(Settings.builder().put("index.routing.allocation.exclude._name", sourceSearchNode), indexName);
             safeGet(warmingEntered);
 
-            final var index = resolveIndex(indexName);
-            final var indicesService = internalCluster().getInstance(IndicesService.class, targetSearchNode);
-            final var targetShard = indicesService.indexServiceSafe(index).getShard(0);
+            final var targetShard = findSearchShard(resolveIndex(indexName), 0, targetSearchNode);
             assertThat(targetShard.state(), equalTo(IndexShardState.RECOVERING));
-            assertNull(
+            assertFalse(
                 "with open_engine_during_warming disabled, SearchEngine must not open before offline warming finishes",
-                targetShard.getEngineOrNull()
+                targetShard.withEngineOrNull(Objects::nonNull)
             );
             assertThat(
                 "with open_engine_during_warming disabled, pendingOfflineWarmings must stay empty",
@@ -1838,13 +1832,9 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             final var shardId = new ShardId(index, 0);
             final var targetShardRef = new AtomicReference<IndexShard>();
             assertBusy(() -> {
-                final var indicesService = internalCluster().getInstance(IndicesService.class, targetSearchNode);
-                final var indexService = indicesService.indexService(index);
-                assertNotNull(indexService);
-                final var shard = indexService.getShardOrNull(0);
-                assertNotNull(shard);
+                final var shard = findSearchShard(index, 0, targetSearchNode);
                 assertThat(shard.state(), equalTo(IndexShardState.RECOVERING));
-                assertThat(shard.getEngineOrNull(), instanceOf(SearchEngine.class));
+                getShardEngine(shard, SearchEngine.class);
                 targetShardRef.set(shard);
             });
             final IndexShard targetShard = targetShardRef.get();
@@ -1875,8 +1865,10 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             warmingService.releaseSearchWarmingCompletion();
 
             safeAwait(shardFailureReceived);
-            assertBusy(() -> assertThat(targetShard.state(), equalTo(IndexShardState.CLOSED)));
-            assertFalse(warmingService.pendingOfflineWarmings.containsKey(targetShard));
+            assertBusy(() -> {
+                assertThat(targetShard.state(), equalTo(IndexShardState.CLOSED));
+                assertFalse(warmingService.pendingOfflineWarmings.containsKey(targetShard));
+            });
         } finally {
             warmingService.releaseSearchWarmingCompletion();
         }

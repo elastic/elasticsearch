@@ -90,6 +90,9 @@ import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -166,6 +169,10 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private Map<String, String> expectedHeaders = new HashMap<>();
     private DiscoveryNode localNode;
     private TaskId taskId;
+    private RecordingMeterRegistry meterRegistry;
+    /** Null unless a test calls {@link #recordMetrics()}, which is how the action behaves when no metrics are wired in. */
+    private BulkByPaginatedSearchSearchContextMetrics metrics;
+    private BulkByPaginatedSearchSearchContextMetrics.TaskKind taskKind;
 
     @Before
     public void setupForTest() {
@@ -187,6 +194,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
+        meterRegistry = new RecordingMeterRegistry();
+        metrics = null;
+        taskKind = randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values());
     }
 
     /**
@@ -2665,8 +2675,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 listener,
                 null,
                 null,
-                null,
-                randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values()),
+                metrics,
+                taskKind,
                 false,
                 maxTaskShutdownGracePeriod,
                 AsyncBulkByPaginatedSearchActionTests.this.reindexSettings,
@@ -3290,6 +3300,104 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(delaysScheduled.get(), equalTo(0));
     }
 
+    /**
+     * Assert a page split three ways records three bulks per page once, and the size of each distinct bulk once, when the first bulk is
+     * rejected and retried.
+     */
+    public void testSplitPageRecordsBulksPerPageOnceAndEachBulkSizeOnceDespiteARetry() {
+        recordMetrics();
+        final int docsPerBulk = between(2, 5);
+        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
+        client.bulksToReject = 1;
+        final var page = page(between(2 * docsPerBulk + 1, 3 * docsPerBulk), DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
+
+        safeGet(listener);
+        // The bulk at index 1 is the retry of the rejected item of the first bulk
+        assertThat(client.bulks, hasSize(4));
+        assertThat(
+            recordedBulkSizes(),
+            equalTo(
+                List.of(
+                    client.bulks.get(0).estimatedSizeInBytes(),
+                    client.bulks.get(2).estimatedSizeInBytes(),
+                    client.bulks.get(3).estimatedSizeInBytes()
+                )
+            )
+        );
+        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
+    }
+
+    /**
+     * Assert a page cancelled after its first bulk records the size of that bulk and no bulks per page.
+     */
+    public void testCancelledSplitPageRecordsOnlyTheSizeOfTheBulkSent() {
+        recordMetrics();
+        setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
+        client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
+
+        safeGet(listener);
+        assertThat(client.bulks, hasSize(1));
+        assertThat(recordedBulkSizes(), equalTo(List.of(client.bulks.get(0).estimatedSizeInBytes())));
+        assertThat(recordedBulksPerPage(), empty());
+    }
+
+    public void testPageOfAllNoopsRecordsNoBulksPerPage() {
+        recordMetrics();
+        setBulkMaxSize(bulkMaxSizeForDocs(between(2, 5)));
+        final var page = page(between(1, 20), DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> null, false), page);
+
+        safeGet(listener);
+        assertThat(client.bulks, empty());
+        assertThat(recordedBulksPerPage(), empty());
+    }
+
+    /**
+     * Assert a page that sends two bulks and then ends on a chunk of noops records two bulks per page.
+     */
+    public void testPageEndingOnAllNoopChunkRecordsTheBulksSent() {
+        recordMetrics();
+        final int docsPerBulk = between(2, 5);
+        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
+        final var page = page(3 * docsPerBulk, DOC_SOURCE_BYTES);
+
+        runPage(
+            new PageAction(
+                NoopCircuitBreaker.INSTANCE,
+                hit -> true,
+                (request, hit) -> page.ids().indexOf(hit.getId()) >= 2 * docsPerBulk ? null : request,
+                false
+            ),
+            page
+        );
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(docsPerBulk, docsPerBulk)));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(2L)));
+    }
+
+    /**
+     * Assert a page cut short by max_docs records no bulks per page, because the job ends before the page's last bulk.
+     */
+    public void testPageCutByMaxDocsRecordsNoBulksPerPage() {
+        recordMetrics();
+        final int docsPerBulk = between(2, 5);
+        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
+        testRequest.setMaxDocs(between(1, 3 * docsPerBulk));
+        final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
+
+        safeGet(listener);
+        assertThat(recordedBulksPerPage(), empty());
+    }
+
     private static final int DOC_SOURCE_BYTES = 990;
 
     /** Fits three docs of {@link #DOC_SOURCE_BYTES} bytes, since each entry costs its source plus 50 bytes of overhead. */
@@ -3509,6 +3617,37 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     private void runPage(DummyAsyncBulkByPaginatedSearchAction action, SplitPage page) {
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+    }
+
+    private void recordMetrics() {
+        metrics = new BulkByPaginatedSearchSearchContextMetrics(meterRegistry);
+    }
+
+    /** The values recorded to the bulks per page histogram, asserting each carries the task kind and nothing else. */
+    private List<Long> recordedBulksPerPage() {
+        return recordedValues(BulkByPaginatedSearchSearchContextMetrics.BULKS_PER_PAGE_HISTOGRAM, Map.of());
+    }
+
+    /** The values recorded to the bulk size histogram, asserting each carries the task kind and a local search source. */
+    private List<Long> recordedBulkSizes() {
+        return recordedValues(
+            BulkByPaginatedSearchSearchContextMetrics.BULK_SIZE_HISTOGRAM,
+            Map.of(
+                BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_NAME_SEARCH_SOURCE,
+                BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL
+            )
+        );
+    }
+
+    private List<Long> recordedValues(String histogram, Map<String, Object> extraAttributes) {
+        final Map<String, Object> expectedAttributes = new HashMap<>(extraAttributes);
+        expectedAttributes.put(BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_NAME_TASK_KIND, taskKind.attributeValue());
+        final List<Long> values = new ArrayList<>();
+        for (Measurement measurement : meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_HISTOGRAM, histogram)) {
+            assertThat(measurement.attributes(), equalTo(expectedAttributes));
+            values.add(measurement.getLong());
+        }
+        return values;
     }
 
     private List<Integer> bulkEntryCounts() {

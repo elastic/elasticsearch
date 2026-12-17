@@ -1102,6 +1102,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return expansion != null && expansion.produces(column);
     }
 
+    /** Whether {@code column} is the expanded list or a name below it, which nothing but the expanding read can answer for. */
+    boolean isInExpandedList(String column) {
+        return expansion != null && expansion.covers(column);
+    }
+
     @Override
     public ParquetFormatReader withBlockFactory(@Nullable BlockFactory factory) {
         if (factory == null || factory == blockFactory) {
@@ -2712,8 +2717,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
         if (expansion != null) {
-            // A condition on a child must not bind to a top-level column of the same dotted name, projected or not.
-            expansion.children().keySet().forEach(name -> boundPhysicalPaths.put(name, null));
+            // A condition on a name below the list must not bind to a top-level column of the same dotted name, read or not.
+            for (String name : pruningExpressions.predicateColumnNames()) {
+                if (expansion.covers(name)) {
+                    boundPhysicalPaths.put(name, null);
+                }
+            }
         }
         // Mirror validatePlannerTypesAgainstFile: any column whose file type is neither widening-compatible
         // with the planner's type nor a declared supported coercion will be null-filled (or dropped/failed

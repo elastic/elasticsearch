@@ -28,6 +28,11 @@ public class ExpansionRequestTests extends ESTestCase {
         assertTrue(request.produces("orders.items.qty"));
         assertFalse(request.produces("orders.items.price"));
         assertFalse(request.produces("orders.id"));
+        // A name below the list is covered whether it is read or not; a name that only starts the same way is not.
+        assertTrue(request.covers("orders.items"));
+        assertTrue(request.covers("orders.items.price"));
+        assertFalse(request.covers("orders.items2"));
+        assertFalse(request.covers("orders.id"));
     }
 
     /** As for a count. */

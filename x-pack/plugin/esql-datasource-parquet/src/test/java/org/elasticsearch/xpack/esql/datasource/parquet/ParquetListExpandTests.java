@@ -217,6 +217,19 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(List.of(), warnings);
     }
 
+    /** The file source configures each file's reader after the expansion is set, so every later setting has to keep it. */
+    public void testLaterSettingsKeepTheExpansion() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(20, Arrays.asList(new Elem(1L, "a"), null, new Elem(2L, "b")));
+        byte[] file = write("standard", rows, 5, 5, i -> "c");
+        List<String> perRow = List.of("c,1", "c,null", "c,2");
+        List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
+        FormatReader reader = reader(X).withPruningConditions(List.of())
+            .withDeclaredTypeColumns(Set.of())
+            .withReadConfig("config")
+            .withBlockFactory(blockFactory);
+        assertEquals(expected, read(reader, storage(file), context(List.of("code", "items.x"), 7)));
+    }
+
     /** A child the file's element lacks is null and warned about as a missing column is; a field nobody asked for is unread. */
     public void testChildMissingFromTheFile() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { "
@@ -980,7 +993,8 @@ public class ParquetListExpandTests extends ESTestCase {
             footer = fileReader.getFooter();
         }
         ParquetColumnExtractor extractor = new ParquetColumnExtractor(storage(file), reader(X), footer, ErrorPolicy.STRICT);
-        for (String name : List.of("items", "items.x")) {
+        // items.s is a field of the element that this read does not ask for.
+        for (String name : List.of("items", "items.x", "items.s")) {
             IllegalStateException extract = expectThrows(
                 IllegalStateException.class,
                 () -> extractor.extract(new String[] { name }, null, new long[0], blockFactory)
@@ -1038,6 +1052,25 @@ public class ParquetListExpandTests extends ESTestCase {
         FormatReader reader = reader(X).withPruningConditions(List.of(condition));
         assertEquals(all, read(reader, storage(file), context(List.of("items.x"), 4)));
         assertEquals(10, read(reader, storage(file), context(List.of(), 4)).size());
+    }
+
+    /** The same for a field of the element that the read does not ask for: it is a name below the list all the same. */
+    public void testPruningConditionOnAChildThatIsNotReadIsDeclined() throws IOException {
+        String schema = "message m { optional int64 items.s; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; optional int64 s; } } } }";
+        byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
+            g.add("items.s", 1000L);
+            g.addGroup("items").addGroup("list").addGroup("element").append("x", (long) i).append("s", 1L);
+        });
+        Expression condition = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "items.s", DataType.LONG),
+            new Literal(Source.EMPTY, 100L, DataType.LONG),
+            null
+        );
+        List<String> all = IntStream.range(0, 10).mapToObj(Integer::toString).toList();
+        FormatReader reader = reader(X).withPruningConditions(List.of(condition));
+        assertEquals(all, read(reader, storage(file), context(List.of("items.x"), 4)));
     }
 
     private DatasetField inferredItems(StorageObject storage) throws IOException {

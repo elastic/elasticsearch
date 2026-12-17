@@ -5411,15 +5411,21 @@ public class BatchBulkIT extends ESIntegTestCase {
         createNestedIndex(batched, mode, sourceMode);
         createNestedIndex(sequential, mode, sourceMode);
 
-        final List<Map<String, String>> bulks = new ArrayList<>();
-        for (String prefix : new String[] { "flat-a-", "flat-b-" }) {
-            final Map<String, String> flat = new LinkedHashMap<>();
-            for (int i = 0; i < 10; i++) {
-                flat.put(prefix + i, withTimestamp(mode, "\"host\":\"host-" + (i % 7) + "\""));
-            }
-            bulks.add(flat);
+        // The sort key is @timestamp, so each bulk gets timestamps that interleave with the other two: flat-a is every 4th second, flat-b
+        // every 4th second plus 2, and the nested bulk the odd seconds. The segments are then not in order, and the merge reorders blocks.
+        final Map<String, String> flatA = new LinkedHashMap<>();
+        final Map<String, String> flatB = new LinkedHashMap<>();
+        for (int i = 0; i < 10; i++) {
+            final String host = "\"host\":\"host-" + (i % 7) + "\"";
+            flatA.put("flat-a-" + i, withTimestamp(mode, host).replace(DEFAULT_TIMESTAMP, timestampAtSecond(4 * i)));
+            flatB.put("flat-b-" + i, withTimestamp(mode, host).replace(DEFAULT_TIMESTAMP, timestampAtSecond(4 * i + 2)));
         }
-        bulks.add(1, nestedSources(mode, 20));
+        final Map<String, String> nested = new LinkedHashMap<>();
+        int nestedIdx = 0;
+        for (Map.Entry<String, String> doc : nestedSources(mode, 20).entrySet()) {
+            nested.put(doc.getKey(), doc.getValue().replace(DEFAULT_TIMESTAMP, timestampAtSecond(2 * nestedIdx++ + 1)));
+        }
+        final List<Map<String, String>> bulks = List.of(flatA, nested, flatB);
 
         final String coordinatingNode = findCoordinatingNode();
         for (Map<String, String> bulk : bulks) {
@@ -5446,7 +5452,7 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
         assertSameHits(batched, sequential, byAuthor, "nested term query after the merge");
         assertSameHits(batched, sequential, QueryBuilders.matchAllQuery(), "match all after the merge");
-        for (String id : bulks.get(1).keySet()) {
+        for (String id : nested.keySet()) {
             assertThat("source of [" + id + "]", sourceOf(batched, id), equalTo(sourceOf(sequential, id)));
         }
     }
@@ -5545,9 +5551,15 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
     }
 
+    private static final String DEFAULT_TIMESTAMP = "2025-01-01T00:00:00Z";
+
+    private static String timestampAtSecond(int second) {
+        return Strings.format("2025-01-01T00:00:%02dZ", second);
+    }
+
     /** {@code members} as a JSON object, with an {@code @timestamp} where the index mode needs one. */
     private static String withTimestamp(IndexMode mode, String members) {
-        return mode == IndexMode.LOGSDB_COLUMNAR ? "{\"@timestamp\":\"2025-01-01T00:00:00Z\"," + members + "}" : "{" + members + "}";
+        return mode == IndexMode.LOGSDB_COLUMNAR ? "{\"@timestamp\":\"" + DEFAULT_TIMESTAMP + "\"," + members + "}" : "{" + members + "}";
     }
 
     private Map<String, Object> sourceOf(String index, String id) {

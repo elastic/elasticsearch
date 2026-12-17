@@ -106,20 +106,23 @@ public class PrefetchedPageReaderPerPageReleaseTests extends ESTestCase {
             (long) PAGE_PAYLOAD_BYTES * PAGES
         );
         try {
-            assertNotNull(reader.readPage());
-            assertNotNull(reader.readPageKeepingEarlier());
-            assertNotNull(reader.readPageKeepingEarlier());
-            assertEquals(3L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+            try {
+                assertNotNull(reader.readPage());
+                assertNotNull(reader.readPageKeepingEarlier());
+                assertNotNull(reader.readPageKeepingEarlier());
+                assertEquals(3L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+                reader.releaseEarliest();
+                assertEquals(2L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+            } finally {
+                reader.close();
+            }
+            // The close released the page still kept, so its own release has nothing left to give back.
             reader.releaseEarliest();
-            assertEquals(2L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+            reader.releaseEarliest();
+            assertEquals(0L, breaker.getUsed());
         } finally {
-            reader.close();
+            fixture.codecFactory.release();
         }
-        // The close released the page still kept, so its own release has nothing left to give back.
-        reader.releaseEarliest();
-        reader.releaseEarliest();
-        assertEquals(0L, breaker.getUsed());
-        fixture.codecFactory.release();
     }
 
     public void testHeapDecompressionNeverAllocatesDirect() throws IOException {

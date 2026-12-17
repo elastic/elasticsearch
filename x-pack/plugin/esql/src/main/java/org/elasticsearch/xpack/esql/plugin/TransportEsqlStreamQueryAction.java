@@ -283,8 +283,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         AtomicBoolean computeDone = new AtomicBoolean(false);
         publisher.addCloseListener(ActionListener.running(() -> {
             if (computeDone.get() == false) {
-                // The response was released while the query was still producing rows, for example because it ended at max_rows
-                // or max_bytes. The connection is still open, so nothing else would stop the query.
+                // The stream was stopped while the query was still producing rows: the response ended at max_rows or max_bytes and
+                // the rest is not stored, or the client went away. Nothing else would stop the query: after a limit the connection
+                // is still open, and a stored stream is not cancelled by the connection.
                 taskManager.cancelTaskAndDescendants(
                     (CancellableTask) task,
                     "the streaming response ended before the query finished",

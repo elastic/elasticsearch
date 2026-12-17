@@ -445,7 +445,8 @@ public class BufferedStreamOutput extends StreamOutput {
         }
     }
 
-<<<<<<< HEAD
+    <<<<<<<HEAD
+
     private static int putCharUtf8(byte[] buffer, int c, int position) {
         if (c <= 0x7F) {
             buffer[position++] = ((byte) c);
@@ -454,6 +455,7 @@ public class BufferedStreamOutput extends StreamOutput {
             buffer[position++] = ((byte) (0x80 | c >> 6 & 0x3F));
             buffer[position++] = ((byte) (0x80 | c >> 0 & 0x3F));
 =======
+
     @Override
     public void writeText(Text text) throws IOException {
         if (text.hasBytes()) {

@@ -17,7 +17,8 @@ import java.time.Instant;
 /**
  * Decorates a {@link StorageProvider} with per-query concurrency budget enforcement. Each
  * {@link StorageObject} created by this provider is wrapped with a {@link QueryBudgetedStorageObject}
- * that acquires from the query's {@link QueryConcurrencyBudget} before each I/O operation.
+ * that acquires from the query's {@link QueryConcurrencyBudget} before each I/O operation. When the node's byte cache wraps the
+ * object, the budget goes under the cache ({@link ByteCachedStorageObject#belowCache}), so a cache hit takes no permit.
  * <p>
  * Implements {@link java.io.Closeable} to release the query's budget when the query completes.
  * Closing this provider closes the underlying budget, which deregisters from the
@@ -40,22 +41,26 @@ class QueryBudgetedStorageProvider extends DelegatingStorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path) {
-        return new QueryBudgetedStorageObject(delegate.newObject(path), budget);
+        return budgeted(delegate.newObject(path));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        return new QueryBudgetedStorageObject(delegate.newObject(path, length), budget);
+        return budgeted(delegate.newObject(path, length));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        return new QueryBudgetedStorageObject(delegate.newObject(path, length, lastModified), budget);
+        return budgeted(delegate.newObject(path, length, lastModified));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
-        return new QueryBudgetedStorageObject(delegate.newObject(path, length, lastModified, version), budget);
+        return budgeted(delegate.newObject(path, length, lastModified, version));
+    }
+
+    private StorageObject budgeted(StorageObject object) {
+        return ByteCachedStorageObject.belowCache(object, o -> new QueryBudgetedStorageObject(o, budget));
     }
 
     /**

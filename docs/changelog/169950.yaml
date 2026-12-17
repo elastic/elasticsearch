@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169950
+summary: Cache dataset range reads on local disk
+type: enhancement

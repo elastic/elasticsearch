@@ -698,7 +698,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // the per-scheme permit semaphore. Blocking reads run on the dedicated esql_external_io pool.
                 // Config-bearing storage is a deferred pool lease: first operator get() borrows, onClose returns it.
                 // QueryBudgetedStorageProvider.close() only releases the budget, so the lease is a sibling Closeable
-                // when both are present.
+                // when both are present. The budget goes under the node's byte cache, so a cache hit takes no permit.
                 ConcurrencyBudgetAllocator allocator = storageRegistry.allocatorForScheme(path.scheme().toLowerCase(Locale.ROOT));
                 TaskId queryId = context.queryId();
                 QueryConcurrencyBudget budget;

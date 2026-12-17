@@ -107,6 +107,20 @@ public class FileDataSourceValidatorInventoryTests extends ESTestCase {
         assertThat(nonStringError.getMessage(), containsString("[region] must be a non-empty string"));
     }
 
+    /** Whether to cache is the node's choice, so {@code cache} is a dataset setting like any other the validator does not know. */
+    public void testCacheIsAnUnknownDatasetSetting() {
+        FileDataSourceValidator validator = new FileDataSourceValidator("s3", (settings, secrets) -> null, Set.of("s3"))
+            .withFormatReaderRegistry(csvGzipRegistry())
+            .withFormatConfigKeyResolver(
+                FileDataSourceValidator.FormatConfigKeyResolver.of(Map.of("csv", Set.of()), Map.of(".csv", "csv"))
+            );
+        ValidationException e = expectThrows(
+            ValidationException.class,
+            () -> validator.validateDataset(Map.of(), "s3://bucket/data.csv", Map.of("cache", true))
+        );
+        assertThat(e.getMessage(), containsString("unknown setting [cache]"));
+    }
+
     private static FormatReaderRegistry csvGzipRegistry() {
         FormatReader csv = mock(FormatReader.class);
         when(csv.formatName()).thenReturn("csv");

@@ -103,6 +103,11 @@ public class StorageProviderRegistry implements Closeable {
     private final LocalFileAccess localFileAccess;
     private final AdmissionTracker admissionTracker;
 
+    @Nullable
+    private volatile DatasetByteCache byteCache;
+    /** Set once a provider was wrapped, after which the byte cache can no longer be set: that provider would read around it. */
+    private volatile boolean providerCreated;
+
     public StorageProviderRegistry(Settings settings) {
         this(settings, null);
     }
@@ -367,7 +372,33 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider bounded = "file".equals(scheme)
             ? provider
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
-        return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        // Above the retry layer, so a cache hit skips retries and the node's permits, and a fill is retried like any read. The
+        // per-query budget is placed under the cache by QueryBudgetedStorageProvider.
+        providerCreated = true;
+        DatasetByteCache cache = byteCache;
+        return readsThroughCache(cache, scheme) ? cache.wrap(retryable) : retryable;
+    }
+
+    /**
+     * Whether reads of {@code scheme} go through the node's cache: whenever the node has one with room in it, except for local files,
+     * which are on disk already and whose reads are not conditional on the version the cache key carries.
+     */
+    private static boolean readsThroughCache(@Nullable DatasetByteCache cache, String scheme) {
+        return cache != null && cache.enabled() && "file".equals(scheme) == false;
+    }
+
+    /**
+     * Sets the node's byte cache, or {@code null} for none, before the first provider is created: providers are built once and
+     * cached, so one created earlier would keep reading around the cache.
+     *
+     * @throws IllegalStateException when a provider was created already
+     */
+    public void setByteCache(@Nullable DatasetByteCache byteCache) {
+        if (providerCreated) {
+            throw new IllegalStateException("the byte cache must be set before the first storage provider is created");
+        }
+        this.byteCache = byteCache;
     }
 
     /**

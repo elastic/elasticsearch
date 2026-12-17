@@ -69,11 +69,7 @@ public final class NestedEsField extends EsField implements ChildTypes {
     @Nullable
     public DataType childType(String path) {
         EsField child = childFields().get(path);
-        if (child == null) {
-            return null;
-        }
-        // a nested object below this one is no value, whatever type its field has
-        return child instanceof NestedEsField ? DataType.UNSUPPORTED : child.getDataType();
+        return child == null ? null : child.getDataType();
     }
 
     @Override

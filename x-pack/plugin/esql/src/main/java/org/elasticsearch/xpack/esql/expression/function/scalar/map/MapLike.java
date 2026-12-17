@@ -11,6 +11,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -77,15 +78,17 @@ public interface MapLike extends ChildTypes {
     }
 
     /**
-     * What knows the children of {@code attribute}, or {@code null} when it has none: the schema it carries when it is a column
-     * whose children a schema defines, and otherwise its type when that is map-like. This is the one place to ask, whatever
-     * the attribute is. A child of a schema has a type and no read from a value, so only a {@link MapLike} gives a
-     * {@link ChildRead}.
+     * What knows the children of the value of {@code expression}, or {@code null} when it has none: the schema it carries when
+     * it is a column whose children a schema defines, and otherwise its type when that is map-like. This is the one place to
+     * ask which children there are and of what type, whatever the expression is.
+     * <p>
+     * It says nothing of how a child is read. A child of a schema has no read from a value, so {@link ChildRead} asks
+     * {@link #of} and takes a {@link MapLike} only, and a nested column's children are read by its own commands.
      */
     @Nullable
-    static ChildTypes childTypesOf(Attribute attribute) {
-        NestedAttribute<?> nested = NestedAttribute.of(attribute);
-        return nested != null ? nested.childTypes() : find(attribute.dataType());
+    static ChildTypes childTypesOf(Expression expression) {
+        NestedAttribute<?> nested = expression instanceof Attribute attribute ? NestedAttribute.of(attribute) : null;
+        return nested != null ? nested.childTypes() : find(expression.dataType());
     }
 
     /**

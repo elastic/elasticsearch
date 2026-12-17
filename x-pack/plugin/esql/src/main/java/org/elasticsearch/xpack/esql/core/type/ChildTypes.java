@@ -16,8 +16,10 @@ import org.elasticsearch.core.Nullable;
 public interface ChildTypes {
 
     /**
-     * The type of the child at {@code path}, or {@code null} when there is no child of that name. A child that exists and that
-     * a query cannot read as a value is {@link DataType#UNSUPPORTED}.
+     * The type of the child at {@code path}, or {@code null} when there is no child of that name. It is the type the child
+     * has as a column. A child that is no value has the type that says so for its source: {@link DataType#UNSUPPORTED} for a
+     * field a query cannot use and for a list or a map below an element, and the type of its field for a nested object
+     * below another.
      */
     @Nullable
     DataType childType(String path);

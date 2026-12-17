@@ -278,6 +278,9 @@ public class NestedAttributeTests extends ESTestCase {
         assertNull(NestedAttribute.of(flattened));
         assertSame(MapLike.of(DataType.FLATTENED), MapLike.childTypesOf(flattened));
         assertThat(MapLike.childTypesOf(flattened).childType("any.key"), equalTo(DataType.KEYWORD));
+        // an expression that is no column is asked by its type
+        assertSame(MapLike.of(DataType.FLATTENED), MapLike.childTypesOf(new Alias(Source.EMPTY, "x", flattened)));
+        assertNull(MapLike.childTypesOf(new Alias(Source.EMPTY, "x", keyword)));
     }
 
     /**
@@ -294,7 +297,7 @@ public class NestedAttributeTests extends ESTestCase {
             IndexNestedReference items = attribute(field);
             assertThat(items.childFields().keySet(), contains("parts", "qty"));
             assertSame(parts, items.childField("parts"));
-            assertThat(field.childType("parts"), equalTo(DataType.UNSUPPORTED));
+            assertThat(field.childType("parts"), equalTo(type));
             assertNull(items.childField("parts.id"));
             assertNull(items.childField("parts.stray"));
 
@@ -307,6 +310,8 @@ public class NestedAttributeTests extends ESTestCase {
             assertThat(inner.fieldPath(), equalTo("items.parts"));
             assertTrue(inner.isExpandable());
             assertThat(inner.children(Source.EMPTY).keySet(), contains("id"));
+            // the type asked of the field is the type of the attribute, for every child
+            children.forEach((path, attribute) -> assertThat(path, field.childType(path), equalTo(attribute.dataType())));
             assertThat(inner.children(Source.EMPTY).get("id").name(), equalTo("items.parts.id"));
         }
     }

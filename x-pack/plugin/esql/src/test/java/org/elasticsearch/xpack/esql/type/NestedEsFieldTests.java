@@ -76,8 +76,8 @@ public class NestedEsFieldTests extends ESTestCase {
         assertThat(field.childType("dims.w"), equalTo(DataType.DOUBLE));
         assertNull(field.childType("dims"));
         assertNull(field.childType("nope"));
-        // a nested object below is a child that is no value, and what is below it is its own
-        assertThat(field.childType("parts"), equalTo(DataType.UNSUPPORTED));
+        // a nested object below is a child with the type of its field, and what is below it is its own
+        assertThat(field.childType("parts"), equalTo(inner.getDataType()));
         assertNull(field.childType("parts.id"));
     }
 

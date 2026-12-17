@@ -515,11 +515,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyManualExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169983
 - class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -586,11 +581,6 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
-  issue: https://github.com/elastic/elasticsearch/issues/170716
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest

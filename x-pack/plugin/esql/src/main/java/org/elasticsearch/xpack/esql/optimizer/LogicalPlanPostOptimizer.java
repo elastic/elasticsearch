@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.xpack.esql.core.util.ListenerChains;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.LogicalPlanPostOptimizerRule;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.SplitTimeSeriesByTsid;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -32,17 +33,15 @@ public class LogicalPlanPostOptimizer {
             listener.onFailure(new IllegalStateException("Expected optimized plan"));
             return;
         }
-        // Wire all rules and the completion listener before starting so an async rule cannot complete
-        // on another thread with response headers before downstream listeners subscribe.
-        SubscribableListener<LogicalPlan> start = new SubscribableListener<>();
-        SubscribableListener<LogicalPlan> chain = start;
-        for (LogicalPlanPostOptimizerRule rule : rules) {
-            chain = chain.andThen((l, p) -> rule.apply(p, context, l));
-        }
-        chain.addListener(listener.delegateFailureAndWrap((l, p) -> {
+        ListenerChains.runChain(plan, start -> {
+            SubscribableListener<LogicalPlan> chain = start;
+            for (LogicalPlanPostOptimizerRule rule : rules) {
+                chain = chain.andThen((l, p) -> rule.apply(p, context, l));
+            }
+            return chain;
+        }, listener.delegateFailureAndWrap((l, p) -> {
             p.setOptimized();
             l.onResponse(p);
         }));
-        start.onResponse(plan);
     }
 }

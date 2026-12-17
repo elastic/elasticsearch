@@ -8,6 +8,7 @@
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
+apply plugin: 'elasticsearch.esql-qa-fixtures'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenPatternsPrecommitPlugin
@@ -183,7 +184,10 @@ esqlDataSourceBwc {
 
 // Compressed variants of the NDJSON fixtures for the LOCAL storage backend. They are generated
 // here because the test tasks of this project share the resource directory and run in parallel.
-ext.serverProject = serverProject
-ext.compressedFixtureInputRoots = [ndjsonFixtureOutputRoot]
-ext.compressedFixtureInputTasks = ['generateStandaloneNdjsonFixtures']
-apply from: serverProject.file('compressed-text-fixtures.gradle')
+esqlQaFixtures {
+  generatorProject = xpackModule('esql:qa:server')
+  compressedTextFixtures {
+    roots.from(ndjsonFixtureOutputRoot)
+    roots.builtBy 'generateStandaloneNdjsonFixtures'
+  }
+}

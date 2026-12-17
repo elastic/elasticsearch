@@ -121,60 +121,35 @@ final class TriviallyPassesChecker {
         }
 
         /**
-         * Returns column statistics suitable for reasoning about a null-check or baseline
-         * non-nullableness. The result is non-null only when:
-         * <ul>
-         *   <li>the column exists and stats are populated ({@code !isEmpty} and {@code isNumNullsSet}),</li>
-         *   <li>the stats observed at least one non-null value ({@code hasNonNullValue}),</li>
-         *   <li>the column has no nulls ({@code getNumNulls() == 0}) — a single null row would make
-         *       a comparison predicate return false for that row, breaking the trivial-pass guarantee.</li>
-         * </ul>
-         */
-        @SuppressWarnings("rawtypes")
-        private static Statistics nonNullableStats(ColumnChunkMetaData chunk) {
-            if (chunk == null) {
-                return null;
-            }
-            Statistics<?> stats = chunk.getStatistics();
-            if (stats == null || stats.isEmpty() || stats.isNumNullsSet() == false) {
-                return null;
-            }
-            if (stats.hasNonNullValue() == false || stats.getNumNulls() > 0) {
-                return null;
-            }
-            return stats;
-        }
-
-        /**
          * Returns column statistics suitable for reasoning about a value comparison ({@code Eq},
          * {@code NotEq}, {@code Lt}, {@code LtEq}, {@code Gt}, {@code GtEq}, {@code In},
-         * {@code NotIn}). In addition to {@link #nonNullableStats(ColumnChunkMetaData)}:
+         * {@code NotIn}). In addition to {@link NonNullableMinMax#of}:
          * <ul>
          *   <li>Any column in {@link #temporalBoundsColumns} must have {@code min} and {@code max}
          *       that both decode to non-null via {@link ParquetColumnDecoding#decodeTemporalStat}.</li>
          *   <li>Any column in {@link #nonNegativeLongColumns} must have {@code LongStatistics}
          *       with {@code min >= 0}.</li>
          *   <li>Floating-point columns where statistics may omit {@code NaN}
-         *       ({@link DictionaryPruning#mayOmitNaN}) are accepted under
+         *       ({@link NonNullableMinMax#mayOmitNaN}) are accepted under
          *       {@code TYPE_DEFINED_ORDER} or {@code IEEE_754_TOTAL_ORDER} only when
          *       {@code nan_count} is explicitly {@code 0} and both {@code min} and {@code max} are
          *       non-{@code NaN}, which together prove the row group contains no {@code NaN}.</li>
          * </ul>
          */
-        @SuppressWarnings("rawtypes")
-        private Statistics nonNullableStatsForValue(Operators.Column<?> col) {
+        private NonNullableMinMax rulesForValue(Operators.Column<?> col) {
             ColumnChunkMetaData chunk = column(col);
-            Statistics stats = nonNullableStats(chunk);
-            if (stats == null) {
+            NonNullableMinMax rules = NonNullableMinMax.of(chunk);
+            if (rules == null) {
                 return null;
             }
+            Statistics<?> stats = chunk.getStatistics();
             if (hasUsableTemporalBounds(chunk, stats) == false) {
                 return null;
             }
             if (hasNonNegativeLongBounds(chunk, stats) == false) {
                 return null;
             }
-            if (DictionaryPruning.mayOmitNaN(chunk)) {
+            if (NonNullableMinMax.mayOmitNaN(chunk)) {
                 ColumnOrder order = chunk.getPrimitiveType().columnOrder();
                 if (order == null || order.getColumnOrderName() == ColumnOrder.ColumnOrderName.UNDEFINED) {
                     return null;
@@ -202,7 +177,7 @@ final class TriviallyPassesChecker {
                     return null;
                 }
             }
-            return stats;
+            return rules;
         }
 
         private boolean hasUsableTemporalBounds(ColumnChunkMetaData chunk, Statistics<?> stats) {
@@ -245,12 +220,8 @@ final class TriviallyPassesChecker {
             if (isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(eq.getColumn());
-            if (stats == null) {
-                return false;
-            }
-            // min == max == value
-            return stats.compareMinToValue(value) == 0 && stats.compareMaxToValue(value) == 0;
+            NonNullableMinMax rules = rulesForValue(eq.getColumn());
+            return rules != null && rules.equal(value);
         }
 
         @Override
@@ -261,22 +232,19 @@ final class TriviallyPassesChecker {
                 // NotEq(col, null) == IsNotNull(col): trivially passes iff no nulls (and the
                 // column is neither decode-nullable via temporalBoundsColumns nor requiring
                 // non-negative bounds via nonNegativeLongColumns without min >= 0).
-                // Intentionally goes through nonNullableStats (which also requires hasNonNullValue)
+                // Intentionally goes through NonNullableMinMax.of (which also requires hasNonNullValue)
                 // so this branch is consistent with the comparison branches: stats with numNulls == 0
                 // but no observed non-null value are too weak to prove "every row is non-null".
                 ColumnChunkMetaData chunk = column(notEq.getColumn());
-                Statistics stats = nonNullableStats(chunk);
-                return stats != null && temporalBoundsColumns.contains(chunk.getPath()) == false && hasNonNegativeLongBounds(chunk, stats);
+                return NonNullableMinMax.of(chunk) != null
+                    && temporalBoundsColumns.contains(chunk.getPath()) == false
+                    && hasNonNegativeLongBounds(chunk, chunk.getStatistics());
             }
             if (isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(notEq.getColumn());
-            if (stats == null) {
-                return false;
-            }
-            // value is strictly outside [min, max]
-            return stats.compareMinToValue(value) > 0 || stats.compareMaxToValue(value) < 0;
+            NonNullableMinMax rules = rulesForValue(notEq.getColumn());
+            return rules != null && rules.notEqual(value);
         }
 
         @Override
@@ -286,9 +254,8 @@ final class TriviallyPassesChecker {
             if (value == null || isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(lt.getColumn());
-            // max < value
-            return stats != null && stats.compareMaxToValue(value) < 0;
+            NonNullableMinMax rules = rulesForValue(lt.getColumn());
+            return rules != null && rules.lessThan(value);
         }
 
         @Override
@@ -298,8 +265,8 @@ final class TriviallyPassesChecker {
             if (value == null || isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(ltEq.getColumn());
-            return stats != null && stats.compareMaxToValue(value) <= 0;
+            NonNullableMinMax rules = rulesForValue(ltEq.getColumn());
+            return rules != null && rules.lessThanOrEqual(value);
         }
 
         @Override
@@ -309,8 +276,8 @@ final class TriviallyPassesChecker {
             if (value == null || isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(gt.getColumn());
-            return stats != null && stats.compareMinToValue(value) > 0;
+            NonNullableMinMax rules = rulesForValue(gt.getColumn());
+            return rules != null && rules.greaterThan(value);
         }
 
         @Override
@@ -320,8 +287,8 @@ final class TriviallyPassesChecker {
             if (value == null || isFloatingZeroOrNaN(value)) {
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(gtEq.getColumn());
-            return stats != null && stats.compareMinToValue(value) >= 0;
+            NonNullableMinMax rules = rulesForValue(gtEq.getColumn());
+            return rules != null && rules.greaterThanOrEqual(value);
         }
 
         /**
@@ -341,10 +308,11 @@ final class TriviallyPassesChecker {
             // In(col, set) where the set already includes null is treated like
             // Eq(col, null) || In(col, set\{null}) — handled conservatively here.
             ColumnChunkMetaData chunk = column(in.getColumn());
-            Statistics stats = nonNullableStatsForValue(in.getColumn());
-            if (stats == null) {
+            NonNullableMinMax rules = rulesForValue(in.getColumn());
+            if (rules == null) {
                 return false;
             }
+            Statistics<?> stats = chunk.getStatistics();
             Class<T> colType = in.getColumn().getColumnType();
             if ((stats instanceof IntStatistics && colType != Integer.class)
                 || (stats instanceof LongStatistics && colType != Long.class)) {
@@ -371,7 +339,7 @@ final class TriviallyPassesChecker {
                 if (candidate == null || isFloatingZeroOrNaN(candidate)) {
                     continue;
                 }
-                if (stats.compareMinToValue(candidate) == 0 && stats.compareMaxToValue(candidate) == 0) {
+                if (rules.equal(candidate)) {
                     return true;
                 }
             }
@@ -387,7 +355,7 @@ final class TriviallyPassesChecker {
          * statistics ordering ({@code min <= max} in signed order). Unsigned integer logical
          * annotations break signed ordering and are rejected; temporal and decimal annotations
          * are also conservatively rejected here even though their pushed sets use raw units.
-         * Combined with {@code numNulls == 0} from {@link #nonNullableStats},
+         * Combined with {@code numNulls == 0} from {@link NonNullableMinMax#of},
          * {@code chunk.getValueCount() == rowGroup.getRowCount()} guarantees every row holds
          * exactly one non-null scalar value.
          */
@@ -457,8 +425,8 @@ final class TriviallyPassesChecker {
                 // NotIn(col, {}) is trivially true; filter translation does not emit an empty NotIn.
                 return false;
             }
-            Statistics stats = nonNullableStatsForValue(notIn.getColumn());
-            if (stats == null) {
+            NonNullableMinMax rules = rulesForValue(notIn.getColumn());
+            if (rules == null) {
                 return false;
             }
             // Trivially passes when every set value is strictly outside [min, max]: no value in
@@ -467,7 +435,7 @@ final class TriviallyPassesChecker {
                 if (candidate == null || isFloatingZeroOrNaN(candidate)) {
                     return false;
                 }
-                if (stats.compareMinToValue(candidate) <= 0 && stats.compareMaxToValue(candidate) >= 0) {
+                if (rules.notEqual(candidate) == false) {
                     return false;
                 }
             }
@@ -534,33 +502,25 @@ final class TriviallyPassesChecker {
                 if (eq.getValue() == null) {
                     return isNullCheckSafeForNot(eq.getColumn());
                 }
-                return isFloatingZeroOrNaN(eq.getValue()) == false && nonNullableStatsForValue(eq.getColumn()) != null;
+                return isFloatingZeroOrNaN(eq.getValue()) == false && rulesForValue(eq.getColumn()) != null;
             }
             if (pred instanceof Operators.NotEq<?> notEq) {
                 if (notEq.getValue() == null) {
                     return isNullCheckSafeForNot(notEq.getColumn());
                 }
-                return isFloatingZeroOrNaN(notEq.getValue()) == false && nonNullableStatsForValue(notEq.getColumn()) != null;
+                return isFloatingZeroOrNaN(notEq.getValue()) == false && rulesForValue(notEq.getColumn()) != null;
             }
             if (pred instanceof Operators.Lt<?> lt) {
-                return lt.getValue() != null
-                    && isFloatingZeroOrNaN(lt.getValue()) == false
-                    && nonNullableStatsForValue(lt.getColumn()) != null;
+                return lt.getValue() != null && isFloatingZeroOrNaN(lt.getValue()) == false && rulesForValue(lt.getColumn()) != null;
             }
             if (pred instanceof Operators.LtEq<?> ltEq) {
-                return ltEq.getValue() != null
-                    && isFloatingZeroOrNaN(ltEq.getValue()) == false
-                    && nonNullableStatsForValue(ltEq.getColumn()) != null;
+                return ltEq.getValue() != null && isFloatingZeroOrNaN(ltEq.getValue()) == false && rulesForValue(ltEq.getColumn()) != null;
             }
             if (pred instanceof Operators.Gt<?> gt) {
-                return gt.getValue() != null
-                    && isFloatingZeroOrNaN(gt.getValue()) == false
-                    && nonNullableStatsForValue(gt.getColumn()) != null;
+                return gt.getValue() != null && isFloatingZeroOrNaN(gt.getValue()) == false && rulesForValue(gt.getColumn()) != null;
             }
             if (pred instanceof Operators.GtEq<?> gtEq) {
-                return gtEq.getValue() != null
-                    && isFloatingZeroOrNaN(gtEq.getValue()) == false
-                    && nonNullableStatsForValue(gtEq.getColumn()) != null;
+                return gtEq.getValue() != null && isFloatingZeroOrNaN(gtEq.getValue()) == false && rulesForValue(gtEq.getColumn()) != null;
             }
             if (pred instanceof Operators.In<?> in) {
                 if (in.getValues() != null) {
@@ -570,7 +530,7 @@ final class TriviallyPassesChecker {
                         }
                     }
                 }
-                return nonNullableStatsForValue(in.getColumn()) != null;
+                return rulesForValue(in.getColumn()) != null;
             }
             if (pred instanceof Operators.NotIn<?> notIn) {
                 if (notIn.getValues() != null) {
@@ -580,7 +540,7 @@ final class TriviallyPassesChecker {
                         }
                     }
                 }
-                return nonNullableStatsForValue(notIn.getColumn()) != null;
+                return rulesForValue(notIn.getColumn()) != null;
             }
             if (pred instanceof Operators.And and) {
                 return allReferencedColumnsSafeForNot(and.getLeft()) && allReferencedColumnsSafeForNot(and.getRight());

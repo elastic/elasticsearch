@@ -11,6 +11,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
+import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
@@ -28,8 +30,10 @@ import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Moves a dataset's {@code NESTED_EXPAND} into the dataset's scan. The scan then reads one row per element:
@@ -40,6 +44,9 @@ import java.util.Map;
  *     \_FilterExec[id == 1]                       \_ExternalSourceExec[id, items.sku][expand=items]
  *       \_ExternalSourceExec[id, items]
  * </pre>
+ * The scan reads only the element fields the reader can read, which are values. An element column that is a list or a map,
+ * or a path two fields share, is not a scan column. An eval right above the scan makes it null on every element row.
+ * <p>
  * This is a pushdown, like a filter or a limit. It runs after every other rule of the local physical optimizer, so each of
  * those rules sees an ordinary scan below the expansion. {@link DatasetExpansionChain} decides which commands may sit
  * between the two, and the coordinator uses it too. It also lists the plans this rule declines beyond those. A plan this
@@ -121,6 +128,10 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
      * Returns the scan, reading the element fields the expansion asks for in place of the column to expand. The scan finds
      * columns by their names in the file. So an element column that the query names differently, as after a declared rename,
      * is read under its name in the file. A projection right above the scan gives it the query's name.
+     * <p>
+     * The reader reads only values from an element. An element column it cannot read, such as {@code items.tags} when
+     * {@code tags} is a list, is not a scan column. An eval above the scan makes it null on every element row instead. See
+     * {@link DatasetExpansionChain#readableFields}.
      */
     @Nullable
     private static PhysicalPlan expandScan(DatasetNestedExpandExec expand, ExternalSourceExec scan, Attribute column) {
@@ -147,12 +158,23 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
                 columns.add(attribute);
             }
         }
+        DatasetField readable = DatasetExpansionChain.readableFields(inFile);
+        Set<String> readableNames = new HashSet<>();
+        for (String path : readable.element().leaves().keySet()) {
+            readableNames.add(inFile.name() + "." + path);
+        }
         List<NamedExpression> projections = new ArrayList<>(columns);
+        List<Alias> nulls = new ArrayList<>();
         boolean renamed = false;
         for (int i = 0; i < expand.expanded().size(); i++) {
             Attribute element = expand.expanded().get(i);
             String nameInFile = inFile.name() + "." + expand.paths().get(i);
-            if (element.name().equals(nameInFile)) {
+            if (readableNames.contains(nameInFile) == false) {
+                Literal nullValue = new Literal(expand.source(), null, element.dataType());
+                Alias nullColumn = new Alias(expand.source(), element.name(), nullValue, element.id());
+                nulls.add(nullColumn);
+                projections.add(nullColumn.toAttribute());
+            } else if (element.name().equals(nameInFile)) {
                 columns.add(element);
                 projections.add(element);
             } else {
@@ -168,8 +190,11 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
             projections.add(rowPosition);
         }
 
-        List<DatasetField> described = ExpandedColumns.narrowTo(List.of(DatasetExpansionChain.readableFields(inFile)), columns, renames);
+        List<DatasetField> described = ExpandedColumns.narrowTo(List.of(readable), columns, renames);
         ExternalSourceExec expanding = scan.withAttributes(columns).withExpandedColumns(described);
+        if (nulls.isEmpty() == false) {
+            return new ProjectExec(expand.source(), new EvalExec(expand.source(), expanding, nulls), projections);
+        }
         return renamed ? new ProjectExec(expand.source(), expanding, projections) : expanding;
     }
 }

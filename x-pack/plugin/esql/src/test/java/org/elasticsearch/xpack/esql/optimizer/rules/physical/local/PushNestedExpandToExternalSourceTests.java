@@ -23,7 +23,6 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
-import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
@@ -167,38 +166,57 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A list, a map, or a path that two fields share inside the element stays a scan column. The scan does not ask the
-     * reader for it, so the reader accepts the request. By the reader contract, such a column is null in every element row.
+     * A list, a map, or a path that two fields share inside the element is no scan column, and the scan does not ask the
+     * reader for it. An eval right above the scan makes it null, under the element column's own name, id and type.
      */
     public void testElementColumnsWithoutValuesAreNotRequested() {
-        ExternalSourceExec ds = scan(localPlan(analyze("FROM ds | NESTED_EXPAND items")));
-        assertThat(
-            names(ds.output()),
-            contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.parts", "items.qty", "items.sku", "items.tags")
-        );
+        LogicalPlan analyzed = analyze("FROM ds | NESTED_EXPAND items");
+        PhysicalPlan plan = localPlan(analyzed);
+        ExternalSourceExec ds = scan(plan);
+        assertThat(names(ds.output()), contains("id", "events", "codes", "grid", "attrs", "odd", "items.dims.w", "items.qty", "items.sku"));
         assertThat(expanded(ds).element().children().keySet(), containsInAnyOrder("dims", "qty", "sku"));
         assertThat(ExpansionRequest.of(expanded(ds)).children().keySet(), contains("items.dims.w", "items.qty", "items.sku"));
+        assertNullAboveTheScan(plan, analyzed, List.of("items.parts", "items.tags"));
+        assertThat(plan.output(), equalTo(analyzed.output()));
 
-        ExternalSourceExec dots = scan(localPlan(analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.a.b")));
-        assertThat(names(dots.output()), contains("items.a.b"));
-        assertThat(expanded(dots).element().children().keySet(), empty());
+        LogicalPlan keepDots = analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.a.b");
+        PhysicalPlan dots = localPlan(keepDots);
+        assertThat(scan(dots).output(), empty());
+        assertThat(expanded(scan(dots)).element().children().keySet(), empty());
+        assertNullAboveTheScan(dots, keepDots, List.of("items.a.b"));
     }
 
-    /**
-     * A list or a map inside the element, or a path two fields share, can be a scan column below {@code items} that the
-     * column to expand does not describe. The scan's own check allows that.
-     */
-    public void testScanKeepsColumnsTheDescriptionDoesNotHold() {
+    /** A query that keeps only an element column the reader cannot read reads no column, and still one row per element. */
+    public void testScanReadsNoColumnTheDescriptionDoesNotHold() {
         for (String query : List.of(
             "FROM ds | NESTED_EXPAND items | KEEP items.parts",
             "FROM ds | NESTED_EXPAND items | KEEP items.tags",
             "FROM ds_dots | NESTED_EXPAND items | KEEP items.a.b"
         )) {
-            ExternalSourceExec scan = scan(localPlan(analyze(query)));
+            LogicalPlan analyzed = analyze(query);
+            PhysicalPlan plan = localPlan(analyzed);
+            ExternalSourceExec scan = scan(plan);
             String column = query.substring(query.lastIndexOf(' ') + 1);
-            assertThat(query, names(scan.output()), contains(column));
+            assertThat(query, scan.output(), empty());
+            assertThat(query, expanded(scan).name(), equalTo("items"));
             assertThat(query, expanded(scan).element().children().keySet(), empty());
-            ExpandedColumns.check(scan.expandedColumns(), scan.output(), scan.declaredReadSpec().renames());
+            assertNullAboveTheScan(plan, analyzed, List.of(column));
+            assertThat(query, names(plan.output()), contains(column));
+        }
+    }
+
+    /** The eval right above the scan gives each of {@code names} as a null of the type the analyzed query has for it. */
+    private static void assertNullAboveTheScan(PhysicalPlan plan, LogicalPlan analyzed, List<String> names) {
+        EvalExec eval = plan.collect(EvalExec.class)
+            .stream()
+            .filter(e -> e.child() instanceof ExternalSourceExec)
+            .findFirst()
+            .orElseThrow();
+        assertThat(eval.fields().stream().map(Alias::name).toList(), equalTo(names));
+        for (Alias alias : eval.fields()) {
+            Attribute inQuery = analyzed.output().stream().filter(a -> a.id().equals(alias.id())).findFirst().orElseThrow();
+            assertThat(alias.name(), alias.child(), equalTo(new Literal(Source.EMPTY, null, inQuery.dataType())));
+            assertThat(alias.name(), alias.dataType(), equalTo(inQuery.dataType()));
         }
     }
 

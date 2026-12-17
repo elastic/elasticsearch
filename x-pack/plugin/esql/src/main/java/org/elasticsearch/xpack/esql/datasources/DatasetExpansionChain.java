@@ -220,8 +220,8 @@ public final class DatasetExpansionChain {
     /**
      * Returns the column to expand, under its name in the file, with only the element fields the reader is asked for. Those
      * are values reached through structs, such as {@code meta.code}, whose path no other field shares. A list or a map inside
-     * the element, or a path two fields share, is left out of this description but keeps its column on the scan. The reader
-     * treats such a column as missing from the file and returns null for it in every element row, without failing or warning.
+     * the element, or a path two fields share, is left out. The reader cannot read it, so the scan has no column for it
+     * either. {@code PushNestedExpandToExternalSource} makes such a column null on every element row, above the scan.
      */
     public static DatasetField readableFields(DatasetField columnInFile) {
         DatasetField element = columnInFile.element();

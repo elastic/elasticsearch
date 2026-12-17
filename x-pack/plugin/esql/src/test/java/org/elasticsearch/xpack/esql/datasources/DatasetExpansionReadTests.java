@@ -9,16 +9,19 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
 import org.elasticsearch.compute.lucene.IndexedByShardIdFromList;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
@@ -26,6 +29,7 @@ import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.grok.MatcherWatchdog;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -53,6 +57,7 @@ import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.ExplainPlanTransformer;
@@ -149,6 +154,68 @@ public class DatasetExpansionReadTests extends ESTestCase {
             }
         }
         assertEquals(expected, drive(operators.get()));
+    }
+
+    /**
+     * The query keeps {@code items.tags}, a list inside the element, which the reader cannot read. The scan does not ask the
+     * reader for it, and the whole plan, run to the end, gives it as null on every element row.
+     */
+    public void testAnElementColumnTheReaderCannotReadIsNullOnEveryElementRow() throws Exception {
+        List<List<DatasetField>> expansions = new ArrayList<>();
+        FormatReaderRegistry formats = formats(expansions);
+        PhysicalPlan plan = nodePlan("FROM ds | NESTED_EXPAND items | KEEP items.qty, items.tags | LIMIT 10", formats);
+        ExternalSourceExec scan = plan.collect(ExternalSourceExec.class).getFirst();
+        assertThat(names(scan.output()), contains("items.qty"));
+        assertThat(scan.expandedColumns().getFirst().element().children().keySet(), contains("qty"));
+
+        AtomicReference<SourceOperatorContext> context = new AtomicReference<>();
+        OperatorFactoryRegistry registry = new OperatorFactoryRegistry(
+            Map.of("parquet", fileSourceFactory(formats)),
+            Map.of(),
+            Runnable::run
+        ) {
+            @Override
+            public SourceOperator.SourceOperatorFactory factory(SourceOperatorContext sourceContext) {
+                context.set(sourceContext);
+                return super.factory(sourceContext);
+            }
+        };
+        List<List<Object>> rows = new ArrayList<>();
+        OutputExec output = new OutputExec(plan, page -> {
+            try {
+                rows.addAll(rows(page));
+            } finally {
+                page.releaseBlocks();
+            }
+        });
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        try {
+            List<Driver> drivers = planner(registry).plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                output,
+                EmptyIndexedByShardId.instance(),
+                false
+            ).createDrivers("test");
+            for (Driver driver : drivers) {
+                PlainActionFuture<Void> done = new PlainActionFuture<>();
+                Driver.start(
+                    threadPool.getThreadContext(),
+                    EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                    driver,
+                    Driver.DEFAULT_MAX_ITERATIONS,
+                    done
+                );
+                done.get(10, TimeUnit.SECONDS);
+            }
+        } finally {
+            terminate(threadPool);
+        }
+
+        assertEquals(List.of("items.qty"), context.get().projectedColumns());
+        assertEquals(List.of("items.qty", "items.tags"), names(plan.output()));
+        assertEquals(List.of(row(10L, null), row(20L, null), row(null, null), row(30L, null)), rows);
     }
 
     /**
@@ -301,6 +368,24 @@ public class DatasetExpansionReadTests extends ESTestCase {
             assertTrue("the read did not finish", operator.isFinished());
         }
         return rows;
+    }
+
+    /** The rows of {@code page}. A keyword is a {@link String}. */
+    private static List<List<Object>> rows(Page page) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (int p = 0; p < page.getPositionCount(); p++) {
+            List<Object> row = new ArrayList<>();
+            for (int b = 0; b < page.getBlockCount(); b++) {
+                Object value = BlockUtils.toJavaObject(page.getBlock(b), p);
+                row.add(value instanceof BytesRef bytes ? bytes.utf8ToString() : value);
+            }
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private static List<Object> row(Object... values) {
+        return Arrays.asList(values);
     }
 
     private static List<String> names(List<Attribute> attributes) {

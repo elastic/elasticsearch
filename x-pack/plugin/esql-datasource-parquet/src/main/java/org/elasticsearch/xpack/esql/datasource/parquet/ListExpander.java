@@ -374,12 +374,7 @@ final class ListExpander implements Releasable {
         }
         // Its values were read for every entry of the batch, and each page read gives its entries their bits.
         if (starts.size() < entries) {
-            throw malformed(
-                "the pages of [%s] end before those of [%s] in the row group after row [%d]",
-                child.name,
-                reference.name,
-                rowsBeforeGroup
-            );
+            throw endsEarly(child);
         }
         int same = starts.firstDifference(expected, entries);
         if (same < entries) {

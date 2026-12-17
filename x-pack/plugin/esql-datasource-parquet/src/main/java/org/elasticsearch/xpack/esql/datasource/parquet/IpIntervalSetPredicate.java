@@ -157,7 +157,7 @@ final class IpIntervalSetPredicate extends UserDefinedPredicate<Binary> implemen
 
     @Override
     public boolean canDrop(Statistics<Binary> statistics) {
-        return false;
+        return lo.length == 0;
     }
 
     @Override

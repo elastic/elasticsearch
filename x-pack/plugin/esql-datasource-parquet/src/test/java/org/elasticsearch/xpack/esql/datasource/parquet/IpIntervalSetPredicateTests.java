@@ -117,6 +117,22 @@ public class IpIntervalSetPredicateTests extends ESTestCase {
         assertArrayEquals(ip("10.0.1.0"), IpIntervalSetPredicate.increment(ip("10.0.0.255")));
     }
 
+    public void testEmptyPredicateCanDropStatistics() {
+        Statistics<Binary> stats = new Statistics<>(bin("0.0.0.0"), bin("255.255.255.255"), Binary::compareTo);
+        IpIntervalSetPredicate empty = IpIntervalSetPredicate.empty();
+        assertTrue(empty.canDrop(stats));
+        assertFalse(empty.inverseCanDrop(stats));
+
+        IpIntervalSetPredicate ltMin = IpIntervalSetPredicate.bound(ip("::"), false, false);
+        IpIntervalSetPredicate gtMax = IpIntervalSetPredicate.bound(ip("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), true, false);
+        assertTrue(ltMin.canDrop(stats));
+        assertTrue(gtMax.canDrop(stats));
+
+        IpIntervalSetPredicate nonEmpty = IpIntervalSetPredicate.bound(ip("10.0.0.1"), true, true);
+        assertFalse(nonEmpty.canDrop(stats));
+        assertFalse(nonEmpty.inverseCanDrop(stats));
+    }
+
     public void testExtractIpBytesAndValidation() {
         byte[] backing = new byte[32];
         byte[] expected = ip("2001:db8::42");

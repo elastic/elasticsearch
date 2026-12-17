@@ -841,4 +841,42 @@ public class OpenAiUnifiedStreamingProcessorTests extends ESTestCase {
         assertThat(chunks.get(0).id(), is("1"));
         assertThat(chunks.get(1).id(), is("2"));
     }
+
+    public void testParsesDeltaWithExplicitNullRoleAndVendorFields() {
+        var events = new ArrayDeque<ServerSentEvent>();
+        events.add(new ServerSentEvent(deltaChunkJson("{\"role\":\"assistant\"}")));
+        events.add(new ServerSentEvent(deltaChunkJson("""
+            {"content":"Hello","function_call":null,"refusal":null,"role":null,"tool_calls":null,"obfuscation":"wf04z"}
+            """)));
+        var chunks = onNext(new OpenAiUnifiedStreamingProcessor((data, exception) -> exception), events).chunks();
+        assertThat(chunks.size(), is(2));
+        var delta = chunks.getLast().choices().get(0).delta();
+        assertThat(delta.content(), is("Hello"));
+        assertNull(delta.role());
+    }
+
+    public void testOptionalNullFieldsMatchOmission() throws IOException {
+        var choices = "\"choices\":[{\"index\":0,\"delta\":%s}]}";
+        for (var delta : List.of(
+            List.of("{}", "{\"role\":null,\"reasoning\":null}"),
+            List.of("{\"tool_calls\":[{\"index\":0}]}", "{\"tool_calls\":[{\"index\":0,\"id\":null,\"type\":null,\"function\":null}]}"),
+            List.of(
+                "{\"tool_calls\":[{\"index\":0,\"function\":{}}]}",
+                "{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":null}}]}"
+            )
+        )) {
+            assertEquals(
+                parseChunk(Strings.format("{\"id\":\"c\"," + choices, delta.get(0))),
+                parseChunk(Strings.format("{\"id\":\"c\",\"model\":null,\"object\":null," + choices, delta.get(1)))
+            );
+        }
+    }
+
+    public void testStreamingToolCallIndexRejectsNull() {
+        expectThrows(IllegalArgumentException.class, () -> parseChunk(deltaChunkJson("{\"tool_calls\":[{\"index\":null}]}")));
+    }
+
+    private static String deltaChunkJson(String deltaJson) {
+        return Strings.format("{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":%s}]}", deltaJson);
+    }
 }

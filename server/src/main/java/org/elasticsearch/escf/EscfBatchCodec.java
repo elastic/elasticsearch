@@ -50,6 +50,10 @@ import java.util.List;
  * <p>An ARRAY column's {@code child_kind} may be {@link EscfColumnKind#FLOAT}, whose values are 4-byte slots. Nodes that
  * predate that kind cannot read it, so encoders write it only once every node in the cluster supports it (see
  * {@link EscfEncoder}).
+ *
+ * <p>A {@link EscfColumnKind#BOOL} array child stores one bit per element, in element order, padded to whole
+ * little-endian 64-bit words. The parent offsets index bits. Encoders keep boolean arrays inline in a UNION
+ * until every node supports {@link EscfArrayColumns#ESCF_BOOLEAN_ARRAY_COLUMN}.
  */
 final class EscfBatchCodec {
 

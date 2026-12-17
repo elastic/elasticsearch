@@ -854,7 +854,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return new ParquetFormatReader(
                 blockFactory,
                 FilterCompat.NOOP,
-                null,
+                keptNestedQueries(null),
                 pruningExpressions,
                 forceBaselinePath,
                 optimizedReader,
@@ -896,7 +896,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             return new ParquetFormatReader(
                 blockFactory,
                 FilterCompat.NOOP,
-                exprs,
+                keptNestedQueries(exprs),
                 pruningExpressions,
                 forceBaselinePath,
                 optimizedReader,
@@ -914,6 +914,19 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             );
         }
         return this;
+    }
+
+    /**
+     * The filter to push, holding the {@code NESTED_ANY} predicates this reader was already given. A filter re-minted for one
+     * file carries the pushed expressions alone, and a predicate it would drop is left in no {@code FilterExec}.
+     */
+    @Nullable
+    private ParquetPushedExpressions keptNestedQueries(@Nullable ParquetPushedExpressions minted) {
+        List<ParquetNestedQuery> nested = pushedExpressions == null ? List.of() : pushedExpressions.nestedQueries();
+        if (nested.isEmpty() || (minted != null && minted.nestedQueries().isEmpty() == false)) {
+            return minted;
+        }
+        return (minted != null ? minted : new ParquetPushedExpressions(List.of())).withNestedQueries(nested);
     }
 
     @Override
@@ -1139,6 +1152,34 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     @Override
     public boolean dropsRowsUnderPushedFilter() {
         return true;
+    }
+
+    @Override
+    public boolean appliesNestedPredicates() {
+        return true;
+    }
+
+    /**
+     * One filter per {@code NESTED_ANY} the pushdown took, each with the element columns it reads in this file. The row-at-a-time
+     * path does not run them, and a predicate they hold is left in no {@code FilterExec}, so a read that takes it refuses the
+     * file rather than returning every row of it.
+     */
+    private List<NestedQueryFilter> buildNestedFilters(boolean useOptimized, MessageType fileSchema, String fileLocation) {
+        if (pushedExpressions == null || pushedExpressions.nestedQueries().isEmpty()) {
+            return List.of();
+        }
+        if (useOptimized == false) {
+            throw new IllegalStateException(
+                "Cannot read [" + fileLocation + "]: the row-at-a-time path does not run the pushed NESTED_ANY predicates"
+            );
+        }
+        List<NestedQueryFilter> filters = new ArrayList<>(pushedExpressions.nestedQueries().size());
+        for (ParquetNestedQuery query : pushedExpressions.nestedQueries()) {
+            NestedQueryFilter filter = NestedQueryFilter.of(query, fileSchema, fileLocation, blockFactory);
+            filter.nullReasons().forEach(reason -> logger.warn("In [{}], {}", fileLocation, reason));
+            filters.add(filter);
+        }
+        return filters;
     }
 
     /**
@@ -3419,6 +3460,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
+            List<NestedQueryFilter> nestedFilters = buildNestedFilters(useOptimized, parquetSchema, safeObjectName(object.path()));
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
             FilterPredicate filterPredicate = translatedFilter.predicate();
             if (filterPredicate != null) {
@@ -3447,7 +3489,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
             if (useOptimized && pruningExpressions != null) {
-                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
+                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes, nestedFilters);
                 columnInfos = buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
                 pruningPredicate = resolvePruningPredicate(
                     object,
@@ -3483,7 +3525,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
 
             if (projectedSchema == null) {
-                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes);
+                projectedSchema = buildProjectedSchema(parquetSchema, projectedAttributes, nestedFilters);
             }
             String createdBy = fileMetaData.getCreatedBy();
             boolean hasRecordFilter = forceBaselinePath || FilterCompat.isFilteringRequired(recordFilter);
@@ -3494,6 +3536,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     projectedSchema,
                     projectedAttributes,
                     columnInfos,
+                    nestedFilters,
                     batchSize,
                     rowLimit,
                     createdBy,
@@ -3543,6 +3586,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         MessageType projectedSchema,
         List<DatasetField> projectedAttributes,
         @Nullable ColumnInfo[] precomputedColumnInfos,
+        List<NestedQueryFilter> nestedFilters,
         int batchSize,
         int rowLimit,
         String createdBy,
@@ -3623,7 +3667,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // page-index filtering; standalone UDPs (e.g. IP/CIDR dictionary filters) always return
         // RowRanges.all and skip ColumnIndex prefetch and page_index_used.
         Set<String> pageRangeColumnPaths = ColumnIndexRowRangesComputer.pageRangeColumns(filterPredicate);
-        boolean pageRangeFilterActive = pageRangeColumnPaths.isEmpty() == false;
+        boolean pageRangeFilterActive = pageRangeColumnPaths.isEmpty() == false && nestedFilters.isEmpty();
         boolean unfilteredLimit = unfilteredLimit(
             rowLimit,
             FilterCompat.isFilteringRequired(recordFilter),
@@ -3823,6 +3867,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 rowGroupFirstRowGlobalOverride,
                 codecFactory,
                 pushedExpressions,
+                nestedFilters,
                 triviallyPassesPredicate,
                 triviallyPassesTemporalBounds,
                 triviallyPassesNonNegativeLongs,
@@ -4630,7 +4675,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return result;
     }
 
-    private static MessageType buildProjectedSchema(MessageType fullSchema, List<DatasetField> projectedAttributes) {
+    private static MessageType buildProjectedSchema(
+        MessageType fullSchema,
+        List<DatasetField> projectedAttributes,
+        List<NestedQueryFilter> nestedFilters
+    ) {
         // Resolve each attribute to a path of segments. Exact top-level match wins over
         // dotted-path traversal so that literal-dot top-level field names keep resolving to
         // themselves. Each entry maps the resolved top-level field name -> ordered, deduplicated
@@ -4666,6 +4715,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
                 dotIdx = name.indexOf('.', dotIdx + 1);
                 prefixLen++;
+            }
+        }
+        for (NestedQueryFilter nested : nestedFilters) {
+            if (nested.plan() != null) {
+                for (ColumnDescriptor leaf : nested.plan().leaves()) {
+                    List<String> path = List.of(leaf.getPath());
+                    topLevelToChildPaths.computeIfAbsent(path.getFirst(), k -> new LinkedHashMap<>())
+                        .put(path.subList(1, path.size()), Boolean.TRUE);
+                }
             }
         }
         List<Type> projectedFields = new ArrayList<>();

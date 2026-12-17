@@ -64,7 +64,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
      * <p>
      * A list {@code items} is {@code []} when empty. Otherwise its elements are separated by {@code |}. Each element is
      * {@code \N} or {@code <qty>,<sku>,<tags>}, with the tags separated by {@code ;}. A keyword {@code items} is {@code x}.
-     * An absent {@code items} is not written.
+     * An absent {@code items} is not written. A top-level column {@code items.qty} follows {@code items}.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;
@@ -140,6 +140,9 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                 }
                 out.append(String.join("|", elements));
             }
+            if (shape == ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN) {
+                out.append('\t').append(ExpansionContractTestCase.TOP_LEVEL_ITEMS_QTY);
+            }
             out.append('\n');
         }
         return out.toString();
@@ -149,14 +152,19 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         return value == null ? NULL : value.toString();
     }
 
-    private static List<Row> decode(StorageObject object) throws IOException {
+    /** A row as the file holds it, with the value of the top-level column {@code items.qty} when the file has one. */
+    private record FileRow(Row row, @Nullable String dottedQty) {}
+
+    private static List<FileRow> decode(StorageObject object) throws IOException {
         String text;
         try (InputStream in = object.newStream()) {
             text = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
         String[] lines = text.split("\n");
-        boolean hasList = ItemsShape.valueOf(lines[0]) == ItemsShape.LIST_OF_STRUCTS;
-        List<Row> rows = new ArrayList<>();
+        ItemsShape shape = ItemsShape.valueOf(lines[0]);
+        boolean hasList = shape == ItemsShape.LIST_OF_STRUCTS || shape == ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN;
+        boolean hasDottedQty = shape == ItemsShape.LIST_OF_STRUCTS_AND_DOTTED_COLUMN;
+        List<FileRow> rows = new ArrayList<>();
         for (String line : Arrays.asList(lines).subList(1, lines.length)) {
             if (line.isEmpty()) {
                 continue;
@@ -178,7 +186,8 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                     }
                 }
             }
-            rows.add(new Row(Long.parseLong(values[0]), nullable(values[1]), items));
+            Row row = new Row(Long.parseLong(values[0]), nullable(values[1]), items);
+            rows.add(new FileRow(row, hasDottedQty ? nullable(values[3]) : null));
         }
         return rows;
     }
@@ -267,18 +276,19 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             types.add(typeOf(name));
         }
         List<List<Object>> rows = new ArrayList<>();
-        for (Row row : decode(object)) {
-            if (filter != null && ((Long) fileValue(row, filter.column)) != filter.value) {
+        for (FileRow fileRow : decode(object)) {
+            Row row = fileRow.row();
+            if (filter != null && ((Long) fileValue(fileRow, filter.column)) != filter.value) {
                 continue;
             }
             if (expansion == null) {
-                rows.add(project(projection, row, null));
+                rows.add(project(projection, fileRow, null));
                 continue;
             }
             // A null or empty list gives one row with null children, as a null element does.
             List<Element> elements = row.items() == null || row.items().isEmpty() ? Arrays.asList((Element) null) : row.items();
             for (Element element : elements) {
-                rows.add(project(projection, row, element));
+                rows.add(project(projection, fileRow, element));
             }
         }
         if (context.rowLimit() != FormatReader.NO_LIMIT && rows.size() > context.rowLimit()) {
@@ -307,7 +317,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         return column.dataType();
     }
 
-    private List<Object> project(List<String> projection, Row row, @Nullable Element element) {
+    private List<Object> project(List<String> projection, FileRow row, @Nullable Element element) {
         List<Object> values = new ArrayList<>(projection.size());
         for (String name : projection) {
             if (expansion != null && expansion.children().containsKey(name)) {
@@ -332,10 +342,11 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         };
     }
 
-    private static Object fileValue(Row row, String column) {
+    private static Object fileValue(FileRow row, String column) {
         return switch (column) {
-            case "id" -> row.id();
-            case "name" -> row.name();
+            case "id" -> row.row().id();
+            case "name" -> row.row().name();
+            case "items.qty" -> row.dottedQty();
             default -> throw new IllegalArgumentException("no column [" + column + "]");
         };
     }

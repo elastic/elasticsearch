@@ -312,7 +312,6 @@ public class PayloadColumnMergeTests extends ESTestCase {
             options.dictionary(),
             options.summary(),
             randomFrom(ChunkCodec.values()),
-            ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
             options.sizes(),
             options.singleValued(),
             options.enableSkipIndex(),

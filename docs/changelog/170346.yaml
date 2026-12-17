@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170346
+summary: LIMIT queries filtered only by _file.* over flat text globs now page their listing; a cold cache miss pays one extra LIST.
+type: enhancement

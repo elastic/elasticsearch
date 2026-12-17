@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
@@ -1093,7 +1094,7 @@ public final class ExternalSliceQueue {
                 prefetchInFlight = null;
             }
         }
-        if (prefetchDropped || closed || skipPlan()) {
+        if (prefetchDropped || closed || skipPlan() || ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
             started.onResponse(null);
         } else {
             started.onFailure(e);

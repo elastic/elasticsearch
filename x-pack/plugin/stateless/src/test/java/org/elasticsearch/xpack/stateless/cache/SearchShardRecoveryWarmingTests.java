@@ -83,6 +83,7 @@ import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestU
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.mockIndexShard;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SEARCH_RECOVERY_LOG_FIELD_PREFIX;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -1958,6 +1959,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertFalse(fixture.isAwaitingWarming());
             assertTrue(fixture.awaitingWarmingEmpty());
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
     }
 
@@ -1984,6 +1986,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
     }
 
@@ -2009,11 +2012,13 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertTrue(fixture.awaitingWarmingEmpty());
 
             // Late background completion after timeout must be a no-op.
+            assertThat(fixture.warmDurations(), empty());
             fixture.warmForShardOpenListener().onResponse(null);
             fixture.warmOfflineListener().onResponse(null);
             fixture.close();
             fixture.assertEachListenerCalledOnce();
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
         }
     }
 
@@ -2035,6 +2040,31 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.close();
             fixture.assertEachListenerCalledOnce();
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.TIMEOUT_NOT_EXTENDED);
+        }
+    }
+
+    /// Closing the shard ends the recovery wait while warming carries on in the background. The warm duration, recorded once that
+    /// warming finishes, takes the `SHARD_CLOSED` outcome that ended the wait, like the wait duration.
+    public void testShardClosingDuringTwoPhaseWarmingAttributesWarmDurationToShardClosed() {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
+            fixture.start();
+            assertTrue(fixture.isAwaitingWarming());
+
+            fixture.service.onShardClosing(fixture.indexShard);
+            safeGet(fixture.shardOpenReady);
+            safeGet(fixture.fullWarming);
+            fixture.assertBothRanOnGenericInOrder();
+            assertTrue(fixture.awaitingWarmingEmpty());
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+            assertThat(fixture.warmDurations(), empty());
+
+            fixture.warmForShardOpenListener().onResponse(null);
+            fixture.warmOfflineListener().onResponse(null);
+            fixture.close();
+            fixture.assertEachListenerCalledOnce();
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.SHARD_CLOSED);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.SHARD_CLOSED);
         }
     }
 
@@ -2074,6 +2104,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             fixture.assertBothRanOnGenericInOrder();
             assertTrue(fixture.awaitingWarmingEmpty());
             fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.WARMING_COMPLETE);
         }
     }
 
@@ -2259,6 +2290,21 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             assertThat(measurements, hasSize(1));
             assertSearchRecoveryAttributes(
                 measurements.getFirst(),
+                expected,
+                TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
+                "<=100MiB"
+            );
+        }
+
+        List<Measurement> warmDurations() {
+            return meterRegistry.getRecorder()
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+        }
+
+        void assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome expected) {
+            assertThat(warmDurations(), hasSize(1));
+            assertSearchRecoveryAttributes(
+                warmDurations().getFirst(),
                 expected,
                 TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
                 "<=100MiB"

@@ -21,26 +21,27 @@ import java.util.Set;
 import java.util.TreeSet;
 
 /**
- * A scan that expands columns ({@link ExternalSourceExec#expandedColumns()}) returns more rows than its files hold, and its
- * {@code <column>.<path>} columns are not columns of the file. Every rule the local physical optimizer registers has to be
- * in exactly one of the sets below, so that a new rule cannot be added without someone deciding what it does to such a
- * scan. A rule that reads the scan's statistics, row counts, limit or filters belongs in {@link #GUARDED} or
- * {@link #SAFE}, with a test of its own for a scan that expands columns. Only that optimizer is classified: only
- * {@link ExternalSourceExec} can hold columns to expand, not the logical relation, so no logical rule sees them, and nothing
- * in production sets them yet.
+ * A scan that expands columns ({@link ExternalSourceExec#expandedColumns()}) does not return one row per file row. Its
+ * element columns, such as {@code items.qty}, are not columns of the file. So every rule of the local physical optimizer
+ * must be in exactly one of the sets below. Then nobody can add a rule without deciding what it does to such a scan. A rule
+ * that reads the scan's statistics, row counts, limit or filters goes in {@link #GUARDED} or {@link #SAFE}, with a test of
+ * its own for a scan that expands columns.
+ * <p>
+ * Only this optimizer is classified. Only {@link ExternalSourceExec} can hold columns to expand, not the logical relation,
+ * so no logical rule sees them. Nothing in production sets them yet.
  */
 public class ExpandedColumnsRuleCoverageTests extends ESTestCase {
 
-    /** Rules that check for columns to expand and do less when the scan has any. */
+    /** Rules that check for columns to expand and push less into a scan that has any. */
     private static final Set<String> GUARDED = Set.of("PushStatsToExternalSource", "PushFiltersToSource", "InsertExternalFieldExtraction");
 
-    /** Rules that act on a dataset scan and are right for one that expands columns without checking. */
+    /** Rules that act on a dataset scan and need no check for columns to expand. */
     private static final Set<String> SAFE = Set.of(
-        // Every file row gives at least one row, so that many file rows are enough.
+        // The limit also stays above the scan. The pushed copy stops the read after that many file rows.
         "PushLimitToExternalSource",
-        // The hint prunes groups in the aggregation, which sees the rows after the columns are expanded.
+        // The hint prunes groups in the aggregation, and the aggregation sees the rows after the expansion.
         "PushTopNIntoExternalSource",
-        // Adds a column and keeps the columns to expand.
+        // Adds the row position column and keeps the columns to expand.
         "InjectRowPositionForRecordRef"
     );
 

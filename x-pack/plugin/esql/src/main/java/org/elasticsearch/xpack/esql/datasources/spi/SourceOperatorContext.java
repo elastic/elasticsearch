@@ -528,8 +528,8 @@ public record SourceOperatorContext(
         }
 
         /**
-         * The columns the reader expands into one row per element, each with only the children the scan reads; empty when
-         * the scan expands none. Handed to {@link FormatReader#withExpansion}.
+         * The columns the reader expands into one row per element. Each element keeps only the fields the scan reads.
+         * Empty when the scan expands nothing. The file source hands them to {@link FormatReader#withExpansion}.
          */
         public Builder expandedColumns(List<DatasetField> expandedColumns) {
             this.expandedColumns = expandedColumns;

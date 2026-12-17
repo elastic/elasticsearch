@@ -972,7 +972,8 @@ public final class SplitDiscoveryPhase {
         // Partition columns must survive: FileSplitProvider.buildSurvivors strips them via stripPartitionColumns.
         ExternalSchema querySchema = ExternalSchema.dataAttributesOf(exec.output());
 
-        // The fields of an expanded column bind no filter: every file would look as if it lacked them, and be skipped.
+        // Fields below a column to expand, such as items.qty, bind no filter. No file lists them as columns, so a filter on
+        // one would make every file look as if it lacked the field, and skip it.
         List<Attribute> bindable = exec.expandedColumns().isEmpty()
             ? exec.output()
             : exec.output().stream().filter(a -> exec.isBelowExpandedColumns(a.name()) == false).toList();

@@ -2738,8 +2738,8 @@ public class LocalExecutionPlanner {
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
-        // The plan carries the source type, but registered dataset settings are only valid with the file source factory, and
-        // only it hands a column to expand to its reader: any other would read one row per source row.
+        // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
+        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
         if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
             if (externalSource.datasetName() != null) {
                 throw new IllegalArgumentException(
@@ -2767,8 +2767,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path. A column to expand still reaches the
-        // reader through expandedColumns below, so that read counts one row per element.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. Columns to expand still reach the
+        // reader through expandedColumns below, so the read still gives one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }

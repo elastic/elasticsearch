@@ -51,18 +51,20 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 /**
- * A reader that honours {@link FormatReader#withExpansion} over rows held in memory, so that the planning side has a reader
- * that expands before any real format does. It reads only the files {@link RowsObject} writes, with the columns of
- * {@link ExpansionContractTestCase#FILE_SCHEMA}, and applies by itself a pushed filter of the one shape
+ * A reader that implements {@link FormatReader#withExpansion} over rows held in memory. Tests need a reader that
+ * expands before any real format does. It reads only the files {@link RowsObject} writes, with the columns of
+ * {@link ExpansionContractTestCase#FILE_SCHEMA}. It applies a pushed filter itself, but only one of the shape
  * {@code <long column> == <long>}.
  */
 final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
 
     /**
-     * A file of this format: a first line naming the {@link ItemsShape} of {@code items}, then one line per row, its values
-     * separated by tabs and {@code \N} for a null. A list {@code items} is {@code []} when empty, else its elements separated
-     * by {@code |}, each {@code \N} or {@code <qty>,<sku>,<tags>} with the tags separated by {@code ;}; a keyword
-     * {@code items} is {@code x}; an absent one is not written.
+     * A file of this format. The first line names the {@link ItemsShape} of {@code items}. Then each row is one line, with
+     * its values separated by tabs and {@code \N} for a null.
+     * <p>
+     * A list {@code items} is {@code []} when empty. Otherwise its elements are separated by {@code |}. Each element is
+     * {@code \N} or {@code <qty>,<sku>,<tags>}, with the tags separated by {@code ;}. A keyword {@code items} is {@code x}.
+     * An absent {@code items} is not written.
      */
     static final class RowsObject extends AbstractTestStorageObject {
         private final byte[] bytes;
@@ -160,7 +162,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                 continue;
             }
             String[] values = line.split("\t", -1);
-            // A file without the list, or with another shape there, has no elements: every row reads as a null list.
+            // A file without the list, or with another shape there, has no elements. Every row reads as a null list.
             List<Element> items = null;
             if (hasList && values[2].equals("[]")) {
                 items = List.of();
@@ -186,7 +188,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         return value.equals(NULL) ? null : value;
     }
 
-    /** The pushed filter: keep the rows whose {@code column} is {@code value}. */
+    /** The pushed filter: keep the rows whose {@code column} equals {@code value}. */
     record KeepWhere(String column, long value) {}
 
     private final BlockFactory blockFactory;
@@ -268,7 +270,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
                 rows.add(project(projection, row, null));
                 continue;
             }
-            // A null or empty list gives one row, as a null element does: with null children.
+            // A null or empty list gives one row with null children, as a null element does.
             List<Element> elements = row.items() == null || row.items().isEmpty() ? Arrays.asList((Element) null) : row.items();
             for (Element element : elements) {
                 rows.add(project(projection, row, element));
@@ -288,7 +290,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
             return expansion.children().get(name).dataType();
         }
         if (expansion != null && name.startsWith(expansion.column() + ".")) {
-            // Below the column but not described: no value is read for it, so it is null on every row.
+            // Below the column to expand but not described, such as items.tags: it is null on every row.
             return DataType.NULL;
         }
         DatasetField column = fileColumn(name);
@@ -312,7 +314,7 @@ final class InMemoryExpandingFormatReader implements NoConfigFormatReader {
         return values;
     }
 
-    /** A child the file's elements do not have is null. */
+    /** The child's value in {@code element}. A child the file's elements do not have, such as {@code color}, is null. */
     @Nullable
     private static Object childValue(@Nullable Element element, String path) {
         if (element == null) {

@@ -331,11 +331,14 @@ public class PushFiltersToSourceTests extends ESTestCase {
         assertEquals(like, ((FilterExec) result).condition());
     }
 
-    /** The stub accepts every conjunct, so only the rule keeps these from the reader, which refuses them. */
+    /**
+     * The stub reader accepts every filter. So only the rule keeps filters on element fields, such as {@code items.qty},
+     * away from the reader. The scan itself refuses such a filter.
+     */
     public void testHoldsBackFiltersBelowAnExpandedColumn() {
         FieldAttribute id = fieldAttr("id");
         FieldAttribute qty = fieldAttr("items.qty");
-        // Not requested, but held back as well: the rule goes by the name alone.
+        // The scan does not read items.sku from the element, but the rule goes by the name alone
         FieldAttribute sku = fieldAttr("items.sku");
         Expression onId = new Equals(SRC, id, intLiteral(1));
         Expression onQty = new Equals(SRC, qty, intLiteral(2));
@@ -352,7 +355,7 @@ public class PushFiltersToSourceTests extends ESTestCase {
         FilterExec onlyBelow = new FilterExec(SRC, source, onSku);
         assertSame(onlyBelow, applyRule(onlyBelow, registry(true)));
 
-        // The reader would be given this one as items.qty.
+        // The rename gives amount the name items.qty in the file, so this filter is held back too
         FieldAttribute amount = fieldAttr("amount");
         ExternalSourceExec renamed = parquetSourceWithSplits(List.of(id, amount)).withDeclaredReadSpec(
             DeclaredReadSpec.of(Map.of("amount", "items.qty"))

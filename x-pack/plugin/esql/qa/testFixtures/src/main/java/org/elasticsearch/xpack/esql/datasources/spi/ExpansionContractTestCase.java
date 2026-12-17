@@ -35,14 +35,13 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /**
- * The behaviour every {@link FormatReader} that implements {@link FormatReader#withExpansion} must have, whatever the format.
- * A subclass writes the rows each test describes as a file of its format, and gives a reader of that format; the planning
- * side runs the same cases against a reader that expands in memory, so the two sides are checked against one description of
- * the contract.
+ * The behaviour of {@link FormatReader#withExpansion} that every format must share. A subclass writes each test's rows as a
+ * file of its format and supplies a reader of that format. The planner tests run the same cases against a reader that
+ * expands in memory. So the formats and the planner are checked against one description of the contract.
  * <p>
- * Every file has the columns of {@link #FILE_SCHEMA}: {@code id} and {@code name}, and {@code items}, a list of structs whose
- * elements have the children {@code qty}, {@code sku} and {@code tags}, a list of keywords, unless a test asks for a file
- * where {@code items} has another {@link ItemsShape}.
+ * Every file has the columns of {@link #FILE_SCHEMA}: {@code id}, {@code name} and {@code items}. {@code items} is a list of
+ * structs with the children {@code qty}, {@code sku} and {@code tags}, where {@code tags} is a list of keywords. A test can
+ * ask for a file where {@code items} has another {@link ItemsShape}.
  */
 public abstract class ExpansionContractTestCase extends ESTestCase {
 
@@ -68,12 +67,10 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         )
     );
 
-    /** A child the description can ask for, but no file has. */
+    /** A child that a column to expand can ask for, but that no file has. */
     private static final DatasetField COLOR = DatasetField.value("color", DataType.KEYWORD, true);
 
-    /**
-     * One element of {@code items}; a null child is a missing value.
-     */
+    /** One element of {@code items}. A null child is a missing value. */
     public record Element(@Nullable Long qty, @Nullable String sku, @Nullable List<String> tags) {
         /** An element whose {@code tags} is null. */
         public Element(@Nullable Long qty, @Nullable String sku) {
@@ -81,12 +78,10 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /**
-     * One row of a file. {@code items} is null for a null list, and holds a null entry for a null element.
-     */
+    /** One row of a file. {@code items} is null for a null list. A null entry in it is a null element. */
     public record Row(long id, @Nullable String name, @Nullable List<Element> items) {}
 
-    /** A reader of this format, as the registry would hand it out; each test closes it. */
+    /** A new reader of this format, as the registry would hand it out. Each test closes it. */
     protected abstract FormatReader newReader() throws IOException;
 
     /** What a file has under the name {@code items}. */
@@ -99,7 +94,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         KEYWORD
     }
 
-    /** Writes {@code rows} as a file of this format with {@code id}, {@code name} and {@code items} as {@code shape} says. */
+    /** Writes {@code rows} as a file of this format, with {@code id}, {@code name}, and {@code items} shaped as {@code shape}. */
     protected abstract StorageObject writeFile(List<Row> rows, ItemsShape shape) throws IOException;
 
     /** Writes {@code rows} as a file of this format with the columns of {@link #FILE_SCHEMA}. */
@@ -108,11 +103,11 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * The context of a read; a format that needs more than the projection, the row limit, the read schema and the warning
-     * sink adds it here.
+     * The context of a read. A format that needs more than the projection, the row limit, the read schema and the warning
+     * sink overrides this to add it.
      *
      * @param readSchema {@code null} unless a test passes one
-     * @param warnings   where the read's warnings go, which some cases assert on
+     * @param warnings   receives the read's warnings; some cases assert on them
      */
     protected FormatReadContext readContext(
         List<String> projection,
@@ -132,12 +127,12 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     /** The warnings of every read of this test, in order. */
     private final List<String> warnings = new ArrayList<>();
 
-    /** A block factory for formats that need one, which charges no breaker. */
+    /** A block factory that charges no breaker, for formats that need one. */
     protected static BlockFactory blockFactory() {
         return BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build();
     }
 
-    /** {@code items} with only the given children: {@code qty}, {@code sku}, and {@code color}, which no file has. */
+    /** {@code items} with only the given children. Each is {@code qty}, {@code sku}, or {@code color}, which no file has. */
     protected static DatasetField items(String... children) {
         Map<String, DatasetField> fields = new HashMap<>();
         for (String child : children) {
@@ -155,7 +150,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         return new Element(qty, sku);
     }
 
-    /** A list that can hold a null element, which {@link List#of} cannot. */
+    /** A list that may hold a null element, which {@link List#of} rejects. */
     protected static List<Element> elements(Element... elements) {
         return Arrays.asList(elements);
     }
@@ -240,11 +235,11 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * A pushed filter on another column never splits a file row from its elements. A format that applies the filter itself
-     * ({@link FilterPushdownSupport.Pushability#YES}) returns exactly the elements of the rows that match. One that only uses
-     * it to skip data ({@link FilterPushdownSupport.Pushability#RECHECK}) may return more, and the engine applies the filter
-     * again above the read: the case applies it the same way, and then the rows that match must have all their elements, and
-     * those of the other rows none. Only a format that takes no such filter at all is skipped.
+     * A pushed filter on another column keeps or drops a file row together with all its elements. A format that applies the
+     * filter itself ({@link FilterPushdownSupport.Pushability#YES}) returns exactly the elements of the matching rows. A format
+     * that only uses it to skip data ({@link FilterPushdownSupport.Pushability#RECHECK}) may return more. The engine then
+     * applies the filter again above the read, and this test does the same. After that, each matching row must have all its
+     * elements, and no other row may remain. The test is skipped only for a format that takes no such filter.
      */
     public void testPushedFilterOnAnotherColumnRemovesARowWithItsElements() throws IOException {
         StorageObject file = writeFile(
@@ -295,7 +290,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** A read schema that lists a child under another type is tolerated, and the child keeps the description's type. */
+    /** A read schema may list a child under another type. The child keeps the type given by the column to expand. */
     public void testAChildHasTheTypeOfTheDescriptionNotOfTheReadSchema() throws IOException {
         StorageObject file = writeFile(List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y")))));
         List<DatasetField> readSchema = List.of(FILE_SCHEMA.get(0), DatasetField.value("items.qty", DataType.KEYWORD, true));
@@ -326,7 +321,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** The file source configures each file's reader after the expansion is set, so every later setting must keep it. */
+    /** The file source sets the expansion first and configures each file's reader after. Every later setting must keep it. */
     public void testLaterSettingsKeepTheExpansion() throws IOException {
         StorageObject file = writeFile(
             List.of(new Row(1, "a", elements(element(10L, "x"), element(20L, "y"))), new Row(2, "b", elements(element(30L, "z"))))
@@ -353,9 +348,9 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
     }
 
     /**
-     * A name below the column that the description does not hold, here {@code tags}, a list inside the element that the
-     * file has, reads null on every element row, without failing or warning, while the described children beside it read
-     * as usual. A read schema that lists it lists it with the unsupported type.
+     * A name below the column to expand that the column does not describe reads null on every row, without failing or
+     * warning. Here that is {@code items.tags}, a list inside the element that the file has. The described child
+     * {@code items.qty} beside it reads as usual. A read schema lists such a name with the unsupported type.
      */
     public void testANameBelowTheColumnThatTheDescriptionDoesNotHoldReadsNull() throws IOException {
         StorageObject file = writeFile(
@@ -396,13 +391,13 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         }
     }
 
-    /** Every row {@code reader} returns, one value per projected column; a keyword is a {@link String}. */
+    /** Every row {@code reader} returns, with one value per projected column. A keyword is a {@link String}. */
     protected final List<List<Object>> read(FormatReader reader, StorageObject file, List<String> projection, int rowLimit)
         throws IOException {
         return read(reader, file, projection, rowLimit, null);
     }
 
-    /** As {@link #read(FormatReader, StorageObject, List, int)}, with a read schema in the read's context. */
+    /** Like {@link #read(FormatReader, StorageObject, List, int)}, with a read schema in the read's context. */
     protected final List<List<Object>> read(
         FormatReader reader,
         StorageObject file,
@@ -436,7 +431,7 @@ public abstract class ExpansionContractTestCase extends ESTestCase {
         return value instanceof BytesRef bytes ? bytes.utf8ToString() : value;
     }
 
-    /** A row of values, any of them null, which {@link List#of} cannot hold. */
+    /** A row of values that may hold nulls, which {@link List#of} rejects. */
     protected static List<Object> row(Object... values) {
         return Arrays.asList(values);
     }

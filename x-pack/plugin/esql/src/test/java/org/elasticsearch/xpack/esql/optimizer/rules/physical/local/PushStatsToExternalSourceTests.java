@@ -1911,7 +1911,7 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertEquals(4L, as(local.supplier().peek().getBlock(0), LongBlock.class).getLong(0));
     }
 
-    /** Each of these folds without the column to expand, so that column is what stops it. */
+    /** Each aggregate here folds when the scan expands nothing. So the column to expand is what stops the fold. */
     public void testNothingIsFoldedForAScanThatExpandsAColumn() {
         ReferenceAttribute qty = referenceAttribute("items.qty", DataType.LONG);
         ExternalSourceExec scan = externalSource(statsMetadata(1000L, "age", 50L, null)).withAttributes(List.of(AGE, qty));
@@ -1933,7 +1933,10 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertFoldedOnlyWithoutTheColumns(partitioned, e -> partitionAggregate(e, List.of(month), countStarAlias()));
     }
 
-    /** The file has no statistics for an element field, which reads as a column that is null in every row. */
+    /**
+     * The file has no statistics for {@code items.qty}. Without a column to expand, the rule still folds the filtered
+     * aggregate from file statistics. Under {@code items} the column is an element field, so nothing is folded.
+     */
     public void testFilterBelowAnExpandedColumnIsNotDecidedFromStatistics() {
         ReferenceAttribute qty = referenceAttribute("items.qty", DataType.LONG);
         ExternalSourceExec scan = externalSourceWithSplits(Map.of(), buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L)).withAttributes(
@@ -1947,7 +1950,7 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     private static void assertFoldedOnlyWithoutTheColumns(ExternalSourceExec scan, Function<ExternalSourceExec, AggregateExec> aggregate) {
         as(applyRule(aggregate.apply(scan)), LocalSourceExec.class);
         DatasetField items = itemsWithQty(DataType.LONG);
-        // Only the fields the scan has a column for
+        // Keep only the element fields the scan has a column for, as the scan requires
         AggregateExec expanded = aggregate.apply(
             scan.withExpandedColumns(ExpandedColumns.narrowTo(List.of(items), scan.output(), Map.of()))
         );

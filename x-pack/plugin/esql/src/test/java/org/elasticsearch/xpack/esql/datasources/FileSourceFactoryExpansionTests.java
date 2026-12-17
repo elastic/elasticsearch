@@ -63,10 +63,9 @@ import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.i
 import static org.hamcrest.Matchers.not;
 
 /**
- * How {@link FileSourceFactory#operatorFactory()} hands a column to expand to the reader: the call itself, and the three
- * things around it that would otherwise take an element's rows for the file's: the pruning conditions, the statistics a read
- * harvests, and the read of no column at all. The reader is the in-memory one that expands, wrapped to record what it was
- * given.
+ * Tests how {@link FileSourceFactory#operatorFactory()} hands columns to expand to the reader. Three things around that call
+ * would otherwise treat element rows as file rows: the pruning conditions, the statistics a read harvests, and a read of no
+ * column at all. The reader is the in-memory one that expands, wrapped to record what it was given.
  */
 public class FileSourceFactoryExpansionTests extends ESTestCase {
 
@@ -75,9 +74,9 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         .build();
     private static final StoragePath PATH = StoragePath.of("s3://bucket/data.mem");
 
-    /** {@code items} with only {@code qty}, as the scan passes it. */
+    /** {@code items} with only {@code qty}, as the scan passes it on. */
     private static final DatasetField ITEMS_QTY = itemsWithQty(DataType.LONG);
-    /** {@code items} with no child, as a scan narrowed to no element field passes it. */
+    /** {@code items} with an empty element, as a scan narrowed to no element field passes it on. */
     private static final DatasetField ITEMS_NONE = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of()));
 
     private static final List<Row> ROWS = List.of(
@@ -115,7 +114,10 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(List.of(List.of(1L), List.of(2L), List.of(3L)), rows);
     }
 
-    /** A format that keeps the default refuses the read when the factory is built, naming itself and the column. */
+    /**
+     * A format that keeps the default {@link FormatReader#withExpansion} cannot expand. Creating the operator factory fails,
+     * and the message names the format and the column.
+     */
     public void testAFormatThatCannotExpandRefusesTheRead() {
         FileSourceFactory factory = fileSourceFactory(new DefaultOnlyReader(), false);
         UnsupportedOperationException e = expectThrows(
@@ -125,7 +127,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals("format [in-memory] cannot expand [items]", e.getMessage());
     }
 
-    /** A condition on an element field is not the file's to prune by; one on another column still is. */
+    /** The file cannot be pruned by a condition on an element field. A condition on another column still prunes. */
     public void testNoPruningConditionOnAnElementField() {
         Recording recording = new Recording();
         Expression onId = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG));
@@ -141,7 +143,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(List.of(onId), recording.pruning);
     }
 
-    /** The same name reached through a declared rename is below the column too. */
+    /** The rename gives {@code amount} the name {@code items.qty} in the file, so it is an element field too. */
     public void testNoPruningConditionOnARenamedElementField() {
         Recording recording = new Recording();
         FieldAttribute amount = field("amount", DataType.LONG);
@@ -156,7 +158,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(List.of(onId), recording.pruning);
     }
 
-    /** An expanding read harvests no statistics: its rows are elements, not the file's rows. */
+    /** An expanding read harvests no statistics. Its rows are elements, not file rows. */
     public void testAnExpandingReadHarvestsNoStatistics() throws IOException {
         Recording plain = new Recording();
         drive(factory(plain, true), context(List.of(id)).build());
@@ -167,7 +169,10 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(StripeColumnScope.NONE, expanding.reads.getFirst().statsColumnScope());
     }
 
-    /** A scan narrowed to no element field still reaches the reader with the column, and counts one row per element. */
+    /**
+     * A scan narrowed to no element field reads no column, but still passes the column to expand to the reader. So the read
+     * gives one row per element, and one for the file row with a null list.
+     */
     public void testNoColumnsReadStillExpands() throws IOException {
         Recording recording = new Recording();
         List<List<Object>> rows = drive(factory(recording, false), context(List.of()).expandedColumns(List.of(ITEMS_NONE)).build());
@@ -178,8 +183,8 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     }
 
     /**
-     * A split's read schema lists the file's own columns, where the children are not: the reader is still asked for them, by
-     * their names in the file, and their values are not replaced with nulls for being missing from the file.
+     * A split's read schema lists only the file's own columns, so element fields such as {@code items.qty} are missing from
+     * it. The reader is still asked for them by their names in the file. Their values are not replaced with nulls.
      */
     public void testASplitReadAsksForTheChildrenItsSchemaDoesNotList() throws IOException {
         Recording recording = new Recording();
@@ -191,7 +196,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertEquals(List.of(List.of(10L, 1L), List.of(20L, 1L), row(null, 2L), List.of(30L, 3L)), rows);
     }
 
-    /** A child reached through a declared rename reaches the reader by its name in the file, once. */
+    /** A renamed element field reaches the reader once, under its name in the file. */
     public void testASplitReadAsksForARenamedChildByItsNameInTheFile() throws IOException {
         Recording recording = new Recording();
         FieldAttribute amount = field("amount", DataType.LONG);
@@ -205,8 +210,8 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     }
 
     /**
-     * A read of several files, each with its own read schema from the schema map, asks every file's reader for the children
-     * its schema does not list, and their values reach the page unchanged.
+     * Each file of a multi-file read has its own read schema from the schema map. Each file's reader is asked for the
+     * element fields its schema does not list, and their values reach the page unchanged.
      */
     public void testAMultiFileReadAsksEachFileForTheChildrenItsSchemaDoesNotList() throws IOException {
         Recording recording = new Recording();
@@ -238,9 +243,9 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     }
 
     /**
-     * Discovery sends no column mapping when the file's columns need none, and the page is then taken as it comes. The
-     * children are not columns of the file, so they must come back where the scan has them, whatever the mapping: first, in
-     * the middle or last, and also when the column they would swap with has the same type.
+     * Discovery sends no column mapping when the file's columns need none, and the page is then used as it is. Element
+     * fields are not columns of the file, so they must still come back where the scan has them, with or without a mapping.
+     * The cases put {@code items.qty} first, in the middle and last, including next to a column of the same type.
      */
     public void testASplitReadReturnsTheChildrenWhereTheScanHasThem() throws IOException {
         FieldAttribute name = field("name", DataType.KEYWORD);
@@ -287,7 +292,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         return rows;
     }
 
-    /** No column is read late over a read that expands. */
+    /** A read that expands reads no column late. */
     public void testAnExpandingReadDefersNoColumn() {
         FileSourceFactory factory = fileSourceFactory(new ExtractorAwareReader(), false);
         SourceOperatorContext.Builder context = context(List.of(id, qty)).deferredExtraction(true);
@@ -298,7 +303,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         assertFalse(expanding.deferredExtractionEnabled());
     }
 
-    /** Without the column, the split read keeps today's narrowing to the file's own columns. */
+    /** Without a column to expand, a split read still asks only for the file's own columns. */
     public void testASplitReadWithoutAnExpansionAsksForTheFileColumnsOnly() {
         assertEquals(
             List.of("id"),
@@ -324,7 +329,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         );
     }
 
-    /** What discovery lists for a file: its own columns, the list among them as a whole. */
+    /** What discovery lists for a file: its own columns, with {@code items} as one whole column. */
     private static List<DatasetField> splitReadSchema() {
         return List.of(ExpansionContractTestCase.FILE_SCHEMA.get(0), ExpansionContractTestCase.FILE_SCHEMA.get(2));
     }
@@ -400,7 +405,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE));
     }
 
-    /** What the factory handed the reader. */
+    /** What the factory gave the reader. */
     private static final class Recording {
         final List<List<DatasetField>> expansions = new ArrayList<>();
         final List<FormatReadContext> reads = new ArrayList<>();
@@ -408,7 +413,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         Object pushedFilter;
     }
 
-    /** Records every call that configures the reader or reads with it, and hands each on to the reader it wraps. */
+    /** Records each call that configures the reader or reads with it, then passes the call to the wrapped reader. */
     private static final class RecordingReader implements NoConfigFormatReader {
         private final FormatReader delegate;
         private final Recording recording;
@@ -473,7 +478,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         public void close() {}
     }
 
-    /** A reader that can read columns late, and takes any expansion without changing. Never read. */
+    /** A reader that can read columns late and accepts any column to expand. The test never reads with it. */
     private static final class ExtractorAwareReader implements NoConfigFormatReader, ColumnExtractorAware {
         @Override
         public FormatReader withExpansion(List<DatasetField> columns) {

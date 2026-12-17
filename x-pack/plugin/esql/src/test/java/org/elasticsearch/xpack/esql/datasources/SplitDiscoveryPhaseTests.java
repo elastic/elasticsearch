@@ -1289,7 +1289,10 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(fileList, discovered.fileList());
     }
 
-    /** No file has a column {@code items.qty}, which for a top-level column would skip every file. */
+    /**
+     * No file has a column {@code items.qty}. For a top-level column, a filter on it lets discovery skip every file. Under
+     * the column to expand {@code items}, it is an element field, so no file is skipped.
+     */
     public void testFilterBelowAnExpandedColumnSkipsNoFiles() {
         FileList fileList = createFileList(3);
         Attribute id = fieldAttr("id", DataType.LONG);
@@ -1312,9 +1315,9 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
     }
 
     /**
-     * Pins what the rule list relies on, which is the same with or without a column to expand. The row budget counts file rows.
-     * That is enough for a scan that expands a column, which gives at least one row for each,
-     * but not once a filter sits between the limit and the scan: the budget must not reach discovery then.
+     * The row budget for discovery counts file rows. A limit right above the scan reaches discovery. A filter between the
+     * limit and the scan can drop any number of rows, so then the budget does not reach discovery. This is the same with or
+     * without a column to expand.
      */
     public void testRowBudgetForAScanThatExpandsAColumn() {
         Attribute id = fieldAttr("id", DataType.INTEGER);

@@ -48,8 +48,8 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * A scan that expands a column still takes the limit, and keeps the column: every file row gives at least one row, so
-     * stopping after that many file rows cannot return too few.
+     * A scan that expands a column still takes the limit and keeps the column. The pushed limit counts file rows, and the
+     * limit also stays above the scan.
      */
     public void testLimitPushedToAScanThatExpandsAColumn() {
         List<Attribute> attrs = List.of(
@@ -68,10 +68,9 @@ public class PushLimitToExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * Pins what the rule list relies on, which is the same with or without a column to expand. A filter on a field of an expanded column
-     * stays above the scan, and can drop any number of the rows the scan gives. The
-     * limit must then stay above the filter: pushed into the scan it would stop the read after that many file rows, before
-     * the filter has found that many matches.
+     * A filter on an element field, such as {@code items.qty}, stays above the scan. It can drop any number of the scan's
+     * rows. So the limit stays above the filter. Pushed into the scan, it would stop the read after that many file rows,
+     * before the filter found that many matches. The rule behaves the same with or without a column to expand.
      */
     public void testLimitNotPushedPastAFilterAboveAScanThatExpandsAColumn() {
         ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);

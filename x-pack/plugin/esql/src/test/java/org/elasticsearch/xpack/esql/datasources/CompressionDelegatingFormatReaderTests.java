@@ -853,8 +853,8 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Without the forward every compressed file of a scan that expands would be refused: the wrapper's own default would
-     * answer, not the reader it wraps.
+     * The wrapper forwards withExpansion to the reader it wraps. Without that, the interface default would answer and refuse
+     * every compressed file of a scan that expands.
      */
     public void testWithExpansionReachesTheInnerReader() {
         ExpansionRecordingFormatReader inner = new ExpansionRecordingFormatReader();
@@ -873,7 +873,7 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame("no expansion keeps the wrapper", delegating, delegating.withExpansion(List.of()));
     }
 
-    /** Records the columns to expand on a distinct instance, so the wrapper must re-wrap. */
+    /** Records the columns to expand on a new instance, so the wrapper has to wrap that instance again. */
     private static class ExpansionRecordingFormatReader implements NoConfigFormatReader {
         List<DatasetField> columns = List.of();
 

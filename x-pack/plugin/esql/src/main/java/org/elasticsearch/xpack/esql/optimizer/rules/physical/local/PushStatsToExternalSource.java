@@ -120,7 +120,7 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         AttributeMap<Attribute> aliasReplacedBy = info.aliasReplacedBy();
         Expression filterCondition = info.filterCondition();
 
-        // The statistics count file rows and know nothing of the element fields.
+        // A scan that expands returns element rows. The statistics count file rows and know nothing of element fields.
         if (externalExec.expandedColumns().isEmpty() == false) {
             return aggregateExec;
         }

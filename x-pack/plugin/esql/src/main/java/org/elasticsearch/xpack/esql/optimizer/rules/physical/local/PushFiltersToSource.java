@@ -321,7 +321,8 @@ public class PushFiltersToSource extends PhysicalOptimizerRules.ParameterizedOpt
         // the widened file; retaining it in the FilterExec re-checks it on the cast page. RECHECK and NO
         // conjuncts already end up in the remainder, so this only adds the YES ones.
         //
-        // Conjuncts on anything below an expanded column are held too: the reader filters file rows, before it expands them.
+        // Conjuncts on a field below a column to expand, such as items.qty, are held back too. The reader filters file rows
+        // before it expands them.
         Set<String> partitionColumnNames = externalExec.partitionColumnNames();
         Set<String> castColumnNames = externalExec.reconciliationCastColumnNames(referencedColumnNames(filters, partitionColumnNames));
         List<Expression> heldConjuncts = new ArrayList<>();

@@ -217,8 +217,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     // at the last mile via PhysicalNames, so readers stay rename-agnostic. Empty when the dataset declares no rename.
     private final Map<String, String> renames;
     /**
-     * Whether a query column is a child of a column the reader expands (see {@link FormatReader#withExpansion}), which a
-     * file's read schema does not list. Always false when the reader expands nothing.
+     * True for a query column below a column the reader expands, such as {@code items.qty} under {@code items}. See
+     * {@link FormatReader#withExpansion}. A file's read schema does not list such a column. Always false when the reader
+     * expands nothing.
      */
     private final Predicate<String> belowExpandedColumn;
     /**
@@ -703,7 +704,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             return this;
         }
 
-        /** Whether a query column is a child of a column the reader was told to expand; such columns stay in every file's projection. */
+        /** See the factory field. Such a column stays in every file's projection. */
         public Builder belowExpandedColumn(Predicate<String> belowExpandedColumn) {
             this.belowExpandedColumn = belowExpandedColumn;
             return this;
@@ -1539,8 +1540,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * order). When {@code perFileReadSchema} is null (no pin from the coordinator), the original
      * projection passes through unchanged.
      * <p>
-     * When the query reads a child of an expanded column ({@code belowExpandedColumn}), the children are kept although the
-     * read schema does not list them, the reader fills them from the elements, and the projection keeps the query's order.
+     * A read that expands is different. The query's columns below a column to expand, such as {@code items.qty}, are kept
+     * even though the read schema does not list them. The reader fills them from the elements. The result then keeps the
+     * query's order.
      */
     static List<String> perFileQueryProjection(
         List<String> queryProjection,
@@ -1553,8 +1555,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         Set<String> wanted = new HashSet<>(queryProjection);
         List<String> result = new ArrayList<>(Math.min(queryProjection.size(), perFileReadSchema.size()));
         if (queryProjection.stream().anyMatch(belowExpandedColumn)) {
-            // A read that expands is asked for its columns in the query's order, the children among them: they are not columns
-            // of the file, so no file order places them, and a split with no column mapping takes the page as it comes.
+            // Keep the query's order. Columns below a column to expand are not file columns, so the file's order cannot place
+            // them. A split with no column mapping takes the page as the reader returns it.
             Set<String> inFile = new HashSet<>();
             for (DatasetField attr : perFileReadSchema) {
                 inFile.add(attr.name());

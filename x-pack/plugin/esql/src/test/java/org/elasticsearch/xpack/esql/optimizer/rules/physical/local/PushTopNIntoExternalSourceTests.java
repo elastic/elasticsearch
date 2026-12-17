@@ -70,8 +70,8 @@ public class PushTopNIntoExternalSourceTests extends ESTestCase {
     }
 
     /**
-     * The hint prunes groups in the aggregation, which sees the rows after the column is expanded, so a scan that expands
-     * a column takes it and keeps the column.
+     * A scan that expands a column still takes the Top-N hint and keeps the column. The hint prunes groups in the
+     * aggregation, and the aggregation sees the rows after the expansion.
      */
     public void testTopNPushedToAScanThatExpandsAColumn() {
         ReferenceAttribute qty = new ReferenceAttribute(Source.EMPTY, "items.qty", DataType.LONG);

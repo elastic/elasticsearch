@@ -100,8 +100,8 @@ final class EntryBits implements Releasable {
 
     /** The 64 bits from {@code index} on, zero past the last entry. */
     private long word(int index) {
-        int at = head + index;
-        int w = at >>> 6;
+        long at = head + index;
+        int w = (int) (at >>> 6);
         long low = words[w] >>> at;
         return (at & 63) == 0 || w + 1 == words.length ? low : low | words[w + 1] << -at;
     }

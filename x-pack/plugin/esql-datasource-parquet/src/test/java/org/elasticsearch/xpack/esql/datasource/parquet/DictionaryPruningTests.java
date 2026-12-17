@@ -642,7 +642,7 @@ public class DictionaryPruningTests extends ESTestCase {
 
     /**
      * Strings, where statistics never prove a multi-value {@code IN} and truncated bounds leave a prefix range
-     * undecided: the shapes {@code k IN ("a", "c", "e", "z")} and {@code STARTS_WITH(k, "ab")}.
+     * undecided: the shapes {@code k IN ("a", "c", "e", "z")}, {@code k == "a"} and {@code STARTS_WITH(k, "ab")}.
      */
     public void testAllMatchOnStringDictionaries() throws IOException {
         BinaryStatistics noBounds = new BinaryStatistics();
@@ -656,6 +656,10 @@ public class DictionaryPruningTests extends ESTestCase {
         );
         assertTrue(allMatch(in, block, Set.of("k"), store(Map.of("k", () -> strings("a", "c", "e")))));
         assertFalse(allMatch(in, block, Set.of("k"), store(Map.of("k", () -> strings("a", "b", "e")))));
+
+        FilterPredicate eq = FilterApi.eq(k, Binary.fromString("a"));
+        assertTrue(allMatch(eq, block, Set.of("k"), store(Map.of("k", () -> strings("a")))));
+        assertFalse(allMatch(eq, block, Set.of("k"), store(Map.of("k", () -> strings("a", "b")))));
 
         FilterPredicate prefix = FilterApi.and(FilterApi.gtEq(k, Binary.fromString("ab")), FilterApi.lt(k, Binary.fromString("ac")));
         assertTrue(allMatch(prefix, block, Set.of("k"), store(Map.of("k", () -> strings("aba", "abz")))));

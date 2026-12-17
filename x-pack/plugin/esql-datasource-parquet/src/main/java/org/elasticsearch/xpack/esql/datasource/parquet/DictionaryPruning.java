@@ -169,9 +169,12 @@ final class DictionaryPruning {
             }
         }
         try {
-            // A dictionary larger than the IN list cannot be covered by it; the page is cached, expanding it is not.
-            if (predicate instanceof Operators.In<?> in
-                && dictionarySize(chunks.get(in.getColumn().getColumnPath()), store) > in.getValues().size()) {
+            // A dictionary larger than the IN list (one value for an Eq) cannot be covered by it; the page is cached,
+            // expanding it is not.
+            if (predicate instanceof Operators.In<?> in && dictionarySize(in.getColumn(), chunks, store) > in.getValues().size()) {
+                return false;
+            }
+            if (predicate instanceof Operators.Eq<?> eq && dictionarySize(eq.getColumn(), chunks, store) > 1) {
                 return false;
             }
             FilterPredicate negated = LogicalInverseRewriter.rewrite(FilterApi.not(predicate));
@@ -182,7 +185,12 @@ final class DictionaryPruning {
         }
     }
 
-    private static int dictionarySize(ColumnChunkMetaData meta, DictionaryPageReadStore store) {
+    private static int dictionarySize(
+        Operators.Column<?> column,
+        Map<ColumnPath, ColumnChunkMetaData> chunks,
+        DictionaryPageReadStore store
+    ) {
+        ColumnChunkMetaData meta = chunks.get(column.getColumnPath());
         DictionaryPage page = store.readDictionaryPage(new ColumnDescriptor(meta.getPath().toArray(), meta.getPrimitiveType(), 0, 0));
         return page == null ? Integer.MAX_VALUE : page.getDictionarySize();
     }

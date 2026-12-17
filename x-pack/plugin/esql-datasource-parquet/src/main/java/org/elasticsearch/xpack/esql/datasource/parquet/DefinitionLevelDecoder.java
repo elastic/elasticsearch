@@ -14,10 +14,10 @@ import java.nio.ByteOrder;
 
 /**
  * Bulk decoder for Parquet definition levels, producing a {@link WordMask} of null positions
- * for nullable flat columns. Implements the Parquet RLE/BitPacked hybrid format directly so
+ * for nullable columns. Implements the Parquet RLE/BitPacked hybrid format directly so
  * runs of all-null or all-present values can be applied to the output bitmask in O(1) per run
  * instead of O(N) per value. With a threshold it marks the levels below that one instead, also of repetition levels, which have
- * the same format. With a threshold, and in {@link #checking}, it also refuses a level above the maximum.
+ * the same format. With the four-argument {@code init}, and in {@link #checking}, it also refuses a level above the maximum.
  *
  * <p>For non-nullable columns ({@code maxDefLevel == 0}), no def-level section exists in the
  * page and all operations are no-ops.
@@ -27,12 +27,15 @@ import java.nio.ByteOrder;
  * a bit-packed group of 8 def levels is exactly one byte. The general path handles
  * {@code maxDefLevel > 1} (e.g. nested types reaching this code via the flat-column read path).
  */
-class DefinitionLevelDecoder {
+final class DefinitionLevelDecoder {
 
     private boolean nonNullable;
     private int threshold;
     /** A level above this one fails the read. */
     private int largestLevel;
+    /** Whether the three-argument {@code init} refuses a level above the maximum too. */
+    private final boolean checks;
+    private final String messagePrefix;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -42,49 +45,40 @@ class DefinitionLevelDecoder {
     private int rleValue;
     private byte[] packedBytes;
     private int packedByteOffset;
-    private int packedRemaining;
+    private long packedRemaining;
     // Decoded values for the currently-loaded bit-packed group (only used when bitWidth > 1).
     private final int[] groupValues = new int[8];
     private int groupNext = 8;
 
-    DefinitionLevelDecoder() {}
+    DefinitionLevelDecoder() {
+        this(false, "");
+    }
+
+    private DefinitionLevelDecoder(boolean checks, String messagePrefix) {
+        this.checks = checks;
+        this.messagePrefix = messagePrefix;
+    }
 
     /**
      * A decoder of the definition levels of {@code column} that refuses a level above the maximum, which only a damaged
      * file has. For a child of a list, where such a level would attach a value to the wrong element.
      */
     static DefinitionLevelDecoder checking(String column) {
-        return new Checking(column);
-    }
-
-    private static final class Checking extends DefinitionLevelDecoder {
-        private final String column;
-
-        Checking(String column) {
-            this.column = column;
-        }
-
-        @Override
-        void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
-            init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
-        }
-
-        @Override
-        IllegalArgumentException outside(int level, int largest) {
-            return new IllegalArgumentException("definition levels of [" + column + "]: " + super.outside(level, largest).getMessage());
-        }
+        return new DefinitionLevelDecoder(true, "definition levels of [" + column + "]: ");
     }
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
         init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
-        // Any level from the maximum on is a value here.
-        this.largestLevel = Integer.MAX_VALUE;
+        if (checks == false) {
+            // Any level from the maximum on is a value here.
+            this.largestLevel = Integer.MAX_VALUE;
+        }
     }
 
     /**
      * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
      * Repetition levels have the same encoding: below 1 are the values that start a row.
-     * {@link #readBatch} refuses a level above the maximum.
+     * {@link #readBatch} and {@link #skip} refuse a level above the maximum.
      *
      * @param threshold from 1 to {@code maxDefLevel}
      */
@@ -158,7 +152,7 @@ class DefinitionLevelDecoder {
                     startNextRun();
                     continue;
                 }
-                int take = Math.min(packedRemaining, count - produced);
+                int take = (int) Math.min(packedRemaining, count - produced);
                 nullCount += unpackInto(nulls, offset + produced, take);
                 produced += take;
             }
@@ -193,7 +187,7 @@ class DefinitionLevelDecoder {
                     startNextRun();
                     continue;
                 }
-                int take = Math.min(packedRemaining, count - skipped);
+                int take = (int) Math.min(packedRemaining, count - skipped);
                 nullCount += skipPackedNulls(take);
                 skipped += take;
             }
@@ -389,11 +383,10 @@ class DefinitionLevelDecoder {
             rleMode = false;
             int numGroups = header >>> 1;
             // As longs: a corrupt header can say more groups than an int can count levels or bytes for.
-            long levels = (long) numGroups * 8;
-            if ((long) numGroups * bitWidth > in.remaining() || levels > Integer.MAX_VALUE) {
+            if ((long) numGroups * bitWidth > in.remaining()) {
                 throw new IllegalArgumentException("Truncated bit-packed level data");
             }
-            packedRemaining = (int) levels;
+            packedRemaining = (long) numGroups * 8;
             int byteLen = numGroups * bitWidth;
             if (packedBytes == null || packedBytes.length < byteLen) {
                 packedBytes = UninitializedArrays.newByteArray(byteLen);
@@ -407,12 +400,8 @@ class DefinitionLevelDecoder {
 
     private void checkLevel(int level) {
         if (level > largestLevel) {
-            throw outside(level, largestLevel);
+            throw new IllegalArgumentException(messagePrefix + "level [" + level + "] is outside [0, " + largestLevel + "]");
         }
-    }
-
-    IllegalArgumentException outside(int level, int largest) {
-        return new IllegalArgumentException("level [" + level + "] is outside [0, " + largest + "]");
     }
 
     private void loadPackedGroup() {

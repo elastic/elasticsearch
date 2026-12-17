@@ -242,7 +242,8 @@ final class PageColumnReader implements Releasable {
         @Nullable SkipWarnings coercionWarnings,
         @Nullable Consumer<String> informationalWarningSink
     ) {
-        assert descriptor.getMaxRepetitionLevel() == 1 : name + " is below an inner list, so its values are not one per entry";
+        assert descriptor.getMaxRepetitionLevel() >= 1 : name + " is not below a list";
+        assert descriptor.getMaxRepetitionLevel() <= 1 : name + " is below an inner list, so its values are not one per entry";
         DefinitionLevelDecoder levels = DefinitionLevelDecoder.checking(name);
         return new PageColumnReader(pageReader, descriptor, info, name, null, coercionWarnings, informationalWarningSink, levels);
     }

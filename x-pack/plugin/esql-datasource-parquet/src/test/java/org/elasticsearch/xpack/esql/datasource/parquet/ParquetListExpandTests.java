@@ -172,26 +172,26 @@ public class ParquetListExpandTests extends ESTestCase {
 
     /** One file of a dataset can hold the column as something else; its rows stay, as they do when a column's type differs. */
     /**
-     * A file where the column is a struct has no list to expand. A filter in Parquet's own form on a field of that struct is
-     * taken, as the same condition is when it is an expression. One on a child the read asks for is refused in every file.
+     * A file where the column is a struct has no list to expand, and the read gives one row per file row. A filter in Parquet's
+     * own form on a name below the column is refused all the same, as the same condition is when it is an expression: what
+     * the name means does not change from file to file.
      */
-    public void testRawFilterWhereTheFileHasNoListOfStructs() throws IOException {
+    public void testRawFilterWhereTheFileHasNoListOfStructsIsRefused() throws IOException {
         String schema = "message m { optional int32 id; optional group items { optional int64 x; optional int64 y; } }";
         byte[] file = writeSchema(schema, 20, 20, (g, i) -> {
             g.add("id", i);
             g.addGroup("items").append("x", (long) i).append("y", 3L);
         });
-        FilterCompat.Filter onAnotherField = FilterCompat.get(FilterApi.eq(FilterApi.longColumn("items.y"), 3L));
         List<String> expected = IntStream.range(0, 20).mapToObj(i -> i + ",null").toList();
-        FormatReader reader = reader(X).withPushedFilter(onAnotherField);
-        assertEquals(expected, read(reader, storage(file), context(List.of("id", "items.x"), 7)));
-
-        FilterCompat.Filter onTheChild = FilterCompat.get(FilterApi.eq(FilterApi.longColumn("items.x"), 3L));
-        IllegalStateException refused = expectThrows(
-            IllegalStateException.class,
-            () -> reader(X).withPushedFilter(onTheChild).read(storage(file), context(List.of("id", "items.x"), 7))
-        );
-        assertEquals("a filter on [items.x] cannot be pushed to a read that expands it", refused.getMessage());
+        assertEquals(expected, read(reader(X), storage(file), context(List.of("id", "items.x"), 7)));
+        for (String field : List.of("items.x", "items.y")) {
+            FilterCompat.Filter filter = FilterCompat.get(FilterApi.eq(FilterApi.longColumn(field), 3L));
+            IllegalStateException refused = expectThrows(
+                IllegalStateException.class,
+                () -> reader(X).withPushedFilter(filter).read(storage(file), context(List.of("id", "items.x"), 7))
+            );
+            assertEquals("a filter on [" + field + "] cannot be pushed to a read that expands it", refused.getMessage());
+        }
     }
 
     public void testFileWithAnotherShapeGivesOneRowPerFileRow() throws IOException {
@@ -1033,31 +1033,18 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** The name of a column outside the list can begin as the names of its children do. */
-    public void testFilterOnAColumnNamedLikeAChild() throws IOException {
+    /**
+     * The name of a column outside the list can begin as the names of its children do. Under an expanding read every name
+     * below the list means a field of an element, so a condition on it is refused, and so is reading it.
+     */
+    public void testFilterOnAColumnNamedLikeAChildIsRefused() throws IOException {
         String schema = "message m { optional group items.meta { optional int32 flag; } optional group items (LIST) { "
             + "repeated group list { optional group element { optional int64 x; } } } }";
         byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
             g.addGroup("items.meta").add("flag", i);
             g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i);
         });
-        Expression condition = new LessThan(
-            Source.EMPTY,
-            new ReferenceAttribute(Source.EMPTY, "items.meta.flag", DataType.INTEGER),
-            new Literal(Source.EMPTY, 3, DataType.INTEGER),
-            null
-        );
-        FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(condition)));
-        // The column of the condition is read beside the projection.
-        assertEquals(List.of("0,0", "1,1", "2,2"), read(reader, storage(file), context(List.of("items.x"), 4)));
-        // It can be filtered on, but not read: by its name it is below the list, and the request does not hold it.
-        IllegalStateException e = expectThrows(
-            IllegalStateException.class,
-            () -> reader.read(storage(file), context(List.of("items.x", "items.meta.flag"), 4))
-        );
-        assertEquals("[items.meta.flag] is a field of [items], which is expanded, and is not one of the fields to read", e.getMessage());
-
-        // A file without that column: it is missing, as any column can be, and is no child of the list.
+        // A file without that column: by its name it is still a field of an element.
         String without =
             "message m { optional group items (LIST) { repeated group list { optional group element { optional int64 x; } } } }";
         byte[] lacking = writeSchema(
@@ -1066,8 +1053,25 @@ public class ParquetListExpandTests extends ESTestCase {
             10,
             (g, i) -> g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i)
         );
-        List<String> all = IntStream.range(0, 10).mapToObj(Integer::toString).toList();
-        assertEquals(all, read(reader, storage(lacking), context(List.of("items.x"), 4)));
+        Expression condition = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "items.meta.flag", DataType.INTEGER),
+            new Literal(Source.EMPTY, 3, DataType.INTEGER),
+            null
+        );
+        FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(condition)));
+        for (byte[] bytes : List.of(file, lacking)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> reader.read(storage(bytes), context(List.of("items.x"), 4))
+            );
+            assertEquals("a filter on [items.meta.flag] cannot be pushed to a read that expands it", e.getMessage());
+        }
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).read(storage(file), context(List.of("items.x", "items.meta.flag"), 4))
+        );
+        assertEquals("[items.meta.flag] is a field of [items], which is expanded, and is not one of the fields to read", e.getMessage());
     }
 
     /**

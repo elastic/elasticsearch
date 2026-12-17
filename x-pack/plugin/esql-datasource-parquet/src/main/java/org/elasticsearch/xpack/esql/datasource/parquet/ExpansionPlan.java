@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -176,48 +175,6 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             }
         }
         return null;
-    }
-
-    /**
-     * Whether {@code name} is, in this file, a field of the element of {@code list} and not a value outside it. A name the file
-     * does not have at all is neither: it is a missing column like any other.
-     */
-    static boolean isChildInFile(MessageType fileSchema, String list, String name) {
-        if (name.startsWith(list + ".") == false || find(fileSchema, name, Type::isPrimitive) != null) {
-            return false;
-        }
-        String[] listPath = listOfStructs(fileSchema, list);
-        if (listPath == null) {
-            return false;
-        }
-        GroupType element = ParquetFormatReader.listElement(fileSchema.getType(listPath).asGroupType()).asGroupType();
-        return find(element, name.substring(list.length() + 1), field -> true) != null;
-    }
-
-    /**
-     * Whether a condition on {@code name} is on what the read turns into rows: a name the request produces, whatever the
-     * file holds, or a column of the list's elements in this file. A reader cannot apply such a condition to file rows.
-     */
-    static boolean isOfExpandedList(MessageType fileSchema, ExpansionRequest request, String name) {
-        return request.produces(name) || isChildInFile(fileSchema, request.column(), name);
-    }
-
-    /**
-     * As above, for a column that a filter in Parquet's own form names by its path in the file. Every path below the list
-     * counts, as such a filter can only name a column the file has.
-     */
-    static boolean isOfExpandedList(MessageType fileSchema, ExpansionRequest request, ColumnPath column) {
-        if (request.produces(column.toDotString())) {
-            return true;
-        }
-        String[] list = listOfStructs(fileSchema, request.column());
-        return list != null && isBelow(column.toArray(), list);
-    }
-
-    /** The path of {@code list} in this file when it is a list of structs there, and {@code null} when it is not. */
-    private static String[] listOfStructs(MessageType fileSchema, String list) {
-        String[] path = find(fileSchema, list, ExpansionPlan::isListOfStructs);
-        return path != null && isListOfStructs(fileSchema.getType(path)) ? path : null;
     }
 
     static boolean isListOfStructs(Type field) {

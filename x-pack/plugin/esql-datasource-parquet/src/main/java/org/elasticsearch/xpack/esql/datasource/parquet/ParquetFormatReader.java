@@ -1059,9 +1059,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read that expands
-     * together with a pushed filter or a sort's threshold, a row limit or {@code skip_row}, and one whose projection names
-     * the list or a field of its element that is not among the children to read.
+     * Only the optimized iterator expands; a read that would use the baseline one is refused. So is a read with a pushed
+     * filter or a sort's threshold on the list or a name below it, and one whose projection names the list or a field of its
+     * element that is not among the children to read.
      */
     @Override
     public ParquetFormatReader withExpansion(List<DatasetField> columns) {
@@ -3510,7 +3510,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
             ExpansionPlan.Resolved resolvedExpansion = ExpansionPlan.Resolved.NONE;
             if (expansion != null) {
-                checkExpansion(useOptimized, parquetSchema, projectedColumns);
+                checkExpansion(useOptimized, projectedColumns);
                 String fileLocation = safeObjectName(object.path());
                 // Only the children that are projected are decoded: one that is asked for and not read cannot fail the read.
                 resolvedExpansion = ExpansionPlan.resolve(parquetSchema, expansion.reading(projectedColumns), fileLocation);
@@ -4517,8 +4517,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return encodings.isEmpty();
     }
 
-    /** Refuses what an expanding read would answer wrongly. */
-    private void checkExpansion(boolean useOptimized, MessageType fileSchema, @Nullable List<String> projectedColumns) {
+    /**
+     * Refuses what an expanding read would answer wrongly. A name below the list is taken for a field of an element by the
+     * name alone, as {@link ExpansionRequest#covers} says: what it means must not change with what a file happens to hold.
+     */
+    private void checkExpansion(boolean useOptimized, @Nullable List<String> projectedColumns) {
         String list = expansion.column();
         if (useOptimized == false) {
             throw new IllegalStateException("the baseline Parquet iterator cannot expand [" + list + "]");
@@ -4535,14 +4538,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (pushedExpressions != null) {
             for (String name : pushedExpressions.predicateColumnNames()) {
-                if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, name)) {
+                if (expansion.covers(name)) {
                     throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands it");
                 }
             }
         }
         if (pushedFilter instanceof FilterCompat.FilterPredicateCompat parquetFilter) {
             for (ColumnPath column : FilterColumns.of(parquetFilter.getFilterPredicate())) {
-                if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, column)) {
+                if (expansion.covers(column.toDotString())) {
                     throw new IllegalStateException(
                         "a filter on [" + column.toDotString() + "] cannot be pushed to a read that expands it"
                     );
@@ -4551,7 +4554,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         if (dynamicThreshold != null) {
             String name = dynamicThreshold.columnName();
-            if (ExpansionPlan.isOfExpandedList(fileSchema, expansion, name)) {
+            if (expansion.covers(name)) {
                 throw new IllegalStateException("a sort's threshold on [" + name + "] cannot be pushed to a read that expands it");
             }
         }

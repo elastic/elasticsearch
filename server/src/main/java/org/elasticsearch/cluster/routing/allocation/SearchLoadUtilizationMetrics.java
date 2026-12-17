@@ -42,9 +42,9 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  * <p>
  * A search node with no search copies is left out. A search node that has not reported its capacity is left out.
  */
-public class SearchNodeLoadMetrics {
+public class SearchLoadUtilizationMetrics {
 
-    private static final Logger logger = LogManager.getLogger(SearchNodeLoadMetrics.class);
+    private static final Logger logger = LogManager.getLogger(SearchLoadUtilizationMetrics.class);
 
     public static final String CPU_UTILIZATION_METRIC_NAME = "es.allocator.search_load.utilization.cpu.current";
     public static final String THREAD_UTILIZATION_METRIC_NAME = "es.allocator.search_load.utilization.threads.current";
@@ -63,7 +63,7 @@ public class SearchNodeLoadMetrics {
     private final AtomicReferenceArray<List<DoubleWithAttributes>> lastCopyShareDistribution;
     private volatile boolean lastMetricsCollected = true;
 
-    public SearchNodeLoadMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
+    public SearchLoadUtilizationMetrics(MeterRegistry meterRegistry, ClusterService clusterService) {
         this.clusterService = clusterService;
         this.trackedPercentiles = new int[] { 50, 90, 95, 99, 100 };
         // 2 significant digits means error < 1% of any value in the range

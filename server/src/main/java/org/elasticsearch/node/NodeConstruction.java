@@ -70,8 +70,8 @@ import org.elasticsearch.cluster.routing.allocation.DiskThresholdMonitor;
 import org.elasticsearch.cluster.routing.allocation.IndexBalanceMetricsTaskExecutor;
 import org.elasticsearch.cluster.routing.allocation.NodeCacheCommitmentMetrics;
 import org.elasticsearch.cluster.routing.allocation.RecoveryDirectCancellationService;
-import org.elasticsearch.cluster.routing.allocation.SearchLoadMetrics;
-import org.elasticsearch.cluster.routing.allocation.SearchNodeLoadMetrics;
+import org.elasticsearch.cluster.routing.allocation.SearchLoadInputMetrics;
+import org.elasticsearch.cluster.routing.allocation.SearchLoadUtilizationMetrics;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintMonitor;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
@@ -919,8 +919,8 @@ class NodeConstruction {
         );
 
         clusterInfoService.addListener(new WriteLoadMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
-        clusterInfoService.addListener(new SearchLoadMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
-        clusterInfoService.addListener(new SearchNodeLoadMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
+        clusterInfoService.addListener(new SearchLoadInputMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
+        clusterInfoService.addListener(new SearchLoadUtilizationMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
         clusterInfoService.addListener(new NodeCacheCommitmentMetrics(telemetryProvider.getMeterRegistry(), clusterService)::onNewInfo);
 
         IndicesModule indicesModule = new IndicesModule(

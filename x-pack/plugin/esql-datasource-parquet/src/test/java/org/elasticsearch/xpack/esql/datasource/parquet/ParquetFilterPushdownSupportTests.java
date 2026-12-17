@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.filter2.predicate.Operators;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -1450,11 +1451,10 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
     }
 
     /**
-     * PR3 fail-before baseline (and permanent {@code IS NULL} guard): in PR2, {@code DataType.IP}
-     * predicates only late-materialize and do not translate to Parquet {@code FilterPredicate}s.
-     * PR3 will flip the non-{@code IS NULL} predicates below to dictionary pruning, whereas
-     * {@code ip IS NULL} must permanently remain {@code null} because unparseable strings become
-     * nulls after decoding while physical {@code null_count} is 0.
+     * Dictionary-pruning and permanent {@code IS NULL} guard: {@code DataType.IP} value
+     * predicates translate to {@link IpIntervalSetPredicate}-backed {@link Operators.UserDefined}
+     * filters, whereas {@code ip IS NULL} must permanently remain {@code null} because unparseable
+     * strings become nulls after decoding while physical {@code null_count} is 0.
      */
     public void testIpToFilterPredicateIsNullBaseline() {
         MessageType schema = Types.buildMessage()
@@ -1464,10 +1464,11 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             .named("test_schema");
         Attribute ipCol = attr("src_ip", DataType.IP);
 
-        // Representative non-IS NULL baseline (PR3 flips this to dictionary pruning).
-        assertNull(
-            "PR2 must not build FilterPredicate yet for ip ==",
-            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(schema)
+        assertTrue(
+            "translates ip == to UserDefined IpIntervalSetPredicate",
+            new ParquetPushedExpressions(List.of(new Equals(Source.EMPTY, ipCol, ipLit("10.0.0.1"), null))).toFilterPredicate(
+                schema
+            ) instanceof Operators.UserDefined<?, ?>
         );
         // Permanent guard: IS NULL must never translate to a Parquet FilterPredicate on string-backed ip.
         assertNull(
@@ -1514,7 +1515,7 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         );
         assertEquals(expected, ((ParquetPushedExpressions) kwResult.pushedFilter()).toFilterPredicate(schema));
 
-        // IP: IN declines without throwing, OR returns null in PR2.
+        // IP: IN declines without throwing, nested AND keeps gt(a), OR translates to or(UserDefined(a), UserDefined(d)).
         Attribute ipA = attr("a", DataType.IP);
         Attribute ipB = attr("b", DataType.IP);
         Attribute ipC = attr("c", DataType.IP);
@@ -1530,7 +1531,11 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         );
         FilterPushdownSupport.PushdownResult ipResult = support.pushFilters(List.of(ipOr));
         assertTrue(ipResult.hasPushedFilter());
-        assertNull(((ParquetPushedExpressions) ipResult.pushedFilter()).toFilterPredicate(schema));
+        FilterPredicate ipFp = ((ParquetPushedExpressions) ipResult.pushedFilter()).toFilterPredicate(schema);
+        assertTrue("Expected Operators.Or, got " + ipFp, ipFp instanceof Operators.Or);
+        Operators.Or orNode = (Operators.Or) ipFp;
+        assertTrue(orNode.getLeft() instanceof Operators.UserDefined<?, ?>);
+        assertTrue(orNode.getRight() instanceof Operators.UserDefined<?, ?>);
     }
 
     // --- CIDR_MATCH pushdown (PR4a: late materialization RECHECK) ---
@@ -1562,7 +1567,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
             assertEquals(Set.of("src_ip"), ((ParquetPushedExpressions) result.pushedFilter()).predicateColumnNames());
         }
 
-        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR column
+        // Nested CIDR_MATCH inside compounds keeps parent recursive admission without pulling the CIDR
+        // column into Phase 1 late materialization, while predicateColumnNames() tracks it for
+        // FilterPredicate dictionary preloading.
         Expression compoundOr = new Or(
             Source.EMPTY,
             new And(
@@ -1575,7 +1582,9 @@ public class ParquetFilterPushdownSupportTests extends ESTestCase {
         assertEquals(FilterPushdownSupport.Pushability.RECHECK, support.canPush(compoundOr));
         FilterPushdownSupport.PushdownResult compoundResult = support.pushFilters(List.of(compoundOr));
         assertTrue(compoundResult.hasPushedFilter());
-        assertEquals(Set.of("src_ip", "tag"), ((ParquetPushedExpressions) compoundResult.pushedFilter()).predicateColumnNames());
+        ParquetPushedExpressions compoundPushed = (ParquetPushedExpressions) compoundResult.pushedFilter();
+        assertEquals(Set.of("src_ip", "tag", "dst_ip"), compoundPushed.predicateColumnNames());
+        assertEquals(Set.of("src_ip", "tag"), compoundPushed.lateMaterializationColumnNames());
     }
 
     public void testCidrMatchDeclineGuards() {

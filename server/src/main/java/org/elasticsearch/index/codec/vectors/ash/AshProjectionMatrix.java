@@ -57,9 +57,13 @@ import java.util.UUID;
  *
  * <h2>Reuse at merge</h2>
  * With dimensionality reduction, a merge keeps the W of one of its inputs as-is, with its id, if W was learned from a full
- * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors: the subspace it spans must retain at least
- * {@code 1 - tolerance} of the energy of the merged training sample, centered by cluster, that a short refinement of it
- * retains (the two multiplications a warm start runs). A rotation within the subspace doesn't change the energy, and the
+ * sample ({@code trainingFactor x dims} vectors) and fits the merged vectors. For a training sample larger than
+ * {@link AsymmetricHashingQuantizer#FIT_CHECK_SAMPLE_SIZE}, a merge first tries the same sampled retained-energy check as
+ * a flush (below). A match skips building the second-moment matrix and comparing with a refined subspace. Like the flush
+ * check this estimate can miss a mild shift. If it falls short, or for a smaller sample, the merge checks the full
+ * training sample before replacing W: the subspace it spans must retain at least {@code 1 - tolerance} of the energy of
+ * the merged training sample, centered by cluster, that a short refinement of it retains (the two multiplications a warm
+ * start runs). A rotation within the subspace doesn't change the energy, and the
  * comparison is relative to the merged vectors, so it doesn't depend on their scale or spectrum. Of several such inputs, the
  * W used by the most live vectors is checked. A W that doesn't fit, as after the distribution of the indexed data shifts,
  * is not refined, since a short refinement stays anchored to it: the merge learns a new W from its sample, as training from

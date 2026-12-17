@@ -235,6 +235,25 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
 
     protected abstract Object rangeValue();
 
+    /** {@link RangeEscfSchema} writes ranges without this mapper, so its field names must be the ones this mapper parses. */
+    public final void testParseEscfSchemaFieldNames() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        Tuple<Object, Object> bounds = randomInclusiveBounds();
+        for (boolean includeLower : new boolean[] { true, false }) {
+            for (boolean includeUpper : new boolean[] { true, false }) {
+                ParsedDocument doc = mapper.parse(
+                    source(
+                        b -> b.startObject("field")
+                            .field(RangeEscfSchema.lowerField(includeLower), bounds.v1())
+                            .field(RangeEscfSchema.upperField(includeUpper), bounds.v2())
+                            .endObject()
+                    )
+                );
+                assertNotNull(doc.rootDoc().getField("field"));
+            }
+        }
+    }
+
     public final void testNullField() throws IOException {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         ParsedDocument doc = mapper.parse(source(b -> b.nullField("field")));

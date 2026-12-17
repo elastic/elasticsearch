@@ -10,13 +10,17 @@
 package org.elasticsearch.analysis.common;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.synonym.SynonymMap;
 import org.elasticsearch.action.admin.indices.analyze.AnalyzeAction;
+import org.elasticsearch.action.admin.indices.analyze.ReloadAnalyzersRequest;
+import org.elasticsearch.action.admin.indices.analyze.TransportReloadAnalyzersAction;
 import org.elasticsearch.action.synonyms.PutSynonymsAction;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.ReloadableCustomAnalyzer;
+import org.elasticsearch.index.analysis.TokenFilterFactory;
 import org.elasticsearch.index.mapper.extras.MapperExtrasPlugin;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
@@ -29,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
+import java.util.Locale;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.contains;
@@ -36,10 +41,8 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * Indices whose synonyms_set filters share one analyzer. A synonyms API update must reach every sharer. A lenient
- * filter whose sets cannot all be loaded at recovery falls back to the rules it could load without failing; that
- * fallback must not count as loaded, so an index that joins once the sets are available retries the load, which
- * rebuilds the shared instance for every sharer.
+ * Indices with synonyms_set filters each own their analyzer and share only the immutable synonym map, when they loaded identical
+ * rules. Loads, reloads and lenient fallbacks therefore affect exactly the indices they would without sharing.
  */
 public class SharedSynonymsIT extends ESSingleNodeTestCase {
 
@@ -75,6 +78,23 @@ public class SharedSynonymsIT extends ESSingleNodeTestCase {
         ).actionGet();
     }
 
+    /**
+     * A rule no other test uses. Synonym maps outlive the tests' indices until collected, and parsing rules that are already cached
+     * allocates nothing, so a test that needs the circuit breaker to trip while parsing must parse rules of its own.
+     */
+    private static String uniqueRule() {
+        return "x" + randomAlphaOfLength(12).toLowerCase(Locale.ROOT) + ", y" + randomAlphaOfLength(12).toLowerCase(Locale.ROOT);
+    }
+
+    private void reload(String index) {
+        client().execute(TransportReloadAnalyzersAction.TYPE, new ReloadAnalyzersRequest(null, false, index)).actionGet();
+    }
+
+    private SynonymMap synonymMap(String index) {
+        TokenFilterFactory filter = analyzer(index).getComponents().getTokenFilters()[0];
+        return ((SynonymTokenFilterFactory.ChainedSynonymFilterFactory) filter).synonyms();
+    }
+
     private List<String> analyze(String index, String text) {
         AnalyzeAction.Response response = indicesAdmin().prepareAnalyze(index, text).setAnalyzer("a").get();
         return response.getTokens().stream().map(AnalyzeAction.AnalyzeToken::getTerm).sorted().toList();
@@ -103,7 +123,7 @@ public class SharedSynonymsIT extends ESSingleNodeTestCase {
             .put("index.analysis.analyzer.a.tokenizer", "standard")
             .putList("index.analysis.analyzer.a.filter", "syn")
             .put("index.analysis.filter.syn.type", "synonym_graph")
-            .putList("index.analysis.filter.syn.synonyms", "hello, hi")
+            .putList("index.analysis.filter.syn.synonyms", "hello, hi", uniqueRule())
             .put("index.analysis.filter.syn.lenient", true)
             .build();
         String limit = HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_LIMIT_SETTING.getKey();
@@ -124,9 +144,7 @@ public class SharedSynonymsIT extends ESSingleNodeTestCase {
         assertBusy(() -> getInstanceFromNode(IndicesService.class).getAnalysis().assertNoCachedEntries());
     }
 
-    public void testIndexJoiningEmptyFallbackRetriesLoad() throws IOException {
-        assumeTrue("analyzer sharing feature flag disabled", AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled());
-
+    public void testIndexAfterEmptyFallbackLoadsItsOwnRules() throws IOException {
         // Set "s" does not exist yet: the lenient recovery load falls back to empty rules.
         createIndex("a", synonymsSetIndex("s"));
         assertThat(analyze("a", "hello"), contains("hello"));
@@ -134,15 +152,12 @@ public class SharedSynonymsIT extends ESSingleNodeTestCase {
         putSet("s", "hello, hi");
 
         createIndex("b", synonymsSetIndex("s"));
-        assertSame("b must share a's analyzer for this test to exercise sharing", analyzer("a"), analyzer("b"));
         assertThat(analyze("b", "hello"), contains("hello", "hi"));
-        // b's retry rebuilt the shared instance, so a sees the set too.
-        assertThat(analyze("a", "hello"), contains("hello", "hi"));
+        // a keeps its fallback until it is reloaded, as without sharing.
+        assertThat(analyze("a", "hello"), contains("hello"));
     }
 
-    public void testIndexJoiningPartialFallbackRetriesLoad() throws IOException {
-        assumeTrue("analyzer sharing feature flag disabled", AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled());
-
+    public void testIndexAfterPartialFallbackLoadsItsOwnRules() throws IOException {
         // "s1" exists but "s2" does not: the lenient recovery load succeeds with s1's rules only.
         putSet("s1", "hello, hi");
         createIndex("a", synonymsSetIndex("s1", "s2"));
@@ -152,23 +167,64 @@ public class SharedSynonymsIT extends ESSingleNodeTestCase {
         putSet("s2", "bye, ciao");
 
         createIndex("b", synonymsSetIndex("s1", "s2"));
-        assertSame("b must share a's analyzer for this test to exercise sharing", analyzer("a"), analyzer("b"));
         assertThat(analyze("b", "bye"), contains("bye", "ciao"));
-        assertThat(analyze("a", "bye"), contains("bye", "ciao"));
+        assertThat(analyze("a", "bye"), contains("bye"));
     }
 
-    public void testSynonymsUpdateReachesEverySharer() throws IOException {
+    public void testSynonymsUpdateReachesEveryIndexAndKeepsMapShared() throws IOException {
         assumeTrue("analyzer sharing feature flag disabled", AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled());
 
         putSet("s", "hello, hi");
         createIndex("a", synonymsSetIndex("s"));
         createIndex("b", synonymsSetIndex("s"));
-        assertSame("b must share a's analyzer for this test to exercise sharing", analyzer("a"), analyzer("b"));
+        assertNotSame("each index owns its analyzer", analyzer("a"), analyzer("b"));
+        assertSame("identical rules share one map", synonymMap("a"), synonymMap("b"));
+        SynonymMap before = synonymMap("a");
 
         putSet("s", "bye, ciao", true);
 
         assertThat(analyze("a", "bye"), contains("bye", "ciao"));
         assertThat(analyze("b", "bye"), contains("bye", "ciao"));
+        assertNotSame(before, synonymMap("a"));
+        assertSame("still shared after the reload", synonymMap("a"), synonymMap("b"));
+    }
+
+    /** An update made without a reload reaches the reloaded index and indices created after it, not other indices. */
+    public void testDeferredUpdateReachesOnlyReloadedAndNewIndices() throws IOException {
+        putSet("s", "hello, hi");
+        createIndex("a", synonymsSetIndex("s"));
+        createIndex("b", synonymsSetIndex("s"));
+        putSet("s", "bye, ciao");
+        createIndex("c", synonymsSetIndex("s"));
+        reload("a");
+
+        assertThat(analyze("a", "bye"), contains("bye", "ciao"));
+        assertThat(analyze("c", "bye"), contains("bye", "ciao"));
+        assertThat(analyze("b", "bye"), contains("bye"));
+        if (AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()) {
+            assertSame(synonymMap("a"), synonymMap("c"));
+        }
+    }
+
+    /** A reload that falls back to empty rules affects only the reloaded index, and its fallback is not reused by a later index. */
+    public void testDegradedReloadAffectsOnlyTheReloadedIndex() throws IOException {
+        putSet("s", "hello, hi");
+        createIndex("a", synonymsSetIndex("s"));
+        createIndex("b", synonymsSetIndex("s"));
+        putSet("s", "bye, ciao");
+        putSet("s", uniqueRule());
+        String limit = HierarchyCircuitBreakerService.FIELDDATA_CIRCUIT_BREAKER_LIMIT_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(limit, "0b").build());
+        try {
+            reload("a");
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(limit).build());
+        }
+
+        assertThat(analyze("a", "hello"), contains("hello"));
+        assertThat(analyze("b", "hello"), contains("hello", "hi"));
+        createIndex("d", synonymsSetIndex("s"));
+        assertThat(analyze("d", "bye"), contains("bye", "ciao"));
     }
 
     /**

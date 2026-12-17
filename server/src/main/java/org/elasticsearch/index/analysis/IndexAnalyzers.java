@@ -96,9 +96,9 @@ public interface IndexAnalyzers extends Closeable {
     }
 
     /**
-     * Reload any analyzers that have reloadable components. {@code reloadToken} identifies the reload
-     * request so that an analyzer shared by several indices is rebuilt once per request rather than
-     * once per index; pass {@code null} to disable that deduplication (always reload).
+     * Reload any analyzers that have reloadable components. Only this index's analyzers change.
+     * {@code reloadToken} identifies the reload request so that an analyzer shared by the index's shards
+     * is rebuilt once per request rather than once per shard; pass {@code null} for a recovery load.
      */
     default List<String> reload(
         AnalysisRegistry analysisRegistry,
@@ -133,8 +133,8 @@ public interface IndexAnalyzers extends Closeable {
     /**
      * Construct an {@link IndexAnalyzers} that owns refcount handles on shared cache entries.
      * {@code releasables} holds one handle per shared analyzer / normalizer / whitespace-normalizer
-     * entry this index acquired. A plain list (not name-keyed): {@link #reload} mutates shared
-     * analyzers in place and never touches these handles, and {@link #close} only iterates them.
+     * entry this index acquired. A plain list (not name-keyed): {@link #reload} only mutates analyzers
+     * private to this index and never touches these handles, and {@link #close} only iterates them.
      *
      * <p>On {@link #close} every releasable is invoked exactly once; the last release on any
      * given cache entry drives the actual underlying {@code analyzer.close()} and evicts it from
@@ -191,9 +191,6 @@ public interface IndexAnalyzers extends Closeable {
                 ReloadToken reloadToken
             ) throws IOException {
 
-                // Keep the local analyzer name (the map key): a shared ReloadableCustomAnalyzer keeps
-                // the name of whichever index built it first, so reloadAnalyzerInPlace must look the
-                // recipe up under THIS index's name, not the shared instance's embedded name.
                 List<Map.Entry<String, NamedAnalyzer>> reloadableAnalyzers = analyzers.entrySet()
                     .stream()
                     .filter(e -> e.getValue().analyzer() instanceof ReloadableCustomAnalyzer ra && ra.usesResource(resource))
@@ -204,23 +201,20 @@ public interface IndexAnalyzers extends Closeable {
                 }
 
                 if (preview == false) {
-                    // In-place reload: mutate the shared ReloadableCustomAnalyzer's components so existing
+                    // In-place reload: swap this index's ReloadableCustomAnalyzer components so existing
                     // mapping references (TextSearchInfo captures a NamedAnalyzer at mapping-build time)
-                    // observe the refresh, and every index sharing the instance converges on it. Safe
-                    // because reloadable filters force AnalysisMode.SEARCH_TIME, which the mapping layer
-                    // only allows as search_analyzer / search_quote_analyzer — so a reload changes
-                    // query-time tokenization only, never how data was indexed. reloadToken makes a shared
-                    // instance rebuild once per request, not once per sharing index.
+                    // observe the refresh. Safe because reloadable filters force AnalysisMode.SEARCH_TIME,
+                    // which the mapping layer only allows as search_analyzer / search_quote_analyzer — so a
+                    // reload changes query-time tokenization only, never how data was indexed. reloadToken
+                    // makes the analyzer rebuild once per request, not once per shard.
                     for (Map.Entry<String, NamedAnalyzer> entry : reloadableAnalyzers) {
                         registry.reloadAnalyzerInPlace(indexSettings, entry.getKey(), entry.getValue(), reloadToken);
                     }
                 }
 
-                // Report every matching analyzer as reloaded, including those whose rebuild was deduped by a
-                // sibling sharer: in-place mutation means a coasting sharer reflects the refreshed state just
-                // the same. Note this list (the response's reload_details) reports the requested index's
-                // analyzers, not every affected index — other indices sharing the instance also observe the
-                // refresh but are not enumerated here.
+                // Report every matching analyzer as reloaded, including those whose rebuild was deduped by
+                // another shard of this index: in-place mutation means it reflects the refreshed state just
+                // the same.
                 return reloadableAnalyzers.stream().map(Map.Entry::getKey).toList();
             }
         };

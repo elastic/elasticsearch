@@ -51,13 +51,13 @@ public class OpenAiUnifiedChatCompletionRequestTests extends ESTestCase {
     }
 
     private void assertRequestMapWithUser(Map<String, Object> requestMap, @Nullable String user) {
-        assertThat(requestMap, aMapWithSize(user != null ? 6 : 5));
+        assertThat(requestMap, aMapWithSize(user != null ? 5 : 4));
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", "abc"))));
         assertThat(requestMap.get("model"), is("model"));
         if (user != null) {
             assertThat(requestMap.get("user"), is(user));
         }
-        assertThat(requestMap.get("n"), is(1));
+        assertFalse(requestMap.containsKey("n"));
         assertTrue((Boolean) requestMap.get("stream"));
         assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
     }
@@ -116,12 +116,12 @@ public class OpenAiUnifiedChatCompletionRequestTests extends ESTestCase {
 
         var httpPost = (HttpPost) httpRequest.httpRequestBase();
         var requestMap = entityAsMap(httpPost.getEntity().getContent());
-        assertThat(requestMap, aMapWithSize(5));
+        assertThat(requestMap, aMapWithSize(4));
 
         // We do not truncate for OpenAi chat completions
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", "abcd"))));
         assertThat(requestMap.get("model"), is("model"));
-        assertThat(requestMap.get("n"), is(1));
+        assertFalse(requestMap.containsKey("n"));
         assertTrue((Boolean) requestMap.get("stream"));
         assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
     }

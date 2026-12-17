@@ -41,7 +41,7 @@ public final class BlockCachingTwoPhase extends TwoPhaseIterator {
             return matches;
         }
         final BlockStates states = cache.states(key);
-        // No room for an entry: the wrapped iterator alone.
+        // Another search holds the cache's lock, the cache has no room for an entry, or it is closed: the wrapped iterator alone.
         if (states == null || states.blockCount() == 0) {
             return matches;
         }

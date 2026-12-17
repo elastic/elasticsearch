@@ -5285,7 +5285,6 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         return cachedProvider(reg, new DatasetListingService(Settings.EMPTY, cache, null, null, null));
     }
 
-<<<<<<< HEAD
     public void testPagedPagePlansFilesInParallelOnIoExecutor() throws Exception {
         String parquetPattern = "s3://bucket/logs/*.parquet";
         List<StorageEntry> files = List.of(entry("s3://bucket/logs/part-0.parquet"), entry("s3://bucket/logs/part-1.parquet"));
@@ -6129,6 +6128,65 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 } finally {
                     Releasables.close(run, res);
                 }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testFinishPreparedPageHoldsListingReservationDuringPublish() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            List<StorageEntry> entries = csvFiles(2);
+            ListingWalkHarness harness = new ListingWalkHarness(entries, 1);
+            AtomicBoolean listingClosed = new AtomicBoolean();
+            AtomicBoolean sawOpenDuringPublish = new AtomicBoolean();
+            try (ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS) {
+                @Override
+                public long publishPrefixListingIfLonger(
+                    ListingCacheKey key,
+                    List<StorageEntry> entries,
+                    String nextToken,
+                    long listedSoFar,
+                    long expectedGeneration
+                ) {
+                    sawOpenDuringPublish.set(listingClosed.get() == false);
+                    return super.publishPrefixListingIfLonger(key, entries, nextToken, listedSoFar, expectedGeneration);
+                }
+            }; StorageProviderRegistry reg = registry(harness)) {
+                FileSplitProvider fsp = warmProvider(
+                    reg,
+                    new DatasetListingService(CACHE_SETTINGS, cache, null, null, null),
+                    csvFormats(),
+                    FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE
+                );
+                SplitDiscoveryContext ctx = pagedContext();
+                FileList pageFiles = GlobExpander.pageFileListOf(
+                    entries.subList(0, 1),
+                    PATTERN,
+                    null,
+                    PartitionConfig.fromConfig(Map.of()),
+                    true
+                );
+                ListingCacheKey key = defaultPrefixKey();
+                Releasable listingLease = () -> listingClosed.set(true);
+                FileSplitProvider.ListedPage listed = new FileSplitProvider.ListedPage(
+                    pageFiles,
+                    new ListingResume("tok-1", 1, 1),
+                    List.of(),
+                    listingLease,
+                    key,
+                    0L,
+                    null
+                );
+
+                PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+                fsp.planListedPageAsync(ctx, listed, io, future);
+                SplitDiscoveryResult res = future.actionGet(10, TimeUnit.SECONDS);
+                Releasables.close(res.planningReservation());
+
+                assertTrue("listingReservation must stay held while publishPrefixProgress runs", sawOpenDuringPublish.get());
+                assertTrue("listingReservation must close before planListedPageAsync completes", listingClosed.get());
             }
         } finally {
             terminate(io);

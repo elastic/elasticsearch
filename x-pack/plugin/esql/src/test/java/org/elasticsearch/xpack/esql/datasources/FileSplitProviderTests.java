@@ -9400,37 +9400,71 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
-     * When a row demand is present alongside a filtered-LIMIT plan wave, wave 1 covering demand must
-     * stop before emitting synthetic whole-file splits for files at or past {@code planWave}.
+     * Unfiltered LIMIT stops async planning once the first file's footer covers {@code rowLimit}
+     * without planning or emitting splits for trailing files.
      */
-    public void testEagerPlanSplitsAsyncFilteredLimitWithRowLimitStopsBeforeNextWave() throws Exception {
+    public void testEagerPlanSplitsAsyncUnfilteredLimitStopsAtDemand() throws Exception {
         AtomicInteger opened = new AtomicInteger();
-        SplitDiscoveryResult result = runFilteredLimitWaveStop(countingRowCountReader(opened, 100), 2);
-        assertEquals("dense file 0 covers LIMIT 1; tail files past planWave must emit no splits", 1, result.splits().size());
+        SplitDiscoveryContext base = rangeAwareContext(12);
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE),
+            contextWithLimits(base, 2, 1, false)
+        );
+        assertEquals("dense file 0 covers LIMIT 1; trailing files must emit no splits", 1, result.splits().size());
         assertEquals(1, opened.get());
     }
 
     /**
-     * All-cache-hit variant of the wave cutoff: when every file in wave 1 hits cached footer ranges
-     * and covers demand, {@code misses == 0} must still stop before emitting synthetic whole-file splits
-     * for files at or past {@code planWave}.
+     * All-cache-hit filtered LIMIT plans only wave 1 from cached footer ranges and emits whole-file
+     * splits for files at or past {@code planWave}.
      */
-    public void testEagerPlanSplitsAsyncFilteredLimitWithAllCachedFootersStopsBeforeNextWave() throws Exception {
+    public void testEagerPlanSplitsAsyncFilteredLimitWithAllCachedFootersEmitsWholeFileTail() throws Exception {
+        int files = 12;
         int taskConcurrency = 2;
         AtomicInteger opened = new AtomicInteger();
         List<SplitRange> ranges = List.of(new SplitRange(0, 2000, Map.of(SourceStatisticsSerializer.STATS_ROW_COUNT, 100L)));
-        SplitDiscoveryResult result = runFilteredLimitWaveStop(
-            createMockRangeReader(ranges, opened::incrementAndGet, new AtomicInteger(), true),
-            taskConcurrency
+        SplitDiscoveryResult result = discoverAsync(
+            rangeAwareProvider(
+                createMockRangeReader(ranges, opened::incrementAndGet, new AtomicInteger(), true),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE
+            ),
+            contextWithFilteredLimit(files, taskConcurrency)
         );
-        assertEquals("all-cache-hit wave 1 covers LIMIT 1; post-wave files must emit no splits", taskConcurrency, result.splits().size());
+        assertEquals("all-cache-hit wave 1 plus whole-file tail must emit one split per file", files, result.splits().size());
         assertEquals("all files in wave 1 must be satisfied from cachedSplitRanges", 0, opened.get());
     }
 
-    private SplitDiscoveryResult runFilteredLimitWaveStop(RangeAwareFormatReader reader, int taskConcurrency) throws Exception {
-        FileSplitProvider provider = rangeAwareProvider(reader, EsExecutors.DIRECT_EXECUTOR_SERVICE);
-        SplitDiscoveryContext base = contextWithFilteredLimit(12, taskConcurrency);
-        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+    /**
+     * Guard against pre-filter row counts dropping tail files: even if {@code rowLimit} and
+     * {@code filteredLimit} are both supplied, async discovery matches sync and emits the whole-file tail.
+     */
+    public void testEagerPlanSplitsAsyncFilteredLimitWithRowLimitStillEmitsWholeFileTail() throws Exception {
+        int files = 12;
+        int taskConcurrency = 2;
+        AtomicInteger opened = new AtomicInteger();
+        FileSplitProvider provider = rangeAwareProvider(countingRowCountReader(opened, 100), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        SplitDiscoveryContext ctx = contextWithLimits(rangeAwareContext(files), taskConcurrency, 1, true);
+        SplitDiscoveryResult sync = provider.discoverSplits(ctx);
+        assertEquals(files, sync.splits().size());
+        assertEquals(taskConcurrency, opened.getAndSet(0));
+        SplitDiscoveryResult async = discoverAsync(provider, ctx);
+        assertEquals(files, async.splits().size());
+        assertEquals(taskConcurrency, opened.get());
+    }
+
+    private static SplitDiscoveryResult discoverAsync(FileSplitProvider provider, SplitDiscoveryContext ctx) throws Exception {
+        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
+        provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
+        return future.actionGet(30, TimeUnit.SECONDS);
+    }
+
+    private static SplitDiscoveryContext contextWithLimits(
+        SplitDiscoveryContext base,
+        int taskConcurrency,
+        int rowLimit,
+        boolean filteredLimit
+    ) {
+        return new SplitDiscoveryContext(
             base.metadata(),
             base.fileList(),
             base.schemaMap(),
@@ -9444,16 +9478,12 @@ public class FileSplitProviderTests extends ESTestCase {
             base.declaredReadSpec(),
             base.metadataColumnNames(),
             base.retainedPartitionKeys(),
-            1,
+            rowLimit,
             null,
             taskConcurrency,
             TransportVersion.current(),
-            true
+            filteredLimit
         );
-
-        PlainActionFuture<SplitDiscoveryResult> future = new PlainActionFuture<>();
-        provider.discoverSplitsAsync(ctx, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
-        return future.actionGet(30, TimeUnit.SECONDS);
     }
 
     /**

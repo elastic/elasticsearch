@@ -140,7 +140,6 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.function.Supplier;
@@ -2503,6 +2502,7 @@ public class FileSplitProvider implements SplitProvider {
             if (ExceptionsHelper.unwrap(e, CircuitBreakingException.class) != null) {
                 DispatchTask retryTask = null;
                 Waiter waiterToFail = null;
+                List<DispatchTask> dispatches = List.of();
                 synchronized (lock) {
                     inFlightCount--;
                     SlotState s = slotStates[slotIndex];
@@ -2520,13 +2520,20 @@ public class FileSplitProvider implements SplitProvider {
                             }
                         } else {
                             s.breakerPaused = true;
+                            dispatches = new ArrayList<>();
+                            collectDispatchesLocked(dispatches);
                         }
                     }
                 }
                 if (retryTask != null) {
                     submitDispatches(List.of(retryTask));
-                } else if (waiterToFail != null) {
-                    waiterToFail.listener().onFailure(e);
+                } else {
+                    if (dispatches.isEmpty() == false) {
+                        submitDispatches(dispatches);
+                    }
+                    if (waiterToFail != null) {
+                        waiterToFail.listener().onFailure(e);
+                    }
                 }
                 return;
             }
@@ -2636,13 +2643,7 @@ public class FileSplitProvider implements SplitProvider {
         try {
             prepared = prepareListedPage(ctx, listed, warmPager);
         } catch (Throwable t) {
-            try {
-                Releasables.close(warmPager);
-            } catch (Throwable closeErr) {
-                if (t != closeErr) {
-                    t.addSuppressed(closeErr);
-                }
-            }
+            closeSuppressing(t, warmPager);
             throw t;
         }
         if (prepared == null) {
@@ -2653,13 +2654,7 @@ public class FileSplitProvider implements SplitProvider {
         try {
             result = discoverSplitsOver(prepared.pageContext(), ListingExtents.UNBOUNDED, false).result();
         } catch (Throwable t) {
-            try {
-                Releasables.close(prepared.pageReservation(), prepared.listingReservation(), warmPager);
-            } catch (Throwable closeErr) {
-                if (t != closeErr) {
-                    t.addSuppressed(closeErr);
-                }
-            }
+            closeSuppressing(t, prepared.pageReservation(), prepared.listingReservation(), warmPager);
             throw t;
         }
         return finishPreparedPage(ctx, prepared, warmPager, result);
@@ -2705,46 +2700,20 @@ public class FileSplitProvider implements SplitProvider {
         try {
             prepared = prepareListedPage(ctx, listed, warmPager);
         } catch (Throwable t) {
-            try {
-                Releasables.close(warmPager);
-            } catch (Throwable closeErr) {
-                if (t != closeErr) {
-                    t.addSuppressed(closeErr);
-                }
-            } finally {
-                listener.onFailure(t instanceof Exception e ? e : new RuntimeException(t));
-            }
-            if (t instanceof Error err) {
-                throw err;
-            }
+            closeAndFail(listener, t, warmPager);
             return;
         }
         if (prepared == null) {
             try {
                 Releasables.close(warmPager);
             } catch (Throwable t) {
-                listener.onFailure(t instanceof Exception e ? e : new RuntimeException(t));
-                if (t instanceof Error err) {
-                    throw err;
-                }
+                closeAndFail(listener, t);
                 return;
             }
             listener.onResponse(null);
             return;
         }
         AtomicBoolean settled = new AtomicBoolean();
-        Consumer<Throwable> cleanupAndFail = t -> {
-            Throwable failure = t;
-            try {
-                Releasables.close(prepared.pageReservation(), prepared.listingReservation(), warmPager);
-            } catch (Throwable closeErr) {
-                if (failure != closeErr) {
-                    failure.addSuppressed(closeErr);
-                }
-            } finally {
-                listener.onFailure(failure instanceof Exception e ? e : new RuntimeException(failure));
-            }
-        };
         ActionListener<Attempt> planListener = new ActionListener<>() {
             @Override
             public void onResponse(Attempt attempt) {
@@ -2755,10 +2724,7 @@ public class FileSplitProvider implements SplitProvider {
                 try {
                     finalized = finishPreparedPage(ctx, prepared, warmPager, attempt.result());
                 } catch (Throwable t) {
-                    listener.onFailure(t instanceof Exception e ? e : new RuntimeException(t));
-                    if (t instanceof Error err) {
-                        throw err;
-                    }
+                    closeAndFail(listener, t);
                     return;
                 }
                 listener.onResponse(finalized);
@@ -2767,7 +2733,7 @@ public class FileSplitProvider implements SplitProvider {
             @Override
             public void onFailure(Exception e) {
                 if (settled.compareAndSet(false, true)) {
-                    cleanupAndFail.accept(e);
+                    closeAndFail(listener, e, prepared.pageReservation(), prepared.listingReservation(), warmPager);
                 }
             }
         };
@@ -2775,9 +2741,8 @@ public class FileSplitProvider implements SplitProvider {
             planSplitsAsync(prepared.pageContext(), requestedExecutor, planListener);
         } catch (Throwable t) {
             if (settled.compareAndSet(false, true)) {
-                cleanupAndFail.accept(t);
-            }
-            if (t instanceof Error err) {
+                closeAndFail(listener, t, prepared.pageReservation(), prepared.listingReservation(), warmPager);
+            } else if (t instanceof Error err) {
                 throw err;
             }
         }
@@ -2792,27 +2757,41 @@ public class FileSplitProvider implements SplitProvider {
         Releasable listing = prepared.listingReservation();
         Releasable page = prepared.pageReservation();
         Releasable warm = warmPager;
-        SplitDiscoveryResult finalized = null;
         try {
+            SplitDiscoveryResult planned = finalizePlannedPage(ctx, prepared.listed(), prepared.files(), warmPager, result);
+            if (warm != null && (planned.resume() == null || planned.resume().fanOut() != warm)) {
+                Releasable toCloseWarm = warm;
+                warm = null;
+                Releasables.close(toCloseWarm);
+            }
             Releasable toCloseListing = listing;
             listing = null;
             Releasables.close(toCloseListing);
-            finalized = finalizePlannedPage(ctx, prepared.listed(), prepared.files(), warmPager, result, page);
+            SplitDiscoveryResult finalized = planned.withPlanningReservation(page);
             page = null;
-            boolean keepWarm = warm != null && finalized.resume() != null && finalized.resume().fanOut() == warm;
-            Releasable toCloseWarm = keepWarm ? null : warm;
             warm = null;
-            Releasables.close(toCloseWarm);
             return finalized;
         } catch (Throwable t) {
-            try {
-                Releasables.close(finalized != null ? finalized.planningReservation() : page, listing, warm);
-            } catch (Throwable closeErr) {
-                if (t != closeErr) {
-                    t.addSuppressed(closeErr);
-                }
-            }
+            closeSuppressing(t, page, listing, warm);
             throw t;
+        }
+    }
+
+    private static void closeSuppressing(Throwable primary, @Nullable Releasable... releasables) {
+        try {
+            Releasables.close(releasables);
+        } catch (Throwable closeErr) {
+            if (primary != closeErr) {
+                primary.addSuppressed(closeErr);
+            }
+        }
+    }
+
+    private static <T> void closeAndFail(ActionListener<T> listener, Throwable t, @Nullable Releasable... releasables) {
+        closeSuppressing(t, releasables);
+        listener.onFailure(t instanceof Exception e ? e : new RuntimeException(t));
+        if (t instanceof Error err) {
+            throw err;
         }
     }
 
@@ -2894,8 +2873,7 @@ public class FileSplitProvider implements SplitProvider {
         ListedPage listed,
         FileList pf,
         @Nullable CachedListingPager warmPager,
-        SplitDiscoveryResult result,
-        Releasable pageReservation
+        SplitDiscoveryResult result
     ) {
         if (listed.nextResume() != null) {
             String listedFromToken = ctx.resume() == null ? null : ctx.resume().token();
@@ -2918,7 +2896,7 @@ public class FileSplitProvider implements SplitProvider {
                 );
             }
         }
-        return result.withPlanningReservation(pageReservation);
+        return result;
     }
 
     void publishPrefetchedPage(ExternalSliceQueue.PrefetchedPage page) {
@@ -3398,33 +3376,20 @@ public class FileSplitProvider implements SplitProvider {
                                 listener.onResponse(result);
                                 return;
                             }
-                            Throwable closeFailure = null;
                             try {
                                 Releasables.close(coordinator);
                             } catch (Throwable closeErr) {
-                                closeFailure = closeErr;
                                 if (result != null) {
-                                    try {
-                                        Releasables.close(
-                                            result.planningReservation(),
-                                            result.resume() != null ? result.resume().fanOut() : null
-                                        );
-                                    } catch (Throwable releaseErr) {
-                                        if (closeFailure != releaseErr) {
-                                            closeFailure.addSuppressed(releaseErr);
-                                        }
-                                    }
+                                    closeSuppressing(
+                                        closeErr,
+                                        result.planningReservation(),
+                                        result.resume() != null ? result.resume().fanOut() : null
+                                    );
                                 }
-                            } finally {
-                                if (closeFailure == null) {
-                                    listener.onResponse(result);
-                                } else {
-                                    listener.onFailure(closeFailure instanceof Exception e ? e : new RuntimeException(closeFailure));
-                                }
+                                closeAndFail(listener, closeErr);
+                                return;
                             }
-                            if (closeFailure instanceof Error err) {
-                                throw err;
-                            }
+                            listener.onResponse(result);
                         }
 
                         @Override
@@ -3433,10 +3398,7 @@ public class FileSplitProvider implements SplitProvider {
                         }
                     });
                 } catch (Throwable t) {
-                    onFailureCleanup(t instanceof Exception e ? e : new RuntimeException(t));
-                    if (t instanceof Error err) {
-                        throw err;
-                    }
+                    onFailureCleanup(t);
                 }
             }
 
@@ -3445,22 +3407,12 @@ public class FileSplitProvider implements SplitProvider {
                 onFailureCleanup(e);
             }
 
-            private void onFailureCleanup(Exception e) {
-                Error fatal = null;
-                try {
-                    Releasables.close(coordinator);
-                } catch (Throwable closeErr) {
-                    if (closeErr instanceof Error err) {
-                        fatal = err;
-                    }
-                    if (e != closeErr) {
-                        e.addSuppressed(closeErr);
-                    }
-                } finally {
-                    handlePagedFailureAsync(handedContext, requestedExecutor, e, listener);
-                }
-                if (fatal != null) {
-                    throw fatal;
+            private void onFailureCleanup(Throwable t) {
+                closeSuppressing(t, coordinator);
+                Exception err = t instanceof Exception e ? e : new RuntimeException(t);
+                handlePagedFailureAsync(handedContext, requestedExecutor, err, listener);
+                if (t instanceof Error e) {
+                    throw e;
                 }
             }
         };
@@ -4511,7 +4463,7 @@ public class FileSplitProvider implements SplitProvider {
             }
             int misses = missCount[0];
             if (misses == 0) {
-                fillTailAfterBudget(batch, slots, waveLimit, n, budget);
+                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
                 return;
             }
@@ -4578,7 +4530,7 @@ public class FileSplitProvider implements SplitProvider {
                 for (int j = 0; j < missResults.size(); j++) {
                     slots[missed[j]] = missResults.get(j);
                 }
-                fillTailAfterBudget(batch, slots, waveLimit, n, budget);
+                fillWholeFileTail(batch, slots, waveLimit, n);
                 listener.onResponse(List.of(slots));
             }, listener::onFailure));
         } catch (Exception e) {
@@ -4586,10 +4538,9 @@ public class FileSplitProvider implements SplitProvider {
         }
     }
 
-    private void fillTailAfterBudget(SurvivorBatch batch, PlanResult[] slots, int waveLimit, int total, RowBudget budget) {
-        boolean covered = budget.satisfied();
+    private void fillWholeFileTail(SurvivorBatch batch, PlanResult[] slots, int waveLimit, int total) {
         for (int i = waveLimit; i < total; i++) {
-            slots[i] = covered ? new PlanResult.Splits(List.of()) : wholeFilePlanResult(batch, i);
+            slots[i] = wholeFilePlanResult(batch, i);
         }
     }
 
@@ -5444,7 +5395,7 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         static RowBudget of(SplitDiscoveryContext context, @Nullable FormatReader reader) {
-            if (context.rowLimit() == FormatReader.NO_LIMIT) {
+            if (context.rowLimit() == FormatReader.NO_LIMIT || context.filteredLimit()) {
                 return UNUSABLE;
             }
             // forReader never returns null: FormatReader#defaultErrorPolicy defaults to STRICT and a null reader

@@ -90,6 +90,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 
 /**
  * Default Parquet column iterator with vectorized decoding and I/O prefetch.
@@ -615,6 +616,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.rowDropHelper = sharedErrorBudget != null
             ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
             : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
+        this.failedRow = rowDropHelper == null ? row -> false : rowDropHelper::isFailed;
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions, rowDropHelper != null);
         this.recordsDictionaryIds = markColumns(
             attributes,
@@ -4705,6 +4707,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return result;
     }
 
+    /** Which rows of the current batch a value that could not be converted dropped. */
+    private final IntPredicate failedRow;
+
     /** Both paths open the batch with beginBatch, so the count is this batch's. */
     private int failedRows() {
         return rowDropHelper != null ? rowDropHelper.failedCount() : 0;
@@ -5005,7 +5010,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows())));
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows(), failedRow)));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5133,7 +5138,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows())));
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows(), failedRow)));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

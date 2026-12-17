@@ -129,6 +129,9 @@ final class ParquetReadFailures {
         if (cause instanceof IOException || cause instanceof UncheckedIOException) {
             return ExternalFailures.surface(cause, context);
         }
+        if (cause instanceof ListExpansionException complete) {
+            return complete;
+        }
         if (cause instanceof IllegalArgumentException iae) {
             return new IllegalArgumentException(context + ": " + detailOf(iae), iae);
         }

@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
+import java.util.function.IntPredicate;
 
 /**
  * Reads the children of an expanded list in one row group: one output row per entry of the list. An entry is an element, null
@@ -63,9 +64,9 @@ final class ListExpander implements Releasable {
         final String name;
         final ChildPageReader pages;
 
-        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker) {
+        Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, MissingElements.of(plan, breaker));
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -118,7 +119,7 @@ final class ListExpander implements Releasable {
             @Nullable SkipWarnings coercion,
             @Nullable Consumer<String> sink
         ) {
-            super(name, info.descriptor(), pages, breaker);
+            super(name, info.descriptor(), pages, breaker, MissingElements.of(plan, plan.structDefLevel(slot), breaker));
             this.slot = slot;
             // No row ranges: they are file rows, and the positions of a child are entries.
             this.values = PageColumnReader.ofListChild(this.pages, info.descriptor(), info, name, coercion, sink);
@@ -130,39 +131,20 @@ final class ListExpander implements Releasable {
             return values.holdsPage() || pages.pagesAhead() > 0 ? pages.readAhead() : values.positionsLeftInPage() > 0;
         }
 
-        /**
-         * The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. A child that
-         * disagrees with the reference fails here, before a conversion could fail on or warn about a value of a damaged file.
-         */
+        /** The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. */
         @Nullable
         Block read(KeptEntries kept, BlockFactory blockFactory) {
-            Block block = readValues(kept, blockFactory);
-            boolean success = false;
             try {
-                checkRowStarts(this);
-                checkMissingElements(this);
-                success = true;
-            } finally {
-                if (success == false) {
-                    Releasables.close(block);
-                }
+                return kept.read(values, entries, blockFactory);
+            } catch (RuntimeException e) {
+                throw readFailure(e);
             }
-            return block;
         }
 
         /** The values as a query gets them, given the ones {@link #read} returned, which this releases. */
         @Nullable
         Block convert(@Nullable Block inFile, BlockFactory blockFactory) {
             return inFile;
-        }
-
-        @Nullable
-        private Block readValues(KeptEntries kept, BlockFactory blockFactory) {
-            try {
-                return kept.read(values, entries, blockFactory);
-            } catch (RuntimeException e) {
-                throw readFailure(e);
-            }
         }
 
         @Override
@@ -279,6 +261,8 @@ final class ListExpander implements Releasable {
     private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
+    /** The child read for each field of the plan that has one. */
+    private final Child[] childOf;
 
     private long rowsRead;
 
@@ -323,6 +307,7 @@ final class ListExpander implements Releasable {
         this.allPages = allPages;
         this.rowGroup = rowGroup;
         boolean success = false;
+        this.childOf = new Child[plan.fields().size()];
         try {
             this.reference = readLeaves(pages, breaker, dropsFailed, coercionWarnings, informationalWarningSink);
             long expected = reference.pages.getTotalValueCount();
@@ -376,12 +361,13 @@ final class ListExpander implements Releasable {
                     : new Child(slot, field.name(), leafPages, info, breaker, coercionWarnings, informationalWarningSink);
                 children.add(child);
                 leaves.add(child);
+                childOf[slot] = child;
                 reference = info == plan.reference() ? child : reference;
             }
         }
         if (reference == null) {
             ColumnDescriptor leaf = plan.reference().descriptor();
-            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker);
+            reference = new Leaf(plan.column(), leaf, pages.apply(leaf), breaker, MissingElements.of(plan, breaker));
             leaves.add(reference);
         }
         return reference;
@@ -468,6 +454,27 @@ final class ListExpander implements Releasable {
     }
 
     /**
+     * How many entries of the batch are in the rows that {@code rows} takes, by their position among the {@link #rows} of the
+     * batch. A batch that continues a row has only entries of that row, which is position 0.
+     */
+    int entriesOfRows(IntPredicate rows) {
+        if (continuesRow) {
+            return rows.test(0) ? entries : 0;
+        }
+        EntryBits starts = reference.pages.rowStarts();
+        int count = 0;
+        int end = 0;
+        for (int row = 0; end < entries; row++) {
+            int start = end;
+            end = starts.nextSet(start + 1, entries);
+            if (rows.test(row)) {
+                count += end - start;
+            }
+        }
+        return count;
+    }
+
+    /**
      * Reads the children of the batch.
      *
      * @param keptRows  ascending positions, among the {@link #rows} of the batch, of the ones to keep. Not read when all or
@@ -482,12 +489,14 @@ final class ListExpander implements Releasable {
         Block[] blocks = new Block[plan.fields().size()];
         boolean success = false;
         try {
+            // The levels of the batch first, of every child, and every check of them: no value of a damaged file is decoded or
+            // converted, so none fails the read in another way or warns.
+            children.forEach(this::checkLevels);
+            plan.sharedStructs().forEach(this::checkSharedStruct);
+            checkListsWithoutElements();
             for (Child child : children) {
                 blocks[child.slot] = child.read(kept, blockFactory);
             }
-            checkListsWithoutElements();
-            // Only now, with every child checked against the reference: a conversion must not fail on, or warn about, a value
-            // of a damaged file.
             for (Child child : children) {
                 Block inFile = blocks[child.slot];
                 blocks[child.slot] = null;
@@ -554,17 +563,34 @@ final class ListExpander implements Releasable {
         return KeptEntries.of(kept, count, entries);
     }
 
-    private void checkRowStarts(Child child) {
+    /**
+     * Takes the levels of the batch out of the pages of {@code child}, which gives its entries their bits, and compares them
+     * with the reference's. The pages are the ones its values are decoded from afterwards: the levels are not read twice.
+     */
+    private void checkLevels(Child child) {
         if (child == reference) {
             return;
         }
+        int known = child.entriesKnown(entries);
+        if (known < entries) {
+            throw malformed(
+                "[%s] has [%d] entries where [%s] has more, after row [%d]",
+                child.name,
+                known,
+                reference.name,
+                rowsBeforeGroup + rowsRead
+            );
+        }
+        checkRowStarts(child);
+        checkMissingElements(child);
+    }
+
+    private void checkRowStarts(Child child) {
         EntryBits expected = reference.pages.rowStarts();
         EntryBits starts = child.pages.rowStarts();
         if (rowsRead == 0 && starts.size() > 0 && starts.get(0) == false) {
             throw startsInsideRow(child.name);
         }
-        // Its values were read for every entry of the batch, and each page read gives its entries their bits.
-        assert starts.size() >= entries : child.name + " has " + starts.size() + " of " + entries + " entries";
         int same = starts.firstDifference(expected, entries);
         if (same < entries) {
             throw malformed(
@@ -625,6 +651,25 @@ final class ListExpander implements Releasable {
             row,
             childHasNone ? reference.name : child.name
         );
+    }
+
+    /**
+     * Two children in one struct of the element that say something else of it, or of a struct around it, at an entry: that
+     * one has the struct where the other has none. Both were compared with the reference at the list and its element.
+     */
+    private void checkSharedStruct(ExpansionPlan.SharedStruct shared) {
+        Child first = childOf[shared.first()];
+        Child second = childOf[shared.second()];
+        int entry = first.pages.missing().firstDifferenceInStructs(second.pages.missing(), shared.defLevel(), entries);
+        if (entry < entries) {
+            throw malformed(
+                "[%s] and [%s] say different things of the struct [%s] they are both in, in row [%d]",
+                first.name,
+                second.name,
+                shared.name(),
+                rowsBeforeGroup + rowsRead + reference.pages.rowStarts().cardinality(entry + 1)
+            );
+        }
     }
 
     /** A null or empty list has one entry, which starts its row, and the next entry starts another row. */

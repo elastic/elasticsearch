@@ -69,6 +69,7 @@ import org.elasticsearch.xpack.stateless.engine.HollowCommitMetadata;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.HollowShardsMetrics;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PrewarmWaitOutcome;
 import org.elasticsearch.xpack.stateless.utils.StatelessCommitServiceProvider;
 import org.elasticsearch.xpack.stateless.utils.StatelessPrimaryRelocationMetricsCollectorProvider;
@@ -354,7 +355,12 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final long beforeInitialFlush = threadPool.relativeTimeInMillis();
 
         final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
+        final var diagnostics = new RelocationDiagnostics(
+            IndexDirectory.unwrapDirectory(indexShard.store().directory()).localFileCloseStats()
+        );
+        diagnostics.startPreFlushWindow();
         preFlush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
+            diagnostics.endPreFlushWindow(preFlushResult);
             prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
         }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {
             acquirePermitsAndHandoff(
@@ -364,6 +370,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                 initialFlushDuration,
                 beforeRelocation,
                 relocationSourceMetricsBuilder,
+                diagnostics,
                 threadDumpListener,
                 listener0
             );
@@ -435,6 +442,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         TimeValue initialFlushDuration,
         long beforeRelocation,
         RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
+        RelocationDiagnostics diagnostics,
         ActionListener<Void> threadDumpListener,
         ActionListener<StartRelocationResponse> listener
     ) {
@@ -457,6 +465,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     beforeRelocation,
                     beforeAcquiringPermits,
                     initialFlushDuration,
+                    diagnostics,
                     uploadBoundListener,
                     threadDumpListener,
                     handoffResultListener
@@ -479,6 +488,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         long beforeRelocation,
         long beforeAcquiringPermits,
         TimeValue initialFlushDuration,
+        RelocationDiagnostics diagnostics,
         SubscribableListener<Long> uploadBoundListener,
         ActionListener<Void> threadDumpListener,
         ActionListener<Void> handoffResultListener
@@ -496,7 +506,33 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         final long beforeFinalFlush = threadPool.relativeTimeInMillis();
 
         final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
-        final FlushOutcome flushOutcome = finalFlushOrHollow(indexShard, engine);
+        // The flush itself, apart from the upload wait that follows: measured on the raw clock (the cached one ticks every 200ms),
+        // with the local-file closes it does, and covered by its own thread dumps since the "flush and acquire permits" ones stop here.
+        final long beforeFinalFlushNanos = threadPool.relativeTimeInNanos();
+        diagnostics.startFinalFlushWindow(indexShard.getIndexBufferRAMBytesUsed());
+        final var finalFlushDumpListener = SlowRelocationLogger.slowShardOperationListener(
+            indexShard,
+            request.targetAllocationId(),
+            slowRelocationWarningThreshold,
+            "flush after acquiring permits",
+            null
+        );
+        final FlushOutcome flushOutcome;
+        try {
+            flushOutcome = finalFlushOrHollow(indexShard, engine);
+        } catch (Exception e) {
+            finalFlushDumpListener.onFailure(e);
+            throw e;
+        }
+        finalFlushDumpListener.onResponse(null);
+        diagnostics.endFinalFlushWindow(TimeValue.timeValueNanos(threadPool.relativeTimeInNanos() - beforeFinalFlushNanos));
+        relocationMetricsCollectorProvider.get()
+            .recordRelocationSourceFinalFlush(
+                diagnostics.finalFlushOnlyDuration().millis(),
+                diagnostics.finalFlushCloses().count(),
+                diagnostics.finalFlushCloses().totalNanos()
+            );
+        logger.debug("[{}] {}", request.shardId(), diagnostics);
 
         final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
         final var sourceCheckpoints = localCheckpoints.get(indexShard.routingEntry().allocationId().getId());
@@ -555,7 +591,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
                     hasRecentIdLookup,
                     flushOutcome.relocatedAsHollow(),
                     latestBccBlobLength.get(),
-                    otherBlobFilesCount.get()
+                    otherBlobFilesCount.get(),
+                    diagnostics
                 );
 
                 try {
@@ -665,7 +702,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         boolean hasRecentIdLookup,
         boolean relocatedAsHollow,
         long latestBccBlobLength,
-        long otherBlobFilesCount
+        long otherBlobFilesCount,
+        RelocationDiagnostics diagnostics
     ) {
         boolean aboveThreshold = relocationDuration.getMillis() >= slowRelocationWarningThreshold.getMillis();
         if (aboveThreshold == false && logger.isDebugEnabled() == false) {
@@ -693,10 +731,11 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             fields.put("elasticsearch.primary.relocation.bcc_blob_length_in_bytes", latestBccBlobLength);
             fields.put("elasticsearch.primary.relocation.other_blobs_count", otherBlobFilesCount);
         }
+        diagnostics.putLogFields(fields);
         final var message = new ESLogMessage(
             "[{}] primary shard relocation took [{}] (shutting down={}, has recent id lookup={}) "
                 + "(including [{}] to flush, [{}] to acquire permits, [{}] to flush again and [{}] to handoff context) "
-                + "which is {} the warn threshold of [{}]",
+                + "which is {} the warn threshold of [{}]; {}",
             request.shardId(),
             relocationDuration,
             shuttingDown,
@@ -706,7 +745,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             secondFlushDuration,
             handOffDuration,
             aboveThreshold ? "above" : "below",
-            slowRelocationWarningThreshold
+            slowRelocationWarningThreshold,
+            diagnostics
         ).withFields(fields);
         logger.log(Level.INFO, message);
     }

@@ -92,6 +92,26 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
         INSTANCE
     }
 
+    /// Records the duration of `close()` of a local input opened via [PreferLocalHint] in the shard's [LocalFileCloseTracker.ShardStats].
+    private static final class TimedCloseIndexInput extends FilterIndexInput {
+        private final LocalFileCloseTracker.ShardStats closeStats;
+
+        TimedCloseIndexInput(IndexInput in, LocalFileCloseTracker.ShardStats closeStats) {
+            super("timed-close(" + in + ')', in);
+            this.closeStats = closeStats;
+        }
+
+        @Override
+        public void close() throws IOException {
+            final long startNanos = System.nanoTime();
+            try {
+                super.close();
+            } finally {
+                closeStats.record(System.nanoTime() - startNanos);
+            }
+        }
+    }
+
     /**
      * Directory used to access files stored in the object store through the shared cache. Once a commit is uploaded to the object store,
      * its files should be accessed using this cache directory.
@@ -139,16 +159,34 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
 
     private long lastGeneration = -1;
 
+    /// How long closing local index inputs takes on this shard, see [LocalFileCloseTracker].
+    private final LocalFileCloseTracker.ShardStats localFileCloseStats;
+
     public IndexDirectory(
         Directory in,
         IndexBlobStoreCacheDirectory cacheDirectory,
         @Nullable BiConsumer<ShardId, String> onGenerationalFileDeletion,
         boolean readSiFromMemoryIfPossible
     ) {
+        this(in, cacheDirectory, onGenerationalFileDeletion, readSiFromMemoryIfPossible, LocalFileCloseTracker.NOOP);
+    }
+
+    public IndexDirectory(
+        Directory in,
+        IndexBlobStoreCacheDirectory cacheDirectory,
+        @Nullable BiConsumer<ShardId, String> onGenerationalFileDeletion,
+        boolean readSiFromMemoryIfPossible,
+        LocalFileCloseTracker localFileCloseTracker
+    ) {
         super(in);
         this.cacheDirectory = Objects.requireNonNull(cacheDirectory);
         this.onGenerationalFileDeletion = onGenerationalFileDeletion;
         this.readSiFromMemoryIfPossible = readSiFromMemoryIfPossible;
+        this.localFileCloseStats = localFileCloseTracker.newShardStats();
+    }
+
+    public LocalFileCloseTracker.ShardStats localFileCloseStats() {
+        return localFileCloseStats;
     }
 
     @Override
@@ -268,13 +306,13 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
             if (localFile != null && (preferLocal ? localFile.tryIncRef() : localFile.tryIncRefNotUploaded())) {
                 try {
                     if (preferLocal) {
-                        return super.openInput(name, context);
+                        return new TimedCloseIndexInput(super.openInput(name, context), localFileCloseStats);
                     }
                     // Index inputs opened with READONCE IO context are expected to be read and closed within the same thread
                     // (see https://github.com/apache/lucene/pull/13535). This is not the case for ReopeningIndexInput that can be closed
                     // by the uploading thread.
                     var ctx = context == IOContext.READONCE ? IOContext.DEFAULT : context;
-                    return new ReopeningIndexInput(name, context, super.openInput(name, ctx), localFile);
+                    return new ReopeningIndexInput(name, context, super.openInput(name, ctx), localFile, localFileCloseStats);
                 } finally {
                     localFile.decRef();
                 }
@@ -798,8 +836,14 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
         private boolean clone;
         private long position;
 
-        ReopeningIndexInput(String name, IOContext context, IndexInput delegate, LocalFileRef localFile) {
-            this(name, delegate.length(), context, localFile, new LocalDelegate(name, delegate, localFile), null, 0L, 0L);
+        ReopeningIndexInput(
+            String name,
+            IOContext context,
+            IndexInput delegate,
+            LocalFileRef localFile,
+            LocalFileCloseTracker.ShardStats closeStats
+        ) {
+            this(name, delegate.length(), context, localFile, new LocalDelegate(name, delegate, localFile, closeStats), null, 0L, 0L);
             localFile.addListener(this);
         }
 
@@ -870,18 +914,22 @@ public class IndexDirectory extends ByteSizeDirectory implements NoHardLinksDire
             private final LocalFileRef localFile;
             private final AbstractRefCounted refCounted;
 
-            private LocalDelegate(String name, IndexInput input, LocalFileRef localFile) {
+            private LocalDelegate(String name, IndexInput input, LocalFileRef localFile, LocalFileCloseTracker.ShardStats closeStats) {
                 super("local(" + name + ')', false, input);
                 this.name = Objects.requireNonNull(name);
                 this.localFile = Objects.requireNonNull(localFile);
                 this.localFile.incRef(); // Do we need to revisit this? It is fixed in Lucene (https://github.com/apache/lucene/pull/13017)
                 this.refCounted = AbstractRefCounted.of(() -> {
                     try {
+                        // this is the close of the mmap-ed input, i.e. the shared-arena close handshake
+                        final long startNanos = System.nanoTime();
                         try {
                             super.close();
                         } catch (IOException e) {
                             assert false : e;
                             throw new UncheckedIOException(e);
+                        } finally {
+                            closeStats.record(System.nanoTime() - startNanos);
                         }
                     } finally {
                         localFile.decRef();

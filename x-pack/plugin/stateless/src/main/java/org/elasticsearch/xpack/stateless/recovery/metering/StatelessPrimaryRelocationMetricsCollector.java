@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.recovery.metering;
 
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
+import org.elasticsearch.telemetry.metric.LongHistogram;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.xpack.stateless.recovery.RelocationSourceMetrics;
 
@@ -27,6 +28,13 @@ public class StatelessPrimaryRelocationMetricsCollector {
     public static final String RELOCATION_ACQUIRE_PERMITS_TIME_METRIC_IN_SECONDS =
         "es.recovery.shard.primary.relocation.acquire_permits.time";
     public static final String RELOCATION_SECOND_FLUSH_TIME_METRIC_IN_SECONDS = "es.recovery.shard.primary.relocation.second_flush.time";
+    // The second flush above spans the flush and the wait for its upload; these isolate the flush itself and its local-file closes.
+    public static final String RELOCATION_FINAL_FLUSH_ONLY_TIME_METRIC_IN_SECONDS =
+        "es.recovery.shard.primary.relocation.final_flush_only.time";
+    public static final String RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS =
+        "es.recovery.shard.primary.relocation.final_flush.local_file_close.time";
+    public static final String RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC =
+        "es.recovery.shard.primary.relocation.final_flush.local_file_close.count";
     public static final String RELOCATION_HANDOFF_TIME_METRIC_IN_SECONDS = "es.recovery.shard.primary.relocation.handoff.time";
     public static final String RELOCATION_INDEXING_BLOCKED_TIME_METRIC_IN_SECONDS =
         "es.recovery.shard.primary.relocation.indexing_blocked.time";
@@ -75,8 +83,26 @@ public class StatelessPrimaryRelocationMetricsCollector {
     private final DoubleHistogram relocationTargetReadIndexingShardStateDurationMetric;
     private final DoubleHistogram relocationTargetOpenEngineDurationMetric;
     private final DoubleHistogram relocationPrewarmWaitDurationMetric;
+    private final DoubleHistogram relocationFinalFlushOnlyDurationMetric;
+    private final DoubleHistogram relocationFinalFlushLocalFileCloseDurationMetric;
+    private final LongHistogram relocationFinalFlushLocalFileCloseCountMetric;
 
     public StatelessPrimaryRelocationMetricsCollector(MeterRegistry meterRegistry) {
+        relocationFinalFlushOnlyDurationMetric = meterRegistry.registerDoubleHistogram(
+            RELOCATION_FINAL_FLUSH_ONLY_TIME_METRIC_IN_SECONDS,
+            "Time spent in the flush after acquiring permits, without the wait for its upload, measured on the source",
+            "seconds"
+        );
+        relocationFinalFlushLocalFileCloseDurationMetric = meterRegistry.registerDoubleHistogram(
+            RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_TIME_METRIC_IN_SECONDS,
+            "Time the shard spent closing local index inputs (shared-arena close handshakes) during the flush after acquiring permits",
+            "seconds"
+        );
+        relocationFinalFlushLocalFileCloseCountMetric = meterRegistry.registerLongHistogram(
+            RELOCATION_FINAL_FLUSH_LOCAL_FILE_CLOSE_COUNT_METRIC,
+            "Number of local index inputs the shard closed during the flush after acquiring permits",
+            "count"
+        );
         relocationInitialFlushDurationMetric = meterRegistry.registerDoubleHistogram(
             RELOCATION_INITIAL_FLUSH_TIME_METRIC_IN_SECONDS,
             "Time spent in the initial flush before acquiring all primary operation permits, measured on the source",
@@ -131,6 +157,13 @@ public class StatelessPrimaryRelocationMetricsCollector {
         relocationSecondFlushDurationMetric.record(metrics.secondFlushDurationInMillis() / 1000.0);
         relocationHandoffDurationMetric.record(metrics.handoffDurationInMillis() / 1000.0);
         relocationIndexingBlockedDurationMetric.record(metrics.indexingBlockedDurationInMillis() / 1000.0);
+    }
+
+    /// Records the flush after acquiring permits on its own: its duration and the local-file closes it did.
+    public void recordRelocationSourceFinalFlush(long durationInMillis, long localFileCloseCount, long localFileCloseNanos) {
+        relocationFinalFlushOnlyDurationMetric.record(durationInMillis / 1000.0);
+        relocationFinalFlushLocalFileCloseDurationMetric.record(localFileCloseNanos / 1_000_000_000.0);
+        relocationFinalFlushLocalFileCloseCountMetric.record(localFileCloseCount);
     }
 
     public void recordRelocationTargetPreRecoveryDuration(long durationInMillis) {

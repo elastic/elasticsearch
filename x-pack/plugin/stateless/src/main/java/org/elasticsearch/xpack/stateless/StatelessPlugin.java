@@ -209,6 +209,7 @@ import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
+import org.elasticsearch.xpack.stateless.lucene.LocalFileCloseTracker;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.memory.HeapMemoryUsagePublisher;
@@ -390,6 +391,7 @@ public class StatelessPlugin extends Plugin
     private final SetOnce<StatelessPrimaryRelocationMetricsCollector> relocationMetricsCollector = new SetOnce<>();
     private final SetOnce<DocumentParsingProvider> documentParsingProvider = new SetOnce<>();
     private final SetOnce<BlobCacheMetrics> blobCacheMetrics = new SetOnce<>();
+    private final SetOnce<LocalFileCloseTracker> localFileCloseTracker = new SetOnce<>();
     private final SetOnce<IndicesService> indicesService = new SetOnce<>();
     private final SetOnce<Predicate<ShardId>> skipMerges = new SetOnce<>();
     private final SetOnce<ProjectResolver> projectResolver = new SetOnce<>();
@@ -725,6 +727,7 @@ public class StatelessPlugin extends Plugin
         IndicesService indicesService = setAndGet(this.indicesService, services.indicesService());
         final MeterRegistry meterRegistry = services.telemetryProvider().getMeterRegistry();
         final var blobCacheMetrics = setAndGet(this.blobCacheMetrics, new BlobCacheMetrics(meterRegistry, threadPool));
+        setAndGet(this.localFileCloseTracker, new LocalFileCloseTracker(meterRegistry));
 
         final Collection<Object> components = new ArrayList<>();
         var objectStoreService = setAndGet(
@@ -1565,7 +1568,8 @@ public class StatelessPlugin extends Plugin
                         in,
                         indexCacheDirectory,
                         statelessCommitService::onGenerationalFileDeletion,
-                        readSiFromMemoryIfPossible
+                        readSiFromMemoryIfPossible,
+                        localFileCloseTracker.get()
                     );
                 } else {
                     return in;

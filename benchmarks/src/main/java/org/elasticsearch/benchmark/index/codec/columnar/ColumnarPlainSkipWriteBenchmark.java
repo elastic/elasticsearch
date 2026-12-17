@@ -13,6 +13,7 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
+import org.elasticsearch.columnar.string.AdaptivePlainSkip;
 import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -32,8 +33,8 @@ import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Writes one plain segment, to measure what chunk bounds cost at flush. {@code KEEP} minus {@code OFF} is the cost of
- * collecting and writing them.
+ * Writes one plain segment, to measure what chunk bounds cost at flush: the difference between {@code bounds} true and
+ * false is the cost of collecting and writing them.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -48,8 +49,8 @@ public class ColumnarPlainSkipWriteBenchmark {
         BenchmarkLogging.configure();
     }
 
-    @Param({ "OFF", "KEEP" })
-    PlainSkipArm arm;
+    @Param({ "false", "true" })
+    boolean bounds;
 
     @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })
     PlainSkipValues values;
@@ -82,7 +83,7 @@ public class ColumnarPlainSkipWriteBenchmark {
     @Benchmark
     public long write(Bytes bytes) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            chunks.write(directory, column, arm.skip());
+            chunks.write(directory, column, AdaptivePlainSkip.of(bounds));
             bytes.skipBytes = PlainSkipChunks.skipBytes(directory);
             return directory.listAll().length;
         }

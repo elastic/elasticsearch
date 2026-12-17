@@ -14,6 +14,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
+import org.elasticsearch.columnar.string.AdaptivePlainSkip;
 import org.openjdk.jmh.annotations.AuxCounters;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -35,8 +36,8 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Merges plain segments into one, to measure what chunk bounds cost in a merge. The inputs hold no bounds, so a merge
- * that keeps them works them out from the values. {@code KEEP} minus {@code OFF} is the cost of collecting and writing
- * them.
+ * that keeps them works them out from the values. The difference between {@code bounds} true and false is the cost of
+ * collecting and writing them.
  */
 @BenchmarkMode(Mode.AverageTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
@@ -51,8 +52,8 @@ public class ColumnarPlainSkipMergeBenchmark {
         BenchmarkLogging.configure();
     }
 
-    @Param({ "OFF", "KEEP" })
-    PlainSkipArm arm;
+    @Param({ "false", "true" })
+    boolean bounds;
 
     @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })
     PlainSkipValues values;
@@ -85,7 +86,7 @@ public class ColumnarPlainSkipMergeBenchmark {
     public void writeInputs() throws IOException {
         final BytesRef[] column = values.generate(numDocs, 42);
         inputs = new ByteBuffersDirectory();
-        chunks.writeSegments(inputs, column, segments, PlainSkipArm.OFF.skip());
+        chunks.writeSegments(inputs, column, segments, AdaptivePlainSkip.of(false));
     }
 
     /** Fresh segments for every merge, since merging consumes them. */
@@ -99,7 +100,7 @@ public class ColumnarPlainSkipMergeBenchmark {
 
     @Benchmark
     public long merge(Bytes bytes) throws IOException {
-        chunks.merge(merging, arm.skip());
+        chunks.merge(merging, AdaptivePlainSkip.of(bounds));
         bytes.skipBytes = PlainSkipChunks.skipBytes(merging);
         return merging.listAll().length;
     }

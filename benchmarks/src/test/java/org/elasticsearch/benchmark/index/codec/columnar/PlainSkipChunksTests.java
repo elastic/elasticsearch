@@ -12,40 +12,41 @@ package org.elasticsearch.benchmark.index.codec.columnar;
 import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.string.AdaptivePlainSkip;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 
 import static org.hamcrest.Matchers.greaterThan;
 
-public class PlainSkipArmTests extends ESTestCase {
+public class PlainSkipChunksTests extends ESTestCase {
 
     private static final int SEGMENTS = 4;
 
     private static final int DOCS = SEGMENTS * 20_000;
 
-    public void testOnlyTheKeepingArmWritesBounds() throws IOException {
+    public void testAFlushWritesBoundsOnlyWhenAsked() throws IOException {
         final PlainSkipValues data = randomFrom(PlainSkipValues.values());
         final BytesRef[] values = data.generate(DOCS, randomLong());
-        assertThat(data.toString(), flushedSkipBytes(values, PlainSkipArm.KEEP), greaterThan(flushedSkipBytes(values, PlainSkipArm.OFF)));
+        assertThat(data.toString(), flushedSkipBytes(values, true), greaterThan(flushedSkipBytes(values, false)));
     }
 
-    public void testAMergeWritesBoundsForTheKeepingArmOnly() throws IOException {
+    public void testAMergeWritesBoundsOnlyWhenAskedAndItsInputsHoldNone() throws IOException {
         final BytesRef[] values = randomFrom(PlainSkipValues.values()).generate(DOCS, randomLong());
-        assertThat(mergedSkipBytes(values, PlainSkipArm.KEEP), greaterThan(mergedSkipBytes(values, PlainSkipArm.OFF)));
+        assertThat(mergedSkipBytes(values, true), greaterThan(mergedSkipBytes(values, false)));
     }
 
-    private static long flushedSkipBytes(BytesRef[] values, PlainSkipArm arm) throws IOException {
+    private static long flushedSkipBytes(BytesRef[] values, boolean bounds) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.write(directory, values, arm.skip());
+            PlainSkipChunks.SMALL_32K_128.write(directory, values, AdaptivePlainSkip.of(bounds));
             return PlainSkipChunks.skipBytes(directory);
         }
     }
 
-    private static long mergedSkipBytes(BytesRef[] values, PlainSkipArm arm) throws IOException {
+    private static long mergedSkipBytes(BytesRef[] values, boolean bounds) throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, PlainSkipArm.OFF.skip());
-            PlainSkipChunks.SMALL_32K_128.merge(directory, arm.skip());
+            PlainSkipChunks.SMALL_32K_128.writeSegments(directory, values, SEGMENTS, AdaptivePlainSkip.of(false));
+            PlainSkipChunks.SMALL_32K_128.merge(directory, AdaptivePlainSkip.of(bounds));
             return PlainSkipChunks.skipBytes(directory);
         }
     }

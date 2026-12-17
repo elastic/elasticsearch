@@ -1921,10 +1921,16 @@ public class DriverTests extends ESTestCase {
                     }
                 };
                 CountDownLatch completerDone = new CountDownLatch(1);
+                // Vary how long after run 1 blocks fut1 completes, to sweep the race window.
                 int spin = (iter % 50) * 20;
                 esql.execute(() -> {
                     try {
+                        // Bounded so a broken run cannot leave this thread spinning past the test.
+                        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
                         while (blockedOnFut1.get() == false || driver.status().status() != DriverStatus.Status.ASYNC) {
+                            if (System.nanoTime() > deadline) {
+                                return;
+                            }
                             Thread.onSpinWait();
                         }
                         for (int s = 0; s < spin; s++) {

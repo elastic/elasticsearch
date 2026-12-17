@@ -1159,16 +1159,19 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
-     * Returns a copy of this source with the given output attribute list. Used by
-     * {@code InsertExternalFieldExtraction} to narrow the source's projection (sort keys +
-     * predicate columns) and inject a synthetic {@code _rowPosition} attribute that the paired
-     * {@link org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec} consumes.
+     * Returns a copy of this source with the given output attributes. {@code InsertExternalFieldExtraction} uses it to narrow
+     * the projection to the sort keys and predicate columns, and to add the synthetic {@code _rowPosition} column that the
+     * paired {@link ExternalFieldExtractExec} reads.
      * <p>
-     * Every other field — including pushed filter, pushed limit, splits, and the source path — is
-     * preserved. The new attribute list is not validated against the source's reader schema; the
-     * caller (the optimizer rule) is responsible for ensuring it is a valid subset plus
-     * {@code _rowPosition}. Serialization is unaffected because attributes are part of the wire
-     * format already.
+     * The other fields are kept, including the pushed filter, the pushed limit, the splits and the source path. The columns
+     * to expand are the exception: each keeps only the element fields that still have a column in {@code newAttributes}. For
+     * example, dropping the column {@code items.qty} drops {@code qty} from {@code items}. Adding the column back in a later
+     * call does not restore the field.
+     * <p>
+     * The copy is refused when {@code newAttributes} names a column to expand itself, such as {@code items}. The new
+     * attributes are not validated against the reader's schema. The caller, an optimizer rule, makes sure they are a valid
+     * subset plus {@code _rowPosition}. Serialization is unaffected because the attributes are already part of the wire
+     * format.
      */
     public ExternalSourceExec withAttributes(List<Attribute> newAttributes) {
         return new ExternalSourceExec(

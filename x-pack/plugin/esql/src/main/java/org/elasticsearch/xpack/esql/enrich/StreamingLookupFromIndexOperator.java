@@ -294,9 +294,9 @@ public class StreamingLookupFromIndexOperator implements Operator {
     }
 
     /**
-     * Bills the thread CPU time of the lookup drivers to this driver. Runs once, when the exchange is over and before the
-     * async action that lets this driver finish is removed, so it also covers an operator that was closed early. A worker
-     * that failed reports nothing, but the ones that answered before are counted.
+     * Bills the thread CPU time of the lookup drivers to this driver. Runs once, before the async action that lets this
+     * driver finish is removed. On success the exchange is over. On failure, such as an operator closed early, it waits
+     * for every worker to answer: a failed or cancelled lookup driver reports the CPU time it used before that.
      */
     private void addServerCpuNanos() {
         // A success and a failure of the exchange can both be reported when they race: count the CPU once.
@@ -308,8 +308,16 @@ public class StreamingLookupFromIndexOperator implements Operator {
     private void handleBatchExchangeFailure(Exception e) {
         BidirectionalBatchExchangeBase.logExchangeFailure(logger, Level.ERROR, true, e, "Batch exchange failed", e);
         failure.set(e);
-        addServerCpuNanos();
-        driverContext.removeAsyncAction();
+        if (client == null) {
+            driverContext.removeAsyncAction();
+            return;
+        }
+        // The first failure can come from closing the operator early, such as when a LIMIT is done, before the lookup
+        // drivers have answered. Keep the driver from finishing until they have, so their CPU time is billed.
+        client.whenAllWorkersCompleted(ActionListener.running(() -> {
+            addServerCpuNanos();
+            driverContext.removeAsyncAction();
+        }));
     }
 
     @Override

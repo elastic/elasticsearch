@@ -345,7 +345,8 @@ public final class BidirectionalBatchExchangeServer extends BidirectionalBatchEx
                         completionInfo.warnings()
                     );
                 } else {
-                    response = new BatchExchangeStatusResponse(failure);
+                    // The response is sent once the driver is done, so its status has the CPU time it used before it failed.
+                    response = new BatchExchangeStatusResponse(failure, batchDriver != null ? batchDriver.status().cpuNanos() : 0L);
                 }
                 listener.onResponse(response);
                 // Clear the listener after sending response to prevent duplicate replies

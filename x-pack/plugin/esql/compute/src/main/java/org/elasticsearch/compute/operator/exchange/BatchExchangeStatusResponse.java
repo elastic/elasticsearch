@@ -59,9 +59,17 @@ public final class BatchExchangeStatusResponse extends TransportResponse {
      * Create a failure response.
      */
     public BatchExchangeStatusResponse(Exception failure) {
+        this(failure, 0L);
+    }
+
+    /**
+     * Create a failure response that still reports the thread CPU time the server driver used before it failed or was
+     * cancelled, because that work is billed.
+     */
+    public BatchExchangeStatusResponse(Exception failure, long cpuNanos) {
         this.failure = failure;
         this.bytesRead = 0L;
-        this.cpuNanos = 0L;
+        this.cpuNanos = cpuNanos;
         this.warnings = List.of();
     }
 

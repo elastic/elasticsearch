@@ -402,6 +402,8 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
                         warnings.addAll(response.warnings());
                         worker.statusRef.onResponse(null);
                     } else {
+                        // A failed or cancelled server driver still used CPU time, and it is billed.
+                        totalCpuNanos.addAndGet(response.cpuNanos());
                         Exception failure = response.getFailure();
                         logExchangeFailure(
                             logger,
@@ -639,6 +641,14 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
             return new IsBlockedResult(serverResponseReady, "waiting for all workers to complete or failure");
         }
         return NOT_BLOCKED;
+    }
+
+    /**
+     * Runs {@code listener} once every worker has completed, with a success or a failure, so {@link #cpuNanos()} is final.
+     * Completes only after {@link #finish()}.
+     */
+    public void whenAllWorkersCompleted(ActionListener<Void> listener) {
+        allWorkersCompleted.addListener(listener);
     }
 
     /**

@@ -12,6 +12,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import org.apache.logging.log4j.Level;
 import org.apache.lucene.store.Directory;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterModule;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -938,6 +939,52 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
                     "*incomplete batches*"
                 )
             );
+        } finally {
+            operator.close();
+            if (firstOutput != null) {
+                firstOutput.releaseBlocks();
+            }
+        }
+    }
+
+    /**
+     * A downstream {@code LIMIT} that finishes makes the driver close this operator with batches in flight, without
+     * finishing it first. The lookup CPU used so far is still billed: the driver is kept from finishing until the lookup
+     * drivers have answered. The context starts with no CPU of its own, so any CPU in it is remote CPU.
+     */
+    public void testBillsTheCpuOfTheLookupDriversWhenClosedEarly() throws Exception {
+        // Only test with null operation (field-based join) or EQ to avoid timeout
+        if (operation != null && operation.equals(EsqlBinaryComparison.BinaryComparisonOperation.EQ) == false) {
+            return;
+        }
+        int numBatches = between(2, 5);
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        Operator operator = simple(SimpleOptions.DEFAULT, numBatches).get(driverContext);
+        Page firstOutput = null;
+        try {
+            for (int i = 0; i < numBatches; i++) {
+                assertTrue("Should accept batch " + i, operator.needsInput());
+                long value = i % LOOKUP_SIZE;
+                LongBlock block1 = blockFactory.newConstantLongBlockWith(value, 1);
+                if (numberOfJoinColumns == 1) {
+                    operator.addInput(new Page(block1));
+                } else {
+                    operator.addInput(new Page(block1, blockFactory.newConstantLongBlockWith(value + 1, 1)));
+                }
+            }
+            while (firstOutput == null) {
+                safeAwait(operator.isBlocked().listener());
+                firstOutput = operator.getOutput();
+            }
+            // The lookup drivers have processed at least one batch. Close as the driver does for a finished LIMIT.
+            operator.close();
+            driverContext.finish();
+            // completes when the operator has released its async action, which is when the CPU is billed
+            PlainActionFuture<Void> asyncActionsDone = new PlainActionFuture<>();
+            driverContext.waitForAsyncActions(asyncActionsDone);
+            safeGet(asyncActionsDone);
+            assertThat("thread CPU time of the lookup drivers", driverContext.cpuNanos(), greaterThan(0L));
         } finally {
             operator.close();
             if (firstOutput != null) {

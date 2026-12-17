@@ -140,6 +140,21 @@ public class BatchExchangeStatusResponseBwcWarningsTests extends ESTestCase {
         assertThat(old.warnings(), contains("warn1"));
     }
 
+    /**
+     * A failure response reports the CPU time the server driver used before it failed or was cancelled.
+     */
+    public void testFailureCarriesCpuNanos() throws IOException {
+        long cpuNanos = randomLongBetween(1, Long.MAX_VALUE);
+        BatchExchangeStatusResponse original = new BatchExchangeStatusResponse(new IllegalStateException("boom"), cpuNanos);
+        BatchExchangeStatusResponse copy = deserialize(
+            serialize(original, TransportVersion.current()),
+            TransportVersion.current(),
+            new ThreadContext(Settings.EMPTY)
+        );
+        assertFalse(copy.isSuccess());
+        assertThat(copy.cpuNanos(), equalTo(cpuNanos));
+    }
+
     private static BytesReference serialize(BatchExchangeStatusResponse response, TransportVersion version) throws IOException {
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             out.setTransportVersion(version);

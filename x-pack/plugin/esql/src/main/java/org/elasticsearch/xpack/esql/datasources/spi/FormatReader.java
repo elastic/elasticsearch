@@ -272,20 +272,29 @@ public interface FormatReader extends Closeable {
     }
 
     /**
-     * Returns a reader that expands each of {@code columns}, a column holding a list of structs, into one row per element,
-     * repeating the other columns. A list that is null or empty gives one row with null children, and so does a null
-     * element. A file without the column, or with another shape there, gives one row per file row with null children. The
-     * projection names a child {@code <column>.<path>}, with the path from {@link DatasetField#leaves()}, and never the
-     * column itself: a read whose projection names the column is refused with an {@link IllegalStateException}. Batch
-     * sizes, row limits and the error mode apply to the rows after expanding: a value that cannot be converted follows the
-     * error mode for the row of its element, and a bad value in another column is treated as without an expansion. A file
-     * whose list is damaged fails the read in every error mode. A pushed filter is on the other columns only. A child's type
-     * comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may list the child or not. A child
-     * converts as a top-level column of the same types does; the reader converts.
+     * Returns a reader that expands each of {@code columns} into one row per element. Each column holds a list of structs,
+     * such as {@code items}. The other columns repeat on every element's row.
      * <p>
-     * An empty {@code columns} means no expansion, and returns {@code this}. A format that expands refuses more than one
-     * column with an {@link IllegalArgumentException}: the first version expands one. A later call replaces an earlier one.
-     * Every other setting applied to the returned reader keeps the expansion.
+     * Rows that carry no element:
+     * <ul>
+     *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     * </ul>
+     * <p>
+     * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, with the path from
+     * {@link DatasetField#leaves()}. It never names the column itself; a read whose projection does is refused with an
+     * {@link IllegalStateException}.
+     * <p>
+     * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
+     * follows the error mode for its element's row. A bad value in another column is handled as without an expansion. A
+     * file whose list is damaged fails the read in every error mode. A pushed filter reads the other columns only.
+     * <p>
+     * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
+     * may not list the field. The reader converts it as it would a top-level column of the same types.
+     * <p>
+     * An empty {@code columns} means no expansion and returns {@code this}. A format that expands refuses more than one
+     * column with an {@link IllegalArgumentException}, since the first version expands only one. A later call replaces an
+     * earlier one. Every other setting applied to the returned reader keeps the expansion.
      *
      * @param columns the columns to expand, each with only the children to read and named by its full path
      * @throws UnsupportedOperationException when this format cannot expand a column

@@ -20,15 +20,17 @@ import java.util.Objects;
  * nested objects. It holds the {@link SchemaField} it was made from, as a {@link FieldAttribute} holds its field, so that
  * what is below the column is read from the attribute and stays with the column when a query renames or copies it.
  * <p>
- * Each source has its own field class. A command that reads the children takes the field as the class of its source.
+ * Each source has its own field class and its own attribute, which gives the field as that class: a
+ * {@link DatasetFieldAttribute} for a dataset, an {@link IndexNestedAttribute} for an index. What copies or rebuilds a column
+ * asks for a {@link NestedAttribute} and keeps the attribute of its source.
  * <p>
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
  * the field.
  */
-public sealed class NestedAttribute extends ReferenceAttribute permits DatasetFieldAttribute {
+public abstract sealed class NestedAttribute extends ReferenceAttribute permits DatasetFieldAttribute, IndexNestedAttribute {
     private final SchemaField<?> field;
 
-    public NestedAttribute(
+    protected NestedAttribute(
         Source source,
         @Nullable String qualifier,
         String name,
@@ -53,8 +55,9 @@ public sealed class NestedAttribute extends ReferenceAttribute permits DatasetFi
         );
     }
 
+    /** A copy keeps the field, and is the attribute of the same source. */
     @Override
-    protected Attribute clone(
+    protected abstract Attribute clone(
         Source source,
         String qualifier,
         String name,
@@ -62,14 +65,10 @@ public sealed class NestedAttribute extends ReferenceAttribute permits DatasetFi
         Nullability nullability,
         NameId id,
         boolean synthetic
-    ) {
-        return new NestedAttribute(source, qualifier, name, field, nullability, id, synthetic);
-    }
+    );
 
     @Override
-    protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, NestedAttribute::new, qualifier(), name(), field, nullable(), id(), synthetic());
-    }
+    protected abstract NodeInfo<ReferenceAttribute> info();
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {

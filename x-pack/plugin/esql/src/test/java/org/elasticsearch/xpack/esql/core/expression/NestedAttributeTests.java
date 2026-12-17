@@ -10,7 +10,7 @@ package org.elasticsearch.xpack.esql.core.expression;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.SchemaField;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
 import java.util.List;
@@ -20,30 +20,26 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 /**
- * A {@link NestedAttribute} carries the field of any source. {@link DatasetFieldAttributeTests} covers a dataset's; these
- * use a field class of their own, as another source would have.
+ * A {@link NestedAttribute} carries the field of its source. {@link DatasetFieldAttributeTests} covers a dataset's; these
+ * use an index's, and what copies or rebuilds a column, which asks for the base class.
  */
 public class NestedAttributeTests extends ESTestCase {
 
-    /** The field of a source that is not a dataset: the parent of nested objects, with the fields of one object. */
-    private record ParentField(String name, DataType dataType, boolean nullable, Map<String, ParentField> children)
-        implements
-            SchemaField<ParentField> {}
-
-    private static final ParentField ITEMS = new ParentField(
+    /** The field of an index: the parent of nested objects, with the fields of one object below it. */
+    private static final EsField ITEMS = new EsField(
         "items",
         DataType.UNSUPPORTED,
-        true,
-        Map.of(
-            "sku",
-            new ParentField("sku", DataType.KEYWORD, true, Map.of()),
-            "qty",
-            new ParentField("qty", DataType.LONG, true, Map.of())
-        )
+        Map.of("sku", leaf("sku", DataType.KEYWORD), "qty", leaf("qty", DataType.LONG)),
+        false,
+        EsField.TimeSeriesFieldType.NONE
     );
 
-    private static NestedAttribute attribute(SchemaField<?> field) {
-        return new NestedAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, null, false);
+    private static EsField leaf(String name, DataType type) {
+        return new EsField(name, type, Map.of(), true, EsField.TimeSeriesFieldType.NONE);
+    }
+
+    private static NestedAttribute attribute(EsField field) {
+        return new IndexNestedAttribute(Source.EMPTY, null, field.name(), field, Nullability.TRUE, null, false);
     }
 
     public void testHoldsTheFieldOfItsSource() {
@@ -57,7 +53,7 @@ public class NestedAttributeTests extends ESTestCase {
     public void testACopyCarriesTheField() {
         NestedAttribute items = attribute(ITEMS);
         Attribute copy = new Alias(Source.EMPTY, "i", items).toAttribute();
-        assertThat(copy.getClass(), equalTo(NestedAttribute.class));
+        assertThat(copy.getClass(), equalTo(IndexNestedAttribute.class));
         assertThat(copy.name(), equalTo("i"));
         assertSame(ITEMS, ((NestedAttribute) copy).field());
         assertThat(((NestedAttribute) copy).field().name(), equalTo("items"));
@@ -92,13 +88,13 @@ public class NestedAttributeTests extends ESTestCase {
 
     public void testEqualsComparesTheField() {
         NestedAttribute items = attribute(ITEMS);
-        ParentField other = new ParentField("items", DataType.UNSUPPORTED, true, Map.of());
+        EsField other = new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
         assertEquals(items, items.withId(items.id()));
-        assertNotEquals(items, new NestedAttribute(Source.EMPTY, null, "items", other, Nullability.TRUE, items.id(), false));
+        assertNotEquals(items, new IndexNestedAttribute(Source.EMPTY, null, "items", other, Nullability.TRUE, items.id(), false));
     }
 
     public void testWithDataTypeIsRefused() {
         Exception e = expectThrows(UnsupportedOperationException.class, () -> attribute(ITEMS).withDataType(DataType.KEYWORD));
-        assertThat(e.getMessage(), equalTo("NestedAttribute obtains its type from the contained ParentField."));
+        assertThat(e.getMessage(), equalTo("IndexNestedAttribute obtains its type from the contained EsField."));
     }
 }

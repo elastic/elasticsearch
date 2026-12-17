@@ -190,7 +190,9 @@ final class DictionaryPruning {
     /**
      * Data pages that are all dictionary-encoded, so the dictionary holds every value, of a type whose dictionary
      * comparison is the ES|QL one. Floating point is left out: the dictionary compares with {@code equals}, so
-     * {@code -0.0} differs from {@code 0.0} and NaN is ordered.
+     * {@code -0.0} differs from {@code 0.0} and NaN is ordered. {@code INT64} covers {@code UINT_64}, ordered by the
+     * column's unsigned comparator like the statistics, and identity or scale-down timestamps; the decode-guarded
+     * columns of {@link DictionaryAllMatch} (scale-up timestamps, signed {@code INT64} read as unsigned) are skipped.
      */
     private static boolean dictionaryProvable(ColumnChunkMetaData meta) {
         boolean comparable = switch (meta.getPrimitiveType().getPrimitiveTypeName()) {

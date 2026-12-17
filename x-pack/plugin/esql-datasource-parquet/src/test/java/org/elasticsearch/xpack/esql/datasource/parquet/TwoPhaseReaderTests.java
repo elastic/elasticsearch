@@ -4925,10 +4925,13 @@ public class TwoPhaseReaderTests extends ESTestCase {
     /**
      * {@code code IN (10, 20, 30, 99)} over row groups whose dictionaries hold only 10, 20 and 30: statistics cannot
      * prove a multi-value {@code IN}, the dictionaries read for pruning do, so those groups skip phase 1. The last
-     * group also holds 40 and is filtered as before. A nullable copy proves nothing. Rows match with the proof off.
+     * group also holds 40 and is filtered as before. A nullable copy proves nothing, nor does a first group whose
+     * dictionary overflows into plain pages holding values outside the list. Rows match with the proof off.
      */
     public void testNonContiguousInCoveringTheDictionaryTriviallyPasses() throws Exception {
-        for (boolean nullable : List.of(false, true)) {
+        for (String shape : List.of("dictionary", "nullable", "mixed")) {
+            boolean nullable = shape.equals("nullable");
+            boolean mixed = shape.equals("mixed");
             Types.MessageTypeBuilder builder = Types.buildMessage();
             MessageType schema = (nullable
                 ? builder.optional(PrimitiveType.PrimitiveTypeName.INT32)
@@ -4946,14 +4949,18 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 if (nullable && i % 50 == 0) {
                     return g.append("payload", payload);
                 }
-                int code = i < 2 * rowsPerGroup ? 10 * (1 + i % 3) : 10 * (1 + i % 4);
-                if (code != 40) {
+                // mixed: two dictionary pages of 10/20/30, then distinct values that overflow the dictionary into plain
+                int code = mixed && i >= rowsPerGroup / 2 && i < rowsPerGroup ? 1000 + i
+                    : i < 2 * rowsPerGroup ? 10 * (1 + i % 3)
+                    : 10 * (1 + i % 4);
+                if (code == 10 || code == 20 || code == 30) {
                     expectedCodes.add(code);
                     expectedPayloads.add(payload);
                 }
                 return g.append("code", code).append("payload", payload);
             });
             assertEquals(List.of(256L, 256L, 256L), readRowGroupCounts(data));
+            assertEquals(mixed, chunkEncodings(data, "code").contains(Encoding.PLAIN));
             ReferenceAttribute codeAttr = new ReferenceAttribute(Source.EMPTY, "code", DataType.INTEGER);
             Expression filter = new In(
                 Source.EMPTY,
@@ -4981,8 +4988,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
                     DictionaryPruning.allMatchDisabledForTests.remove();
                 }
                 try {
-                    String mode = "nullable=" + nullable + ", proofOff=" + proofOff;
-                    assertEquals(mode, nullable || proofOff ? 0L : 2L, iter.get().rowGroupsWithTrivialFilter());
+                    String mode = shape + ", proofOff=" + proofOff;
+                    assertEquals(mode, nullable || proofOff ? 0L : mixed ? 1L : 2L, iter.get().rowGroupsWithTrivialFilter());
                     assertEquals(mode, expectedCodes, intCodesInOrder(pages));
                     assertEquals(mode, expectedPayloads, labelsInOrder(pages));
                 } finally {
@@ -4992,7 +4999,7 @@ public class TwoPhaseReaderTests extends ESTestCase {
         }
     }
 
-    /** Dictionary-encoded, {@code rowsPerGroup} rows per row group. */
+    /** Dictionary-encoded, {@code rowsPerGroup} rows per row group; small pages and dictionaries, to force plain fallback. */
     private byte[] buildDictionaryParquet(MessageType schema, int rowCount, int rowsPerGroup, IntFunction<Group> rowFactory)
         throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -5001,6 +5008,8 @@ public class TwoPhaseReaderTests extends ESTestCase {
                 .withType(schema)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
                 .withRowGroupRowCountLimit(rowsPerGroup)
+                .withPageRowCountLimit(64)
+                .withDictionaryPageSize(64)
                 .withConf(new PlainParquetConfiguration())
                 .build()
         ) {

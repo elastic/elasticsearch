@@ -567,7 +567,9 @@ final class ListExpander implements Releasable {
         if (rowsRead == 0 && starts.size() > 0 && starts.get(0) == false) {
             throw startsInsideRow(child.name);
         }
-        int same = starts.firstDifference(expected, Math.min(entries, starts.size()));
+        // Its values were read for every entry of the batch, and each page read gives its entries their bits.
+        assert starts.size() >= entries : child.name + " has " + starts.size() + " of " + entries + " entries";
+        int same = starts.firstDifference(expected, entries);
         if (same < entries) {
             throw malformed(
                 "[%s] and [%s] have different numbers of elements in row [%d]",

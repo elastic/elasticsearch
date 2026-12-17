@@ -60,4 +60,10 @@ public class LuceneFilesExtensionsTests extends ESTestCase {
             LuceneFilesExtensions.isLuceneExtension(upperCaseExtension)
         );
     }
+
+    /** Skip files are prewarmed like metadata, and memory-mapped since queries read them too. */
+    public void testSkipFilesAreMetadataAndMemoryMapped() {
+        assertTrue(LuceneFilesExtensions.DVS.isMetadata());
+        assertTrue(LuceneFilesExtensions.DVS.shouldMmap());
+    }
 }

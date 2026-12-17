@@ -15,7 +15,7 @@ breaking:
     \ it."
   notable: false
   title: "Reject doc values format settings on strict columnar indices"
-issues: [162627]
+issues: [162527]
 pr: 169775
 summary: Reject doc values format settings on strict columnar indices
 type: breaking

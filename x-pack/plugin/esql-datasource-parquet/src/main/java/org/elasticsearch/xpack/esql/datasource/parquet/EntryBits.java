@@ -14,8 +14,13 @@ import org.elasticsearch.core.Releasable;
 import java.util.Arrays;
 
 /**
+<<<<<<< HEAD
  * A queue with one bit per list entry: filled a page at a time, emptied a batch at a time, so that the same entries can be
  * compared across children whose pages end at different places. Indexes count from the first entry still in the queue.
+=======
+ * A queue with one bit per list entry: filled a page at a time, emptied a batch at a time. Indexes count from the
+ * first entry still in the queue.
+>>>>>>> origin/main
  */
 final class EntryBits implements Releasable {
 
@@ -98,6 +103,7 @@ final class EntryBits implements Releasable {
         return (words[(int) (at >>> 6)] & (1L << at)) != 0;
     }
 
+<<<<<<< HEAD
     /** The 64 bits from {@code index} on, zero past the last entry. */
     private long word(int index) {
         long at = head + index;
@@ -162,6 +168,8 @@ final class EntryBits implements Releasable {
         return set;
     }
 
+=======
+>>>>>>> origin/main
     /** Removes the first {@code count} entries. */
     void drop(int count) {
         assert count >= 0 && count <= size : count + " of " + size;

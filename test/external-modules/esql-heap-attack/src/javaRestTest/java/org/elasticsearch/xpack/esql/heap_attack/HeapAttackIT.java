@@ -179,9 +179,14 @@ public class HeapAttackIT extends HeapAttackTestCase {
         assertCircuitBreaks(attempt -> sortBySomeLongsLimit(attempt * 500000));
     }
 
+    /**
+     * An absurd limit on one document succeeds: the queue's memory follows the rows that arrive, not the limit.
+     */
     public void testStupidTopN() throws IOException {
-        initManyLongs(1); // Doesn't actually matter how much data there is.
-        assertCircuitBreaks(attempt -> sortBySomeLongsLimit(2147483630));
+        initManyLongs(1);
+        Map<String, Object> result = sortBySomeLongsLimit(2147483630);
+        ListMatcher columns = matchesList().item(matchesMap().entry("name", "MAX(a)").entry("type", "long"));
+        assertResultMap(result, columns, matchesList().item(List.of(0)));
     }
 
     /**

@@ -20,6 +20,7 @@ import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.inference.external.http.MockHttpProxyServer;
 import org.junit.After;
 import org.junit.Before;
 
@@ -31,8 +32,10 @@ import static org.elasticsearch.xpack.inference.Utils.inferenceUtilityExecutors;
 import static org.elasticsearch.xpack.inference.Utils.mockClusterService;
 import static org.elasticsearch.xpack.inference.Utils.mockOAuth2ClusterSettings;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.nullValue;
 
 public class OAuth2TokenFetcherTests extends ESTestCase {
 
@@ -189,6 +192,47 @@ public class OAuth2TokenFetcherTests extends ESTestCase {
             containsString(Strings.format("Failed to retrieve access token for request for inference id [%s]", INFERENCE_ID))
         );
         assertThat(thrown.getCause().getMessage(), is("Read timed out"));
+    }
+
+    public void testFetch_RoutesTokenRequestThroughProxy_WhenProxyIsConfigured() throws Exception {
+        webServer.enqueue(successResponse());
+
+        try (var proxyServer = new MockHttpProxyServer()) {
+            var settings = proxyServer.settings();
+            var fetcher = new OAuth2TokenFetcher(
+                INFERENCE_ID,
+                webServer.getUri(TOKEN_PATH),
+                CLIENT_ID,
+                CLIENT_SECRET,
+                SCOPES,
+                threadPool,
+                new OAuth2ClusterSettings(settings, mockClusterService(settings))
+            );
+            var future = new TestPlainActionFuture<CachedToken>();
+            fetcher.fetch(future);
+
+            assertThat(future.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT).bearer(), is(BEARER));
+            // the proxy handled the request; a forward-proxied request line carries the absolute target URI
+            assertThat(proxyServer.proxiedRequestLines(), hasSize(1));
+            assertThat(proxyServer.proxiedRequestLines().getFirst(), containsString(webServer.getUri(TOKEN_PATH).toString()));
+            // the token endpoint was reached through the proxy, not directly
+            assertThat(webServer.requests(), hasSize(1));
+            assertThat(webServer.requests().getFirst().getHeader(MockHttpProxyServer.VIA_HEADER), is(MockHttpProxyServer.VIA_HEADER_VALUE));
+        }
+    }
+
+    public void testFetch_SendsTokenRequestDirectly_WhenNoProxyIsConfigured() throws Exception {
+        webServer.enqueue(successResponse());
+
+        try (var proxyServer = new MockHttpProxyServer()) {
+            var future = new TestPlainActionFuture<CachedToken>();
+            createFetcher(SCOPES).fetch(future);
+
+            assertThat(future.actionGet(ESTestCase.TEST_REQUEST_TIMEOUT).bearer(), is(BEARER));
+            assertThat(proxyServer.proxiedRequestLines(), empty());
+            assertThat(webServer.requests(), hasSize(1));
+            assertThat(webServer.requests().getFirst().getHeader(MockHttpProxyServer.VIA_HEADER), nullValue());
+        }
     }
 
     private OAuth2TokenFetcher createFetcher(List<String> scopes) throws Exception {

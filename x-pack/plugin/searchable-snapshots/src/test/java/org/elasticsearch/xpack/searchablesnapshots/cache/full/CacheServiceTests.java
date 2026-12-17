@@ -40,6 +40,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptySortedSet;
@@ -332,6 +333,71 @@ public class CacheServiceTests extends AbstractSearchableSnapshotsTestCase {
             (cacheFile, exists) -> assertFalse("Cache file should have been evicted after shard recovery: " + cacheFile, exists)
         );
         assertThat(cacheService.pendingShardsEvictions(), aMapWithSize(0));
+
+        cacheService.stop();
+    }
+
+    public void testCacheFileCreatedWhileShardEvictionIsPendingIsEvicted() throws Exception {
+        final CacheService cacheService = defaultCacheService();
+        cacheService.start();
+
+        final List<CacheFile> randomCacheFiles = randomCacheFiles(cacheService);
+        final ShardEviction shard = randomShardEvictionFrom(randomCacheFiles);
+        final List<CacheFile> cacheFilesAssociatedWithShard = filterByShard(shard, randomCacheFiles);
+
+        final AtomicReference<CacheFile> lateCacheFileRef = new AtomicReference<>();
+        final CacheFile evictedCacheFile = randomFrom(cacheFilesAssociatedWithShard);
+
+        // This listener runs on the thread processing the shard eviction, once it has scanned the cache for the shard's cache files but
+        // while the eviction is still pending. The cache file is created from this thread rather than from the test thread because the
+        // cache holds an internal lock while notifying listeners, which would block the test thread from adding an entry.
+        evictedCacheFile.acquire(new CacheFile.EvictionListener() {
+            @Override
+            public void onEviction(CacheFile cacheFile) {
+                try {
+                    // A cache file for the same shard is created after the scan, e.g. by a read on a shard that is still closing.
+                    final CacheKey lateCacheKey = new CacheKey(
+                        shard.snapshotUUID(),
+                        shard.snapshotIndexName(),
+                        shard.shardId(),
+                        "late_file"
+                    );
+                    final CacheFile lateCacheFile = cacheService.get(
+                        lateCacheKey,
+                        randomLongBetween(100L, 1024L),
+                        cacheFile.getFile().getParent()
+                    );
+                    final CacheFile.EvictionListener lateListener = lateEvictedCacheFile -> {};
+                    lateCacheFile.acquire(lateListener);
+                    lateCacheFile.release(lateListener);
+                    lateCacheFileRef.set(lateCacheFile);
+
+                    // The shard is marked as evicted again (e.g. because its folders are now being deleted), while the first eviction is
+                    // still pending.
+                    assertTrue(cacheService.isPendingShardEviction(shard));
+                    cacheService.markShardAsEvictedInCache(shard.snapshotUUID(), shard.snapshotIndexName(), shard.shardId());
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                } finally {
+                    cacheFile.release(this);
+                }
+            }
+        });
+
+        cacheService.markShardAsEvictedInCache(shard.snapshotUUID(), shard.snapshotIndexName(), shard.shardId());
+        assertBusy(() -> assertThat(cacheService.pendingShardsEvictions(), aMapWithSize(0)));
+
+        final CacheFile lateCacheFile = lateCacheFileRef.get();
+        assertThat("listener should have created a cache file during the shard eviction", lateCacheFile, notNullValue());
+        cacheFilesAssociatedWithShard.forEach(
+            cacheFile -> assertFalse("Cache file should be evicted: " + cacheFile, Files.exists(cacheFile.getFile()))
+        );
+        assertBusy(
+            () -> assertFalse(
+                "Cache file created during the pending shard eviction should have been evicted: " + lateCacheFile,
+                Files.exists(lateCacheFile.getFile())
+            )
+        );
 
         cacheService.stop();
     }

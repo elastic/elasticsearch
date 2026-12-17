@@ -16,14 +16,13 @@ import com.carrotsearch.randomizedtesting.annotations.TimeoutSuite;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TimeUnits;
 import org.elasticsearch.test.GraalVMThreadsFilter;
-import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.elasticsearch.test.junit.listeners.LoggingListener;
 import org.elasticsearch.test.junit.runner.ESRandomizedRunner;
 import org.junit.runner.RunWith;
 
 import static com.carrotsearch.randomizedtesting.RandomizedTest.randomAsciiLettersOfLength;
 
-@Listeners({ ReproduceInfoPrinter.class, LoggingListener.class })
+@Listeners({ LoggingListener.class })
 @ThreadLeakScope(ThreadLeakScope.Scope.SUITE)
 @ThreadLeakFilters(filters = { GraalVMThreadsFilter.class })
 @ThreadLeakLingering(linger = 5000) // 5 sec lingering

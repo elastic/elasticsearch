@@ -10,8 +10,10 @@
 package org.elasticsearch.search.retriever;
 
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.VectorFormat;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
@@ -24,21 +26,30 @@ import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.collapse.CollapseBuilderTests;
 import org.elasticsearch.search.searchafter.SearchAfterBuilderTests;
+import org.elasticsearch.search.sort.NestedSortBuilder;
 import org.elasticsearch.search.sort.SortBuilderTests;
+import org.elasticsearch.search.sort.SortBuilders;
+import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.test.AbstractXContentTestCase;
 import org.elasticsearch.usage.SearchUsage;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContent;
+import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiFunction;
 
 import static org.hamcrest.Matchers.anyOf;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
 
 public class StandardRetrieverBuilderParsingTests extends AbstractXContentTestCase<StandardRetrieverBuilder> {
@@ -196,5 +207,19 @@ public class StandardRetrieverBuilderParsingTests extends AbstractXContentTestCa
 
     private static void assertEqualQueryOrMatchAllNone(QueryBuilder actual, QueryBuilder expected) {
         assertThat(actual, anyOf(instanceOf(MatchAllQueryBuilder.class), instanceOf(MatchNoneQueryBuilder.class), equalTo(expected)));
+    }
+
+    public void testSortNestedFilterUsesVectorFormatParams() throws IOException {
+        var knn = new KnnVectorQueryBuilder("field", new float[] { 0.1f, 42.125f }, 5, 10, null, null, null);
+        StandardRetrieverBuilder retriever = new StandardRetrieverBuilder();
+        retriever.sortBuilders = List.of(SortBuilders.fieldSort("nested.f").setNestedSort(new NestedSortBuilder("nested").setFilter(knn)));
+        var params = new ToXContent.MapParams(Map.of(VectorFormat.PARAM, "elided"));
+        try (XContentBuilder builder = JsonXContent.contentBuilder()) {
+            retriever.toXContent(builder, params);
+            String json = Strings.toString(builder);
+            assertThat(json, not(containsString("42.125")));
+            assertThat(json, containsString("\"filter\":{\"knn\":{"));
+            assertThat(json, containsString("\"query_vector\":[]"));
+        }
     }
 }

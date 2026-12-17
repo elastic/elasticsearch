@@ -53,17 +53,11 @@ public class DelayedDataDetectorFactory {
             long bucketSpan = job.getAnalysisConfig().getBucketSpan() == null ? 0 : job.getAnalysisConfig().getBucketSpan().millis();
             if (datafeedConfig.getEsqlQuery() != null) {
                 // An ES|QL datafeed has no indices or DSL query, so the DSL detector would fail on it.
-                String summaryCountField = job.getAnalysisConfig().getSummaryCountFieldName();
-                if (summaryCountField == null) {
-                    throw new IllegalArgumentException(
-                        Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD)
-                    );
-                }
                 BucketEventCounter esqlCounter = new EsqlBucketEventCounter(
                     job.getId(),
                     bucketSpan,
                     job.getDataDescription().getTimeField(),
-                    summaryCountField,
+                    job.getAnalysisConfig().getSummaryCountFieldName(),
                     datafeedConfig.getEsqlQuery(),
                     datafeedConfig.getHeaders(),
                     datafeedConfig.getProjectRouting(),

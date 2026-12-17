@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169186
+summary: Infer non-null aggregate filters for doc-values fields
+type: enhancement

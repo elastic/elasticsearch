@@ -565,45 +565,57 @@ teardown:
 
 ---
 "Test security":
-
+  # terms_enum returns whatever it has collected (possibly nothing) once its timeout (1s by default) elapses or a shard
+  # fails, so use a generous timeout and check that every response is complete and has no shard failures
   - do:
       headers: { Authorization: "Basic dGVzdF9hZG1pbjp4LXBhY2stdGVzdC1wYXNzd29yZA==" } # admin_user sees all docs
       terms_enum:
         index:  test_security
-        body:  {"field": "foo", "string":"b"}
+        body:  {"field": "foo", "string":"b", "timeout": "10s"}
   - length: {terms: 1}
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZGxzX2FsbF91c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" } # dls_all_user sees all docs
       terms_enum:
         index:  test_security
-        body:  {"field": "foo", "string":"b"}
+        body:  {"field": "foo", "string":"b", "timeout": "10s"}
   - length: {terms: 1}
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZGxzX2FsaWFzX3VzZXI6eC1wYWNrLXRlc3QtcGFzc3dvcmQ=" } # dls_alias_user sees all docs through the alias
       terms_enum:
         index: alias_security
-        body: { "field": "foo", "string": "b" }
+        body: { "field": "foo", "string": "b", "timeout": "10s" }
   - length: { terms: 1 }
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZGxzX3NvbWVfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" } # dls_some_user sees selected docs
       terms_enum:
         index:  test_security
-        body:  {"field": "foo", "string":"b"}
+        body:  {"field": "foo", "string":"b", "timeout": "10s"}
   - length: {terms: 0}
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZmxzX3VzZXI6eC1wYWNrLXRlc3QtcGFzc3dvcmQ=" } # fls_user can't see field
       terms_enum:
         index:  test_security
-        body:  {"field": "foo", "string":"b"}
+        body:  {"field": "foo", "string":"b", "timeout": "10s"}
   - length: {terms: 0}
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
 ---
 "Test security with API keys":
-
+  # terms_enum returns whatever it has collected (possibly nothing) once its timeout (1s by default) elapses or a shard
+  # fails, so use a generous timeout and check that every response is complete and has no shard failures
   - do:
       headers: { Authorization: "Basic ZGxzX2FsbF91c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" } # dls_all_user
       security.create_api_key:
@@ -629,8 +641,10 @@ teardown:
         Authorization: ApiKey ${login_creds}  # dls_all_user good API key sees all documents
       terms_enum:
         index: test_security
-        body: { "field": "foo", "string": "b" }
+        body: { "field": "foo", "string": "b", "timeout": "10s" }
   - length: { terms: 1 }
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZGxzX2FsbF91c2VyOngtcGFjay10ZXN0LXBhc3N3b3Jk" } # dls_all_user
@@ -657,8 +671,10 @@ teardown:
         Authorization: ApiKey ${login_creds}  # dls_all_user bad API key sees selected docs
       terms_enum:
         index: test_security
-        body: { "field": "foo", "string": "b" }
+        body: { "field": "foo", "string": "b", "timeout": "10s" }
   - length: { terms: 0 }
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }
 
   - do:
       headers: { Authorization: "Basic ZGxzX3NvbWVfdXNlcjp4LXBhY2stdGVzdC1wYXNzd29yZA==" } # dls_some_user
@@ -686,5 +702,7 @@ teardown:
         Authorization: ApiKey ${login_creds}  # dls_some_user's API key sees selected user regardless of the key's role descriptor
       terms_enum:
         index: test_security
-        body: { "field": "foo", "string": "b" }
+        body: { "field": "foo", "string": "b", "timeout": "10s" }
   - length: { terms: 0 }
+  - match: { complete: true }
+  - match: { _shards.failed: 0 }

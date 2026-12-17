@@ -12,6 +12,7 @@ import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.common.Strings;
@@ -166,6 +167,30 @@ public class EsqlCCSUtilsTests extends ESTestCase {
             EsqlCCSUtils.onlyRunning(executionInfo, Set.of(LOCAL_CLUSTER_ALIAS, REMOTE1_ALIAS)),
             equalTo(Set.of(LOCAL_CLUSTER_ALIAS))
         );
+    }
+
+    public void testCompletedStatus() {
+        EsqlExecutionInfo.Cluster running = new EsqlExecutionInfo.Cluster(REMOTE1_ALIAS, REMOTE1_ALIAS, "logs*");
+        assertThat(EsqlCCSUtils.completedStatus(running), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+
+        EsqlExecutionInfo.Cluster noShardFailures = new EsqlExecutionInfo.Cluster.Builder(running).setTotalShards(3)
+            .setSuccessfulShards(3)
+            .setSkippedShards(0)
+            .setFailedShards(0)
+            .build();
+        assertThat(EsqlCCSUtils.completedStatus(noShardFailures), equalTo(EsqlExecutionInfo.Cluster.Status.SUCCESSFUL));
+
+        EsqlExecutionInfo.Cluster failedShards = new EsqlExecutionInfo.Cluster.Builder(running).setTotalShards(3)
+            .setSuccessfulShards(2)
+            .setSkippedShards(0)
+            .setFailedShards(1)
+            .build();
+        assertThat(EsqlCCSUtils.completedStatus(failedShards), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
+
+        EsqlExecutionInfo.Cluster failuresOnly = new EsqlExecutionInfo.Cluster.Builder(running).addFailures(
+            List.of(new ShardSearchFailure(new IllegalStateException("unavailable")))
+        ).build();
+        assertThat(EsqlCCSUtils.completedStatus(failuresOnly), equalTo(EsqlExecutionInfo.Cluster.Status.PARTIAL));
     }
 
     private static void assertIndexPattern(String indexPattern, Matcher<Iterable<? extends String>> matcher) {
@@ -870,6 +895,12 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertFalse(EsqlCCSUtils.canAllowPartial(new ElasticsearchSecurityException("nope")));
         assertFalse(EsqlCCSUtils.canAllowPartial(new TaskCancelledException("by user request")));
         assertFalse(EsqlCCSUtils.canAllowPartial(new RemoteTransportException("remote", new TaskCancelledException("by user request"))));
+        assertFalse(EsqlCCSUtils.canAllowPartial(new SearchSliceMissingException("search request")));
+        assertFalse(
+            EsqlCCSUtils.canAllowPartial(new RemoteTransportException("remote", new SearchSliceMissingException("search request")))
+        );
+        // other invalid requests keep their partial results
+        assertTrue(EsqlCCSUtils.canAllowPartial(new IllegalArgumentException("boom")));
     }
 
     public void testConcreteIndexRequested() {
@@ -927,6 +958,24 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertThat(EsqlCCSUtils.concreteIndexRequested("remote:missing,-remote:missing"), equalTo(false));
         assertThat(EsqlCCSUtils.concreteIndexRequested("missing,remote:missing,-missing"), equalTo(true));
         assertThat(EsqlCCSUtils.concreteIndexRequested("missing,remote:missing,-missing,remote:-missing"), equalTo(false));
+    }
+
+    /**
+     * A wildcard only reaches hidden indices when it starts with a dot, as in index resolution, so {@code -*} does not
+     * cancel {@code .hidden}. An exact exclusion always does.
+     */
+    public void testConcreteIndexRequestedWithHiddenIndices() {
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden-index-1,-*-index-1"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-hid*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("remote:.hidden,remote:-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-.*"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden-index-1,-.hidden-*"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested(".hidden,-.hidden"), equalTo(false));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("remote:.hidden,remote:-.*"), equalTo(false));
+        // only the hidden name survives the wildcard, the visible one is cancelled by it
+        assertThat(EsqlCCSUtils.concreteIndexRequested("visible,.hidden,-*"), equalTo(true));
+        assertThat(EsqlCCSUtils.concreteIndexRequested("visible,.hidden,-*,-.hidden"), equalTo(false));
     }
 
     public void testConcreteIndexRequestedWithManyExclusions() {

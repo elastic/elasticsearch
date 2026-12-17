@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
+import org.apache.parquet.column.statistics.DoubleStatistics;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.predicate.FilterApi;
@@ -52,6 +53,23 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     public void testEqMatchIsNeitherUseful() {
         BlockMetaData block = dictBlock(5, 5, 0L, 100L, true);
         assertUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block, false, false);
+    }
+
+    public void testEqOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.eq(FilterApi.doubleColumn(COL), 5.0), block);
+        assertFalse("5.0 is a stored value, so the bloom cannot reject it whatever NaN rows are hidden", bloom[0]);
+    }
+
+    public void testInOnConstantDoubleColumnIsNotBloomUsefulEvenWithHiddenNaN() {
+        BlockMetaData block = constantDoubleBlock(5.0);
+        boolean[] bloom = bloomUseful(FilterApi.in(FilterApi.doubleColumn(COL), Set.of(5.0, 7.0)), block);
+        assertFalse(bloom[0]);
+    }
+
+    public void testEqOnConstantColumnWithNullsStaysBloomUseful() {
+        BlockMetaData block = dictBlock(5, 5, 1L, 100L, true);
+        assertTrue(bloomUseful(FilterApi.eq(FilterApi.intColumn(COL), 5), block)[0]);
     }
 
     public void testEqMissIsNeitherUseful() {
@@ -129,19 +147,19 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.notIn(FilterApi.intColumn(COL), values), block, false, false);
     }
 
-    // ----- comparisons / NotEq: useful only when min/max missing -----
+    // ----- comparisons: exact min/max decides; a missing statistic can still drop -----
 
-    public void testLtAmbiguousWithStatsIsNotDictUseful() {
+    public void testLtExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
         assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testGtAmbiguousWithStatsIsNotDictUseful() {
+    public void testGtExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
         assertUseful(FilterApi.gt(FilterApi.intColumn(COL), 5), block, false, false);
     }
 
-    public void testGtEqAmbiguousWithStatsIsNotDictUseful() {
+    public void testGtEqExactBoundIsNotDictUseful() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
         assertUseful(FilterApi.gtEq(FilterApi.intColumn(COL), 5), block, false, false);
     }
@@ -161,8 +179,18 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(FilterApi.lt(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
-    public void testNotEqWithMissingStatsIsDictUseful() {
-        BlockMetaData block = dictBlockMissingStats(true);
+    public void testNotEqWithMissingNullCountIsNotDictUseful() {
+        // num_nulls < 0 is "unset". A fresh Statistics() stores 0, which is a known count.
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(-1);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+        assertUseful(FilterApi.notEq(FilterApi.intColumn(COL), 5), block, false, false);
+    }
+
+    public void testNotEqWithZeroNullsAndNoMinMaxIsDictUseful() {
+        IntStatistics stats = new IntStatistics();
+        stats.setNumNulls(0);
+        BlockMetaData block = blockWith(stats, 100L, PURE_DICTIONARY_STATS, false);
         assertUseful(FilterApi.notEq(FilterApi.intColumn(COL), 5), block, true, false);
     }
 
@@ -173,9 +201,10 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
 
     // ----- UserDefined -----
 
-    public void testUserDefinedAmbiguousIsDictUsefulNotBloom() {
+    public void testUserDefinedThatKeepsNullsIsNotDictUseful() {
+        // keep(null) is true, so a dictionary of non-null values cannot drop the group.
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.userDefined(FilterApi.intColumn(COL), NeverDropUdp.class), block, true, false);
+        assertUseful(FilterApi.userDefined(FilterApi.intColumn(COL), NeverDropUdp.class), block, false, false);
     }
 
     // ----- AND / OR / NOT -----
@@ -193,15 +222,18 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
         assertUseful(pred, block, false, false);
     }
 
-    public void testOrIsUsefulIfAnyLeafIsUseful() {
+    public void testOrWithMatchingRangeDoesNotProbe() {
+        // min is stored and satisfies < 5, so the range keeps the OR. Bloom still follows the Eq.
         FilterPredicate pred = FilterApi.or(FilterApi.lt(FilterApi.intColumn(COL), 5), FilterApi.eq(FilterApi.intColumn(COL), 5));
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(pred, block, true, true);
+        assertUseful(pred, block, false, true);
     }
 
     public void testNotDelegatesToInnerLeaf() {
         BlockMetaData block = dictBlock(1, 10, 0L, 100L, true);
-        assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, true, true);
+        // NOT(eq) rewrites to NotEq. Min/max already cover the only dictionary drop, so the page is not read.
+        // Bloom still follows the inner Eq. NOT(lt) rewrites to GtEq, and max already satisfies it.
+        assertUseful(FilterApi.not(FilterApi.eq(FilterApi.intColumn(COL), 5)), block, false, true);
         assertUseful(FilterApi.not(FilterApi.lt(FilterApi.intColumn(COL), 5)), block, false, false);
     }
 
@@ -238,6 +270,20 @@ public class FilterLevelUsefulnessTests extends ESTestCase {
     }
 
     // ----- helpers -----
+
+    private static BlockMetaData constantDoubleBlock(double value) {
+        DoubleStatistics stats = new DoubleStatistics();
+        stats.setMinMax(value, value);
+        stats.setNumNulls(0L);
+        return blockWith(stats, 100L, PURE_DICTIONARY_STATS, true);
+    }
+
+    private static boolean[] bloomUseful(FilterPredicate pred, BlockMetaData block) {
+        boolean[] dictOut = new boolean[1];
+        boolean[] bloomOut = new boolean[1];
+        FilterLevelUsefulness.fill(pred, List.of(block), new boolean[] { true }, dictOut, bloomOut);
+        return bloomOut;
+    }
 
     private static void assertUseful(FilterPredicate pred, BlockMetaData block, boolean dict, boolean bloom) {
         boolean[] dictOut = new boolean[1];

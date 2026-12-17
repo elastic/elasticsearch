@@ -143,10 +143,20 @@ public final class IntoMergeStatsOperator implements Operator {
     @Nullable
     private volatile String refreshWarning;
 
+    // Set by an async STOP, on the thread that stops the query, and read by the driver.
+    private volatile boolean stopped;
+
     private IntoMergeStatsOperator(DriverContext driverContext, @Nullable Refresher refresher) {
         this.driverContext = driverContext;
         this.blockFactory = driverContext.blockFactory();
         this.refresher = refresher;
+        if (refresher != null) {
+            // Stops no write of its own, so it never reports a cut
+            driverContext.addStopHook(() -> {
+                stopped = true;
+                return false;
+            });
+        }
     }
 
     @Override
@@ -171,10 +181,17 @@ public final class IntoMergeStatsOperator implements Operator {
             return;
         }
         finished = true;
-        // TODO: this only counts creates. Once INTO can replace documents, refresh when any document was written (created + updated),
-        // or a run that only replaces would skip the refresh.
-        if (refresher != null && merged.created() > 0) {
-            startRefresh(refresher);
+        // Replaced documents need the refresh too; rows kept as version conflicts changed nothing.
+        if (refresher != null && documentsWritten() > 0) {
+            if (stopped) {
+                // A stopped query answers as soon as it can, and a refresh can take long on a cluster that is busy indexing
+                refreshWarning = Strings.format(
+                    "INTO [%s] was stopped, so the destination was not refreshed and the documents may not be searchable yet",
+                    refresher.destination()
+                );
+            } else {
+                startRefresh(refresher);
+            }
         }
     }
 
@@ -212,10 +229,14 @@ public final class IntoMergeStatsOperator implements Operator {
         refreshWarning = Strings.format(
             "index refresh for INTO [%s] failed after [%d] documents were written, so they may not be searchable yet: %s%s",
             refresher.destination(),
-            merged.created(),
+            documentsWritten(),
             underlying.getMessage(),
             hint
         );
+    }
+
+    private long documentsWritten() {
+        return merged.created() + merged.updated();
     }
 
     private boolean refreshPending() {

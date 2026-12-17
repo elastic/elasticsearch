@@ -259,7 +259,7 @@ import static org.hamcrest.Matchers.startsWith;
  * Base testcase for randomized unit testing with Elasticsearch
  */
 @RunWith(ESRandomizedRunner.class)
-@Listeners({ ReproduceInfoPrinter.class, LoggingListener.class })
+@Listeners({ LoggingListener.class })
 @ThreadLeakScope(Scope.SUITE)
 @ThreadLeakLingering(linger = 5000) // 5 sec lingering
 @TimeoutSuite(millis = 20 * TimeUnits.MINUTE)

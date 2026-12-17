@@ -252,8 +252,9 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
     }
 
     /**
-     * A scalar JSON float keeps the client's spelling even when it is not canonical (#163555). Array elements still
-     * index the canonical rendering under batch indexing until part 2 carries their spellings.
+     * JSON floats keep the client's spelling even when it is not canonical, as scalars in a dense DOUBLE column and as the
+     * elements of arrays of doubles. A field that holds a scalar in one document and an array in another is a union, which
+     * does not keep spellings yet, so the two shapes are batched apart.
      */
     public void testDoubleValuesKeepSpelling() throws IOException {
         for (SourceEncoder encoder : SourceEncoder.available()) {
@@ -270,6 +271,15 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
                     doc("d4", 4L, "{}"),
                     doc("d5", 5L, "{\"f\":123.41999816894531}"),
                     doc("d6", 6L, "{\"f\":12.40}")
+                ),
+                batch(
+                    "double array spellings, " + encoder,
+                    1L,
+                    doc("d1", 1L, "{\"f\":[12.40,1.90]}"),
+                    doc("d2", 2L, "{\"f\":[12.4,14.25]}"),
+                    doc("d3", 3L, "{}"),
+                    doc("d4", 4L, "{\"f\":[7.50,-0.5]}"),
+                    doc("d5", 5L, "{\"f\":[1.5,12.40]}")
                 )
             );
         }
@@ -1120,6 +1130,44 @@ public class KeywordFieldMapperColumnarCompatibilityTests extends AbstractColumn
 
     private static Settings requiredIgnoreSettings(Settings settings) {
         return Settings.builder().put(settings).put(FieldMapper.DOC_VALUES_ON_FAILURE_SETTING.getKey(), "ignore").build();
+    }
+
+    public void testNullsAreNotValuesWithoutNullValueWhenSingleValued() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).endObject()),
+            columnarSettings(),
+            batch("nulls only", 1L, doc("d1", 1L, "{\"f\":\"a\"}"), doc("d2", 2L, "{\"f\":[null,null]}"), doc("d3", 3L, "{\"f\":[null]}"))
+        );
+    }
+
+    /** With a null_value a null element is a real value, so {@code [null,null]} is two values and a single-valued field rejects it. */
+    public void testNullsAreValuesWithNullValueWhenSingleValued() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).field("null_value", "NA").endObject())
+        );
+        expectThrows(
+            UnsupportedOperationException.class,
+            () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":\"a\"}", "{\"f\":[null,null]}")
+        );
+    }
+
+    /** A null next to a real value is not a second value without a null_value, so a single-valued field accepts {@code ["a",null]}. */
+    public void testRealValueWithNullIsSingleValuedWithoutNullValue() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).endObject()),
+            columnarSettings(),
+            batch("value and null", 1L, doc("d1", 1L, "{\"f\":[\"a\",null]}"), doc("d2", 2L, "{\"f\":[null,\"b\"]}"))
+        );
+    }
+
+    /** With a null_value the null in {@code ["a",null]} is a real second value, so a single-valued field rejects it. */
+    public void testRealValueWithNullIsMultiValuedWithNullValue() throws IOException {
+        final var mapperService = createMapperService(
+            columnarSettings(),
+            mapping(b -> b.startObject(FIELD).field("type", "keyword").field("multi_value", false).field("null_value", "NA").endObject())
+        );
+        expectThrows(UnsupportedOperationException.class, () -> mapColumnarLeaf(mapperService, FIELD, "{\"f\":[\"a\",null]}"));
     }
 
     /**

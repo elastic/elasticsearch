@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 
 import static org.hamcrest.Matchers.endsWith;
@@ -25,6 +28,10 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
             EsqlDataExtractorQueryUtils.appendPipe("FROM logs | LIMIT 20 // explanation", "DESCRIBE"),
             equalTo("FROM logs | LIMIT 20 // explanation\n| DESCRIBE")
         );
+    }
+
+    public void testWindowQueryAppendsLimitWithoutSort() {
+        assertThat(EsqlDataExtractorQueryUtils.buildWindowQuery("FROM x"), equalTo("FROM x\n| LIMIT 10000"));
     }
 
     public void testOrderedQueryShouldAlwaysAppendTimeSortThenCap() {
@@ -55,6 +62,26 @@ public class EsqlDataExtractorQueryUtilsTests extends ESTestCase {
         assertThat(
             EsqlDataExtractorQueryUtils.summaryQuery("FROM logs // c"),
             equalTo("FROM logs // c\n| STATS earliest_time = MIN(??timeField), latest_time = MAX(??timeField), total_hits = COUNT(*)")
+        );
+    }
+
+    public void testRequestFilterWithoutExtraFilterShouldBeTheTimeRange() {
+        assertThat(
+            EsqlDataExtractorQueryUtils.requestFilter("@timestamp", 1000L, 2000L, null),
+            equalTo(new RangeQueryBuilder("@timestamp").gte(1000L).lt(2000L).format("epoch_millis"))
+        );
+    }
+
+    public void testRequestFilterWithExtraFilterShouldRequireBothTheTimeRangeAndTheExtraFilter() {
+        QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
+
+        assertThat(
+            EsqlDataExtractorQueryUtils.requestFilter("@timestamp", 1000L, 2000L, extra),
+            equalTo(
+                QueryBuilders.boolQuery()
+                    .filter(new RangeQueryBuilder("@timestamp").gte(1000L).lt(2000L).format("epoch_millis"))
+                    .filter(extra)
+            )
         );
     }
 }

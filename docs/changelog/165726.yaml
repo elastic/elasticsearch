@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 165726
+summary: Do not treat point clauses as costly when partitioning a scan without a limit
+type: enhancement

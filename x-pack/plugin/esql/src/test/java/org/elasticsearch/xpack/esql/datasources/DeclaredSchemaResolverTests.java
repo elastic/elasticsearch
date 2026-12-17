@@ -13,16 +13,15 @@ import org.elasticsearch.cluster.metadata.DatasetMapping.Dynamic;
 import org.elasticsearch.cluster.metadata.DatasetMapping.Mappings;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -35,8 +34,8 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         return new DatasetMapping(new Mappings(Dynamic.TRUE, props));
     }
 
-    private static ReferenceAttribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     public void testDeclaredWidthOverCapIsRefused() {
@@ -72,7 +71,7 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
     }
 
     public void testOverlayNonStrictRenamesAndRetypesDeclaredColumnsOnly() {
-        List<Attribute> inferred = List.of(
+        List<DatasetField> inferred = List.of(
             attr("emp_no", DataType.INTEGER),
             attr("first_name", DataType.KEYWORD),
             attr("dept", DataType.KEYWORD)
@@ -85,20 +84,20 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         DeclaredSchemaResolver.Overlaid o = DeclaredSchemaResolver.overlayNonStrict(inferred, mapping(props));
 
         // user-facing output: logical names, declared types for declared columns, dept untouched
-        assertEquals(List.of("id", "name", "dept"), o.output().stream().map(Attribute::name).toList());
+        assertEquals(List.of("id", "name", "dept"), o.output().stream().map(DatasetField::name).toList());
         assertEquals(DataType.LONG, o.output().get(0).dataType()); // declared long beats inferred integer
         assertEquals(DataType.KEYWORD, o.output().get(1).dataType());
         assertEquals(DataType.KEYWORD, o.output().get(2).dataType());
         // per-file schema is now LOGICAL too: the operator stays in logical names and the physical column is resolved
         // at the reader (rename map for by-name readers, positional for text). Declared columns retyped; dept untouched.
-        assertEquals(List.of("id", "name", "dept"), o.fileSchema().stream().map(Attribute::name).toList());
+        assertEquals(List.of("id", "name", "dept"), o.fileSchema().stream().map(DatasetField::name).toList());
         assertEquals(DataType.LONG, o.fileSchema().get(0).dataType());
     }
 
     public void testOverlayRejectsRenameCollidingWithInferredColumn() {
         // File has both x and y; declaring logical `y` with source `x` would emit two `y` columns (renamed-from-x plus
         // the pass-through inferred y). Reject against the unified schema (non-lenient).
-        List<Attribute> inferred = List.of(attr("x", DataType.KEYWORD), attr("y", DataType.KEYWORD));
+        List<DatasetField> inferred = List.of(attr("x", DataType.KEYWORD), attr("y", DataType.KEYWORD));
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("y", new DatasetFieldMapping("keyword", "x"));
         IllegalArgumentException e = expectThrows(
@@ -114,15 +113,15 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
      * not reach) or is complete (a column the source does not carry, which reads null with a warning).
      */
     public void testOverlayNonStrictKeepsADeclaredColumnMissingFromTheInferredSchema() {
-        List<Attribute> inferred = List.of(attr("a", DataType.KEYWORD));
+        List<DatasetField> inferred = List.of(attr("a", DataType.KEYWORD));
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("b", new DatasetFieldMapping("long", null)); // 'b' is not in the inferred schema
 
         DeclaredSchemaResolver.Overlaid o = DeclaredSchemaResolver.overlayNonStrict(inferred, mapping(props));
 
-        assertEquals(List.of("a", "b"), o.output().stream().map(Attribute::name).toList());
+        assertEquals(List.of("a", "b"), o.output().stream().map(DatasetField::name).toList());
         assertEquals(DataType.LONG, o.output().get(1).dataType());
-        assertEquals(List.of("a", "b"), o.fileSchema().stream().map(Attribute::name).toList());
+        assertEquals(List.of("a", "b"), o.fileSchema().stream().map(DatasetField::name).toList());
         assertThat("absent must carry the missing declared column", o.absent(), hasSize(1));
         assertEquals("b", o.absent().get(0).name());
         assertEquals(DataType.LONG, o.absent().get(0).dataType());
@@ -130,18 +129,18 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
 
     /** Lenient (per-file) overlay skips a declared column the file lacks; the caller decides what that file carries. */
     public void testOverlayNonStrictLenientSkipsADeclaredColumnMissingFromTheFile() {
-        List<Attribute> inferred = List.of(attr("a", DataType.KEYWORD));
+        List<DatasetField> inferred = List.of(attr("a", DataType.KEYWORD));
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("b", new DatasetFieldMapping("long", null));
 
         DeclaredSchemaResolver.Overlaid o = DeclaredSchemaResolver.overlayNonStrict(inferred, mapping(props), true);
 
-        assertEquals(List.of("a"), o.output().stream().map(Attribute::name).toList());
+        assertEquals(List.of("a"), o.output().stream().map(DatasetField::name).toList());
         assertThat(o.absent(), hasSize(0));
     }
 
     public void testOverlayNonStrictNoMappingsPassesThrough() {
-        List<Attribute> inferred = List.of(attr("a", DataType.KEYWORD));
+        List<DatasetField> inferred = List.of(attr("a", DataType.KEYWORD));
         DeclaredSchemaResolver.Overlaid o = DeclaredSchemaResolver.overlayNonStrict(
             inferred,
             new DatasetMapping(new Mappings(Dynamic.TRUE, Map.of()))
@@ -156,9 +155,9 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         props.put("status", new DatasetFieldMapping("integer", null));
         props.put("name", new DatasetFieldMapping("string", null)); // alias -> KEYWORD
 
-        List<Attribute> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
+        List<DatasetField> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
 
-        assertEquals(List.of("when", "status", "name"), attrs.stream().map(Attribute::name).toList());
+        assertEquals(List.of("when", "status", "name"), attrs.stream().map(DatasetField::name).toList());
         assertEquals(DataType.DATETIME, attrs.get(0).dataType());
         assertEquals(DataType.INTEGER, attrs.get(1).dataType());
         assertEquals(DataType.KEYWORD, attrs.get(2).dataType()); // "string" alias
@@ -168,8 +167,8 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         // The physical source name must never appear as an attribute name.
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("customer_id", new DatasetFieldMapping("keyword", "custID"));
-        List<Attribute> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
-        assertEquals(List.of("customer_id"), attrs.stream().map(Attribute::name).toList());
+        List<DatasetField> attrs = DeclaredSchemaResolver.declaredAttributes(mapping(props));
+        assertEquals(List.of("customer_id"), attrs.stream().map(DatasetField::name).toList());
     }
 
     public void testRenameMapOnlyRenamedColumns() {
@@ -213,7 +212,7 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
         props.put("msg", new DatasetFieldMapping("text", null));
         props.put("id", new DatasetFieldMapping("integer", null));
 
-        List<Attribute> declared = DeclaredSchemaResolver.declaredAttributes(mapping(props));
+        List<DatasetField> declared = DeclaredSchemaResolver.declaredAttributes(mapping(props));
 
         assertThat(declared, hasSize(2));
         assertThat(declared.get(0).name(), equalTo("msg"));
@@ -273,11 +272,11 @@ public class DeclaredSchemaResolverTests extends ESTestCase {
 
     public void testMoveConsumesPhysicalInPlace() {
         // @timestamp with source ts: ts is consumed and @timestamp takes its position (shipped move order preserved).
-        List<Attribute> inferred = List.of(attr("ts", DataType.DATETIME), attr("other", DataType.KEYWORD));
+        List<DatasetField> inferred = List.of(attr("ts", DataType.DATETIME), attr("other", DataType.KEYWORD));
         Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
         props.put("@timestamp", new DatasetFieldMapping("date", "ts"));
         DatasetMapping m = mapping(props);
-        List<String> names = DeclaredSchemaResolver.overlayNonStrict(inferred, m).output().stream().map(Attribute::name).toList();
+        List<String> names = DeclaredSchemaResolver.overlayNonStrict(inferred, m).output().stream().map(DatasetField::name).toList();
         assertEquals(List.of("@timestamp", "other"), names);
         assertEquals(Map.of("@timestamp", "ts"), DeclaredSchemaResolver.renameMap(m));
     }

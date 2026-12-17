@@ -748,6 +748,37 @@ public class FieldSortBuilderTests extends AbstractSortTestCase<FieldSortBuilder
         }
     }
 
+    /** The skipper holds values encoded for the field's type, whatever type {@code numeric_type} makes the sort. */
+    public void testNumericTypeWithSkipper() throws IOException {
+        for (NumberFieldMapper.NumberType numberType : NumberFieldMapper.NumberType.values()) {
+            String fieldName = "custom-" + numberType.typeName() + "-skipper";
+            try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+                // Every type stores these values exactly
+                for (int value : new int[] { -3, 42 }) {
+                    Document doc = new Document();
+                    doc.add(SortedNumericDocValuesField.indexedField(fieldName, numberType.toSortableLong(value)));
+                    writer.addDocument(doc);
+                }
+                try (DirectoryReader reader = writer.getReader()) {
+                    SearchExecutionContext context = createMockSearchExecutionContext(new AssertingIndexSearcher(random(), reader));
+                    MinAndMax<?> bounds = getMinMaxOrNull(context, SortBuilders.fieldSort(fieldName));
+                    if (numberType == NumberFieldMapper.NumberType.HALF_FLOAT) {
+                        assertNull("the half_float comparator has a custom sort type", bounds);
+                    } else {
+                        assertEquals(numberType.typeName(), -3.0, ((Number) bounds.getMin()).doubleValue(), 0.0);
+                        assertEquals(numberType.typeName(), 42.0, ((Number) bounds.getMax()).doubleValue(), 0.0);
+                    }
+                    MinAndMax<?> doubles = getMinMaxOrNull(context, SortBuilders.fieldSort(fieldName).setNumericType("double"));
+                    assertEquals(numberType.typeName(), -3.0, doubles.getMin());
+                    assertEquals(numberType.typeName(), 42.0, doubles.getMax());
+                    MinAndMax<?> longs = getMinMaxOrNull(context, SortBuilders.fieldSort(fieldName).setNumericType("long"));
+                    assertEquals(numberType.typeName(), -3L, longs.getMin());
+                    assertEquals(numberType.typeName(), 42L, longs.getMax());
+                }
+            }
+        }
+    }
+
     public void testGetMaxKeywordValue() throws IOException {
         SearchExecutionContext context = createMockSearchExecutionContext();
         String fieldName = "custom-keyword";
@@ -769,6 +800,32 @@ public class FieldSortBuilderTests extends AbstractSortTestCase<FieldSortBuilder
                     assertEquals(values[numDocs - 1], getMinMaxOrNull(newContext, SortBuilders.fieldSort(fieldName)).getMax());
                     assertEquals(values[0], getMinMaxOrNull(newContext, SortBuilders.fieldSort(fieldName)).getMin());
                 }
+            }
+        }
+    }
+
+    public void testIsBottomSortShardDisjointWithMultiValuedSumSort() throws Exception {
+        try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir, new KeywordAnalyzer())) {
+            Document doc = new Document();
+            for (long value : new long[] { 600, 700 }) {
+                doc.add(new LongPoint("custom-date", value));
+                doc.add(new SortedNumericDocValuesField("custom-date", value));
+            }
+            writer.addDocument(doc);
+            try (DirectoryReader reader = writer.getReader()) {
+                SearchExecutionContext context = createMockSearchExecutionContext(newSearcher(reader));
+                DocValueFormat[] dateValueFormat = new DocValueFormat[] { context.getFieldType("custom-date").docValueFormat(null, null) };
+                SearchSortValuesAndFormats bottom = new SearchSortValuesAndFormats(new Object[] { 1000L }, dateValueFormat);
+
+                FieldSortBuilder maxSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC);
+                assertTrue(maxSort.isBottomSortShardDisjoint(context, bottom));
+
+                FieldSortBuilder sumSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC).sortMode(SortMode.SUM);
+                assertFalse(sumSort.canRewriteToMatchNone());
+                assertFalse(sumSort.isBottomSortShardDisjoint(context, bottom));
+
+                FieldSortBuilder avgSort = SortBuilders.fieldSort("custom-date").order(SortOrder.DESC).sortMode(SortMode.AVG);
+                assertTrue(avgSort.isBottomSortShardDisjoint(context, bottom));
             }
         }
     }

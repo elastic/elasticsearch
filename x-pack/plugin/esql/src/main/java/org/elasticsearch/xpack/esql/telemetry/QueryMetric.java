@@ -13,14 +13,6 @@ public enum QueryMetric {
     KIBANA,
     REST;
 
-    public static QueryMetric fromString(String metric) {
-        try {
-            return QueryMetric.valueOf(metric.toUpperCase(Locale.ROOT));
-        } catch (Exception e) {
-            return REST;
-        }
-    }
-
     @Override
     public String toString() {
         return this.name().toLowerCase(Locale.ROOT);

@@ -310,6 +310,11 @@ public class ParquetTestingIT extends ESRestTestCase {
             assumeNoException("Unable to download parquet-testing fixture [" + url + "]", e);
             return;
         }
+        if ("data/binary_truncated_min_max.parquet".equals(parquetFile)) {
+            // Before the full-row read: that read returns early when a text response cannot parse the
+            // invalid UTF-8 in binary_partial_truncation, which would skip this check.
+            assertTruncatedMinMaxNotServed(dataset);
+        }
         GroundTruth groundTruth;
         try {
             groundTruth = readGroundTruth(parquetBytes);
@@ -388,6 +393,81 @@ public class ParquetTestingIT extends ESRestTestCase {
                 assertValuesEqual(parquetFile, col.name, rowIdx, col.esqlType, gtValue, esqlValue);
             }
         }
+    }
+
+    /**
+     * Footer min/max on this file are shortened. An inexact side must scan and match {@code SORT ... LIMIT 1}.
+     * An exact side, and {@code COUNT}, stay folded.
+     */
+    @SuppressWarnings("unchecked")
+    private void assertTruncatedMinMaxNotServed(String dataset) throws Exception {
+        String[] columns = {
+            "utf8_full_truncation",
+            "binary_full_truncation",
+            "utf8_partial_truncation",
+            "binary_partial_truncation",
+            "utf8_no_truncation",
+            "binary_no_truncation" };
+        boolean[] minInexact = { true, true, true, true, false, false };
+        boolean[] maxInexact = { true, true, false, false, false, false };
+        for (int i = 0; i < columns.length; i++) {
+            assertExtremum(dataset, columns[i], "MIN", "ASC", minInexact[i]);
+            assertExtremum(dataset, columns[i], "MAX", "DESC", maxInexact[i]);
+        }
+        Map<String, Object> count = runEsqlSync(
+            requestObjectBuilder().query("FROM " + dataset + " | STATS COUNT(utf8_full_truncation)").profile(true),
+            new AssertWarnings.NoWarnings(),
+            null
+        );
+        assertEquals(12, ((Number) singleCell(count)).intValue());
+        assertFolded(count);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertExtremum(String dataset, String column, String agg, String direction, boolean inexact) throws Exception {
+        // Encode after the extremum is chosen. binary_partial_truncation's max is not valid UTF-8, and the
+        // response format is random, so a raw keyword cell is not parseable as JSON or YAML.
+        Map<String, Object> sorted = runEsqlSync(
+            requestObjectBuilder().query(
+                "FROM " + dataset + " | SORT " + column + " " + direction + " | LIMIT 1 | EVAL b = TO_BASE64(" + column + ") | KEEP b"
+            ),
+            new AssertWarnings.NoWarnings(),
+            null
+        );
+        Map<String, Object> stats = runEsqlSync(
+            requestObjectBuilder().query("FROM " + dataset + " | STATS m = " + agg + "(" + column + ") | EVAL b = TO_BASE64(m) | KEEP b")
+                .profile(true),
+            new AssertWarnings.NoWarnings(),
+            null
+        );
+        assertEquals(column + " " + agg, singleCell(sorted), singleCell(stats));
+        if (inexact) {
+            assertScanned(stats);
+        } else {
+            assertFolded(stats);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object singleCell(Map<String, Object> response) {
+        List<List<Object>> values = (List<List<Object>>) response.get("values");
+        assertFalse(values.isEmpty());
+        return values.get(0).get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertScanned(Map<String, Object> response) {
+        Map<String, Object> profile = (Map<String, Object>) response.get("profile");
+        assertNotNull(profile);
+        assertTrue("an inexact bound must scan", ((Number) profile.get("splits_scanned")).intValue() > 0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void assertFolded(Map<String, Object> response) {
+        Map<String, Object> profile = (Map<String, Object>) response.get("profile");
+        assertNotNull(profile);
+        assertNull("a folded aggregate must not scan", profile.get("splits_scanned"));
+        assertNotNull("a folded aggregate is served from cached metadata", profile.get("external_warm_aggregates"));
     }
 
     private void testBadData(String dataset) throws Exception {

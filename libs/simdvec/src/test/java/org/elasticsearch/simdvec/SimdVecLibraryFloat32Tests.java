@@ -61,7 +61,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
         final int dims = size;
         final int numVecs = randomIntBetween(2, 101);
         var values = new float[numVecs][dims];
-        var segment = arena.allocate((long) dims * numVecs * Float.BYTES);
+        var segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
         for (int i = 0; i < numVecs; i++) {
             values[i] = vectorGeneratorFunc.apply(dims);
             long dstOffset = (long) i * dims * Float.BYTES;
@@ -90,7 +90,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
         final int dims = size;
         final int numVecs = randomIntBetween(2, 101);
         var values = new float[numVecs][];
-        var segment = arena.allocate((long) dims * numVecs * Float.BYTES);
+        var segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
         for (int i = 0; i < numVecs; i++) {
             values[i] = randomFloatArray(dims);
             long dstOffset = (long) i * dims * Float.BYTES;
@@ -101,7 +101,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
         ScalarOperations.bulk(function, values[queryOrd], values, expectedScores);
 
         var nativeQuerySeg = segment.asSlice((long) queryOrd * dims * Float.BYTES, (long) dims * Float.BYTES);
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulk(segment, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
 
@@ -146,7 +146,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
         final int numVecs = randomIntBetween(2, 101);
         var ordinals = new int[numVecs];
         var values = new float[numVecs][];
-        var segment = arena.allocate((long) dims * numVecs * Float.BYTES);
+        var segment = arena.allocate((long) dims * numVecs * Float.BYTES, Float.BYTES);
         for (int i = 0; i < numVecs; i++) {
             ordinals[i] = randomInt(numVecs - 1);
             values[i] = randomFloatArray(dims);
@@ -166,7 +166,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
                 segment.asSlice((long) ordinals[i] * dims * Float.BYTES, (long) dims * Float.BYTES)
             );
         }
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
@@ -182,7 +182,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
         var segments = new MemorySegment[numVecs];
         for (int i = 0; i < numVecs; i++) {
             values[i] = randomFloatArray(dims);
-            segments[i] = arena.allocate((long) dims * Float.BYTES);
+            segments[i] = arena.allocate((long) dims * Float.BYTES, Float.BYTES);
             MemorySegment.copy(values[i], 0, segments[i], LAYOUT_LE_FLOAT, 0L, dims);
         }
         for (int i = 0; i < numVecs; i++) {
@@ -197,7 +197,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
             addressesSeg.setAtIndex(ValueLayout.ADDRESS, i, segments[ordinals[i]]);
         }
         var nativeQuerySeg = segments[queryOrd];
-        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES);
+        var bulkScoresSeg = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
         similarityBulkSparse(addressesSeg, nativeQuerySeg, dims, numVecs, bulkScoresSeg);
         assertScoresEquals(expectedScores, bulkScoresSeg, delta);
     }
@@ -207,10 +207,10 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
     public void testBulkSparseIllegalArgs() {
         assumeTrue(notSupportedMsg(), supported());
         int count = 3;
-        var query = arena.allocate((long) size * Float.BYTES);
-        var scores = arena.allocate((long) count * Float.BYTES);
+        var query = arena.allocate((long) size * Float.BYTES, Float.BYTES);
+        var scores = arena.allocate((long) count * Float.BYTES, Float.BYTES);
 
-        var dummyVec = arena.allocate((long) size * Float.BYTES);
+        var dummyVec = arena.allocate((long) size * Float.BYTES, Float.BYTES);
         var addresses = arena.allocate(ValueLayout.ADDRESS.byteSize() * count, ValueLayout.ADDRESS.byteAlignment());
         for (int i = 0; i < count; i++) {
             addresses.setAtIndex(ValueLayout.ADDRESS, i, dummyVec);
@@ -247,9 +247,9 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
 
     public void testBulkIllegalDims() {
         assumeTrue(notSupportedMsg(), supported());
-        var segA = arena.allocate((long) size * 3 * Float.BYTES);
-        var segB = arena.allocate((long) size * 3 * Float.BYTES);
-        var segS = arena.allocate((long) size * Float.BYTES);
+        var segA = arena.allocate((long) size * 3 * Float.BYTES, Float.BYTES);
+        var segB = arena.allocate((long) size * 3 * Float.BYTES, Float.BYTES);
+        var segS = arena.allocate((long) size * Float.BYTES, Float.BYTES);
 
         Exception ex = expectThrows(IOOBE, () -> similarityBulk(segA, segB, size, 4, segS));
         assertThat(ex.getMessage(), containsString("out of bounds for length"));
@@ -267,7 +267,7 @@ public class SimdVecLibraryFloat32Tests extends SimdVecLibraryTests {
 
     public void testIllegalDims() {
         assumeTrue(notSupportedMsg(), supported());
-        var segment = arena.allocate((long) size * 3 * Float.BYTES);
+        var segment = arena.allocate((long) size * 3 * Float.BYTES, Float.BYTES);
 
         int elemBytes = size * Float.BYTES;
         // Segments can differ in size and be larger than length: only length bytes are read

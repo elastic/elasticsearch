@@ -13,7 +13,9 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xpack.esql.LicenseAware;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisPlanVerificationAware;
@@ -38,17 +40,23 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.TextEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
+import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TBucket;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TStep;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.TRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
+import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -59,12 +67,14 @@ import org.elasticsearch.xpack.esql.plan.logical.Drop;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
@@ -99,6 +109,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.FieldNameUtils;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
+import org.elasticsearch.xpack.esql.telemetry.FillNullMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
@@ -106,7 +117,9 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -123,6 +136,9 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  * step does type resolution and fails queries based on invalid type expressions.
  */
 public class Verifier {
+
+    static final String UNBOUNDED_SORT_WITHOUT_LIMIT = "SORT [{}] without a LIMIT is not supported by [_query/stream] with [store] set to "
+        + "[none]: add a LIMIT after the SORT, or remove the SORT";
 
     static final String UNMAPPED_TIMESTAMP_SUFFIX = "; the [unmapped_fields] setting does not apply to the implicit @timestamp reference";
 
@@ -165,12 +181,6 @@ public class Verifier {
 
         Failures failures = new Failures();
 
-        // Checked first: in these modes, the join keys may resolve in ways the join does not support, and add errors of their own.
-        checkSubqueryJoinUnmappedFields(plan, unmappedResolution, context, failures);
-        if (failures.hasFailures()) {
-            return failures.failures();
-        }
-
         boolean unmappedTimestampHandled = unmappedResolution != UnmappedResolution.DEFAULT
             && isTimestampUnmappedInAllIndices(plan, failures);
 
@@ -191,12 +201,14 @@ public class Verifier {
             checkLoadAllModeSupportedCommands(plan, failures);
         }
 
+        checkUnboundedSortWithUnlimitedResults(plan, context, failures);
         checkTStepIncompatibleWithTRange(plan, failures);
         checkTimeSeriesCollapseSupported(plan, failures, context.minimumVersion());
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
         checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        checkNestedAnyNotOverDataset(plan, failures);
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -227,6 +239,8 @@ public class Verifier {
             checkBucketIncludeEmptyBucketsNotInInlineStats(p, failures);
         });
 
+        checkIntoMapping(plan, context, failures, warnings);
+
         if (failures.hasFailures() == false) {
             licenseCheck(plan, failures);
         }
@@ -240,16 +254,35 @@ public class Verifier {
     }
 
     /**
-     * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
-     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count.
+     * Checks the columns {@code INTO} writes against the destination's mapping in the coordinator's cluster metadata, so that a
+     * query the destination could never take fails before writing anything. A destination whose mapping cannot be known yet,
+     * such as a missing index that no template matches, is left to the destination.
      */
-    private static void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
+    private static void checkIntoMapping(LogicalPlan plan, AnalyzerContext context, Failures failures, Consumer<String> warnings) {
+        if (context.projectMetadata() == null) {
+            return;
+        }
+        plan.forEachDown(Into.class, into -> {
+            IntoDestinationMapping mapping = IntoDestinationMapping.resolve(context.projectMetadata(), into.destination());
+            if (mapping != null) {
+                IntoMappingCheck.check(into, mapping, failures, warnings);
+            }
+        });
+    }
+
+    /**
+     * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
+     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count. The failure is a
+     * {@link FillNullLimitFailure}, which is how the query is counted as rejected once it fails for good, see
+     * {@code EsqlSession#analyzeWithRetry}: this check runs for every analysis attempt of a query.
+     */
+    private void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
         Holder<Long> total = new Holder<>(0L);
         Holder<FillNull> overflowing = new Holder<>();
         countFillNullFields(plan, failures, maxFields, total, overflowing);
         if (overflowing.get() != null) {
             failures.add(
-                fail(
+                new FillNullLimitFailure(
                     overflowing.get(),
                     "FILLNULL would fill {} columns in this query, counting each FORK branch and view reference that runs one, exceeding"
                         + " the limit of {} set by the [{}] cluster setting. Name only the columns that need filling instead of matching"
@@ -264,13 +297,7 @@ public class Verifier {
 
     // Children first, so the failure points at the first-written command that crosses the cap. An IN subquery runs as a query of its
     // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches.
-    private static void countFillNullFields(
-        LogicalPlan plan,
-        Failures failures,
-        int maxFields,
-        Holder<Long> total,
-        Holder<FillNull> overflowing
-    ) {
+    private void countFillNullFields(LogicalPlan plan, Failures failures, int maxFields, Holder<Long> total, Holder<FillNull> overflowing) {
         if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
             countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
             checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
@@ -285,6 +312,57 @@ public class Verifier {
                 overflowing.setIfAbsent(fillNull);
             }
         }
+    }
+
+    /**
+     * Records finer-grained FILLNULL usage from the pre-analysis plan, where a target pattern is still told apart from an explicit name:
+     * analysis resolves both to plain attributes. Call once per query, after verification succeeds, so only valid queries are counted -
+     * the way {@link #gatherMetrics} counts the coarse feature. Each label is counted at most once per query, however many FILLNULL
+     * commands contribute it. A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks must not count as usage.
+     */
+    public void recordFillNullUsage(LogicalPlan preAnalysisPlan) {
+        if (metrics == null) {
+            return;
+        }
+        EnumSet<FillNullMetric> used = EnumSet.noneOf(FillNullMetric.class);
+        preAnalysisPlan.forEachDown(p -> {
+            if (p instanceof FillNull fillNull) {
+                used.addAll(FillNullMetric.usageOf(fillNull));
+            }
+        });
+        used.forEach(metrics::incFillNull);
+    }
+
+    /**
+     * Counts, once, a query that the {@code esql.query.max_fillnull_fields} cap rejected, as it fails for good. Called from
+     * {@code EsqlSession#analyzeWithRetry} rather than from the cap check in {@link #verify}: the verifier runs for every analysis
+     * attempt, and a query with an index filter is analyzed again without it, so counting at the check would count it once per attempt.
+     * A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks - the analyze-only view-definition pass - must not count
+     * as usage, just as {@link #recordFillNullUsage} is.
+     */
+    public void recordFillNullRejection(VerificationException failure) {
+        if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
+            metrics.incFillNull(FillNullMetric.REJECTED);
+        }
+    }
+
+    /**
+     * A dataset cannot run a bound {@code NESTED_ANY} yet. This is the only place that refuses it, so enabling it removes one
+     * check. A predicate over an index is not refused because a dataset sits elsewhere in the plan: only the rows the predicate
+     * reads count, not the right side of a subquery.
+     */
+    private static void checkNestedAnyNotOverDataset(LogicalPlan plan, Failures failures) {
+        plan.forEachDown(node -> {
+            if (NestedPredicate.usedBy(node)
+                && node.children()
+                    .stream()
+                    .anyMatch(child -> IndependentSubqueryJoin.anyMatchInMainScope(child, ExternalRelation.class::isInstance))) {
+                node.forEachExpression(
+                    NestedPredicate.class,
+                    predicate -> failures.add(fail(predicate, "NESTED_ANY is not supported over a dataset"))
+                );
+            }
+        });
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */
@@ -357,6 +435,29 @@ public class Verifier {
         );
     }
 
+    /**
+     * A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and max_bytes,
+     * so no implicit limit is added, and a SORT with no LIMIT after it has nothing to bound it. This is a failure of the verification
+     * and not an exception of the analysis, so that unresolved attributes and the other failures are reported first or with it.
+     * A SORT before an inference command (RERANK, COMPLETION, ...) is bounded by that command's row limit, so it is accepted.
+     * A SORT whose input is capped by a LIMIT was already given a LIMIT above it by {@code AddImplicitLimit}.
+     * INTO reports its own failure for an unbounded SORT.
+     * With {@code SET exemplars} the analyzed metrics query is not executed and its result order is discarded: it is replaced by the
+     * exemplars query, which is never built with an unbounded SORT. So the check does not apply to either analysis pass.
+     */
+    private static void checkUnboundedSortWithUnlimitedResults(LogicalPlan plan, AnalyzerContext context, Failures failures) {
+        if (context.configuration() == null || context.configuration().unlimitedResults() == false || plan instanceof Into) {
+            return;
+        }
+        if (QuerySettings.EXEMPLARS.get(context.configuration().resolvedSettings()).enabled()) {
+            return;
+        }
+        OrderBy sort = Into.unboundedSort(plan);
+        if (sort != null) {
+            failures.add(fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText()));
+        }
+    }
+
     private static void checkTStepIncompatibleWithTRange(LogicalPlan plan, Failures failures) {
         var hasTRange = new Holder<>(false);
         plan.forEachUp(p -> p.forEachExpression(TRange.class, tr -> hasTRange.set(true)));
@@ -379,6 +480,45 @@ public class Verifier {
     }
 
     private static void checkUnresolvedAttributes(LogicalPlan plan, Failures failures, boolean skipUnresolvedTimestamp) {
+        /*
+         * The "Any" parameters of a condition that is replaced with true as soon as its other operands resolve, or of a function
+         * that doesn't exist. They are still in the plan only because of what else is unresolved, which is what the query has to
+         * be told about.
+         */
+        WaitingAnyParams waitingForOthers = new WaitingAnyParams();
+        int failuresBefore = failures.failures().size();
+        checkUnresolvedAttributes(plan, failures, skipUnresolvedTimestamp, waitingForOthers);
+        if (failures.failures().size() == failuresBefore) {
+            // Nothing else explains why the plan is unresolved: that the parameter stays is what has to be reported.
+            waitingForOthers.markers.forEach(any -> failures.add(fail(any, any.unresolvedMessage())));
+        }
+    }
+
+    /**
+     * The markers that are waiting, in the order they were found. A marker is the same one however many times the traversal of the
+     * plan finds it, so they are told apart by identity, which keeps looking them up from growing with their number.
+     */
+    private static final class WaitingAnyParams {
+        private final Set<AnyParam> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final List<AnyParam> markers = new ArrayList<>();
+
+        void add(AnyParam marker) {
+            if (seen.add(marker)) {
+                markers.add(marker);
+            }
+        }
+
+        boolean contains(Expression e) {
+            return seen.contains(e);
+        }
+    }
+
+    private static void checkUnresolvedAttributes(
+        LogicalPlan plan,
+        Failures failures,
+        boolean skipUnresolvedTimestamp,
+        WaitingAnyParams waitingForOthers
+    ) {
         plan.forEachUp(p -> {
             // if the children are unresolved, so will this node; counting it will only add noise
             if (p.childrenResolved() == false) {
@@ -399,15 +539,33 @@ public class Verifier {
                     return;
                 }
 
+                // An unknown function says nothing about what its arguments would be, so it's the error, not the "Any" argument.
+                e.forEachDown(operation -> {
+                    if (ReplaceAnyParams.isSupportedCondition(operation) || operation instanceof UnresolvedFunction) {
+                        for (Expression operand : operation.children()) {
+                            if (operand instanceof AnyParam any && any.reason() == null) {
+                                waitingForOthers.add(any);
+                            }
+                        }
+                    }
+                });
+
                 e.forEachUp(ae -> {
+                    if (ae instanceof AnyParam any && waitingForOthers.contains(any)) {
+                        return;
+                    }
                     // UnsupportedAttribute can pass through a Project unchanged.
                     // Renaming is checked separately in #checkUnsupportedAttributeRenaming.
                     if (p instanceof Project && ae instanceof UnsupportedAttribute) {
                         return;
                     }
 
-                    // Do not fail multiple times in case the children are already unresolved.
-                    if (ae.childrenResolved() == false) {
+                    // Do not fail multiple times in case the children are already unresolved. The exception is an unknown function whose
+                    // only unresolved arguments are "Any" markers: the markers are not the reason that it is unresolved, and it has to
+                    // be reported as unknown. For any other node, asking its type with a marker as a child would fail.
+                    boolean onlyWaitingAnyParamsUnresolved = ae instanceof UnresolvedFunction
+                        && ae.children().stream().allMatch(c -> c.resolved() || waitingForOthers.contains(c));
+                    if (ae.childrenResolved() == false && onlyWaitingAnyParamsUnresolved == false) {
                         return;
                     }
 
@@ -686,34 +844,6 @@ public class Verifier {
     }
 
     /**
-     * Rejects a {@code JOIN} on a subquery in a scope whose {@code unmapped_fields} is not the default. A view decides the mode of its
-     * own body, as in {@link #checkLoadRestrictions}.
-     */
-    private static void checkSubqueryJoinUnmappedFields(
-        LogicalPlan plan,
-        UnmappedResolution resolution,
-        AnalyzerContext context,
-        Failures failures
-    ) {
-        if (plan instanceof BranchPlan branchPlan) {
-            List<LogicalPlan> children = branchPlan.children();
-            for (int i = 0; i < children.size(); i++) {
-                UnmappedResolution childResolution = branchPlan.isViewBranch(i)
-                    ? ViewQuerySettings.forView(branchPlan.branchIdentity(i).settingsViewName(), context.viewSettings()).unmappedFields()
-                    : resolution;
-                checkSubqueryJoinUnmappedFields(children.get(i), childResolution, context, failures);
-            }
-            return;
-        }
-        if (plan instanceof SubqueryJoin join && resolution != UnmappedResolution.DEFAULT) {
-            failures.add(fail(join, "JOIN on a subquery is not supported with unmapped_fields=\"{}\"", resolution.settingValue()));
-        }
-        for (LogicalPlan child : plan.children()) {
-            checkSubqueryJoinUnmappedFields(child, resolution, context, failures);
-        }
-    }
-
-    /**
      * Applies the loading-mode restrictions to one scope, then to each nested view under that view's own mode.
      * A view branch is not inspected as part of the enclosing scope.
      * <p>
@@ -836,6 +966,8 @@ public class Verifier {
             || plan instanceof Highlight
             || plan instanceof MMR
             || plan instanceof AbstractInSubqueryJoin
+            // The subquery's unmapped fields are not returned: _unmapped_fields comes from the left side only.
+            || plan instanceof SubqueryJoin
             // The time-series commands. PackDims and UnpackDims pack and unpack the dimension columns that a time-series aggregation groups
             // by. METRICS_INFO and TS_INFO replace the columns of their input with their own, so, like STATS, they do not return the
             // _unmapped_fields column.

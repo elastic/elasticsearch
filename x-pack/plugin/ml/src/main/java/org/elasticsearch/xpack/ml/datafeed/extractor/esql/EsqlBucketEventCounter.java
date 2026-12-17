@@ -26,7 +26,10 @@ import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.E
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.VALUE;
 import static org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig.MAX_NUMBER_SPANABLE_BUCKETS;
 
-/** Counts events per bucket for an ES|QL datafeed with one aggregate query appended to the datafeed query. */
+/**
+ * Counts events per bucket for an ES|QL datafeed with one aggregate query appended to the datafeed query. It counts the way autodetect
+ * does: the sum of the summary count column when the job sets one, else the number of rows.
+ */
 public final class EsqlBucketEventCounter implements BucketEventCounter {
 
     static final String ML_COUNT_COLUMN = "__ml_count";
@@ -34,9 +37,18 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
 
     // Without a LIMIT, ES|QL truncates at result_truncation_default_size (1000) rows and reports it only in a Warning header.
     // A custom check_window can span up to MAX_NUMBER_SPANABLE_BUCKETS buckets (one row each). A dropped bucket hides its delayed data.
-    private static final String BUCKET_EVENT_COUNT_PIPES = Strings.format("""
-        STATS %s = SUM(??countField) BY %s = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
-        | LIMIT %d""", ML_COUNT_COLUMN, ML_BUCKET_COLUMN, MAX_NUMBER_SPANABLE_BUCKETS);
+    // The bucket key is the epoch millisecond divided by the span. Autodetect aligns its buckets to multiples of bucket_span from the
+    // epoch, for any span in milliseconds, and the key comes back as a plain long. BUCKET and DATE_TRUNC take a time-span literal and
+    // can align differently (a week starts on a Monday). The names must match ML_COUNT_COLUMN and ML_BUCKET_COLUMN.
+    private static final String ROW_BUCKET_EVENT_COUNT_PIPES = Strings.format("""
+        STATS __ml_count = COUNT(*)
+           BY __ml_bucket = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
+        | LIMIT %d""", MAX_NUMBER_SPANABLE_BUCKETS);
+
+    private static final String SUMMED_BUCKET_EVENT_COUNT_PIPES = Strings.format("""
+        STATS __ml_count = SUM(??countField)
+           BY __ml_bucket = TO_LONG(TO_DATETIME(??timeField)) / ?bucketSpan
+        | LIMIT %d""", MAX_NUMBER_SPANABLE_BUCKETS);
 
     // STATS emits its aggregates first and its grouping keys after them.
     private static final int COUNT_COLUMN_INDEX = 0;
@@ -45,6 +57,7 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
     private final String jobId;
     private final long bucketSpan;
     private final String timeField;
+    @Nullable
     private final String summaryCountFieldName;
     private final String esqlQuery;
     private final EsqlSyncQueryRunner queryRunner;
@@ -53,7 +66,7 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
         String jobId,
         long bucketSpan,
         String timeField,
-        String summaryCountFieldName,
+        @Nullable String summaryCountFieldName,
         String esqlQuery,
         Map<String, String> headers,
         @Nullable String projectRouting,
@@ -77,7 +90,7 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
         String jobId,
         long bucketSpan,
         String timeField,
-        String summaryCountFieldName,
+        @Nullable String summaryCountFieldName,
         String esqlQuery,
         EsqlSyncQueryRunner queryRunner
     ) {
@@ -85,24 +98,30 @@ public final class EsqlBucketEventCounter implements BucketEventCounter {
         this.jobId = Objects.requireNonNull(jobId);
         this.bucketSpan = bucketSpan;
         this.timeField = Objects.requireNonNull(timeField);
-        this.summaryCountFieldName = Objects.requireNonNull(summaryCountFieldName);
+        // An empty name is unset, as for autodetect and DatafeedJobValidator: count rows instead of summing an empty identifier.
+        // A whitespace-only name is a column name that autodetect uses as the row weight, so it is summed.
+        this.summaryCountFieldName = summaryCountFieldName == null || summaryCountFieldName.isEmpty() ? null : summaryCountFieldName;
         this.esqlQuery = Objects.requireNonNull(esqlQuery);
         this.queryRunner = Objects.requireNonNull(queryRunner);
     }
 
-    static String bucketEventCountQuery(String userQuery) {
-        return EsqlDataExtractorQueryUtils.appendPipe(userQuery, BUCKET_EVENT_COUNT_PIPES);
+    static String bucketEventCountQuery(String userQuery, boolean sumSummaryCount) {
+        return EsqlDataExtractorQueryUtils.appendPipe(
+            userQuery,
+            sumSummaryCount ? SUMMED_BUCKET_EVENT_COUNT_PIPES : ROW_BUCKET_EVENT_COUNT_PIPES
+        );
     }
 
     @Override
     public Map<Long, Long> currentBucketEventCounts(long start, long end) {
-        String query = bucketEventCountQuery(esqlQuery);
+        String query = bucketEventCountQuery(esqlQuery, summaryCountFieldName != null);
         QueryBuilder filter = EsqlDataExtractorQueryUtils.timeRangeFilter(timeField, start, end);
-        List<EsqlQueryParam> params = List.of(
-            new EsqlQueryParam("countField", summaryCountFieldName, IDENTIFIER),
-            new EsqlQueryParam("timeField", timeField, IDENTIFIER),
-            new EsqlQueryParam("bucketSpan", bucketSpan, VALUE)
-        );
+        List<EsqlQueryParam> params = new ArrayList<>();
+        if (summaryCountFieldName != null) {
+            params.add(new EsqlQueryParam("countField", summaryCountFieldName, IDENTIFIER));
+        }
+        params.add(new EsqlQueryParam("timeField", timeField, IDENTIFIER));
+        params.add(new EsqlQueryParam("bucketSpan", bucketSpan, VALUE));
         try (EsqlQueryResponse response = EsqlQueryRunner.runWithSingleRetry(queryRunner, query, filter, params, () -> false, jobId)) {
             return parseBucketCounts(response.response());
         }

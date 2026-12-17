@@ -12,6 +12,7 @@ package org.elasticsearch.gradle.internal
 import spock.lang.Unroll
 
 import org.elasticsearch.gradle.fixtures.AbstractGradleFuncTest
+import org.elasticsearch.gradle.internal.test.RandomizedRunnerSources
 import org.gradle.testkit.runner.TaskOutcome
 
 class ElasticsearchTestBasePluginFuncTest extends AbstractGradleFuncTest {
@@ -205,7 +206,7 @@ class ElasticsearchTestBasePluginFuncTest extends AbstractGradleFuncTest {
         given:
         // The fixture compiles a copy of the runner of the Elasticsearch tests, as it cannot be a dependency of this build, see the
         // integTest task definition in build.gradle
-        copyRandomizedRunnerSources("src/test/java")
+        RandomizedRunnerSources.sources().each { path, source -> file("src/test/java/${path}").text = source }
         file("src/test/java/org/acme/ParameterizedTests.java").text = """
             package org.acme;
 
@@ -273,12 +274,5 @@ class ElasticsearchTestBasePluginFuncTest extends AbstractGradleFuncTest {
         "org.acme.ParameterizedTests.otherTest {phase=2}" | "only that variant"          | ["otherTest {phase=2}"]
         "org.acme.ParameterizedTests.someTest*"           | "all variants of the method" |
             ["someTest {phase=0}", "someTest {phase=1}", "someTest {phase=2}"]
-    }
-
-    private void copyRandomizedRunnerSources(String sourceDir) {
-        file("${sourceDir}/org/elasticsearch/test/junit/runner/ESRandomizedRunner.java").text =
-            new File(System.getProperty("es.randomized.runner.source")).text
-        file("${sourceDir}/org/elasticsearch/test/junit/runner/IterationSeeds.java").text =
-            new File(System.getProperty("es.randomized.runner.iteration.seeds.source")).text
     }
 }

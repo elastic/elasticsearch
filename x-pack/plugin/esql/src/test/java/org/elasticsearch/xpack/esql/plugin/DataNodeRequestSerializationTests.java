@@ -33,14 +33,21 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.PrunableSource;
+import org.elasticsearch.xpack.esql.plan.PruningConditions;
+import org.elasticsearch.xpack.esql.plan.PruningConditionsTests;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
+import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EstimatesRowSize;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
@@ -359,6 +366,47 @@ public class DataNodeRequestSerializationTests extends AbstractWireSerializingTe
             configuration
         ).v2();
         assertThat(dataNodePlan, nullValue());
+    }
+
+    public void testSourcePruningConditionsRoundTripAndDropInDataNodeRequest() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(PrunableSource.ESQL_SOURCE_PRUNING_CONDITIONS);
+        FieldAttribute attr = PruningConditionsTests.attr("k");
+        List<Expression> conds = List.of(PruningConditionsTests.eqCond(attr, "v1"));
+        EsRelation esRel = PruningConditionsTests.esRel(List.of(attr)).withPruningConditions(conds);
+        ExternalRelation externalRel = PruningConditionsTests.extRel(List.of(attr)).withPruningConditions(conds);
+
+        DataNodeRequest template = createTestInstance();
+        for (PhysicalPlan plan : List.of(
+            new FragmentExec(esRel),
+            new FragmentExec(externalRel),
+            new EsSourceExec(esRel),
+            externalRel.toPhysicalExec()
+        )) {
+            DataNodeRequest request = new DataNodeRequest(
+                template.sessionId(),
+                template.queryId(),
+                template.configuration(),
+                template.clusterAlias(),
+                template.shards(),
+                template.aliasFilters(),
+                plan,
+                template.indices(),
+                template.indicesOptions(),
+                template.runNodeLevelReduction(),
+                template.reductionLateMaterialization(),
+                template.singleNodeOptimizations(),
+                List.of(),
+                template.requiredClusterStateVersion(),
+                template.readerContextKeepAlive()
+            );
+            assertThat(extractPruning(copyInstance(request, TransportVersion.current())), equalTo(PruningConditions.of(conds)));
+            assertThat(extractPruning(copyInstance(request, before)), equalTo(PruningConditions.EMPTY));
+        }
+    }
+
+    private static PruningConditions extractPruning(DataNodeRequest request) {
+        return (request.plan() instanceof FragmentExec frag ? (PrunableSource) frag.fragment() : (PrunableSource) request.plan())
+            .pruningConditionsHolder();
     }
 
     private static UnmappedFieldsAttribute unmappedFieldsAttribute(PhysicalPlan plan) {

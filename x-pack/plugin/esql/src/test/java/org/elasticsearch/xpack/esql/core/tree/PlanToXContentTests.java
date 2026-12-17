@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -61,7 +62,7 @@ public class PlanToXContentTests extends ESTestCase {
         ExternalRelation relation = new ExternalRelation(
             Source.EMPTY,
             EXTERNAL_PATH,
-            new SimpleSourceMetadata(output, "parquet", EXTERNAL_PATH),
+            new SimpleSourceMetadata(ExternalSchema.fieldsOf(output), "parquet", EXTERNAL_PATH),
             output,
             FileList.UNRESOLVED,
             Map.of(),

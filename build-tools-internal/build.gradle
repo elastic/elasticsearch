@@ -48,6 +48,10 @@ gradlePlugin {
       id = 'elasticsearch.component-metadata-rules'
       implementationClass = 'org.elasticsearch.gradle.internal.dependencies.rules.ComponentMetadataRulesPlugin'
     }
+    projectBuildDirs {
+      id = 'elasticsearch.project-build-dirs'
+      implementationClass = 'org.elasticsearch.gradle.internal.precommit.ProjectBuildDirsSettingsPlugin'
+    }
     distro {
       id = 'elasticsearch.distro'
       implementationClass = 'org.elasticsearch.gradle.internal.distribution.ElasticsearchDistributionPlugin'
@@ -203,6 +207,10 @@ gradlePlugin {
     esqlDataSourceBwc {
       id = 'elasticsearch.esql-datasource-bwc'
       implementationClass = 'org.elasticsearch.gradle.internal.esql.EsqlDataSourceBwcPlugin'
+    }
+    esqlQaFixtures {
+      id = 'elasticsearch.esql-qa-fixtures'
+      implementationClass = 'org.elasticsearch.gradle.internal.esql.EsqlQaFixturesPlugin'
     }
     releaseTools {
       id = 'elasticsearch.release-tools'
@@ -435,21 +443,11 @@ tasks.register("integTest", Test) {
   // build is built before the :test:vintage-randomized-runner project that holds it, so the project cannot be a dependency here. The runner only
   // needs the randomized runner and JUnit 4, which the fixtures have anyway, so they compile a copy of its sources: the runner and the
   // class it reads the seeds of the iterations of tests with, which must stay free of other dependencies.
-  // The sources are task inputs, so that the tests run again when the runner changes, and the paths are not, for cache relocatability.
-  def esRandomizedRunnerSources = [
-    esRandomizedRunnerSource       : "ESRandomizedRunner.java",
-    esRandomizedRunnerIterationSeedsSource: "IterationSeeds.java"
-  ].collectEntries { propertyName, fileName ->
-    [(propertyName): layout.projectDirectory.file("../test/vintage-randomized-runner/src/main/java/org/elasticsearch/test/junit/runner/${fileName}")]
-  }
-  esRandomizedRunnerSources.each { propertyName, source ->
-    inputs.file(source).withPropertyName(propertyName).withPathSensitivity(PathSensitivity.NONE)
-  }
+  // The sources are task inputs, so that the tests run again when they change, and the path is not, for cache relocatability.
+  def esRandomizedRunnerSources = layout.projectDirectory.dir("../test/vintage-randomized-runner/src/main/java")
+  inputs.dir(esRandomizedRunnerSources).withPropertyName("esRandomizedRunnerSources").withPathSensitivity(PathSensitivity.RELATIVE)
   jvmArgumentProviders.add({
-    [
-      "-Des.randomized.runner.source=${esRandomizedRunnerSources.esRandomizedRunnerSource.asFile}".toString(),
-      "-Des.randomized.runner.iteration.seeds.source=${esRandomizedRunnerSources.esRandomizedRunnerIterationSeedsSource.asFile}".toString()
-    ]
+    ["-Des.randomized.runner.sources=${esRandomizedRunnerSources.asFile}".toString()]
   } as CommandLineArgumentProvider)
 }
 

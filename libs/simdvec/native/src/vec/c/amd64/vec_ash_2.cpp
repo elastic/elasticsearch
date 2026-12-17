@@ -1,0 +1,65 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+
+// ASH FastScan kernels, "2nd tier" (AVX-512). See org.elasticsearch.simdvec.AshFastScan for the layout, and vec_ash_1.cpp
+// for the tier 1 version.
+
+#include <stdint.h>
+#include <immintrin.h>
+#include <algorithm>
+#include "vec.h"
+#include "amd64/amd64_ash_common.h"
+
+// The tier 1 kernel on twice the width. A 64-byte load holds two pairs (lanes 0-1: pair p for vectors 0-15 and 16-31; lanes
+// 2-3: pair p + 1), so the tables of the two pairs are shuffled into the matching lanes, and lanes 0 + 2 and 1 + 3 are
+// folded at each flush. Per two pairs a vector's even/odd byte sums grow by at most 2 * 254, so 128 iterations (256 pairs)
+// keep the folded sums below 65536; an odd last pair is added at tier 1 width. The raw scores of all 32 vectors are written
+// to results, however many vectors the block holds.
+EXPORT void vec_ash_fastscan_bulk_2(const int8_t* codes, const int8_t* tables, const int32_t pairs, f32_t* results) {
+    const uint8_t* c8 = (const uint8_t*)codes;
+    const uint8_t* t8 = (const uint8_t*)tables;
+    const __m512i mask = _mm512_set1_epi8(0x0F);
+    // u32 sums of vectors 0,2..14 / 16,18..30 / 1,3..15 / 17,19..31
+    __m256i acc32[4];
+    apply_indexed<4>([&](auto K) { acc32[K] = _mm256_setzero_si256(); });
+    constexpr int flush_pairs = 256;
+
+    int p = 0;
+    while (p < pairs) {
+        const int pend = std::min(pairs, p + flush_pairs);
+        __m512i e = _mm512_setzero_si512(), o = e;
+        for (; p + 1 < pend; p += 2) {
+            const __m512i c = _mm512_loadu_si512((const void*)(c8 + p * 32));
+            // the tables of pairs p and p + 1: low table of p, high table of p, low table of p + 1, high table of p + 1
+            const __m512i t = _mm512_loadu_si512((const void*)(t8 + p * 32));
+            const __m512i tl = _mm512_shuffle_i32x4(t, t, _MM_SHUFFLE(2, 2, 0, 0));
+            const __m512i th = _mm512_shuffle_i32x4(t, t, _MM_SHUFFLE(3, 3, 1, 1));
+            const __m512i r = _mm512_add_epi8(
+                _mm512_shuffle_epi8(tl, _mm512_and_si512(c, mask)),
+                _mm512_shuffle_epi8(th, _mm512_and_si512(_mm512_srli_epi16(c, 4), mask))
+            );
+            e = _mm512_add_epi16(e, r);
+            o = _mm512_add_epi16(o, _mm512_srli_epi16(r, 8));
+        }
+        __m256i e256 = _mm256_add_epi16(_mm512_castsi512_si256(e), _mm512_extracti64x4_epi64(e, 1));
+        __m256i o256 = _mm256_add_epi16(_mm512_castsi512_si256(o), _mm512_extracti64x4_epi64(o, 1));
+        if (p < pend) {
+            ash_fastscan_step(c8, t8, p, e256, o256);
+            p++;
+        }
+        ash_fastscan_flush(acc32, e256, o256);
+    }
+    // permute the even and odd vectors back into vector order
+    const __m512i evens = _mm512_inserti64x4(_mm512_castsi256_si512(acc32[0]), acc32[1], 1);
+    const __m512i odds = _mm512_inserti64x4(_mm512_castsi256_si512(acc32[2]), acc32[3], 1);
+    const __m512i first = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);
+    const __m512i second = _mm512_setr_epi32(8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31);
+    _mm512_storeu_ps(results, _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(evens, first, odds)));
+    _mm512_storeu_ps(results + 16, _mm512_cvtepi32_ps(_mm512_permutex2var_epi32(evens, second, odds)));
+}

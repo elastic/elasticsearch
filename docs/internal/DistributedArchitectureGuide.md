@@ -2144,7 +2144,7 @@ which segments to merge and when. Elasticsearch configures this through [MergePo
 Lucene's [TieredMergePolicy](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/TieredMergePolicy.html)
 as the default base policy, and
 [LogByteSizeMergePolicy](https://lucene.apache.org/core/10_4_0/core/org/apache/lucene/index/LogByteSizeMergePolicy.html)
-for data streams and the `time_series` and `logsdb` index modes. Then the `InternalEngine`
+for data streams and the `time_series`, `logsdb` and `logsdb_columnar` index modes. Then the `InternalEngine`
 [wraps](https://github.com/elastic/elasticsearch/blob/v9.3.0/server/src/main/java/org/elasticsearch/index/engine/InternalEngine.java#L2808)
 this base policy with several layers:
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -22,6 +23,10 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.Order.NullsPosition;
 import org.elasticsearch.xpack.esql.expression.Order.OrderDirection;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToInteger;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToLong;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -519,6 +524,67 @@ public class SourcePruningWalkerTests extends ESTestCase {
                 in(colA, vals1),
                 new And(SRC, new GreaterThanOrEqual(SRC, colB, longLit(2L)), new LessThanOrEqual(SRC, colB, longLit(5L)))
             )
+        );
+    }
+
+    public void testCastInverterThroughWalker() {
+        FieldAttribute protocol = fieldAttr("protocol", DataType.INTEGER);
+        FieldAttribute rawTs = fieldAttr("raw_ts", DataType.LONG);
+        FieldAttribute kw = fieldAttr("kw", DataType.KEYWORD);
+        TestPrunableLeaf leaf = new TestPrunableLeaf("idx", List.of(protocol, rawTs, kw), List.of());
+
+        Alias shadowedProtocol = new Alias(SRC, "protocol", new ToString(SRC, protocol, null));
+        Eval shadowedEval = new Eval(SRC, leaf, List.of(shadowedProtocol));
+        SemiJoin protocolJoin = semiJoin(shadowedEval, shadowedProtocol.toAttribute());
+        Literal lit06 = new Literal(SRC, new BytesRef("06"), DataType.KEYWORD);
+        Literal lit17 = new Literal(SRC, new BytesRef("17"), DataType.KEYWORD);
+        LogicalPlan prunedProtocol = attach(
+            protocolJoin.left(),
+            SourcePruningWalker.walk(protocolJoin, 0, List.of(lit06, lit17), FilterExpressionInverter.production())
+        );
+        assertThat(
+            ((TestPrunableLeaf) ((Eval) prunedProtocol).child()).conditions,
+            contains(new In(SRC, protocol, List.of(new Literal(SRC, 17, DataType.INTEGER))))
+        );
+        assertThat(SourcePruningWalker.walk(protocolJoin, 0, List.of(lit06), FilterExpressionInverter.production()), is(WalkResult.EMPTY));
+
+        Alias dtAlias = new Alias(SRC, "dt", new ToDatetime(SRC, new ToLong(SRC, protocol), null));
+        Eval computedEval = new Eval(SRC, leaf, List.of(dtAlias));
+        SemiJoin dtJoin = semiJoin(computedEval, dtAlias.toAttribute());
+        LogicalPlan prunedDt = attach(
+            dtJoin.left(),
+            SourcePruningWalker.walk(
+                dtJoin,
+                0,
+                List.of(new Literal(SRC, (long) Integer.MAX_VALUE + 1L, DataType.DATETIME), new Literal(SRC, 1_000L, DataType.DATETIME)),
+                FilterExpressionInverter.production()
+            )
+        );
+        assertThat(
+            ((TestPrunableLeaf) ((Eval) prunedDt).child()).conditions,
+            contains(new In(SRC, protocol, List.of(new Literal(SRC, 1_000, DataType.INTEGER))))
+        );
+
+        Alias badToInt = new Alias(SRC, "bad_i", new ToInteger(SRC, rawTs));
+        Alias badParse = new Alias(SRC, "bad_l", new ToLong(SRC, kw));
+        Eval declinedEval = new Eval(SRC, leaf, List.of(badToInt, badParse));
+        assertThat(
+            SourcePruningWalker.walk(
+                semiJoin(declinedEval, badToInt.toAttribute()),
+                0,
+                List.of(new Literal(SRC, 1, DataType.INTEGER)),
+                FilterExpressionInverter.production()
+            ),
+            instanceOf(WalkResult.Unsupported.class)
+        );
+        assertThat(
+            SourcePruningWalker.walk(
+                semiJoin(declinedEval, badParse.toAttribute()),
+                0,
+                List.of(longLit(1L)),
+                FilterExpressionInverter.production()
+            ),
+            instanceOf(WalkResult.Unsupported.class)
         );
     }
 }

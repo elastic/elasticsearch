@@ -69,8 +69,16 @@ public record FormatVersion(int version) {
      */
     public static final FormatVersion VERSION_NO_NULL_SLOTS = new FormatVersion(3);
 
-    // NOTE: upstream main already holds version 4 (VERSION_MEMBERSHIP_FILTER) and this branch predates it. This is numbered
-    // to follow it, so the rebase has nothing to renumber in the format.
+    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
+    public static final long UNKNOWN_LENGTH = -1;
+
+    /**
+     * A dictionary column's metadata records, after its escape ranks, whether the Bloom filters of its escaped values are
+     * in the skip index, and where. A column with escapes may then keep the bounds of its ordinals, which an older reader
+     * would take to hold no escape. Membership filters on plain chunks are written at this version too. {@link #BASELINE}
+     * and {@link #VERSION_SKIP_INDEX_PLAIN} metadata have none of this.
+     */
+    public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
     /**
      * A string column's summary records whether its counts add up to the non-null values it was taken over, which is what
@@ -78,9 +86,6 @@ public record FormatVersion(int version) {
      * a summary read from it is reported as not proven.
      */
     public static final FormatVersion VERSION_SUMMARY_COUNTS_EVERY_VALUE = new FormatVersion(5);
-
-    /** The length a reader reports for a part whose length the metadata of its format version does not record. */
-    public static final long UNKNOWN_LENGTH = -1;
 
     /** The layout a new segment is written in. */
     public static final FormatVersion CURRENT = VERSION_SUMMARY_COUNTS_EVERY_VALUE;

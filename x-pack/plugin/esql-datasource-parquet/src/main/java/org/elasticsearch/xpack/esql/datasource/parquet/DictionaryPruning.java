@@ -23,7 +23,6 @@ import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
-import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.logging.LogManager;
@@ -193,7 +192,7 @@ final class DictionaryPruning {
                 if (valueIsPresent(meta, value) == false) {
                     return Decision.MIGHT;
                 }
-                if (mayOmitNaN(meta)) {
+                if (NonNullableMinMax.mayOmitNaN(meta)) {
                     return Decision.probe(meta.getPath().toDotString(), notEq);
                 }
                 return Decision.DROP;
@@ -447,7 +446,7 @@ final class DictionaryPruning {
         private static boolean exactMinMax(ColumnChunkMetaData meta) {
             return switch (meta.getPrimitiveType().getPrimitiveTypeName()) {
                 case BOOLEAN, INT32, INT64, FLOAT, DOUBLE -> true;
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta);
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta);
                 case BINARY, INT96 -> false;
             };
         }
@@ -479,18 +478,12 @@ final class DictionaryPruning {
             return stats == null || stats.isNumNullsSet() == false || stats.getNumNulls() > 0;
         }
 
-        /** Float, double, and float16 statistics do not include NaN in min/max. */
-        private static boolean mayOmitNaN(ColumnChunkMetaData meta) {
-            PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
-            return type == PrimitiveTypeName.FLOAT || type == PrimitiveTypeName.DOUBLE || float16(meta);
-        }
-
         private static boolean nanLiteral(ColumnChunkMetaData meta, Object value) {
             PrimitiveTypeName type = meta.getPrimitiveType().getPrimitiveTypeName();
             return switch (type) {
                 case FLOAT -> value instanceof Float f && Float.isNaN(f);
                 case DOUBLE -> value instanceof Double d && Double.isNaN(d);
-                case FIXED_LEN_BYTE_ARRAY -> float16(meta)
+                case FIXED_LEN_BYTE_ARRAY -> NonNullableMinMax.float16(meta)
                     && value instanceof Binary binary
                     && binary.length() == 2
                     && org.apache.parquet.schema.Float16.isNaN(binary.get2BytesLittleEndian());
@@ -505,10 +498,6 @@ final class DictionaryPruning {
                 }
             }
             return false;
-        }
-
-        private static boolean float16(ColumnChunkMetaData meta) {
-            return meta.getPrimitiveType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
         }
 
         private static boolean containsNull(Set<?> values) {

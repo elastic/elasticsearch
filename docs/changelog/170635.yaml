@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170619
+pr: 170635
+summary: Fix NPE fetching `_slice_key` via `fields` on slice-enabled indices
+type: bug

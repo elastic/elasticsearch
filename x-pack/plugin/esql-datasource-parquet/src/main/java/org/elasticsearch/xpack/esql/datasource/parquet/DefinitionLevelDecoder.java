@@ -14,9 +14,10 @@ import java.nio.ByteOrder;
 
 /**
  * Bulk decoder for Parquet definition levels, producing a {@link WordMask} of null positions
- * for nullable flat columns. Implements the Parquet RLE/BitPacked hybrid format directly so
+ * for nullable columns. Implements the Parquet RLE/BitPacked hybrid format directly so
  * runs of all-null or all-present values can be applied to the output bitmask in O(1) per run
- * instead of O(N) per value.
+ * instead of O(N) per value. With a threshold it marks the levels below that one instead, also of repetition levels, which have
+ * the same format. With the four-argument {@code init} it also refuses a level above the maximum.
  *
  * <p>For non-nullable columns ({@code maxDefLevel == 0}), no def-level section exists in the
  * page and all operations are no-ops.
@@ -29,7 +30,9 @@ import java.nio.ByteOrder;
 final class DefinitionLevelDecoder {
 
     private boolean nonNullable;
-    private int maxDefLevel;
+    private int threshold;
+    /** A level above this one fails the read. */
+    private int largestLevel;
     private int bitWidth;
     private ByteBuffer in;
 
@@ -39,7 +42,7 @@ final class DefinitionLevelDecoder {
     private int rleValue;
     private byte[] packedBytes;
     private int packedByteOffset;
-    private int packedRemaining;
+    private long packedRemaining;
     // Decoded values for the currently-loaded bit-packed group (only used when bitWidth > 1).
     private final int[] groupValues = new int[8];
     private int groupNext = 8;
@@ -47,19 +50,37 @@ final class DefinitionLevelDecoder {
     DefinitionLevelDecoder() {}
 
     void init(ByteBuffer defLevelBytes, int maxDefLevel, boolean hasLengthPrefix) {
-        this.maxDefLevel = maxDefLevel;
+        init(defLevelBytes, maxDefLevel, maxDefLevel, hasLengthPrefix);
+        // Any level from the maximum on is a value here.
+        this.largestLevel = Integer.MAX_VALUE;
+    }
+
+    /**
+     * As above, but takes for null the levels below {@code threshold} instead of those below the maximum.
+     * Repetition levels have the same encoding: below 1 are the values that start a row.
+     * {@link #readBatch} and {@link #skip} refuse a level above the maximum.
+     *
+     * @param threshold from 1 to {@code maxDefLevel}
+     */
+    void init(ByteBuffer defLevelBytes, int maxDefLevel, int threshold, boolean hasLengthPrefix) {
+        this.threshold = threshold;
+        this.largestLevel = maxDefLevel;
         if (maxDefLevel <= 0) {
             this.nonNullable = true;
             this.in = null;
             return;
         }
         this.nonNullable = false;
+        assert threshold >= 1 && threshold <= maxDefLevel : threshold;
         this.bitWidth = 32 - Integer.numberOfLeadingZeros(maxDefLevel);
         ByteBuffer source = defLevelBytes.duplicate().order(ByteOrder.LITTLE_ENDIAN);
         if (hasLengthPrefix) {
+            if (source.remaining() < Integer.BYTES) {
+                throw new IllegalArgumentException("Truncated level payload");
+            }
             int payloadLen = source.getInt();
-            if (source.remaining() < payloadLen) {
-                throw new IllegalArgumentException("Truncated definition level payload");
+            if (payloadLen < 0 || source.remaining() < payloadLen) {
+                throw new IllegalArgumentException("Truncated level payload");
             }
             ByteBuffer payload = source.slice().order(ByteOrder.LITTLE_ENDIAN);
             payload.limit(payloadLen);
@@ -73,6 +94,11 @@ final class DefinitionLevelDecoder {
         this.packedRemaining = 0;
         this.packedByteOffset = 0;
         this.groupNext = 8;
+    }
+
+    /** How many bytes of levels are left to decode, which is the most that the copy of one run can take. */
+    int bytesLeft() {
+        return in == null ? 0 : in.remaining();
     }
 
     /**
@@ -95,7 +121,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - produced);
-                if (rleValue < maxDefLevel) {
+                if (rleValue < threshold) {
                     nulls.setRange(offset + produced, offset + produced + take);
                     nullCount += take;
                 }
@@ -106,7 +132,7 @@ final class DefinitionLevelDecoder {
                     startNextRun();
                     continue;
                 }
-                int take = Math.min(packedRemaining, count - produced);
+                int take = (int) Math.min(packedRemaining, count - produced);
                 nullCount += unpackInto(nulls, offset + produced, take);
                 produced += take;
             }
@@ -131,7 +157,7 @@ final class DefinitionLevelDecoder {
                     continue;
                 }
                 int take = Math.min(rleLeft, count - skipped);
-                if (rleValue < maxDefLevel) {
+                if (rleValue < threshold) {
                     nullCount += take;
                 }
                 skipped += take;
@@ -141,7 +167,7 @@ final class DefinitionLevelDecoder {
                     startNextRun();
                     continue;
                 }
-                int take = Math.min(packedRemaining, count - skipped);
+                int take = (int) Math.min(packedRemaining, count - skipped);
                 nullCount += skipPackedNulls(take);
                 skipped += take;
             }
@@ -237,8 +263,13 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
+            if (largestLevel != Integer.MAX_VALUE) {
+                for (int i = 0; i < inGroup; i++) {
+                    checkLevel(groupValues[groupNext + i]);
+                }
+            }
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < maxDefLevel) {
+                if (groupValues[groupNext + i] < threshold) {
                     mask.set(outOffset + i);
                     nullCount++;
                 }
@@ -299,8 +330,13 @@ final class DefinitionLevelDecoder {
                 loadPackedGroup();
             }
             int inGroup = Math.min(8 - groupNext, remaining);
+            if (largestLevel != Integer.MAX_VALUE) {
+                for (int i = 0; i < inGroup; i++) {
+                    checkLevel(groupValues[groupNext + i]);
+                }
+            }
             for (int i = 0; i < inGroup; i++) {
-                if (groupValues[groupNext + i] < maxDefLevel) {
+                if (groupValues[groupNext + i] < threshold) {
                     nullCount++;
                 }
             }
@@ -313,23 +349,25 @@ final class DefinitionLevelDecoder {
 
     private void startNextRun() {
         if (in.hasRemaining() == false) {
-            throw new IllegalArgumentException("Truncated definition level stream");
+            throw new IllegalArgumentException("Truncated level stream");
         }
         int header = readUnsignedVarInt();
         if ((header & 1) == 0) {
             rleMode = true;
             rleLeft = header >>> 1;
             rleValue = readIntLittleEndianPadded();
+            checkLevel(rleValue);
             packedRemaining = 0;
             groupNext = 8;
         } else {
             rleMode = false;
             int numGroups = header >>> 1;
-            packedRemaining = numGroups * 8;
-            int byteLen = numGroups * bitWidth;
-            if (in.remaining() < byteLen) {
-                throw new IllegalArgumentException("Truncated bit-packed definition level data");
+            // As longs: a corrupt header can say more groups than an int can count levels or bytes for.
+            if ((long) numGroups * bitWidth > in.remaining()) {
+                throw new IllegalArgumentException("Truncated bit-packed level data");
             }
+            packedRemaining = (long) numGroups * 8;
+            int byteLen = numGroups * bitWidth;
             if (packedBytes == null || packedBytes.length < byteLen) {
                 packedBytes = UninitializedArrays.newByteArray(byteLen);
             }
@@ -337,6 +375,12 @@ final class DefinitionLevelDecoder {
             packedByteOffset = 0;
             groupNext = 8;
             rleLeft = 0;
+        }
+    }
+
+    private void checkLevel(int level) {
+        if (level > largestLevel) {
+            throw new IllegalArgumentException("level [" + level + "] is outside [0, " + largestLevel + "]");
         }
     }
 
@@ -353,7 +397,7 @@ final class DefinitionLevelDecoder {
         int result = 0;
         while (true) {
             if (in.hasRemaining() == false) {
-                throw new IllegalArgumentException("Truncated varint in definition level stream");
+                throw new IllegalArgumentException("Truncated varint in level stream");
             }
             int b = in.get() & 0xFF;
             result |= (b & 0x7F) << shift;
@@ -362,7 +406,7 @@ final class DefinitionLevelDecoder {
             }
             shift += 7;
             if (shift > 35) {
-                throw new IllegalArgumentException("Varint overflow in definition level stream");
+                throw new IllegalArgumentException("Varint overflow in level stream");
             }
         }
     }
@@ -383,7 +427,7 @@ final class DefinitionLevelDecoder {
             return 0;
         }
         if (in.remaining() < n) {
-            throw new IllegalArgumentException("Truncated padded definition level value");
+            throw new IllegalArgumentException("Truncated padded level value");
         }
         int v = 0;
         for (int i = 0; i < n; i++) {

@@ -57,8 +57,8 @@ public class FilterExpressionInverterTests extends ESTestCase {
         assertThat(bareOutcome, instanceOf(InversionOutcome.Sound.class));
         assertThat(((InversionOutcome.Sound) bareOutcome).attribute(), is(col));
 
-        Mul computed = new Mul(SRC, col, new Literal(SRC, 1000L, DataType.LONG));
-        assertThat(FilterExpressionInverter.production().invert(computed, vs), instanceOf(InversionOutcome.Unsupported.class));
+        Expression unsupported = new Add(SRC, col, new Literal(SRC, 1000L, DataType.LONG), null);
+        assertThat(FilterExpressionInverter.production().invert(unsupported, vs), instanceOf(InversionOutcome.Unsupported.class));
     }
 
     public void testCompositeChainWithTypedIntermediateBounds() {

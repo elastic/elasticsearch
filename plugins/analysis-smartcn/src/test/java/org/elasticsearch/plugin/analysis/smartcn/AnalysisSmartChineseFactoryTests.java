@@ -34,7 +34,7 @@ public class AnalysisSmartChineseFactoryTests extends AnalysisFactoryTestCase {
             settings().affects("stopwords", List.of("foo"))
                 .affects("ignore_case", "true")
                 .affects("remove_trailing", "false")
-                // ignore_case leaves the implicit default list case-sensitive; the same list named explicitly is not.
+                // ignore_case only applies to the default list when it is named explicitly, so the implicit default keys apart.
                 .alsoWith(settings(Map.of("ignore_case", "true")).affects("stopwords", "_smartcn_")),
             "smartcn_word",
             alwaysShares()

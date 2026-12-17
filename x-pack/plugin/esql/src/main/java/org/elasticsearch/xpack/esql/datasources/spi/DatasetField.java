@@ -125,25 +125,29 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
     }
 
     /**
-     * Returns this field with only the leaves that {@code keep} accepts. {@code keep} sees each leaf's path as
-     * {@link #leaves()} gives it, such as {@code _element.meta.code}. A struct stays only when a leaf below it stays; its
-     * own path is never tested. A list or a map below this field is one leaf, kept whole or dropped. When this field is a
-     * list, its element always stays, even with no leaf left.
+     * Returns this list of structs with only the child fields that {@code keep} accepts, and any other field unchanged.
+     * {@code keep} sees each child's path as {@link #childFields()} gives it, such as {@code meta.code}. A struct below
+     * the element stays only when a child below it stays; its own path is never tested. A list or a map below the element
+     * is one child, kept whole or dropped. The element always stays, even with no child left.
      */
-    public DatasetField pruneLeaves(Predicate<String> keep) {
-        return prune("", keep);
+    public DatasetField withChildFields(Predicate<String> keep) {
+        if (isListOfStructs() == false) {
+            return this;
+        }
+        DatasetField element = element();
+        return new DatasetField(name, kind, dataType, nullable, Map.of(element.name(), element.keepBelow("", keep)));
     }
 
-    private DatasetField prune(String prefix, Predicate<String> keep) {
+    private DatasetField keepBelow(String prefix, Predicate<String> keep) {
         Map<String, DatasetField> kept = new HashMap<>();
         for (DatasetField child : children.values()) {
             String path = prefix + child.name();
             if (child.kind == Kind.STRUCT) {
-                DatasetField narrowed = child.prune(path + ".", keep);
-                if (narrowed.children.isEmpty() == false || kind == Kind.LIST) {
+                DatasetField narrowed = child.keepBelow(path + ".", keep);
+                if (narrowed.children.isEmpty() == false) {
                     kept.put(child.name(), narrowed);
                 }
-            } else if (kind == Kind.LIST || keep.test(path)) {
+            } else if (keep.test(path)) {
                 kept.put(child.name(), child);
             }
         }

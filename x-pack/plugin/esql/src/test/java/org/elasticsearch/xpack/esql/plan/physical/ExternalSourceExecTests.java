@@ -181,7 +181,7 @@ public class ExternalSourceExecTests extends ESTestCase {
             List<DatasetField> copied = copy.apply(scan).expandedColumns();
             if (name.equals("withAttributes")) {
                 // The copy drops the items.qty column, so the element loses qty
-                assertEquals(name, List.of(ITEMS.pruneLeaves(path -> false)), copied);
+                assertEquals(name, List.of(ITEMS.withChildFields(path -> false)), copied);
             } else {
                 assertEquals(name, List.of(ITEMS), copied);
             }
@@ -202,7 +202,7 @@ public class ExternalSourceExecTests extends ESTestCase {
         PhysicalPlan rebuilt = scan.transformPropertiesOnly(Object.class, property -> scan.output().equals(property) ? idOnly : property);
         ExternalSourceExec narrowed = (ExternalSourceExec) rebuilt;
         assertEquals(idOnly, narrowed.output());
-        assertEquals(List.of(ITEMS.pruneLeaves(path -> false)), narrowed.expandedColumns());
+        assertEquals(List.of(ITEMS.withChildFields(path -> false)), narrowed.expandedColumns());
     }
 
     /**
@@ -330,9 +330,9 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertThat(expanding.nodeString(), containsString("[expand=tags][expand=items]"));
 
         ExternalSourceExec withoutQty = expanding.withAttributes(List.of(field("id", DataType.LONG), field("tags.code", DataType.KEYWORD)));
-        assertEquals(List.of(TAGS, ITEMS.pruneLeaves(path -> false)), withoutQty.expandedColumns());
+        assertEquals(List.of(TAGS, ITEMS.withChildFields(path -> false)), withoutQty.expandedColumns());
         ExternalSourceExec withoutCode = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
-        assertEquals(List.of(TAGS.pruneLeaves(path -> false), ITEMS), withoutCode.expandedColumns());
+        assertEquals(List.of(TAGS.withChildFields(path -> false), ITEMS), withoutCode.expandedColumns());
     }
 
     /**

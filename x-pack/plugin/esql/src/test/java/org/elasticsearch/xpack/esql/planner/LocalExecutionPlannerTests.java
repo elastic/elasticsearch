@@ -570,7 +570,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testScanNarrowedToNoElementFieldStillPassesTheColumn() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(capturingRegistry(captured));
-        DatasetField noField = ITEMS.pruneLeaves(path -> false);
+        DatasetField noField = ITEMS.withChildFields(path -> false);
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
             "s3://test-bucket/f.parquet",
@@ -684,7 +684,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(numericThreshold(testPlanner, ascTopN(narrowed.withExpandedColumns(List.of(ITEMS)), qty, 10)), nullValue());
         assertThat(numericThreshold(testPlanner, ascTopN(narrowed, qty, 10)), notNullValue());
         ExternalSourceExec onId = externalParquetSource(List.of(id, rowPosition), splits).withExpandedColumns(
-            List.of(ITEMS.pruneLeaves(path -> false))
+            List.of(ITEMS.withChildFields(path -> false))
         );
         assertThat(numericThreshold(testPlanner, ascTopN(onId, id, 10)), notNullValue());
     }

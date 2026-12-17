@@ -247,10 +247,16 @@ public class ParquetListExpandTests extends ESTestCase {
         byte[] file = write("standard", rows, 5, 5, i -> "c");
         List<String> perRow = List.of("c,1", "c,null", "c,2");
         List<String> expected = Collections.nCopies(20, perRow).stream().flatMap(List::stream).toList();
-        FormatReader reader = reader(X).withPruningConditions(List.of())
-            .withDeclaredTypeColumns(Set.of())
-            .withReadConfig("config")
-            .withBlockFactory(blockFactory);
+        ParquetFormatReader base = reader(X);
+        Expression all = new GreaterThanOrEqual(Source.EMPTY, id(), new Literal(Source.EMPTY, 0, DataType.INTEGER), null);
+        // Each of these makes a copy; a setting that returned the same reader would show nothing.
+        FormatReader pruning = base.withPruningConditions(List.of(all));
+        assertNotSame(base, pruning);
+        FormatReader declared = pruning.withDeclaredTypeColumns(Set.of("code"));
+        assertNotSame(pruning, declared);
+        FormatReader reader = declared.withReadConfig("config")
+            .withBlockFactory(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(breaker).build());
+        assertNotSame(declared, reader);
         assertEquals(expected, read(reader, storage(file), context(List.of("code", "items.x"), 7)));
     }
 
@@ -794,6 +800,8 @@ public class ParquetListExpandTests extends ESTestCase {
                 );
                 Exception e = expectThrows(Exception.class, () -> drain(reader(X, S).readRange(storage(file), ctx)));
                 assertThat(ExceptionsHelper.stackTrace(e), containsString("have different numbers of elements in row [78]"));
+                // The row is counted in the file; the row group among those this read covers, as for a list column.
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("row group [" + (start == 0 ? 2 : 1) + "]: "));
             }
         }
     }
@@ -1068,8 +1076,14 @@ public class ParquetListExpandTests extends ESTestCase {
             null
         );
         FormatReader reader = reader(X).withPushedFilter(new ParquetPushedExpressions(List.of(condition)));
-        List<String> expected = List.of("0,0", "1,1", "2,2");
-        assertEquals(expected, read(reader, storage(file), context(List.of("items.x", "items.meta.flag"), 4)));
+        // The column of the condition is read beside the projection.
+        assertEquals(List.of("0,0", "1,1", "2,2"), read(reader, storage(file), context(List.of("items.x"), 4)));
+        // It can be filtered on, but not read: by its name it is below the list, and the request does not hold it.
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> reader.read(storage(file), context(List.of("items.x", "items.meta.flag"), 4))
+        );
+        assertEquals("[items.meta.flag] is a field of [items], which is expanded, and is not one of the fields to read", e.getMessage());
 
         // A file without that column: it is missing, as any column can be, and is no child of the list.
         String without =
@@ -1080,8 +1094,30 @@ public class ParquetListExpandTests extends ESTestCase {
             10,
             (g, i) -> g.addGroup("items").addGroup("list").addGroup("element").add("x", (long) i)
         );
-        List<String> nulls = IntStream.range(0, 10).mapToObj(i -> i + ",null").toList();
-        assertEquals(nulls, read(reader, storage(lacking), context(List.of("items.x", "items.meta.flag"), 4)));
+        List<String> all = IntStream.range(0, 10).mapToObj(Integer::toString).toList();
+        assertEquals(all, read(reader, storage(lacking), context(List.of("items.x"), 4)));
+    }
+
+    /**
+     * A projected field of the element that the request leaves out is refused: it is not read as null, and not as a column of
+     * the file that happens to have its name.
+     */
+    public void testFieldOfTheElementThatIsNotRequestedIsRefused() throws IOException {
+        String message = "[items.s] is a field of [items], which is expanded, and is not one of the fields to read";
+        byte[] standard = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        String schema = "message m { optional int64 items.s; optional group items (LIST) { repeated group list { "
+            + "optional group element { optional int64 x; optional int64 s; } } } }";
+        byte[] twin = writeSchema(schema, 10, 10, (g, i) -> {
+            g.add("items.s", 1000L);
+            g.addGroup("items").addGroup("list").addGroup("element").append("x", (long) i).append("s", 1L);
+        });
+        for (byte[] file : List.of(standard, twin)) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> reader(X).read(storage(file), context(List.of("items.x", "items.s"), 4))
+            );
+            assertEquals(message, e.getMessage());
+        }
     }
 
     /** A condition on a child must not be decided by the statistics of a top-level column that has the child's name. */
@@ -1130,22 +1166,6 @@ public class ParquetListExpandTests extends ESTestCase {
             .filter(f -> f.name().equals("items"))
             .findFirst()
             .orElseThrow();
-    }
-
-    /** A field of the element that the read names but the request does not produce reads as null, once per element. */
-    public void testFieldOfTheElementThatIsNotRequestedReadsAsNull() throws IOException {
-        List<List<Elem>> rows = randomRows(40, true);
-        byte[] file = write(randomFrom(ENCODINGS), rows, 10, 20, i -> "c" + i);
-        List<DatasetField> schema = List.of(
-            DatasetField.value("id", DataType.INTEGER, true),
-            DatasetField.value("items.x", DataType.LONG, true),
-            DatasetField.value("items.s", DataType.UNSUPPORTED, true)
-        );
-        List<String> columns = List.of("id", "items.x", "items.s");
-        List<String> expected = expected(rows, List.of("id", "items.x"), i -> true).stream().map(r -> r + ",null").toList();
-        FormatReadContext ctx = contextBuilder(columns, 7).readSchema(schema).build();
-        assertEquals(expected, read(reader(X), storage(file), ctx));
-        assertEquals(List.of(), warnings);
     }
 
     private ParquetFormatReader reader(DatasetField... children) {

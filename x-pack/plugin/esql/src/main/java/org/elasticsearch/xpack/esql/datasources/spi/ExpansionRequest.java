@@ -118,7 +118,11 @@ public final class ExpansionRequest {
         return allChildren;
     }
 
-    /** Whether {@code name} is a list of the chain or a child to read, which only an expanding read can produce. */
+    /**
+     * Whether {@code name} is a list of the chain or a child to read, which only an expanding read can produce. Narrower than
+     * {@link #covers}: a name that one covers and this does not produce is a field of an element that was not asked for, which
+     * a read refuses.
+     */
     public boolean produces(String name) {
         for (ExpansionRequest step = this; step != null; step = step.inner) {
             if (name.equals(step.column)) {

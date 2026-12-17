@@ -304,12 +304,12 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
 
         lastMetrics = null;
         var subscriber = new StreamQueryTestUtils.CountingStreamSubscriber();
-        var stream = StreamQueryTestUtils.executeStreamRequest(
+        StreamQueryTestUtils.executeStreamRequest(
             client(),
             syncEsqlQueryRequest("FROM profile_cost_stream_ds | LIMIT 200").profile(true),
             subscriber
         );
-        var footer = stream.publisher().footer();
+        var footer = subscriber.footer;
         assertThat(footer.profile(), notNullValue());
         Map<String, Object> footerMap;
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {

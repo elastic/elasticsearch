@@ -56,8 +56,7 @@ final class SortedSeparatorsSkip implements PlainSkipKind {
     }
 
     @Override
-    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options)
-        throws IOException {
+    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException {
         return new SortedSeparatorsWriter(directory, context, dataName, numValues);
     }
 

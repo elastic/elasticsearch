@@ -229,8 +229,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
                     dir,
                     IOContext.DEFAULT,
                     "unordered",
-                    values.size(),
-                    StringColumnOptions.DEFAULT
+                    values.size()
                 );
                 for (int slot = 0; slot < values.size(); slot++) {
                     writer.add(slot, slot, slot / 2, new BytesRef(values.get(slot)), false);
@@ -244,13 +243,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
 
     public void testTheStagedFilesAreRemovedWhenTheWriterIsClosedUnfinished() throws IOException {
         try (Directory dir = newDirectory()) {
-            final PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
-                dir,
-                IOContext.DEFAULT,
-                "unfinished",
-                4,
-                StringColumnOptions.DEFAULT
-            );
+            final PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "unfinished", 4);
             writer.add(0, 0, 0, new BytesRef("a"), false);
             writer.close();
             assertNoStagedFiles(dir);
@@ -259,38 +252,16 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
 
     public void testASlotOutOfSequenceIsRejected() throws IOException {
         try (Directory dir = newDirectory()) {
-            try (
-                PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
-                    dir,
-                    IOContext.DEFAULT,
-                    "sequence",
-                    4,
-                    StringColumnOptions.DEFAULT
-                )
-            ) {
+            try (PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "sequence", 4)) {
                 writer.add(0, 0, 0, new BytesRef("a"), false);
                 expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 0, new BytesRef("b"), false));
             }
-            try (
-                PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
-                    dir,
-                    IOContext.DEFAULT,
-                    "chunks",
-                    4,
-                    StringColumnOptions.DEFAULT
-                )
-            ) {
+            try (PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "chunks", 4)) {
                 writer.add(0, 0, 3, new BytesRef("a"), false);
                 expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
             }
             try (
-                PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
-                    dir,
-                    IOContext.DEFAULT,
-                    "short",
-                    4,
-                    StringColumnOptions.DEFAULT
-                );
+                PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "short", 4);
                 IndexOutput skipIndex = dir.createOutput("skip", IOContext.DEFAULT)
             ) {
                 writer.add(0, 0, 0, new BytesRef("a"), false);
@@ -302,13 +273,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
 
     public void testAColumnOfNullsGetsNoRegion() throws IOException {
         try (Directory dir = newDirectory(); IndexOutput skipIndex = dir.createOutput("skip", IOContext.DEFAULT)) {
-            final PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(
-                dir,
-                IOContext.DEFAULT,
-                "nulls",
-                3,
-                StringColumnOptions.DEFAULT
-            );
+            final PlainSkipKind.Writer writer = SortedSeparatorsSkip.INSTANCE.newWriter(dir, IOContext.DEFAULT, "nulls", 3);
             for (int slot = 0; slot < 3; slot++) {
                 writer.add(slot, slot, 0, null, false);
             }
@@ -438,8 +403,7 @@ public class SortedSeparatorsSkipTests extends ESTestCase {
                             dir,
                             IOContext.DEFAULT,
                             "repeats" + flagged,
-                            values.size(),
-                            StringColumnOptions.DEFAULT
+                            values.size()
                         );
                         for (int slot = 0; slot < values.size(); slot++) {
                             final boolean repeat = flagged == 1 && slot > 0 && values.get(slot).equals(values.get(slot - 1));

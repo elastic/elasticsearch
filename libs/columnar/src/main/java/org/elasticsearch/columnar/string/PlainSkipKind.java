@@ -28,13 +28,13 @@ import java.io.IOException;
  */
 interface PlainSkipKind {
 
-    /**
-     * The id recorded in column metadata. Zero is reserved for a column that records nothing.
-     */
+    /** The id recorded in column metadata. Zero is reserved for a column that has no region. */
     byte id();
 
-    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options)
-        throws IOException;
+    /** A writer of the region of a column of {@code numValues} slots, or of {@link #UNKNOWN_VALUES} when not known yet. */
+    Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) throws IOException;
+
+    long UNKNOWN_VALUES = -1L;
 
     Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException;
 
@@ -49,8 +49,15 @@ interface PlainSkipKind {
         return switch (id) {
             case SortedSeparatorsSkip.ID -> SortedSeparatorsSkip.INSTANCE;
             case ChunkRangeSkip.ID -> ChunkRangeSkip.INSTANCE;
+            case BloomSkip.ID -> BloomSkip.INSTANCE;
+            case BloomSkip.ESCAPES_ID -> BloomSkip.ESCAPES;
             default -> throw new IllegalArgumentException("unknown plain skip kind [" + id + "]");
         };
+    }
+
+    /** The kind a column that asks for a skip region is written with. */
+    static PlainSkipKind forWriting() {
+        return SortedSeparatorsSkip.INSTANCE;
     }
 
     /** Takes the slots of a column in order, then appends the region they describe to the skip-index file. */
@@ -71,15 +78,15 @@ interface PlainSkipKind {
         /** Whether the values taken so far are in ascending order. */
         boolean ascending();
 
-        /**
-         * Appends the region to {@code skipIndex} and returns where it went. Returns null if the column records
-         * nothing.
-         */
+        /** Appends the region to {@code skipIndex} and returns where it went, or null if there is no region. */
         StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException;
     }
 
     /** Reads a region. An instance follows one query and is not shared. */
     interface Reader {
+
+        /** Entries one {@link #mayMatchInDocs} looks at before it answers "maybe". */
+        int MAX_ENTRIES_PROBED = 64;
 
         int entryCount();
 
@@ -98,6 +105,38 @@ interface PlainSkipKind {
 
         /** Whether the region proves that every value of every slot {@code entry} owns matches {@code query}. */
         boolean includes(int entry, PlainSkipQuery query) throws IOException;
+
+        /** Whether the region can rule out any entry for {@code query}; when it cannot, the caller need not ask. */
+        default boolean mayExclude(PlainSkipQuery query) {
+            return true;
+        }
+
+        /**
+         * Whether a slot of a document from {@code fromDoc} to {@code toDoc}, both included, may match {@code query}. An
+         * entry is taken to reach from its first document to the first document of the next one, which can only add
+         * entries to the answer. Past {@link #MAX_ENTRIES_PROBED} entries it answers "maybe", so a wide span stays cheap.
+         */
+        default boolean mayMatchInDocs(int fromDoc, int toDoc, PlainSkipQuery query) throws IOException {
+            final int entries = entryCount();
+            // The first entry that reaches fromDoc; first documents never fall.
+            int low = 0;
+            int high = entries - 1;
+            while (low < high) {
+                final int middle = (low + high) >>> 1;
+                if (firstDoc(middle + 1) >= fromDoc) {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            int probed = 0;
+            for (int entry = low; entry < entries && firstDoc(entry) <= toDoc; entry++) {
+                if (++probed > MAX_ENTRIES_PROBED || excludes(entry, query) == false) {
+                    return true;
+                }
+            }
+            return false;
+        }
 
         /** The first entry at or after {@code fromEntry} that {@code query} does not rule out, or {@link #entryCount()}. */
         int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException;

@@ -31,7 +31,6 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.util.TestUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
-import org.elasticsearch.columnar.string.AdaptivePlainSkip;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringBinaryPayload;
 import org.elasticsearch.columnar.string.StringColumnOptions;
@@ -316,8 +315,7 @@ public class PayloadColumnMergeTests extends ESTestCase {
             options.sizes(),
             options.singleValued(),
             options.enableSkipIndex(),
-            options.enablePlainSkipIndex(),
-            AdaptivePlainSkip.of(options.enableAdaptivePlainSkipIndex())
+            options.enablePlainSkipIndex()
         );
     }
 

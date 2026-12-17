@@ -89,7 +89,15 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
     }
 
     @Override
+    public boolean mayExclude(PlainSkipQuery query) {
+        return query.terms() == null;
+    }
+
+    @Override
     public boolean excludes(int entry, PlainSkipQuery query) throws IOException {
+        if (query.terms() != null) {
+            return false;
+        }
         final long at = position(entry);
         final byte flags = region.readByte(at + ChunkRangeSkip.FLAGS_FIELD);
         if (flags == ChunkRangeSkip.NO_VALUES) {

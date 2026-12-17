@@ -338,6 +338,36 @@ public enum StringData {
         }
     },
 
+    /** Random hex of one width, 16 bytes: a short key, so a chunk holds as many values as it can and a filter is at its largest. */
+    RANDOM_FIXED_WIDTH {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            for (int i = 0; i < count; i++) {
+                values[i] = bytes(String.format(java.util.Locale.ROOT, "%016x", random.nextLong()));
+            }
+            return values;
+        }
+    },
+
+    /** Random letters of 4 to 40 bytes, so no two values share a length for long and the length filter prunes little. */
+    RANDOM_VARIABLE_WIDTH {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            final StringBuilder builder = new StringBuilder(40);
+            for (int i = 0; i < count; i++) {
+                builder.setLength(0);
+                final int length = 4 + random.nextInt(37);
+                for (int c = 0; c < length; c++) {
+                    builder.append((char) ('a' + random.nextInt(26)));
+                }
+                values[i] = bytes(builder.toString());
+            }
+            return values;
+        }
+    },
+
     /** A trace id: entirely distinct, and long enough that the values dominate the column. */
     TRACE_ID {
         @Override

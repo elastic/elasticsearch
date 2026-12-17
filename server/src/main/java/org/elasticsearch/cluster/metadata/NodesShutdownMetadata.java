@@ -133,6 +133,17 @@ public class NodesShutdownMetadata implements Metadata.ClusterCustom {
     }
 
     /**
+     * Like {@link #isNodeMarkedForRemoval}, but false for a node that is being replaced.
+     */
+    public boolean isNodeRemovedWithoutReplacement(String nodeId) {
+        final var shutdown = get(nodeId);
+        return shutdown != null && switch (shutdown.getType()) {
+            case REMOVE, SIGTERM -> true;
+            case RESTART, REPLACE -> false;
+        };
+    }
+
+    /**
      * Add or update the shutdown metadata for a single node.
      * @param nodeShutdownMetadata The single node shutdown metadata to add or update.
      * @return A new {@link NodesShutdownMetadata} that reflects the updated value.

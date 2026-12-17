@@ -23,14 +23,23 @@ public class PlainSkipKindTests extends ESTestCase {
         assertSame(kind, PlainSkipKind.forId(kind.id()));
     }
 
-    public void testTheIdsOnDiskNeverChange() {
+    public void testEveryKindIsFoundByItsFrozenId() {
+        // These ids are on disk and are never reused.
         assertEquals(1, SortedSeparatorsSkip.ID);
-        assertEquals(2, ChunkRangeSkip.ID);
-        assertSame(ChunkRangeSkip.INSTANCE, PlainSkipKind.forId(ChunkRangeSkip.ID));
+        assertEquals(2, BloomSkip.ID);
+        assertEquals(3, BloomSkip.ESCAPES_ID);
+        assertEquals(4, ChunkRangeSkip.ID);
+        assertSame(SortedSeparatorsSkip.INSTANCE, PlainSkipKind.forId((byte) 1));
+        assertSame(BloomSkip.INSTANCE, PlainSkipKind.forId((byte) 2));
+        assertSame(BloomSkip.ESCAPES, PlainSkipKind.forId((byte) 3));
+        assertSame(ChunkRangeSkip.INSTANCE, PlainSkipKind.forId((byte) 4));
     }
 
     public void testAnUnknownIdIsRejected() {
-        final byte unknown = randomValueOtherThanMany(id -> id == SortedSeparatorsSkip.ID || id == ChunkRangeSkip.ID, () -> randomByte());
+        final byte unknown = randomValueOtherThanMany(
+            id -> id == SortedSeparatorsSkip.ID || id == BloomSkip.ID || id == BloomSkip.ESCAPES_ID || id == ChunkRangeSkip.ID,
+            () -> randomByte()
+        );
         final IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> PlainSkipKind.forId(unknown));
         assertEquals("unknown plain skip kind [" + unknown + "]", e.getMessage());
     }

@@ -15,6 +15,8 @@ import org.elasticsearch.columnar.ColumnarFieldTypeSelector;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipelineSelector;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
+import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -25,6 +27,30 @@ import org.elasticsearch.index.IndexVersions;
  * version. The per-field decision of which fields use the codec is made by the caller.
  */
 public final class ColumnarDocValuesFormatSelector {
+
+    /**
+     * Documents in a block window of an index written with the ColumNAR codec, a power of two. Columns end their
+     * chunks where a window starts, so a reader working through one window decompresses only its chunks.
+     */
+    public static final Setting<Integer> BLOCK_WINDOW_SIZE_SETTING = Setting.intSetting(
+        "index.columnar.block_window_size",
+        ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE,
+        ColumNARDocValuesFormat.MIN_BLOCK_WINDOW_SIZE,
+        value -> {
+            if (value > ColumNARDocValuesFormat.MAX_BLOCK_WINDOW_SIZE || Integer.bitCount(value) != 1) {
+                throw new IllegalArgumentException(
+                    "[index.columnar.block_window_size] must be a power of two no larger than ["
+                        + ColumNARDocValuesFormat.MAX_BLOCK_WINDOW_SIZE
+                        + "], got ["
+                        + value
+                        + "]"
+                );
+            }
+        },
+        Property.IndexScope,
+        Property.Final,
+        Property.ServerlessPublic
+    );
 
     private ColumnarDocValuesFormatSelector() {}
 
@@ -57,23 +83,28 @@ public final class ColumnarDocValuesFormatSelector {
             fieldTypes,
             ColumNARDocValuesFormat.DEFAULT_BLOCK_SIZE,
             stringOptions,
-            writeVersion(indexSettings.getIndexVersionCreated())
+            writeVersion(indexSettings.getIndexVersionCreated()),
+            indexSettings.getValue(BLOCK_WINDOW_SIZE_SETTING)
         );
     }
 
     /**
      * The layout new segments of an index are written in. An index created before
-     * {@link IndexVersions#COLUMNAR_PLAIN_CHUNK_RANGE_SKIP}, {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS},
-     * {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its
-     * nodes could all read when it was created, so a node that does not know the newer one never receives it. Every segment of
-     * an index is written in the one layout, so a merge never takes inputs of an older one.
+     * {@link IndexVersions#COLUMNAR_PLAIN_CHUNK_RANGE_SKIP}, {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER},
+     * {@link IndexVersions#COLUMNAR_NO_NULL_SLOTS}, {@link IndexVersions#COLUMNAR_VALUES_LENGTH}, or
+     * {@link IndexVersions#COLUMNAR_PLAIN_SKIP_INDEX}, keeps the layout its nodes could all read when it was created, so a node that
+     * does not know the newer one never receives it. Every segment of an index is written in the one layout, so a merge never takes
+     * inputs of an older one.
      *
      * <p>{@link IndexVersions#COLUMNAR_NO_NULL_SLOTS} comes after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, so an index
-     * written in {@link FormatVersion#VERSION_NO_NULL_SLOTS} has mappers that drop every null.
+     * written in {@link FormatVersion#VERSION_NO_NULL_SLOTS} or later has mappers that drop every null.
      */
     static FormatVersion writeVersion(final IndexVersion indexVersionCreated) {
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)) {
             return FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+        }
+        if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)) {
+            return FormatVersion.VERSION_MEMBERSHIP_FILTER;
         }
         if (indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_NO_NULL_SLOTS)) {
             return FormatVersion.VERSION_NO_NULL_SLOTS;

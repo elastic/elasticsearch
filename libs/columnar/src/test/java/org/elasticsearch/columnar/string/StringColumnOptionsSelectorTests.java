@@ -90,8 +90,7 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
             StringColumnOptions.DEFAULT_SIZES,
             singleValued,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-            AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
         );
 
         try (Directory dir = newDirectory()) {
@@ -126,8 +125,7 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 StringColumnOptions.DEFAULT_SIZES,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-                AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
             )
         );
         expectThrows(
@@ -139,8 +137,7 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 StringColumnOptions.DEFAULT_SIZES,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-                AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
             )
         );
         expectThrows(
@@ -152,8 +149,7 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 null,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
-                AdaptivePlainSkip.of(StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX)
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
             )
         );
     }

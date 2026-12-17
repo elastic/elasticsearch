@@ -200,7 +200,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
 
             /** The first layout version whose metadata can hold this skipper. */
             FormatVersion since() {
-                return kind == SortedSeparatorsSkip.ID ? FormatVersion.VERSION_SKIP_INDEX_PLAIN : FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+                return kind == ChunkRangeSkip.ID ? FormatVersion.VERSION_PLAIN_CHUNK_RANGES : FormatVersion.VERSION_SKIP_INDEX_PLAIN;
             }
 
             /** The bytes the region takes in the skip-index file. */
@@ -228,6 +228,10 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     );
                 }
                 return skipper;
+            }
+
+            static Skipper readFrom(DataInput in, long numValues) throws IOException {
+                return readRegion(in.readByte(), in, numValues);
             }
 
             private static Skipper readRegion(byte kind, DataInput in, long numValues) throws IOException {
@@ -339,6 +343,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         int escapeRankBlockSize,
         int dictionarySize,
         boolean valuesSorted,
+        Plain.Skipper escapeFilters,
         Summary summary
     ) implements StringColumnMetadata {
 
@@ -381,6 +386,30 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 escapeRankBlockSize,
                 dictionarySize,
                 valuesSorted,
+                escapeFilters,
+                summary
+            );
+        }
+
+        /** This column with the Bloom filters of its escaped values, which are at {@code escapeFilters}. */
+        Dictionary withEscapeFilters(Plain.Skipper escapeFilters) {
+            return new Dictionary(
+                iterator,
+                numDocsWithField,
+                numValues,
+                numNullSlots,
+                valueBytes,
+                minLength,
+                maxLength,
+                addressing,
+                dictionary,
+                ordinals,
+                escapes,
+                escapeRanks,
+                escapeRankBlockSize,
+                dictionarySize,
+                valuesSorted,
+                escapeFilters,
                 summary
             );
         }
@@ -394,6 +423,14 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             if (escapes.numValues() > 0) {
                 out.writeVInt(escapeRankBlockSize);
                 writeTable(out, escapeRanks);
+                if (formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)) {
+                    out.writeByte((byte) (escapeFilters == null ? 0 : 1));
+                    if (escapeFilters != null) {
+                        escapeFilters.writeTo(out);
+                    }
+                } else if (escapeFilters != null) {
+                    throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for escape filters");
+                }
             }
         }
     }
@@ -467,6 +504,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             escapeRankBlockSize,
             dictionarySize,
             valuesSorted,
+            null,
             null
         );
     }
@@ -498,6 +536,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 dictionary.ordinals().addSpans(spans);
                 if (dictionary.escapes() != null) {
                     dictionary.escapes().addSpans(spans);
+                }
+                if (dictionary.escapeFilters() != null) {
+                    spans.add(DiskSpans.File.SKIP, dictionary.escapeFilters().dataOffset(), dictionary.escapeFilters().regionLength());
                 }
                 spans.add(DiskSpans.File.NAVIGATION, dictionary.escapeRanks());
             }
@@ -603,6 +644,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final ValueStream.Metadata escapes = ValueStream.Metadata.readFrom(in, formatVersion);
                 final int escapeRankBlockSize = escapes.numValues() > 0 ? in.readVInt() : 0;
                 final MonotonicWriter.Table escapeRanks = escapes.numValues() > 0 ? readTable(in) : MonotonicWriter.Table.NONE;
+                final Plain.Skipper escapeFilters = escapes.numValues() > 0
+                    && formatVersion.onOrAfter(FormatVersion.VERSION_MEMBERSHIP_FILTER)
+                    && in.readByte() != 0 ? Plain.Skipper.readFrom(in, escapes.numValues()) : null;
                 yield dictionary(
                     iterator,
                     numDocsWithField,
@@ -619,7 +663,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                     escapeRankBlockSize,
                     dictionarySize,
                     valuesSorted
-                );
+                ).withEscapeFilters(escapeFilters);
             }
         };
         if (in.readByte() == 0) {

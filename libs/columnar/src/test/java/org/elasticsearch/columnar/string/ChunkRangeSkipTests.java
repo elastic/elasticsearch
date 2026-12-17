@@ -229,10 +229,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             column.values[slot] = repeated;
         }
         try (Directory directory = newDirectory()) {
-            final ChunkRangeWriter writer = new ChunkRangeWriter(
-                column.values.length,
-                StringColumnOptions.DEFAULT.withAdaptivePlainSkip(new AdaptivePlainSkip(true, boundBytes))
-            );
+            final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length, boundBytes);
             for (int slot = 0; slot < column.values.length; slot++) {
                 if (slot >= 4 && slot < 8) {
                     writer.addRepeat(slot, slot, column.chunkOfSlot[slot], repeated);
@@ -318,7 +315,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     public void testTheWriterRefusesSlotsOutOfOrderOrMissing() throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(4, StringColumnOptions.DEFAULT);
+        final ChunkRangeWriter writer = new ChunkRangeWriter(4, AdaptivePlainSkip.DEFAULT_BOUND_BYTES);
         writer.add(0, 0, 3, new BytesRef("a"), false);
         expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));
         expectThrows(IllegalStateException.class, () -> writer.add(1, 1, 2, new BytesRef("b"), false));
@@ -426,10 +423,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
-        final ChunkRangeWriter writer = new ChunkRangeWriter(
-            column.values.length,
-            StringColumnOptions.DEFAULT.withAdaptivePlainSkip(new AdaptivePlainSkip(true, boundBytes))
-        );
+        final ChunkRangeWriter writer = new ChunkRangeWriter(column.values.length, boundBytes);
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
             final BytesRef value = column.values[slot];

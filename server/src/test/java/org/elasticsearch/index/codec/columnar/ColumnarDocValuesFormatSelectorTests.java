@@ -10,7 +10,12 @@
 package org.elasticsearch.index.codec.columnar;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.columnar.ColumNARDocValuesFormat;
+import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -65,6 +70,11 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         assertWriteVersion(
             FormatVersion.VERSION_NO_NULL_SLOTS,
             IndexVersions.COLUMNAR_NO_NULL_SLOTS,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
+        );
+        assertWriteVersion(
+            FormatVersion.VERSION_MEMBERSHIP_FILTER,
+            IndexVersions.COLUMNAR_MEMBERSHIP_FILTER,
             IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
         );
         assertWriteVersion(FormatVersion.VERSION_PLAIN_CHUNK_RANGES, IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP, IndexVersion.current());
@@ -78,11 +88,8 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
 
     /** An index written without null slots has mappers that drop every null, so none reaches the codec. */
     public void testAnIndexWrittenWithoutNullSlotsDropsNulls() {
-        final IndexVersion created = IndexVersionUtils.randomVersionBetween(
-            IndexVersions.COLUMNAR_NO_NULL_SLOTS,
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
-        );
-        assertEquals(FormatVersion.VERSION_NO_NULL_SLOTS, ColumnarDocValuesFormatSelector.writeVersion(created));
+        final IndexVersion created = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_NO_NULL_SLOTS, IndexVersion.current());
+        assertTrue(ColumnarDocValuesFormatSelector.writeVersion(created).onOrAfter(FormatVersion.VERSION_NO_NULL_SLOTS));
         assertTrue(ColumnarNullPolicy.dropsNulls(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), created));
     }
 
@@ -90,8 +97,48 @@ public class ColumnarDocValuesFormatSelectorTests extends ESTestCase {
         return IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersion.current());
     }
 
+    public void testTheFormatEndsChunksOnTheIndexBlockWindows() {
+        assertEquals(ColumNARDocValuesFormat.DEFAULT_BLOCK_WINDOW_SIZE, selectFormat(Settings.EMPTY).blockWindowSize());
+        final int size = 1 << between(12, 16);
+        assertEquals(
+            size,
+            selectFormat(Settings.builder().put(ColumnarDocValuesFormatSelector.BLOCK_WINDOW_SIZE_SETTING.getKey(), size).build())
+                .blockWindowSize()
+        );
+    }
+
+    public void testTheBlockWindowSizeIsAPowerOfTwoInRange() {
+        for (int size : new int[] { 2048, 5000, 16383, 1 << 17 }) {
+            final Settings settings = Settings.builder()
+                .put(ColumnarDocValuesFormatSelector.BLOCK_WINDOW_SIZE_SETTING.getKey(), size)
+                .build();
+            expectThrows(IllegalArgumentException.class, () -> ColumnarDocValuesFormatSelector.BLOCK_WINDOW_SIZE_SETTING.get(settings));
+        }
+        for (int size : new int[] { 4096, 16384, 1 << 16 }) {
+            final Settings settings = Settings.builder()
+                .put(ColumnarDocValuesFormatSelector.BLOCK_WINDOW_SIZE_SETTING.getKey(), size)
+                .build();
+            assertEquals(size, (int) ColumnarDocValuesFormatSelector.BLOCK_WINDOW_SIZE_SETTING.get(settings));
+        }
+    }
+
+    private static ColumNARDocValuesFormat selectFormat(final Settings extra) {
+        final IndexSettings settings = indexSettings(IndexMode.COLUMNAR, randomEligibleVersion(), extra);
+        return (ColumNARDocValuesFormat) ColumnarDocValuesFormatSelector.select(
+            settings,
+            field -> ColumnarFieldType.STRING,
+            (fieldName, type) -> NumericPipeline::defaultPipeline,
+            StringColumnOptionsSelector.always(StringColumnOptions.DEFAULT)
+        );
+    }
+
     private static IndexSettings indexSettings(final IndexMode mode, final IndexVersion version) {
+        return indexSettings(mode, version, Settings.EMPTY);
+    }
+
+    private static IndexSettings indexSettings(final IndexMode mode, final IndexVersion version, final Settings extra) {
         final Settings.Builder builder = Settings.builder()
+            .put(extra)
             .put(IndexMetadata.SETTING_VERSION_CREATED, version)
             .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
             .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0);

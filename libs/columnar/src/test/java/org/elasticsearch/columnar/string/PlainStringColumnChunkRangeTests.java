@@ -143,6 +143,16 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
     }
 
+    public void testAColumnAskingForBoundsAndFiltersGetsTheBounds() throws IOException {
+        final BytesRef[] pool = pool();
+        final BytesRef[][] docSlots = clustered(pool, false, false);
+        final StringColumnOptions options = adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withMembershipFilter(10);
+        withColumn(docSlots, options, (metadata, reader) -> {
+            assertEquals(ChunkRangeSkip.ID, skipperOf(metadata).kind());
+            StringMatchOracle.checkRandomQueries(reader, docSlots, pool, 20);
+        });
+    }
+
     public void testAColumnWhoseChunksAllLookAlikeStillKeepsItsBounds() throws IOException {
         final BytesRef[] pool = pool();
         final BytesRef[][] docSlots = new BytesRef[GROUPS * PER_GROUP][];

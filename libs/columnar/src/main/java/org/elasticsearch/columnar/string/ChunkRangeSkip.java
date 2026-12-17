@@ -27,7 +27,8 @@ import java.io.IOException;
  * <p>Every value of an entry lies within its bounds, so a query that lies outside them matches none. The bounds may be
  * wider than the values, so a query inside them can still match none, and they never show that a value matches.
  *
- * <p>A reader uses the bounds for every query on the column. Its documents are walked through
+ * <p>A reader uses the bounds for range and prefix queries. A query for a term or for any of a set of terms is left to a
+ * membership filter and reads the column as it does without bounds. Documents are walked through
  * {@link PlainRangePresence}, which checks each one against the chunks the query keeps. A query that rules out no chunk,
  * or few, reads the same values as without bounds and still pays that check on every document, so it can be slower than
  * on a column that has none.
@@ -39,9 +40,10 @@ import java.io.IOException;
  */
 final class ChunkRangeSkip implements PlainSkipKind {
 
-    static final byte ID = 2;
+    static final byte ID = 4;
 
-    static final ChunkRangeSkip INSTANCE = new ChunkRangeSkip();
+    /** Reads any region; it has no bound length, so it cannot write. */
+    static final ChunkRangeSkip INSTANCE = new ChunkRangeSkip(0);
 
     /** The most bytes of the prefix that the smallest and the largest value share that a bound is extended by. */
     static final int MAX_SHARED_BYTES = 256;
@@ -68,7 +70,16 @@ final class ChunkRangeSkip implements PlainSkipKind {
     static final int UPPER_LENGTH_FIELD = LOWER_LENGTH_FIELD + Short.BYTES;
     static final int OFFSET_FIELD = UPPER_LENGTH_FIELD + Short.BYTES;
 
-    private ChunkRangeSkip() {}
+    private final int boundBytes;
+
+    private ChunkRangeSkip(int boundBytes) {
+        this.boundBytes = boundBytes;
+    }
+
+    /** The kind that writes bounds of {@code boundBytes} bytes beyond what the smallest and the largest value share. */
+    static ChunkRangeSkip forWriting(int boundBytes) {
+        return new ChunkRangeSkip(boundBytes);
+    }
 
     @Override
     public byte id() {
@@ -76,8 +87,11 @@ final class ChunkRangeSkip implements PlainSkipKind {
     }
 
     @Override
-    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues, StringColumnOptions options) {
-        return new ChunkRangeWriter(numValues, options);
+    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
+        if (boundBytes == 0) {
+            throw new IllegalStateException("a kind made for reading has no bound length to write with");
+        }
+        return new ChunkRangeWriter(numValues, boundBytes);
     }
 
     @Override

@@ -43,9 +43,9 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
     private int ownerChunk = -1;
     private long nextAddress;
 
-    ChunkRangeWriter(long numValues, StringColumnOptions options) {
+    ChunkRangeWriter(long numValues, int boundBytes) {
         this.numValues = numValues;
-        this.boundBytes = options.adaptivePlainSkip().boundBytes();
+        this.boundBytes = boundBytes;
     }
 
     @Override

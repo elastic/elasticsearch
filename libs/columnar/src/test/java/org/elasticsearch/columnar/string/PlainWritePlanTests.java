@@ -12,49 +12,43 @@ import org.elasticsearch.test.ESTestCase;
 
 public class PlainWritePlanTests extends ESTestCase {
 
+    private static PlainSkipKind randomKind() {
+        return randomFrom(
+            SortedSeparatorsSkip.INSTANCE,
+            ChunkRangeSkip.forWriting(AdaptivePlainSkip.DEFAULT_BOUND_BYTES),
+            BloomSkip.forWriting(between(1, 16))
+        );
+    }
+
     public void testAColumnThatCapturesNothingStreamsOnlyInputsThatCannotBeSorted() {
-        for (boolean separators : new boolean[] { false, true }) {
-            for (boolean ranges : new boolean[] { false, true }) {
-                final boolean output = (separators || ranges) == false && randomBoolean();
-                assertPlan(separators, ranges, output, false, false, new PlainWritePlan(null, false, true, false));
-                assertPlan(separators, ranges, output, false, true, new PlainWritePlan(null, false, true, false));
-                assertPlan(separators, ranges, output, true, false, new PlainWritePlan(null, true, false, false));
-                assertPlan(separators, ranges, output, true, true, new PlainWritePlan(null, false, true, false));
+        for (PlainSkipKind requested : new PlainSkipKind[] { null, randomKind() }) {
+            for (boolean output : new boolean[] { false, true }) {
+                if (requested != null && output) {
+                    continue;
+                }
+                assertPlan(requested, output, false, false, new PlainWritePlan(null, false, true, false));
+                assertPlan(requested, output, false, true, new PlainWritePlan(null, false, true, false));
+                assertPlan(requested, output, true, false, new PlainWritePlan(null, true, false, false));
+                assertPlan(requested, output, true, true, new PlainWritePlan(null, false, true, false));
             }
         }
     }
 
-    public void testTheSeparatorsOfAnOrderedColumnComeBeforeTheBoundsOfChunks() {
-        final boolean ranges = randomBoolean();
+    public void testAColumnThatAsksForARegionAndCanWriteItCapturesTheValues() {
+        final PlainSkipKind requested = randomKind();
         final boolean sorted = randomBoolean();
-        assertPlan(true, ranges, true, false, sorted, new PlainWritePlan(SortedSeparatorsSkip.INSTANCE, false, false, false));
-        assertPlan(true, ranges, true, true, sorted, new PlainWritePlan(SortedSeparatorsSkip.INSTANCE, false, false, true));
-    }
-
-    public void testAColumnAskingOnlyForTheBoundsOfChunksCapturesThem() {
-        final boolean sorted = randomBoolean();
-        assertPlan(false, true, true, false, sorted, new PlainWritePlan(ChunkRangeSkip.INSTANCE, false, false, false));
-        assertPlan(false, true, true, true, sorted, new PlainWritePlan(ChunkRangeSkip.INSTANCE, false, false, true));
+        assertPlan(requested, true, false, sorted, new PlainWritePlan(requested, false, false, false));
+        assertPlan(requested, true, true, sorted, new PlainWritePlan(requested, false, false, true));
     }
 
     private static void assertPlan(
-        boolean separators,
-        boolean ranges,
+        PlainSkipKind requested,
         boolean output,
         boolean inputsStream,
         boolean mayBeSorted,
         PlainWritePlan expected
     ) {
-        final String inputs = "separators="
-            + separators
-            + " ranges="
-            + ranges
-            + " output="
-            + output
-            + " inputsStream="
-            + inputsStream
-            + " sorted="
-            + mayBeSorted;
-        assertEquals(inputs, expected, PlainWritePlan.of(separators, ranges, output, inputsStream, mayBeSorted));
+        final String inputs = "requested=" + requested + " output=" + output + " inputsStream=" + inputsStream + " sorted=" + mayBeSorted;
+        assertEquals(inputs, expected, PlainWritePlan.of(requested, output, inputsStream, mayBeSorted));
     }
 }

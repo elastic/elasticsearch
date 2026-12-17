@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.core.type;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.common.TriConsumer;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -331,23 +332,19 @@ public class EsField implements Writeable, SchemaField<EsField> {
         return properties;
     }
 
-    /** A field of a mapping that is a column: the name of what holds it, its own full name, and the field. */
-    @FunctionalInterface
-    public interface MappedField {
-        void accept(@Nullable String parentName, String name, EsField field);
-    }
-
     /**
      * Gives each field of a mapping that is a column, in the mapping's order: an object is no column and its fields are, as are
      * the other forms of a field indexed in more than one way. A field is named by the keys that lead to it, below
      * {@code parentName} when there is one, and a small number is widened. What is below a field is only walked into where
      * {@code descend} says so, and a field that is not walked into is given as it is.
+     *
+     * @param columns takes the name of what holds the field, which is {@code null} at the top, the field's full name, and the field
      */
     public static void forEachMappedField(
         @Nullable String parentName,
         Map<String, EsField> mapping,
         Predicate<EsField> descend,
-        MappedField columns
+        TriConsumer<String, String, EsField> columns
     ) {
         for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
             EsField field = entry.getValue();
@@ -361,7 +358,7 @@ public class EsField implements Writeable, SchemaField<EsField> {
             boolean walkInto = descend.test(field);
             // A field that is not walked into is given whole, whatever its type
             if (walkInto == false || DataType.isPrimitive(field.getDataType())) {
-                columns.accept(parentName, name, field);
+                columns.apply(parentName, name, field);
             }
             if (walkInto) {
                 forEachMappedField(name, below, descend, columns);

@@ -20,7 +20,12 @@ import java.util.Objects;
 import java.util.SortedMap;
 
 /**
- * A dataset column that is a list or a map: the {@link NestedAttribute} whose field is a {@link DatasetField}.
+ * A dataset column that is a list or a map: the {@link NestedAttribute} whose field is a {@link DatasetField}. It holds the
+ * field it was made from, as a {@link FieldAttribute} holds its field, so that what is below the column can be read from the
+ * attribute.
+ * <p>
+ * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
+ * the field.
  */
 public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;

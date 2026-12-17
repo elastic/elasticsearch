@@ -2151,7 +2151,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
         private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
-            String name = column.name();
             if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }

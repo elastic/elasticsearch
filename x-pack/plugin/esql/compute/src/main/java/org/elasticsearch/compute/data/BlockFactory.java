@@ -633,7 +633,12 @@ public class BlockFactory {
     }
 
     public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize) {
-        return new BytesRefVectorBuilder(estimatedSize, bigArrays, this);
+        return newBytesRefVectorBuilder(estimatedSize, 0L);
+    }
+
+    /** Pre-size the byte buffer separately from the position count to avoid copying values as it grows. */
+    public BytesRefVector.Builder newBytesRefVectorBuilder(int estimatedSize, long byteHint) {
+        return new BytesRefVectorBuilder(estimatedSize, bigArrays, this, byteHint);
     }
 
     public BytesRefVector newBytesRefArrayVector(BytesRefArray values, int positionCount) {

@@ -8,8 +8,10 @@ package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
 import java.util.List;
 import java.util.Map;
@@ -119,27 +121,27 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         DatasetField qty = DatasetField.value("qty", DataType.LONG, false);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("qty", qty, "parts", parts)));
         DatasetFieldAttribute renamed = (DatasetFieldAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
-        assertThat(renamed.sourcePath(), equalTo("items"));
+        assertThat(renamed.fieldPath(), equalTo("items"));
 
-        SortedMap<String, List<Attribute>> children = renamed.children(Source.EMPTY);
+        SortedMap<String, Attribute> children = renamed.children(Source.EMPTY);
         assertThat(children.keySet(), contains("parts", "qty"));
-        Attribute value = children.get("qty").getFirst();
+        Attribute value = children.get("qty");
         assertThat(value.getClass(), equalTo(ReferenceAttribute.class));
         assertThat(value.name(), equalTo("i.qty"));
         assertThat(value.dataType(), equalTo(DataType.LONG));
         assertThat(value.nullable(), equalTo(Nullability.TRUE));
 
-        DatasetFieldAttribute inner = (DatasetFieldAttribute) children.get("parts").getFirst();
+        DatasetFieldAttribute inner = (DatasetFieldAttribute) children.get("parts");
         assertThat(inner.name(), equalTo("i.parts"));
-        assertThat(inner.sourcePath(), equalTo("items.parts"));
+        assertThat(inner.fieldPath(), equalTo("items.parts"));
         // a copy of the list below keeps where it is in the source
         DatasetFieldAttribute copy = (DatasetFieldAttribute) new Alias(Source.EMPTY, "p", inner).toAttribute();
-        assertThat(copy.sourcePath(), equalTo("items.parts"));
+        assertThat(copy.fieldPath(), equalTo("items.parts"));
         assertNotEquals(
             inner,
             new DatasetFieldAttribute(Source.EMPTY, null, "i.parts", inner.field(), "parts", Nullability.TRUE, inner.id(), false)
         );
-        Attribute below = inner.children(Source.EMPTY).get("pn").getFirst();
+        Attribute below = inner.children(Source.EMPTY).get("pn");
         assertThat(below.name(), equalTo("i.parts.pn"));
         assertThat(below.dataType(), equalTo(DataType.KEYWORD));
     }
@@ -151,7 +153,10 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertTrue(attribute(DatasetField.map("tags", true, key, value)).children(Source.EMPTY).isEmpty());
     }
 
-    /** A dataset's column answers the type of a child as an index's does: by path, and with nothing for an ambiguous one. */
+    /**
+     * A dataset's field answers the type of a child as an index's does, by path, and it is the type of the attribute that
+     * stands for the child. A path that two fields have is one child that cannot be used, and says why.
+     */
     public void testChildType() {
         DatasetField w = DatasetField.value("w", DataType.DOUBLE, true);
         DatasetField dims = DatasetField.struct("dims", true, Map.of("w", w));
@@ -163,14 +168,41 @@ public class DatasetFieldAttributeTests extends ESTestCase {
             true,
             DatasetField.struct("e", true, Map.of("dims", dims, "parts", parts, "a", ab, "a.b", dotted))
         );
-        NestedAttribute renamed = (NestedAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
-        assertThat(renamed.childType("dims.w"), equalTo(DataType.DOUBLE));
-        assertThat(renamed.childType("parts"), equalTo(DataType.UNSUPPORTED));
-        assertNull(renamed.childType("dims"));
-        assertNull(renamed.childType("nope"));
+        DatasetFieldAttribute renamed = (DatasetFieldAttribute) new Alias(Source.EMPTY, "i", attribute(items)).toAttribute();
+        ChildTypes schema = MapLike.childTypesOf(renamed);
+        assertSame(items, schema);
+        assertThat(schema.childType("dims.w"), equalTo(DataType.DOUBLE));
+        assertThat(schema.childType("parts"), equalTo(DataType.UNSUPPORTED));
+        assertNull(schema.childType("dims"));
+        assertNull(schema.childType("nope"));
+        assertSame(w, renamed.childField("dims.w"));
+        assertNull(renamed.childField("nope"));
+
         // a struct `a` with a field `b`, next to a field named `a.b`
-        assertNull(renamed.childType("a.b"));
-        // a list of values has no children
-        assertNull(attribute(ANSWERS).childType("e"));
+        assertThat(schema.childType("a.b"), equalTo(DataType.UNSUPPORTED));
+        assertNull(renamed.childField("a.b"));
+        SortedMap<String, Attribute> children = renamed.children(Source.EMPTY);
+        assertThat(children.keySet(), contains("a.b", "dims.w", "parts"));
+        UnsupportedAttribute ambiguous = (UnsupportedAttribute) children.get("a.b");
+        assertThat(ambiguous.name(), equalTo("i.a.b"));
+        assertThat(ambiguous.field().getOriginalTypes(), contains("keyword", "long"));
+        assertThat(ambiguous.unresolvedMessage(), equalTo("Cannot use field [i.a.b]: [i] has more than one field of that name"));
+        children.forEach((path, child) -> assertThat(path, schema.childType(path), equalTo(child.dataType())));
+    }
+
+    /** Only a list whose element is a struct can be expanded, and only it has children. */
+    public void testIsExpandable() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        DatasetField map = DatasetField.map("tags", true, key, value);
+        DatasetField lists = DatasetField.list("ll", true, ANSWERS.withName("e"));
+        DatasetField structs = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("v", value)));
+        assertTrue(attribute(structs).isExpandable());
+        for (DatasetField field : List.of(ANSWERS, map, lists)) {
+            assertFalse(field.name(), attribute(field).isExpandable());
+            assertTrue(field.name(), attribute(field).childFields().isEmpty());
+            assertNull(field.name(), field.childType("e"));
+            assertNull(field.name(), field.childType("v"));
+        }
     }
 }

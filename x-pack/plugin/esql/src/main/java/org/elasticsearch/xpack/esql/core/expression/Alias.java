@@ -133,9 +133,9 @@ public final class Alias extends NamedExpression {
         if (attribute == null) {
             if (resolved() == false) {
                 attribute = new UnresolvedAttribute(source(), name());
-            } else if (child instanceof NestedAttribute column) {
+            } else if (child instanceof Attribute column && NestedAttribute.of(column) instanceof NestedAttribute<?> nested) {
                 // a renamed or copied nested column is a reference that still carries its field
-                attribute = column.copy(source(), name(), nullable(), id(), synthetic());
+                attribute = nested.asReference(source(), name(), nullable(), id(), synthetic());
             } else {
                 // the values analyzer carries across the aliasing boundary just like the data type: covers
                 // EVAL t = TO_TEXT(...) (child is the TO_TEXT) as well as RENAME t AS u and EVAL u = t (child is an

@@ -13,32 +13,30 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.SortedMap;
-import java.util.TreeMap;
 
 /**
  * A dataset column that is a list or a map: the {@link NestedAttribute} whose field is a {@link DatasetField}.
  */
-public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute {
+public final class DatasetFieldAttribute extends ReferenceAttribute implements NestedAttribute<DatasetField> {
     private final DatasetField field;
-    private final String sourcePath;
+    private final String fieldPath;
 
     public DatasetFieldAttribute(
         Source source,
         @Nullable String qualifier,
         String name,
         DatasetField field,
-        String sourcePath,
+        String fieldPath,
         Nullability nullability,
         @Nullable NameId id,
         boolean synthetic
     ) {
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
         this.field = field;
-        this.sourcePath = sourcePath;
+        this.fieldPath = fieldPath;
         assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
     }
 
@@ -55,34 +53,32 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
         return field.nullable() ? Nullability.TRUE : Nullability.FALSE;
     }
 
-    private static ReferenceAttribute column(Source source, DatasetField field, String name, String sourcePath) {
+    private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath) {
         Nullability nullability = nullability(field);
         return switch (field.kind()) {
             case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
-            case LIST, MAP -> new DatasetFieldAttribute(source, null, name, field, sourcePath, nullability, null, false);
+            case LIST, MAP -> new DatasetFieldAttribute(source, null, name, field, fieldPath, nullability, null, false);
         };
     }
 
+    /** A list whose element is a struct. A list of values or of lists, and a map, cannot be expanded. */
+    @Override
+    public boolean isExpandable() {
+        return field.isListOfStructs();
+    }
+
+    @Override
+    public SortedMap<String, List<DatasetField>> childFields() {
+        return field.childFields();
+    }
+
     /**
-     * A list of structs has children. A list of values or of lists, and a map, have none. A list or a map below the element is
-     * a {@link DatasetFieldAttribute} whose {@link #sourcePath} starts with this one's, so it gives its own children the same way.
+     * The column {@link #column} builds for the field: a plain reference for a value, and a {@link DatasetFieldAttribute} for a
+     * list or a map. It is nullable whatever the field says: a row whose list has no elements has no value for it.
      */
     @Override
-    public SortedMap<String, List<Attribute>> children(Source source) {
-        SortedMap<String, List<Attribute>> children = new TreeMap<>();
-        DatasetField element = field().element();
-        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
-            return children;
-        }
-        element.leaves().forEach((path, fields) -> {
-            List<Attribute> columns = new ArrayList<>(fields.size());
-            for (DatasetField leaf : fields) {
-                // Nullable whatever the field says: a row whose list has no elements has no value for it
-                columns.add(column(source, leaf.withNullability(true), name() + "." + path, sourcePath() + "." + path));
-            }
-            children.put(path, columns);
-        });
-        return children;
+    public Attribute attributeOf(Source source, String name, String path, DatasetField child) {
+        return column(source, child.withNullability(true), name, fieldPath + "." + path);
     }
 
     /** The field keeps its own name when the attribute is renamed. */
@@ -92,12 +88,12 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
     }
 
     @Override
-    public String sourcePath() {
-        return sourcePath;
+    public String fieldPath() {
+        return fieldPath;
     }
 
     @Override
-    public ReferenceAttribute copy(Source source, String name, Nullability nullability, @Nullable NameId id, boolean synthetic) {
+    public ReferenceAttribute asReference(Source source, String name, Nullability nullability, @Nullable NameId id, boolean synthetic) {
         return (ReferenceAttribute) clone(source, null, name, dataType(), nullability, id, synthetic);
     }
 
@@ -110,13 +106,13 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), field, sourcePath);
+        return Objects.hash(super.innerHashCode(ignoreIds), field, fieldPath);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (DatasetFieldAttribute) o;
-        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(sourcePath, other.sourcePath);
+        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(fieldPath, other.fieldPath);
     }
 
     @Override
@@ -129,11 +125,11 @@ public final class DatasetFieldAttribute extends ReferenceAttribute implements N
         NameId id,
         boolean synthetic
     ) {
-        return new DatasetFieldAttribute(source, qualifier, name, field(), sourcePath(), nullability, id, synthetic);
+        return new DatasetFieldAttribute(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, DatasetFieldAttribute::new, qualifier(), name(), field(), sourcePath(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, DatasetFieldAttribute::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
     }
 }

@@ -10,6 +10,10 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.map;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
+import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 
 /**
@@ -24,12 +28,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  * {@link ChildRead} asks the type and knows no type itself. A type never resolves a name, so that two map-like types cannot
  * resolve names differently.
  */
-public interface MapLike {
+public interface MapLike extends ChildTypes {
 
     /**
      * The type of the child at {@code path}, or {@code null} when the type has no child of that name. A type with an open set of
      * children, like {@code flattened}, has one for every name that can be a child.
      */
+    @Override
     @Nullable
     DataType childType(String path);
 
@@ -70,6 +75,24 @@ public interface MapLike {
          * Adds a value after the ones that the row already has. The bytes are copied, so {@code value} can be reused.
          */
         void add(BytesRef value);
+    }
+
+    /**
+     * What knows the children of {@code attribute}, or {@code null} when it has none: the schema it carries when it is a column
+     * whose children a schema defines, and otherwise its type when that is map-like. This is the one place to ask, whatever
+     * the attribute is. A child of a schema has a type and no read from a value, so only a {@link MapLike} gives a
+     * {@link ChildRead}.
+     */
+    @Nullable
+    static ChildTypes childTypesOf(Attribute attribute) {
+        if (attribute instanceof NestedAttribute<?> nested && nested.field() instanceof ChildTypes schema) {
+            return schema;
+        }
+        // The parent of an index's nested objects, as a relation gives it
+        if (attribute instanceof FieldAttribute field && field.field() instanceof ChildTypes schema) {
+            return schema;
+        }
+        return find(attribute.dataType());
     }
 
     /**

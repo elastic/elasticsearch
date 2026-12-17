@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 /**
  * Information about a field in an ES index.
@@ -328,6 +329,44 @@ public class EsField implements Writeable, SchemaField<EsField> {
     @Nullable
     public Map<String, EsField> getProperties() {
         return properties;
+    }
+
+    /** A field of a mapping that is a column: the name of what holds it, its own full name, and the field. */
+    @FunctionalInterface
+    public interface MappedField {
+        void accept(@Nullable String parentName, String name, EsField field);
+    }
+
+    /**
+     * Gives each field of a mapping that is a column, in the mapping's order: an object is no column and its fields are, as are
+     * the other forms of a field indexed in more than one way. A field is named by the keys that lead to it, below
+     * {@code parentName} when there is one, and a small number is widened. What is below a field is only walked into where
+     * {@code descend} says so, and a field that is not walked into is given as it is.
+     */
+    public static void forEachMappedField(
+        @Nullable String parentName,
+        Map<String, EsField> mapping,
+        Predicate<EsField> descend,
+        MappedField columns
+    ) {
+        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
+            EsField field = entry.getValue();
+            if (field == null) {
+                continue;
+            }
+            String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
+            // The properties, as a field can give other children than the fields mapped below it
+            Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
+            field = field.withWidenedSmallNumeric();
+            boolean walkInto = descend.test(field);
+            // A field that is not walked into is given whole, whatever its type
+            if (walkInto == false || DataType.isPrimitive(field.getDataType())) {
+                columns.accept(parentName, name, field);
+            }
+            if (walkInto) {
+                forEachMappedField(name, below, descend, columns);
+            }
+        }
     }
 
     /**

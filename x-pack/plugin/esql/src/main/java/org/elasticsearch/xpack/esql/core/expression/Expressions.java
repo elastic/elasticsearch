@@ -98,7 +98,7 @@ public final class Expressions {
                     id,
                     ua.isAlwaysNull()
                 );
-                case NestedAttribute na when keepNestedFields == false -> new ReferenceAttribute(
+                case NestedAttribute<?> na when keepNestedFields == false -> new ReferenceAttribute(
                     exp.source(),
                     exp.toAttribute().qualifier(),
                     exp.name(),
@@ -108,6 +108,9 @@ public final class Expressions {
                     exp.synthetic()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
+                // the parent of an index's nested objects keeps its field as a reference, as a rename of it does
+                case FieldAttribute fa when keepNestedFields && NestedAttribute.of(fa) instanceof NestedAttribute<?> nested -> nested
+                    .asReference(fa.source(), fa.name(), fa.nullable(), id, fa.synthetic());
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(
                     xa.source(),
                     xa.name(),

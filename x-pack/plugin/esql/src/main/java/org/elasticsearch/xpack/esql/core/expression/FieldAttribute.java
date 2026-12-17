@@ -285,10 +285,8 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
     }
 
     /**
-     * Gives the attribute of each field of a mapping that is a column, in the mapping's order: an object is no column, and its
-     * fields are, as are the other forms of a field indexed in more than one way. A field is named by the keys that lead to
-     * it, below {@code parentName} when there is one, and a small number is widened. A field of the private nested schema is
-     * synthetic, which keeps it out of name resolution and out of the query output.
+     * Gives the attribute of each field of a mapping that is a column, as {@link EsField#forEachMappedField} walks it. A field
+     * of the private nested schema is synthetic, which keeps it out of name resolution and out of the query output.
      */
     public static void forEachMappedField(
         Source source,
@@ -296,20 +294,12 @@ public sealed class FieldAttribute extends TypedAttribute permits TimeSeriesMeta
         Map<String, EsField> mapping,
         Consumer<FieldAttribute> columns
     ) {
-        for (Map.Entry<String, EsField> entry : mapping.entrySet()) {
-            EsField field = entry.getValue();
-            if (field == null) {
-                continue;
-            }
-            String name = parentName == null ? entry.getKey() : parentName + "." + entry.getKey();
-            // The properties, as a field can give other children than the fields mapped below it
-            Map<String, EsField> below = field.getProperties() == null ? Map.of() : field.getProperties();
-            field = field.withWidenedSmallNumeric();
-            if (DataType.isPrimitive(field.getDataType())) {
-                columns.accept(ofMappedField(source, parentName, name, field, field instanceof NestedScopeField));
-            }
-            forEachMappedField(source, name, below, columns);
-        }
+        EsField.forEachMappedField(
+            parentName,
+            mapping,
+            field -> true,
+            (parent, name, field) -> columns.accept(ofMappedField(source, parent, name, field, field instanceof NestedScopeField))
+        );
     }
 
     /**

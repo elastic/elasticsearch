@@ -2149,8 +2149,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
         private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
             String name = column.name();
-            DatasetField element = column.field().element();
-            if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+            if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }
             // The same instance, as a rename leaves the field alone and two lists can have equal fields
@@ -2162,21 +2161,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }
             checkNestedExpandReadsInputRows(expand.child(), expand.target(), "list");
-            SortedMap<String, List<Attribute>> children = column.children(expand.source());
-            List<Attribute> expanded = new ArrayList<>();
-            for (Map.Entry<String, List<Attribute>> child : children.entrySet()) {
-                String childName = name + "." + child.getKey();
-                List<Attribute> fields = child.getValue();
-                if (fields.size() == 1) {
-                    expanded.add(fields.getFirst());
-                    continue;
-                }
-                // A struct `a` with a field `b` next to a field named `a.b`. As for an index's ambiguous child, the expansion does
-                // not stop, and using the name is an error
-                String message = "NESTED_EXPAND cannot read [" + childName + "]: [" + name + "] has more than one field of that name";
-                List<String> types = fields.stream().map(f -> f.dataType().typeName()).distinct().sorted().toList();
-                expanded.add(new UnsupportedAttribute(expand.source(), childName, new UnsupportedEsField(childName, types), message));
-            }
+            // A path that two fields of the element have is one attribute that cannot be used. The expansion does not stop
+            SortedMap<String, Attribute> children = column.children(expand.source());
+            List<Attribute> expanded = List.copyOf(children.values());
             return new DatasetNestedExpand(expand.source(), expand.child(), column, expanded, List.copyOf(children.keySet()));
         }
 

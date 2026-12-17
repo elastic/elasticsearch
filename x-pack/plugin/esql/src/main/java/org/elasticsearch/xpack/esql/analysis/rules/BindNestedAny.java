@@ -47,7 +47,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
-import java.util.TreeMap;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -426,7 +425,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** Whether {@code name} is a field below the elements of {@code column}, or an object that holds one. */
     private static boolean holds(DatasetFieldAttribute column, Attribute name) {
         String relative = name.name().substring(column.name().length() + 1);
-        SortedMap<String, List<DatasetField>> leaves = leavesOf(column);
+        SortedMap<String, List<DatasetField>> leaves = column.childFields();
         return leaves.containsKey(relative) || leaves.keySet().stream().anyMatch(path -> path.startsWith(relative + "."));
     }
 
@@ -467,7 +466,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * path that two fields share is refused here, so only a query that reads it fails.
      */
     private static DatasetField datasetField(DatasetFieldAttribute column, String relative, Expression reader) {
-        List<DatasetField> fields = leavesOf(column).get(relative);
+        List<DatasetField> fields = column.childFields().get(relative);
         if (fields == null) {
             return null;
         }
@@ -477,21 +476,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return fields.getFirst();
     }
 
-    private static SortedMap<String, List<DatasetField>> leavesOf(DatasetFieldAttribute column) {
-        return listOfStructs(column) ? column.field().element().leaves() : new TreeMap<>();
-    }
-
     /** The list column of {@code input} that a child read below a dataset's list names, or {@code null} for another attribute. */
     private static DatasetFieldAttribute datasetColumn(Attribute attribute, LogicalPlan input) {
         if (attribute.getClass() != ReferenceAttribute.class || attribute.synthetic() == false) {
             return null;
         }
         return datasetOwner(attribute, input.output());
-    }
-
-    private static boolean listOfStructs(DatasetFieldAttribute column) {
-        DatasetField element = column.field().element();
-        return element != null && element.kind() == DatasetField.Kind.STRUCT;
     }
 
     /** Whether the predicate names a dataset's list column, or reads a field of one. */
@@ -514,7 +504,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static Expression bindDataset(NestedAny nested, LogicalPlan input, Configuration configuration) {
         Expression body = nested.body();
-        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column && listOfStructs(column) ? column : null;
+        DatasetFieldAttribute named = nested.collection() instanceof DatasetFieldAttribute column && column.isExpandable() ? column : null;
         if (nested.collection() != null && named == null) {
             throw notACollection(nested);
         }

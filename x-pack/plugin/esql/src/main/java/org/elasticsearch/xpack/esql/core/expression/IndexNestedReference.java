@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 
 import java.util.List;
 import java.util.Objects;
@@ -20,80 +21,82 @@ import java.util.TreeMap;
 
 /**
  * A rename or a copy of the parent of an index's nested objects: a {@link ReferenceAttribute} that is a
- * {@link NestedAttribute}. It holds the {@link EsField} of the parent it was made from, and that parent's full name in the
- * index.
+ * {@link NestedAttribute}. It holds the {@link NestedEsField} of the parent it was made from, and that parent's full name in
+ * the index.
  * <p>
  * The parent as a relation gives it is not one of these. It stays a {@link FieldAttribute}, which is treated as final, and
- * what marks it as the parent of nested objects is its field. {@link #children(Source, String, String, EsField)} gives the
- * children of either.
+ * what marks it is that its field is a {@link NestedEsField}. {@link NestedAttribute#of} gives this view of it.
  * <p>
  * It is written as the {@link ReferenceAttribute} it extends: a plan read back from the wire has that attribute, without
  * the field.
  */
-public final class IndexNestedReference extends ReferenceAttribute implements NestedAttribute {
-    private final EsField field;
-    private final String sourcePath;
+public final class IndexNestedReference extends ReferenceAttribute implements NestedAttribute<EsField> {
+    private final NestedEsField field;
+    private final String fieldPath;
 
     /**
-     * @param sourcePath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
-     *                   named by its last part only, so the path is not read from the field
+     * @param fieldPath the full name of the nested object in the index, as {@code orders.items} is: an {@link EsField} is
+     *                  named by its last part only, so the path is not read from the field
      */
     public IndexNestedReference(
         Source source,
         @Nullable String qualifier,
         String name,
-        EsField field,
-        String sourcePath,
+        NestedEsField field,
+        String fieldPath,
         Nullability nullability,
         @Nullable NameId id,
         boolean synthetic
     ) {
         super(source, qualifier, name, field.getDataType(), nullability, id, synthetic);
         this.field = field;
-        this.sourcePath = sourcePath;
+        this.fieldPath = fieldPath;
+    }
+
+    /** The parent of nested objects always holds objects with fields of their own. */
+    @Override
+    public boolean isExpandable() {
+        return true;
     }
 
     @Override
-    public SortedMap<String, List<Attribute>> children(Source source) {
-        return children(source, name(), sourcePath(), field());
+    public SortedMap<String, List<EsField>> childFields() {
+        SortedMap<String, List<EsField>> fields = new TreeMap<>();
+        field.childFields().forEach((path, child) -> fields.put(path, List.of(child)));
+        return fields;
     }
 
     /**
-     * One column for each field of the nested object at {@code sourcePath}, named after the column {@code column} and typed
-     * as the columns of an index are, see {@link FieldAttribute#forEachMappedField}: a small number is widened and an
-     * unsupported type is an unsupported attribute. A nested object below another is not told apart from the other fields.
-     * <p>
-     * A column says what a child is called and what type it has, not how it is read: the field to load for the child at a
-     * path is {@code sourcePath} and that path, whatever the query renamed the column to.
+     * An attribute with the type the mapping gives the field. A field of a type a query cannot use is an unsupported attribute
+     * that says so, and a nested object below this one is an {@link IndexNestedReference}. What a shard loads for a child, and
+     * how a type that conflicts across indices is cast, is for the planning of the read, from {@link #childField} and
+     * {@link #fieldPath}.
      */
-    public static SortedMap<String, List<Attribute>> children(Source source, String column, String sourcePath, EsField field) {
-        SortedMap<String, List<Attribute>> children = new TreeMap<>();
-        int relative = sourcePath.length() + 1;
-        FieldAttribute.forEachMappedField(source, sourcePath, field.children(), mapped -> {
-            String path = mapped.name().substring(relative);
-            String name = column + "." + path;
-            // An unsupported child keeps what the mapping said of it, under the child's name
-            Attribute child = mapped instanceof UnsupportedAttribute unsupported
-                ? unsupported.withName(name)
-                : new ReferenceAttribute(source, null, name, mapped.dataType(), Nullability.TRUE, null, false);
-            children.put(path, List.of(child));
-        });
-        return children;
+    @Override
+    public Attribute attributeOf(Source source, String name, String path, EsField child) {
+        String childPath = fieldPath + "." + path;
+        if (child instanceof NestedEsField inner) {
+            return new IndexNestedReference(source, null, name, inner, childPath, Nullability.TRUE, null, false);
+        }
+        String parent = childPath.substring(0, childPath.lastIndexOf('.'));
+        return FieldAttribute.ofMappedField(source, parent, childPath, child, false) instanceof UnsupportedAttribute unsupported
+            ? unsupported.withName(name)
+            : new ReferenceAttribute(source, null, name, child.getDataType(), Nullability.TRUE, null, false);
     }
 
     /** The field keeps its own name when the attribute is renamed. */
     @Override
-    public EsField field() {
+    public NestedEsField field() {
         return field;
     }
 
     @Override
-    public String sourcePath() {
-        return sourcePath;
+    public String fieldPath() {
+        return fieldPath;
     }
 
     @Override
-    public ReferenceAttribute copy(Source source, String name, Nullability nullability, @Nullable NameId id, boolean synthetic) {
+    public ReferenceAttribute asReference(Source source, String name, Nullability nullability, @Nullable NameId id, boolean synthetic) {
         return (ReferenceAttribute) clone(source, null, name, dataType(), nullability, id, synthetic);
     }
 
@@ -106,13 +109,13 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), field, sourcePath);
+        return Objects.hash(super.innerHashCode(ignoreIds), field, fieldPath);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (IndexNestedReference) o;
-        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(sourcePath, other.sourcePath);
+        return super.innerEquals(other, ignoreIds) && Objects.equals(field, other.field) && Objects.equals(fieldPath, other.fieldPath);
     }
 
     @Override
@@ -125,11 +128,11 @@ public final class IndexNestedReference extends ReferenceAttribute implements Ne
         NameId id,
         boolean synthetic
     ) {
-        return new IndexNestedReference(source, qualifier, name, field(), sourcePath(), nullability, id, synthetic);
+        return new IndexNestedReference(source, qualifier, name, field(), fieldPath(), nullability, id, synthetic);
     }
 
     @Override
     protected NodeInfo<ReferenceAttribute> info() {
-        return NodeInfo.create(this, IndexNestedReference::new, qualifier(), name(), field(), sourcePath(), nullable(), id(), synthetic());
+        return NodeInfo.create(this, IndexNestedReference::new, qualifier(), name(), field(), fieldPath(), nullable(), id(), synthetic());
     }
 }

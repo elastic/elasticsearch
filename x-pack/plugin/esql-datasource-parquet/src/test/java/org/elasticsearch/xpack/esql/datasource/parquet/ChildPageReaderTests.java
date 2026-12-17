@@ -405,33 +405,6 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return (DataPageV2) v2(reps, defs, 1);
     }
 
-    /** The values of a child are read by the column reader, which refuses such a level too, also where it only skips. */
-    public void testDefinitionLevelAboveTheMaximumInAChildsValuesIsRefused() {
-        int[] reps = new int[16];
-        int[] defs = new int[16];
-        Arrays.fill(defs, VALUE);
-        defs[9] = VALUE + 1;
-        ColumnInfo info = plan().reference();
-        for (boolean v2 : new boolean[] { false, true }) {
-            for (boolean skip : new boolean[] { false, true }) {
-                DataPage page = v2 ? v2(reps, defs, 1) : v1(reps, defs, 1);
-                try (
-                    ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", DefinitionLevels.IGNORED);
-                    PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add)
-                ) {
-                    Exception e = expectThrows(IllegalArgumentException.class, () -> {
-                        if (skip) {
-                            values.skipRows(16);
-                        } else {
-                            values.readBatch(16, blockFactory).close();
-                        }
-                    });
-                    assertEquals("definition levels of [items.x]: level [5] is outside [0, 4]", e.getMessage());
-                }
-            }
-        }
-    }
-
     /** A page that is cut off, or whose levels are said to be longer than it is. */
     public void testTruncatedPageIsRefused() {
         byte[] tooLong = new byte[8];

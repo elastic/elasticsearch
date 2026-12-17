@@ -24,8 +24,8 @@ final class EntryBits implements Releasable {
     private final CircuitBreaker breaker;
     private long[] words = new long[0];
     private long charged;
-    /** Position in {@link #words} of the first entry. Bits past the last entry are zero. */
-    private int head;
+    /** Position in {@link #words} of the first entry; the array can hold more than 2^31 bits. Bits past the last entry are zero. */
+    private long head;
     private int size;
 
     EntryBits(CircuitBreaker breaker) {
@@ -41,14 +41,15 @@ final class EntryBits implements Releasable {
         if (count == 0) {
             return;
         }
-        if ((long) head + size + count > words.length * 64L) {
+        if (head + size + count > words.length * 64L) {
             makeRoom(count);
         }
         bits &= -1L >>> -count;
-        int at = head + size;
-        words[at >>> 6] |= bits << at;
+        long at = head + size;
+        int word = (int) (at >>> 6);
+        words[word] |= bits << at;
         if ((at & 63) + count > 64) {
-            words[(at >>> 6) + 1] |= bits >>> -at;
+            words[word + 1] |= bits >>> -at;
         }
         size += count;
     }
@@ -61,8 +62,8 @@ final class EntryBits implements Releasable {
     }
 
     private void makeRoom(int count) {
-        int from = head >>> 6;
-        int used = wordsFor(head + (long) size) - from;
+        int from = (int) (head >>> 6);
+        int used = wordsFor(head + size) - from;
         int needed = wordsFor((head & 63) + (long) size + count);
         long[] target = words;
         long bytes = 0;
@@ -93,8 +94,8 @@ final class EntryBits implements Releasable {
 
     boolean get(int index) {
         assert index >= 0 && index < size : index + " of " + size;
-        int at = head + index;
-        return (words[at >>> 6] & (1L << at)) != 0;
+        long at = head + index;
+        return (words[(int) (at >>> 6)] & (1L << at)) != 0;
     }
 
     /** Removes the first {@code count} entries. */

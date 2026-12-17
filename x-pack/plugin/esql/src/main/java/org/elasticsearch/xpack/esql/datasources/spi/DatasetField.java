@@ -79,7 +79,7 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
 
     /** Whether this is a list whose element is a struct, which is the list a query can expand. */
     default boolean isListOfStructs() {
-        return this instanceof ListField list && list.element() instanceof StructField;
+        return false;
     }
 
     /**
@@ -89,11 +89,6 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
      * inside {@code a}.
      */
     default SortedMap<String, List<DatasetField>> childFields() {
-        if (this instanceof ListField list && list.element() instanceof StructField element) {
-            SortedMap<String, List<DatasetField>> childFields = new TreeMap<>();
-            collectChildFields(element, "", childFields);
-            return childFields;
-        }
         return Collections.emptySortedMap();
     }
 
@@ -130,7 +125,7 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
 
     /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */
     default String typeName() {
-        return kind() == Kind.VALUE ? dataType().typeName() : kind().name().toLowerCase(Locale.ROOT);
+        return kind().name().toLowerCase(Locale.ROOT);
     }
 
     /** This field under another name, with the same type, nullability and children. */
@@ -143,6 +138,11 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
     record ValueField(String name, DataType dataType, boolean nullable) implements DatasetField {
 
         @Override
+        public String typeName() {
+            return dataType.typeName();
+        }
+
+        @Override
         public Kind kind() {
             return Kind.VALUE;
         }
@@ -153,12 +153,12 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
         }
 
         @Override
-        public DatasetField withName(String newName) {
+        public ValueField withName(String newName) {
             return newName.equals(name) ? this : new ValueField(newName, dataType, nullable);
         }
 
         @Override
-        public DatasetField withNullability(boolean newNullable) {
+        public ValueField withNullability(boolean newNullable) {
             return newNullable == nullable ? this : new ValueField(name, dataType, newNullable);
         }
     }
@@ -208,12 +208,12 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
         }
 
         @Override
-        public DatasetField withName(String newName) {
+        public StructField withName(String newName) {
             return newName.equals(name) ? this : new StructField(newName, nullable, fields);
         }
 
         @Override
-        public DatasetField withNullability(boolean newNullable) {
+        public StructField withNullability(boolean newNullable) {
             return newNullable == nullable ? this : new StructField(name, newNullable, fields);
         }
     }
@@ -226,6 +226,21 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
 
         public ListField {
             element = element.withName(ELEMENT_NAME);
+        }
+
+        @Override
+        public boolean isListOfStructs() {
+            return element instanceof StructField;
+        }
+
+        @Override
+        public SortedMap<String, List<DatasetField>> childFields() {
+            if (element instanceof StructField struct) {
+                SortedMap<String, List<DatasetField>> childFields = new TreeMap<>();
+                collectChildFields(struct, "", childFields);
+                return childFields;
+            }
+            return Collections.emptySortedMap();
         }
 
         @Override
@@ -244,12 +259,12 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
         }
 
         @Override
-        public DatasetField withName(String newName) {
+        public ListField withName(String newName) {
             return newName.equals(name) ? this : new ListField(newName, nullable, element);
         }
 
         @Override
-        public DatasetField withNullability(boolean newNullable) {
+        public ListField withNullability(boolean newNullable) {
             return newNullable == nullable ? this : new ListField(name, newNullable, element);
         }
     }
@@ -281,12 +296,12 @@ public sealed interface DatasetField extends SchemaField<DatasetField>, ChildTyp
         }
 
         @Override
-        public DatasetField withName(String newName) {
+        public MapField withName(String newName) {
             return newName.equals(name) ? this : new MapField(newName, nullable, key, value);
         }
 
         @Override
-        public DatasetField withNullability(boolean newNullable) {
+        public MapField withNullability(boolean newNullable) {
             return newNullable == nullable ? this : new MapField(name, newNullable, key, value);
         }
     }

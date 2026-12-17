@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
@@ -512,10 +513,5 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
 
     private static List<DataType> types(List<Attribute> attributes) {
         return attributes.stream().map(Attribute::dataType).toList();
-    }
-
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
-    private static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
     }
 }

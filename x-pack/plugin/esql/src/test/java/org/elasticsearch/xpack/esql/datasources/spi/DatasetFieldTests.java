@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
@@ -424,10 +425,5 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
         assertThat(items.childFields(), equalTo(Map.of("attrs", List.of(attrs))));
-    }
-
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
-    private static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
     }
 }

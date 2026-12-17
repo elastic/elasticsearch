@@ -362,6 +362,11 @@ public final class EsqlTestUtils {
         return new Literal(source, value, dataType);
     }
 
+    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
+    public static DatasetField elementOf(DatasetField list) {
+        return ((DatasetField.ListField) list).element();
+    }
+
     /** One column of a dataset's schema: a name, a type and whether it can be null. */
     public static DatasetField datasetColumn(String name, DataType type, boolean nullable) {
         return DatasetField.value(name, type, nullable);

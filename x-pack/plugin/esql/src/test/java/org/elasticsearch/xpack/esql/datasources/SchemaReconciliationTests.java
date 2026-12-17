@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
@@ -2402,10 +2403,5 @@ public class SchemaReconciliationTests extends ESTestCase {
             new ExternalSchema(List.of(both)),
             SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(List.of(both)), f2, meta(List.of(both)))).unifiedSchema()
         );
-    }
-
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
-    private static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
     }
 }

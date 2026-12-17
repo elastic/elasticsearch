@@ -47,6 +47,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 
@@ -908,10 +909,5 @@ public class ExpansionPlanTests extends ESTestCase {
                 return 0;
             }
         };
-    }
-
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
-    private static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
     }
 }

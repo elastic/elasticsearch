@@ -179,6 +179,7 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.AMBIGUOUS;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.MATCH;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.classifyExpression;
@@ -17778,10 +17779,5 @@ public class ParquetFormatReaderTests extends ESTestCase {
     private static byte[] rawIp16(String ip) {
         BytesRef parsed = StringUtils.parseIP(ip);
         return Arrays.copyOfRange(parsed.bytes, parsed.offset, parsed.offset + parsed.length);
-    }
-
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
-    private static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
     }
 }

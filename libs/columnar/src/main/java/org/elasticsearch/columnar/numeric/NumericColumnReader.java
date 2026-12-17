@@ -178,7 +178,11 @@ public final class NumericColumnReader implements ColumnPrefetcher.Column {
         return meta.blockSize();
     }
 
-    /** The heap decoding a block holds: the block of values, and the bytes it is decoded from. */
+    /**
+     * The heap a block holds when it is decoded: the block of values, and the bytes it is decoded
+     * from. The scratch some pipeline stages allocate is not counted, such as the arrays of an ALP
+     * transform.
+     */
     public long bytesToCharge() {
         return meta.numDocsWithField() == 0 ? 0 : 2L * meta.blockSize() * Long.BYTES;
     }

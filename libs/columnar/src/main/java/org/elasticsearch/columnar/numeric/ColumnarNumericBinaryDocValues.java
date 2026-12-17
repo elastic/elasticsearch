@@ -100,9 +100,10 @@ public final class ColumnarNumericBinaryDocValues extends BinaryDocValues
     }
 
     /**
-     * The memory cost of reading the column's blocks. Does not include the buffers used by
-     * {@link #binaryValue}: they are only allocated by a caller that asks for the payload, 
-     * and grow with the number of values in the largest document asked for.
+     * The heap the column holds for the blocks it reads, as
+     * {@link NumericColumnReader#bytesToCharge} counts it. Does not include the buffers used by
+     * {@link #binaryValue}: they are only allocated by a caller that asks for the payload, and
+     * grow with the number of values in the largest document asked for.
      */
     @Override
     public long bytesToCharge() {

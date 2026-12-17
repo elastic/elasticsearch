@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.logging.log4j.Level;
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.ExceptionsHelper;
@@ -208,6 +209,21 @@ public class MergeBlobUploadTaskTests extends ESTestCase {
         assertThat(safeAwaitFailure(future), sameInstance(failure));
         assertThat(uploads.get(), equalTo(1));
         assertFalse("the task released the source", source.hasReferences());
+    }
+
+    public void testFailureCausedByACorruptFileIsNotRetriedNorAskedToThePredicate() {
+        // the repositories wrap the failure of the stream they read in an exception of their own
+        final var failure = new IOException(
+            "simulated failure of the repository",
+            new CorruptIndexException("simulated corruption", "file")
+        );
+        uploadAttempts(l -> l.onFailure(failure));
+        final var future = new SubscribableListener<UploadTiming>();
+
+        runUntilDone(task(() -> false, e -> { throw new AssertionError("the predicate is not asked about a corrupt file", e); }, future));
+
+        assertThat(safeAwaitFailure(future), sameInstance(failure));
+        assertThat(uploads.get(), equalTo(1));
     }
 
     public void testPredicateIsAskedOnceForEachFailureAndDecidesTheRetries() {

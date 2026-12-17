@@ -286,31 +286,106 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
-    public void testMatchOnExpandedChildIsRejected() {
+    public void testMatchOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchPhraseOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOperatorOnKeywordExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id");
+    }
+
+    public void testMatchOnRenamedExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTextExpandedChildIsAcceptedWhateverAnalyzerTheIndicesReport() {
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.note, \"a\") | KEEP id");
+        nestedAnalyzer().query("FROM ne_text | NESTED_EXPAND items | WHERE MATCH(items.legacy, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnNumericExpandedChildIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.qty, 1) | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildInADisjunctionIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") OR NOT MATCH(id, \"b\") | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildAfterAnotherCommandBeforeTheExpansionsWhereIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | EVAL a = 1 | SORT id | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnTheFieldsOfTheNearestExpansionIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | NESTED_EXPAND events | WHERE MATCH(events.start, 1) | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildAfterALookupJoinIsAccepted() {
+        nestedAnalyzer().query("FROM ne | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id | WHERE MATCH(items.sku, \"a\") | KEEP id");
+    }
+
+    public void testMatchOnExpandedChildInAStatsFilterIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) WHERE MATCH(items.sku, \"a\")",
+            containsString(
+                "[MATCH] function cannot search [items.sku]: it is a field of an expanded nested field, searched outside a WHERE"
+            )
         );
     }
 
-    public void testMatchPhraseOnExpandedChildIsRejected() {
+    public void testMatchOnExpandedChildInAScoreIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE MATCH_PHRASE(items.sku, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne METADATA _score | NESTED_EXPAND items | EVAL s = SCORE(MATCH(items.sku, \"a\")) | KEEP id, s",
+            containsString("outside a WHERE")
         );
     }
 
-    public void testMatchOperatorOnExpandedChildIsRejected() {
+    public void testMatchOnAnExpressionOverAnExpandedChildIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | WHERE items.sku : \"a\" | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(items.sku::keyword, \"a\") | KEEP id",
+            containsString("only a field of an expanded nested field itself can be searched")
+        );
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE MATCH(TO_STRING(items.sku), \"a\") | KEEP id",
+            containsString("only a field of an expanded nested field itself can be searched")
         );
     }
 
-    public void testMatchOnRenamedExpandedChildIsRejected() {
+    public void testMatchOnExpandedChildAfterALimitIsRejected() {
         nestedAnalyzer().error(
-            "FROM ne | NESTED_EXPAND items | RENAME items.sku AS s | WHERE MATCH(s, \"a\") | KEEP id",
-            containsString("Full-text matching on expanded nested fields is not supported yet")
+            "FROM ne | NESTED_EXPAND items | LIMIT 10 | WHERE MATCH(items.sku, \"a\") | KEEP id",
+            containsString("[MATCH] function cannot be used after LIMIT")
+        );
+    }
+
+    public void testMatchOnExpandedChildAfterAnMvExpandIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | MV_EXPAND items.qty | WHERE MATCH(items.sku, \"a\") OR items.qty == 1 | KEEP id",
+            containsString("[MATCH] function cannot be used after MV_EXPAND")
+        );
+    }
+
+    public void testMatchOnExpandedChildAfterAStatsIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | STATS c = COUNT(*) BY items.sku | WHERE MATCH(items.sku, \"a\")",
+            containsString("[MATCH] function cannot be used after STATS")
+        );
+    }
+
+    public void testQueryStringOnExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE QSTR(\"items.sku:a\") | KEEP id",
+            containsString("[QSTR] function cannot be used after NESTED_EXPAND")
+        );
+    }
+
+    public void testKqlOnExpandedChildIsRejected() {
+        nestedAnalyzer().error(
+            "FROM ne | NESTED_EXPAND items | WHERE KQL(\"items.sku:a\") | KEEP id",
+            containsString("[KQL] function cannot be used after NESTED_EXPAND")
         );
     }
 

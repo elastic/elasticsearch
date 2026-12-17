@@ -24,6 +24,12 @@ import static org.hamcrest.Matchers.lessThan;
 
 public class PlainRangePresenceColumnTests extends ColumnarStringTestCase {
 
+    /** One window larger than any column here, since the chunks these tests expect are worked out without windows. */
+    @Override
+    protected int blockWindowSize() {
+        return 1 << 30;
+    }
+
     private enum Presence {
         DENSE,
         SPARSE,

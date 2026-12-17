@@ -11,6 +11,7 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.columnar.substrate.BlockWindows;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ColumnTestFiles;
@@ -137,8 +138,8 @@ public class ValueStreamTests extends ESTestCase {
             try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
                 final ValueStream.Writer writer = new ValueStream.Writer(
                     codec,
-                    ChunkCodec.DEFAULT_COMPRESSION_LEVEL,
                     ChunkBounds.ofBytes(targetChunkBytes),
+                    BlockWindows.NONE,
                     valuesPerBlock,
                     out.outputs()
                 );

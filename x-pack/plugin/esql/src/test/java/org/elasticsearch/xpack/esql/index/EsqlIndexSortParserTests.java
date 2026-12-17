@@ -14,6 +14,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexSortConfig.SortEntry;
 import org.elasticsearch.index.IndexSortParser;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldDataService;
@@ -41,11 +42,12 @@ import org.junit.BeforeClass;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.LongUnaryOperator;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * Parses {@code index.sort} expressions as an ES|QL {@code SORT}, and resolves their computed keys against a mapping.
@@ -71,10 +73,16 @@ public class EsqlIndexSortParserTests extends ESTestCase {
     }
 
     public void testNonDecreasingKey() {
-        LongUnaryOperator hour = PARSER.nonDecreasingKey("DATE_TRUNC(1 hour, @timestamp)", "@timestamp", FIELDS::get);
+        NonDecreasingKey hour = PARSER.nonDecreasingKey("DATE_TRUNC(1 hour, @timestamp)", "@timestamp", FIELDS::get);
         assertNotNull(hour);
         long value = 1_700_000_123_456L;
-        assertThat(hour.applyAsLong(value), equalTo(value - value % 3_600_000));
+        assertThat(hour.key().applyAsLong(value), equalTo(value - value % 3_600_000));
+        // The truncation of the smallest dates overflows
+        long from = hour.from();
+        assertThat(from, greaterThan(Long.MIN_VALUE));
+        assertThat(hour.key().applyAsLong(from - 1), greaterThan(hour.key().applyAsLong(from)));
+        long next = randomLongBetween(from, Long.MAX_VALUE - 1);
+        assertThat(hour.key().applyAsLong(next), lessThanOrEqualTo(hour.key().applyAsLong(next + 1)));
         assertNull(PARSER.nonDecreasingKey("DATE_TRUNC(1 hour, @timestamp)", "count", FIELDS::get));
         assertNull(PARSER.nonDecreasingKey("count * 2", "count", FIELDS::get));
         assertNull(PARSER.nonDecreasingKey("-count", "count", FIELDS::get));

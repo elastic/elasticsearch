@@ -27,6 +27,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
@@ -56,7 +57,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.function.LongUnaryOperator;
 
 /**
  * An index sort key computed by an ES|QL expression from the doc values of one or more fields, such as
@@ -316,7 +316,7 @@ public final class EsqlSortKey {
      * The key of each value of {@code field} if {@code expression} reads only that field and never decreases as it grows, or
      * {@code null}.
      */
-    static LongUnaryOperator nonDecreasingKey(String expression, String field, Function<String, MappedFieldType> fieldTypes) {
+    static NonDecreasingKey nonDecreasingKey(String expression, String field, Function<String, MappedFieldType> fieldTypes) {
         Expression key = parse(expression);
         if (validate(expression, key).equals(Set.of(field)) == false) {
             return null;

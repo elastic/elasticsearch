@@ -8,8 +8,7 @@
 package org.elasticsearch.xpack.esql.core.expression;
 
 import org.elasticsearch.core.Nullable;
-
-import java.util.function.LongUnaryOperator;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 
 /**
  * A function that never decreases as one of its arguments grows while its other arguments are constant, such as
@@ -26,5 +25,5 @@ public interface NonDecreasing {
      * value of the argument.
      */
     @Nullable
-    LongUnaryOperator nonDecreasingFunction(FoldContext ctx);
+    NonDecreasingKey nonDecreasingFunction(FoldContext ctx);
 }

@@ -16,6 +16,7 @@ import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -40,13 +41,13 @@ import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Period;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
-import java.util.function.LongUnaryOperator;
 
 import static org.elasticsearch.common.Rounding.RoundingConvention.UP;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
@@ -402,7 +403,7 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
     }
 
     @Override
-    public LongUnaryOperator nonDecreasingFunction(FoldContext ctx) {
+    public NonDecreasingKey nonDecreasingFunction(FoldContext ctx) {
         if (interval().foldable() == false) {
             return null;
         }
@@ -413,9 +414,34 @@ public class DateTrunc extends EsqlConfigurationFunction implements AnyNullIsNul
         Rounding.Prepared rounding = createRounding(interval, zoneId(), null, null);
         if (field().dataType() == DATE_NANOS) {
             // The first date_nanos values truncate to null when their bucket starts before 1970
-            return rounding.round(0) < 0 ? null : v -> processDateNanos(v, rounding);
+            return rounding.round(0) < 0 ? null : new NonDecreasingKey(v -> processDateNanos(v, rounding), 0);
         }
-        return field().dataType() == DATETIME ? v -> processDatetime(v, rounding) : null;
+        return field().dataType() == DATETIME ? new NonDecreasingKey(v -> processDatetime(v, rounding), firstTruncated(rounding)) : null;
+    }
+
+    /**
+     * The smallest date whose truncation doesn't overflow. Smaller dates wrap around to a large key, after the date itself.
+     */
+    private static long firstTruncated(Rounding.Prepared rounding) {
+        long low = Long.MIN_VALUE;
+        long high = 0;
+        while (low < high) {
+            long mid = (low >> 1) + (high >> 1) + (low & high & 1);
+            if (truncates(rounding, mid)) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static boolean truncates(Rounding.Prepared rounding, long value) {
+        try {
+            return processDatetime(value, rounding) <= value;
+        } catch (ArithmeticException | IllegalArgumentException | DateTimeException e) {
+            return false;
+        }
     }
 
     public static ExpressionEvaluator.Factory evaluator(

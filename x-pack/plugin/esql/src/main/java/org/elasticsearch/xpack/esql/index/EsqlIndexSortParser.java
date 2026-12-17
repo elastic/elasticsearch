@@ -14,6 +14,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexSortConfig.SortEntry;
 import org.elasticsearch.index.IndexSortParser;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.MultiValueMode;
 import org.elasticsearch.search.sort.SortOrder;
@@ -30,7 +31,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
-import java.util.function.LongUnaryOperator;
 
 /**
  * Parses the {@link IndexSortConfig#INDEX_SORT_SETTING} expression as an ES|QL {@code SORT}. A key is a field when ES|QL reads
@@ -40,9 +40,9 @@ public final class EsqlIndexSortParser implements IndexSortParser {
     /**
      * {@link #nonDecreasingKey} by key, field and field type.
      */
-    private final Cache<List<String>, Optional<LongUnaryOperator>> nonDecreasingKeys = CacheBuilder.<
+    private final Cache<List<String>, Optional<NonDecreasingKey>> nonDecreasingKeys = CacheBuilder.<
         List<String>,
-        Optional<LongUnaryOperator>>builder().setMaximumWeight(1000).build();
+        Optional<NonDecreasingKey>>builder().setMaximumWeight(1000).build();
 
     @Override
     public List<SortEntry> parse(String expression) {
@@ -104,7 +104,7 @@ public final class EsqlIndexSortParser implements IndexSortParser {
     }
 
     @Override
-    public LongUnaryOperator nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
+    public NonDecreasingKey nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
         MappedFieldType fieldType = fieldTypeLookup.apply(field);
         if (fieldType == null) {
             return null;

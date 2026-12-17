@@ -46,11 +46,16 @@ public interface IndexSortParser {
     );
 
     /**
+     * The key of a field's values, which never decreases as the value grows from {@code from} on.
+     */
+    record NonDecreasingKey(LongUnaryOperator key, long from) {}
+
+    /**
      * The key of each value of {@code field} if {@code computedKey} reads only that field and never decreases as it grows, or
      * {@code null}. A segment sorted on such a key holds the field's values in runs of equal keys.
      */
     @Nullable
-    default LongUnaryOperator nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
+    default NonDecreasingKey nonDecreasingKey(String computedKey, String field, Function<String, MappedFieldType> fieldTypeLookup) {
         return null;
     }
 

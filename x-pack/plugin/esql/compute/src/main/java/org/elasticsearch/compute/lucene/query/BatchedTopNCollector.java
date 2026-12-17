@@ -41,6 +41,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.ComputedKeySortField;
 import org.elasticsearch.index.IndexSortParser;
+import org.elasticsearch.index.IndexSortParser.NonDecreasingKey;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -179,6 +180,10 @@ final class BatchedTopNCollector implements TopNCollector {
      */
     @Nullable
     private LongUnaryOperator leafKey;
+    /**
+     * The smallest value {@link #leafKey} never decreases from.
+     */
+    private long leafKeyFrom;
     /**
      * Whether the rest of the slice sorts after the bound on {@link #leafKey}.
      */
@@ -349,7 +354,9 @@ final class BatchedTopNCollector implements TopNCollector {
             reader = null;
             leaf = scorer.leafReaderContext();
             leafSortedOnKey = sortedOnKey(leaf.reader());
-            leafKey = leafSortedOnKey ? null : nonDecreasingKey(leaf.reader());
+            NonDecreasingKey nonDecreasing = leafSortedOnKey ? null : nonDecreasingKey(leaf.reader());
+            leafKey = nonDecreasing == null ? null : nonDecreasing.key();
+            leafKeyFrom = nonDecreasing == null ? Long.MIN_VALUE : nonDecreasing.from();
             points = pruningPoints(leaf.reader());
             releaseCompetitiveDocs();
             competitiveCost = leaf.reader().maxDoc();
@@ -371,6 +378,7 @@ final class BatchedTopNCollector implements TopNCollector {
         scorerMatches += batchSize;
         if (reader == null || reader.canReuse(batch[0]) == false) {
             Releasables.close(reader);
+            reader = null;
             var newReader = loader.columnAtATimeReader(leaf);
             if (newReader == null) {
                 throw new IllegalStateException("field [" + field + "] can't be read a column at a time");
@@ -436,17 +444,21 @@ final class BatchedTopNCollector implements TopNCollector {
             // Documents with several values have no key and sort first
             return false;
         }
+        long boundValue = value(bound);
+        if (boundValue < leafKeyFrom) {
+            return false;
+        }
         long key = leafKey.applyAsLong(value);
-        long boundKey = leafKey.applyAsLong(value(bound));
+        long boundKey = leafKey.applyAsLong(boundValue);
         return ascending ? key > boundKey : key < boundKey;
     }
 
     /**
-     * The key the leaf is sorted on first if it never decreases as the field grows and sorts like the query, documents
-     * without a value included, or {@code null}.
+     * The key the leaf is sorted on first if it never decreases over the values of the leaf and sorts like the query,
+     * documents without a value included, or {@code null}.
      */
     @Nullable
-    private LongUnaryOperator nonDecreasingKey(LeafReader reader) throws IOException {
+    private NonDecreasingKey nonDecreasingKey(LeafReader reader) throws IOException {
         Sort indexSort = reader.getMetaData().sort();
         if (indexSort == null || (indexSort.getSort()[0] instanceof ComputedKeySortField) == false) {
             return null;
@@ -456,12 +468,21 @@ final class BatchedTopNCollector implements TopNCollector {
             return null;
         }
         IndexSortParser parser = IndexSortParser.get();
-        LongUnaryOperator key = parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
-        if (key == null || missingFirst) {
-            return key;
+        NonDecreasingKey key = parser == null ? null : parser.nonDecreasingKey(first.getField(), field, shardContext::fieldType);
+        if (key == null) {
+            return null;
         }
         FieldInfo info = reader.getFieldInfos().fieldInfo(field);
         if (info == null) {
+            return key;
+        }
+        if (key.from() != Long.MIN_VALUE) {
+            Long min = minValue(reader);
+            if (min == null || min < key.from()) {
+                return null;
+            }
+        }
+        if (missingFirst) {
             return key;
         }
         // Documents with several values have no key and sort last, but may beat the bound
@@ -710,6 +731,19 @@ final class BatchedTopNCollector implements TopNCollector {
         }
         long bound = value(effectiveKey);
         return ascending ? min > bound : max < bound;
+    }
+
+    /**
+     * The smallest value of the field in the segment, or {@code null} if it is unknown.
+     */
+    @Nullable
+    private Long minValue(LeafReader reader) throws IOException {
+        DocValuesSkipper skipper = reader.getDocValuesSkipper(field);
+        if (skipper != null) {
+            return skipper.minValue();
+        }
+        PointValues points = hasPoints ? reader.getPointValues(field) : null;
+        return points == null ? null : LongPoint.decodeDimension(points.getMinPackedValue(), 0);
     }
 
     /**

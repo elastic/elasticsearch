@@ -152,9 +152,9 @@ public class LuceneTopNSourceBenchmark {
     public String mode;
 
     /**
-     * {@code none} is only valid in the {@code standard} mode, the others always sort.
+     * {@code none} is only valid in the {@code standard} mode, so it isn't a default.
      */
-    @Param({ "host", "timestamp", "bucket", "none" })
+    @Param({ "host", "timestamp", "bucket" })
     public String indexSort;
 
     @Param({ "append", "shuffled" })
@@ -195,13 +195,16 @@ public class LuceneTopNSourceBenchmark {
     public void setup() throws IOException {
         mapperService = mapperService(mode, indexSort);
         Path path = Path.of(System.getProperty("java.io.tmpdir"), "lucene-topn-bench", indexKey());
-        if (Files.exists(path.resolve("done")) == false) {
-            IOUtils.rm(path);
-            Files.createDirectories(path);
-            try (Directory dir = FSDirectory.open(path)) {
-                writeIndex(dir, mapperService, docs, segments, timestamps.equals("shuffled"));
+        // Benchmark threads with the same parameters share the index
+        synchronized (LuceneTopNSourceBenchmark.class) {
+            if (Files.exists(path.resolve("done")) == false) {
+                IOUtils.rm(path);
+                Files.createDirectories(path);
+                try (Directory dir = FSDirectory.open(path)) {
+                    writeIndex(dir, mapperService, docs, segments, timestamps.equals("shuffled"));
+                }
+                Files.writeString(path.resolve("done"), "");
             }
-            Files.writeString(path.resolve("done"), "");
         }
         directory = FSDirectory.open(path);
         reader = DirectoryReader.open(directory);

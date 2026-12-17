@@ -111,6 +111,47 @@ public class BatchedTopNCollectorTests extends MapperServiceTestCase {
         checkTopN(type, settings, between(10_000, 30_000), true, randomBoolean(), between(1_000, 10_000), ascending, missing);
     }
 
+    /**
+     * An index sorted ascending on a truncated date that holds the smallest date, whose truncation overflows.
+     */
+    public void testTopNOnNonDecreasingKeyWithSmallestDate() throws IOException {
+        Settings settings = Settings.builder().put("index.sort", "DATE_TRUNC(1 hour, v) ASC NULLS LAST, k").build();
+        MapperService mapperService = createMapperService(settings, """
+            {"_doc": {"properties": {"v": {"type": "date"}, "k": {"type": "keyword"}}}}""");
+        int docCount = between(10_000, 30_000);
+        withLuceneIndex(mapperService, iw -> {
+            for (int i = 0; i < docCount; i++) {
+                long v = i == 0 ? Long.MIN_VALUE : START + randomIntBetween(0, 10_000) * 1000L;
+                iw.addDocuments(
+                    mapperService.documentMapper()
+                        .parse(source(Integer.toString(i), b -> b.field("k", randomFrom("a", "b")).field("v", v), null))
+                        .docs()
+                );
+            }
+            iw.forceMerge(1);
+        }, reader -> {
+            IndexSearcher searcher = new ContextIndexSearcher(
+                reader,
+                IndexSearcher.getDefaultSimilarity(),
+                null,
+                TrivialQueryCachingPolicy.NEVER,
+                false
+            );
+            var ctx = createSearchExecutionContext(mapperService, searcher);
+            ShardContext shardContext = new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, ctx, AliasFilter.EMPTY);
+            FieldSortBuilder sort = new FieldSortBuilder("v").order(SortOrder.ASC).missing("_last");
+            int limit = between(1, 300);
+            List<Long> expected = topN(reader, limit, true, false, docsOf(searcher, Queries.ALL_DOCS_INSTANCE));
+            assertThat(expected.getFirst(), equalTo(Long.MIN_VALUE));
+            for (var kind : LuceneTopNSourceOperator.CollectorKind.values()) {
+                LimitedBreaker breaker = new LimitedBreaker(CircuitBreaker.REQUEST, ByteSizeValue.ofMb(100));
+                List<Integer> emitted = run(shardContext, Queries.ALL_DOCS_INSTANCE, List.of(sort), limit, kind, breaker);
+                assertThat(breaker.getUsed(), equalTo(0L));
+                assertThat(kind + " limit " + limit, topN(reader, limit, true, false, emitted), equalTo(expected));
+            }
+        });
+    }
+
     private void checkTopN(
         String type,
         Settings settings,

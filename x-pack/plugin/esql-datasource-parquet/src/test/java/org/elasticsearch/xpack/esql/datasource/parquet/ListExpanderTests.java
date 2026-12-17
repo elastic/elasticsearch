@@ -125,6 +125,63 @@ public class ListExpanderTests extends ListReadTestCase {
         assertEquals("nothing is left out, so nothing warns", List.of(), warnings);
     }
 
+    /**
+     * Children whose levels do not end at the same depth agree on which entries are elements: a required one, an optional
+     * one, and one inside an optional struct. Each is the reference of some subset.
+     */
+    public void testChildrenOfDifferentDepthsAgreeOnElements() throws IOException {
+        String fields = "optional int64 x; required int64 y; optional group g { optional int64 z; }";
+        String optionalElement = items(fields);
+        assertChildrenOfDifferentDepths(optionalElement, true);
+        assertChildrenOfDifferentDepths(optionalElement.replace("optional group element", "required group element"), false);
+    }
+
+    private void assertChildrenOfDifferentDepths(String schema, boolean nullElements) throws IOException {
+        List<Object> rows = new ArrayList<>();
+        long y = 0;
+        for (int i = between(1, 300); i > 0; i--) {
+            List<Object> elements = new ArrayList<>();
+            if (nullElements) {
+                elements.add(null);
+            }
+            elements.add(Map.of("x", y, "y", y, "g", Map.of("z", y++)));
+            elements.add(Map.of("y", y, "g", Map.of("z", y++)));
+            elements.add(Map.of("x", y, "y", y++));
+            elements.add(Map.of("x", y, "y", y++, "g", Map.of()));
+            rows.add(elements);
+            rows.add(List.of());
+            rows.add(null);
+            rows.add(List.of(Map.of("x", y, "y", y, "g", Map.of("z", y++))));
+        }
+        File file = file(MessageTypeParser.parseMessageType(schema), rows.toArray());
+        List<DatasetField> all = List.of(value("g.z", DataType.LONG), value("x", DataType.LONG), value("y", DataType.LONG));
+        for (int subset = 1; subset < 1 << all.size(); subset++) {
+            int chosen = subset;
+            List<DatasetField> read = IntStream.range(0, all.size()).filter(i -> (chosen & 1 << i) != 0).mapToObj(all::get).toList();
+            List<String> expected = new ArrayList<>();
+            for (int r = 0; r < rows.size(); r++) {
+                List<?> elements = rows.get(r) == null ? List.of() : (List<?>) rows.get(r);
+                for (Object element : elements.isEmpty() ? Arrays.asList((Object) null) : elements) {
+                    expected.add(r + ": " + read.stream().map(f -> childOf((Map<?, ?>) element, f.name())).toList());
+                }
+            }
+            warnings.clear();
+            String reading = schema + " reading " + read.stream().map(DatasetField::name).toList();
+            DatasetField[] children = read.toArray(DatasetField[]::new);
+            assertEquals(reading, expected, expand(file, randomFrom(1, 7, 64, 5000), row -> true, children));
+            assertEquals(reading, List.of(), warnings);
+        }
+    }
+
+    /** The value at a dotted path below an element, or null where the element or a struct on the way is missing. */
+    private static Object childOf(Map<?, ?> element, String path) {
+        Object value = element;
+        for (String name : path.split("\\.")) {
+            value = value == null ? null : ((Map<?, ?>) value).get(name);
+        }
+        return value;
+    }
+
     private Object randomRow(int maxElements, int nullElementIn10) {
         if (between(0, 9) == 0) {
             return null;
@@ -320,8 +377,8 @@ public class ListExpanderTests extends ListReadTestCase {
             pages(page(reps(0, 0), defs(VALUE, NULL_FIELD), 1))
         );
         assertMalformed("[items.x] has no element in row [102] where [items.y] has one", pages, 2);
-        // After entries that agree, in another word of bits and another batch.
-        int agreed = between(1, 200);
+        // After entries that agree, in another word of bits and, with 64 entries to a batch, another batch.
+        int agreed = between(64, 200);
         int[] reps = new int[agreed + 1];
         int[] x = new int[agreed + 1];
         Arrays.fill(x, VALUE);

@@ -403,8 +403,9 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** The same when the value cannot be converted, whether the read drops such elements or nulls them: the file is malformed. */
     public void testUnconvertibleValueWhereTheReferenceHasNoElementFails() {
-        dropsFailed = randomBoolean();
-        coercionWarnings = new SkipWarnings("conversion", warnings::add);
+        // A strict read with nothing to drop: converting first would fail on the value, not on the damage.
+        dropsFailed = false;
+        coercionWarnings = null;
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x; optional int64 y;"));
         ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), value("y", DataType.UNSIGNED_LONG)), FILE)
             .plan();

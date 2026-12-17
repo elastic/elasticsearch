@@ -129,7 +129,7 @@ final class ListExpander implements Releasable {
 
         /**
          * The values of the kept entries of the batch, as the file has them; {@code null} when none is kept. A child that
-         * disagrees with the reference fails here, before a conversion could turn a value of a damaged file into a null.
+         * disagrees with the reference fails here, before a conversion could fail on or warn about a value of a damaged file.
          */
         @Nullable
         Block read(KeptEntries kept, BlockFactory blockFactory) {
@@ -170,8 +170,8 @@ final class ListExpander implements Releasable {
 
     /**
      * A child whose values may fail to convert. It converts after the values are read and checked against the elements that
-     * are missing, so that a conversion cannot turn a value of a damaged file into a null, and only the kept entries, so that a
-     * value in another row neither warns nor fails.
+     * are missing, so that a conversion neither fails on nor warns about a value of a damaged file, and only the kept entries,
+     * so that a value in another row neither warns nor fails.
      */
     private final class ConvertedChild extends Child {
         private final ColumnInfo info;
@@ -237,11 +237,6 @@ final class ListExpander implements Releasable {
 
         boolean all() {
             return some == null;
-        }
-
-        /** The {@code i}th kept entry, as its place in the batch. */
-        int entry(int i) {
-            return some == null ? i : some[i];
         }
     }
 

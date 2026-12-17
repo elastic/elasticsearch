@@ -5233,7 +5233,7 @@
   ],
   "examples" : [
     "FROM employees\n| EVAL decay_result = decay(salary, 0, 100000, {\"offset\": 5, \"decay\": 0.5, \"type\": \"linear\"})\n| SORT decay_result DESC",
-    "FROM books METADATA _score\n| WHERE MATCH(author, \"Faulkner\")\n| EVAL boosted = _score * COALESCE(DECAY(year, 2005, 1, {\"type\": \"exp\", \"decay\": 0.25}), 0.5)\n| SORT boosted DESC\n| KEEP book_no, author, year\n| LIMIT 2"
+    "FROM books METADATA _score\n| WHERE MATCH(author, \"Faulkner\")\n| EVAL boosted = _score * DECAY(year, 2005, 1, {\"type\": \"exp\", \"decay\": 0.25})\n| SORT boosted DESC\n| KEEP book_no, author, year\n| LIMIT 2"
   ],
   "preview" : false,
   "snapshot_only" : false

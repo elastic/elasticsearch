@@ -1060,7 +1060,7 @@ required_capability: routing_function_update
 // tag::decay-score[]
 FROM books METADATA _score
 | WHERE MATCH(author, "Faulkner")
-| EVAL boosted = _score * COALESCE(DECAY(year, 2005, 1, {"type": "exp", "decay": 0.25}), 0.5)
+| EVAL boosted = _score * DECAY(year, 2005, 1, {"type": "exp", "decay": 0.25})
 | SORT boosted DESC
 | KEEP book_no, author, year
 | LIMIT 2

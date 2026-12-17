@@ -183,11 +183,8 @@ public class Decay extends EsqlScalarFunction
             To boost relevance, combine `DECAY` with `_score`, for example `_score * DECAY(...)`, `_score + DECAY(...)`
             or `GREATEST(_score, DECAY(...))`. Use `COALESCE(DECAY(...), 0.5)` to give documents without the field a fixed score.
 
-            `DECAY` differs from the decay functions of the `function_score` query in these ways:
-
-            * A missing value scores `null` instead of 1.
-            * There is no `multi_value_mode`.
-            * `origin` has no default of `now`.
+            To map the decay functions of the `function_score` query to `DECAY`, refer to
+            [Differences from `function_score` decay functions](/reference/query-languages/esql/functions-operators/search-functions/decay.md#esql-decay-function-score-differences).
 
             :::{tip}
             Learn more about using [ES|QL for search use cases](docs-content://solutions/search/esql-for-search.md).
@@ -195,11 +192,7 @@ public class Decay extends EsqlScalarFunction
             """,
         examples = {
             @Example(file = "decay", tag = "decay"),
-            @Example(
-                description = "Boost the relevance score of books published close to 2005, giving books without a year half the score:",
-                file = "decay",
-                tag = "decay-score"
-            ) }
+            @Example(description = "Boost the relevance score of books published close to 2005:", file = "decay", tag = "decay-score") }
     )
     public Decay(
         Source source,

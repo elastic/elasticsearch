@@ -16,12 +16,12 @@ FROM employees
 | 0.867845 |
 | 0.86395 |
 
-Boost the relevance score of books published close to 2005, giving books without a year half the score:
+Boost the relevance score of books published close to 2005:
 
 ```esql
 FROM books METADATA _score
 | WHERE MATCH(author, "Faulkner")
-| EVAL boosted = _score * COALESCE(DECAY(year, 2005, 1, {"type": "exp", "decay": 0.25}), 0.5)
+| EVAL boosted = _score * DECAY(year, 2005, 1, {"type": "exp", "decay": 0.25})
 | SORT boosted DESC
 | KEEP book_no, author, year
 | LIMIT 2

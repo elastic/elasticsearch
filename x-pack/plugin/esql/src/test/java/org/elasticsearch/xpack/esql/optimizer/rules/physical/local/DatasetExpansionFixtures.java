@@ -35,7 +35,7 @@ public final class DatasetExpansionFixtures {
 
     /** A new attribute for the column to expand, as a dataset's scan outputs it. */
     public static DatasetFieldAttribute itemsColumn() {
-        return new DatasetFieldAttribute(Source.EMPTY, null, "items", ITEMS, Nullability.TRUE, null, false);
+        return new DatasetFieldAttribute(Source.EMPTY, null, "items", ITEMS, "items", Nullability.TRUE, null, false);
     }
 
     /** {@code NESTED_EXPAND items} above {@code child}, which must output {@code items}. The expansion adds {@code items.qty}. */

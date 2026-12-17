@@ -1065,26 +1065,27 @@ public class TrainedModelAssignmentClusterService implements ClusterStateListene
         }
         TrainedModelAssignmentMetadata.Builder builder = TrainedModelAssignmentMetadata.builder(clusterState);
         builder.updateAssignment(assignment.getDeploymentId(), updatedAssignment);
-        if (releasesAllocations && hasWaitingDeployment(clusterState, assignableNodes, assignment.getDeploymentId())) {
+        if (releasesAllocations && shouldRebalanceAfterDecrease(clusterState, assignableNodes, assignment.getDeploymentId())) {
             ActionListener.completeWith(listener, () -> rebalanceAssignments(update(clusterState, builder), Optional.empty()));
         } else {
             listener.onResponse(builder);
         }
     }
 
-    private static boolean hasWaitingDeployment(
+    private static boolean shouldRebalanceAfterDecrease(
         ClusterState clusterState,
         List<DiscoveryNode> assignableNodes,
         String updatedDeploymentId
     ) {
+        var assignments = TrainedModelAssignmentMetadata.fromState(clusterState).allAssignments().values();
+        // Stop completion rebalances on removal. Until then, leave the stopping deployment's routes in place for the drain.
+        if (assignments.stream().anyMatch(assignment -> assignment.getAssignmentState() == AssignmentState.STOPPING)) {
+            return false;
+        }
         Set<String> assignableNodeIds = assignableNodes.stream().map(DiscoveryNode::getId).collect(Collectors.toSet());
-        return TrainedModelAssignmentMetadata.fromState(clusterState)
-            .allAssignments()
-            .values()
-            .stream()
+        return assignments.stream()
             .anyMatch(
                 candidate -> candidate.getDeploymentId().equals(updatedDeploymentId) == false
-                    && candidate.getAssignmentState() != AssignmentState.STOPPING
                     && candidate.isSatisfied(assignableNodeIds) == false
             );
     }

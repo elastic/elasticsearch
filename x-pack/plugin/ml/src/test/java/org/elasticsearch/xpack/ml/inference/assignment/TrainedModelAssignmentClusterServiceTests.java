@@ -17,7 +17,10 @@ import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.LatchedActionListener;
+import org.elasticsearch.action.admin.cluster.node.info.NodesInfoResponse;
+import org.elasticsearch.action.admin.cluster.node.info.TransportNodesInfoAction;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.master.AcknowledgedResponse;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterName;
@@ -33,6 +36,7 @@ import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.routing.allocation.decider.AwarenessAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.cluster.version.CompatibilityVersionsUtils;
+import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.MockAppender;
 import org.elasticsearch.common.settings.ClusterSettings;
@@ -46,6 +50,7 @@ import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -2193,7 +2198,39 @@ public class TrainedModelAssignmentClusterServiceTests extends ESTestCase {
     }
 
     public void testDecreasingAllocationsShouldAssignWaitingDeployment() throws Exception {
-        var mlNode = buildNode("ml-node", true, ByteSizeValue.ofGb(4).getBytes(), 2);
+        assertAssignmentsAfterDecrease(false, (service, testClusterService) -> {
+            var waiting = TrainedModelAssignmentMetadata.fromState(testClusterService.state()).getDeploymentAssignment("waiting");
+            assertThat("waiting deployment target allocations", waiting.totalTargetAllocations(), equalTo(1));
+        });
+    }
+
+    public void testDecreasingAllocationsDuringStopShouldPreserveStoppingDeployment() throws Exception {
+        assertAssignmentsAfterDecrease(true, (service, testClusterService) -> {
+            var stopping = TrainedModelAssignmentMetadata.fromState(testClusterService.state()).getDeploymentAssignment("stopping");
+            assertThat(stopping.getAssignmentState(), equalTo(AssignmentState.STOPPING));
+            assertThat(stopping.getReason(), equalTo(Optional.of("client API call")));
+            assertThat(stopping.getNodeRoutingTable(), equalTo(Map.of("ml-node", new RoutingInfo(1, 1, RoutingState.STARTED, ""))));
+
+            var response = new PlainActionFuture<AcknowledgedResponse>();
+            service.removeModelAssignment("stopping", response);
+            assertTrue(response.actionGet(TimeValue.timeValueSeconds(10)).isAcknowledged());
+            assertBusy(() -> {
+                var assignments = TrainedModelAssignmentMetadata.fromState(testClusterService.state());
+                assertNull(assignments.getDeploymentAssignment("stopping"));
+                assertThat(
+                    "waiting deployment target allocations",
+                    assignments.getDeploymentAssignment("waiting").totalTargetAllocations(),
+                    equalTo(1)
+                );
+            });
+        });
+    }
+
+    private void assertAssignmentsAfterDecrease(
+        boolean hasStoppingDeployment,
+        CheckedBiConsumer<TrainedModelAssignmentClusterService, ClusterService, Exception> assertions
+    ) throws Exception {
+        var mlNode = buildNode("ml-node", true, ByteSizeValue.ofGb(4).getBytes(), hasStoppingDeployment ? 3 : 2);
         var clusterSettings = clusterService.getClusterSettings();
         var testThreadPool = new TestThreadPool(
             getTestName(),
@@ -2207,15 +2244,30 @@ public class TrainedModelAssignmentClusterServiceTests extends ESTestCase {
                         .addRoutingEntry(mlNode.getId(), new RoutingInfo(2, 2, RoutingState.STARTED, ""))
                         .calculateAndSetAssignmentState()
                 )
-                .addNewAssignment("waiting", TrainedModelAssignment.Builder.empty(newParams("waiting", 150, 1, 1), null))
-                .build();
+                .addNewAssignment("waiting", TrainedModelAssignment.Builder.empty(newParams("waiting", 150, 1, 1), null));
+            if (hasStoppingDeployment) {
+                assignments.addNewAssignment(
+                    "stopping",
+                    TrainedModelAssignment.Builder.empty(newParams("stopping", 150, 1, 1), null)
+                        .addRoutingEntry(mlNode.getId(), new RoutingInfo(1, 1, RoutingState.STARTED, ""))
+                        .stopAssignment("client API call")
+                );
+            }
+            var initialAssignments = assignments.build();
             ClusterServiceUtils.setState(
                 realClusterService,
                 ClusterState.builder(realClusterService.state())
                     .metadata(
-                        Metadata.builder(realClusterService.state().metadata()).putCustom(TrainedModelAssignmentMetadata.NAME, assignments)
+                        Metadata.builder(realClusterService.state().metadata())
+                            .putCustom(TrainedModelAssignmentMetadata.NAME, initialAssignments)
                     )
             );
+            Client nodesInfoClient = spy(new NoOpClient(testThreadPool));
+            Mockito.doAnswer(invocation -> {
+                ActionListener<NodesInfoResponse> listener = invocation.getArgument(2);
+                listener.onResponse(new NodesInfoResponse(ClusterName.DEFAULT, List.of(), List.of()));
+                return null;
+            }).when(nodesInfoClient).execute(Mockito.same(TransportNodesInfoAction.TYPE), any(), any());
             var service = new TrainedModelAssignmentClusterService(
                 Settings.EMPTY,
                 realClusterService,
@@ -2223,17 +2275,14 @@ public class TrainedModelAssignmentClusterServiceTests extends ESTestCase {
                 nodeLoadDetector,
                 systemAuditor,
                 new NodeFakeAvailabilityZoneMapper(Settings.EMPTY, clusterSettings, realClusterService.state().nodes()),
-                client
+                nodesInfoClient
             );
-            assertThat(assignments.getDeploymentAssignment("waiting").totalTargetAllocations(), equalTo(0));
+            assertThat(initialAssignments.getDeploymentAssignment("waiting").totalTargetAllocations(), equalTo(0));
 
             var response = new PlainActionFuture<TrainedModelAssignment>();
             service.updateDeployment("active", 1, null, false, response);
             assertThat(response.actionGet(TimeValue.timeValueSeconds(10)).totalTargetAllocations(), equalTo(1));
-            assertBusy(() -> {
-                var waiting = TrainedModelAssignmentMetadata.fromState(realClusterService.state()).getDeploymentAssignment("waiting");
-                assertThat("waiting deployment target allocations", waiting.totalTargetAllocations(), equalTo(1));
-            });
+            assertions.accept(service, realClusterService);
         } finally {
             terminate(testThreadPool);
         }

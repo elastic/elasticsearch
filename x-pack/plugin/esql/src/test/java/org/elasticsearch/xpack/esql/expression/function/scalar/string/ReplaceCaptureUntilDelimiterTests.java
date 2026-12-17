@@ -860,13 +860,12 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
 
     /**
      * The ways of making {@code .*} cross line terminators that the byte scan models: the {@link Pattern#DOTALL}
-     * flag, a leading or post-anchor inline {@code (?s)}, and a {@code [\s\S]*} tail. They must all hit the fast
+     * flag, a leading inline {@code (?s)}, and a {@code [\s\S]*} tail. They must all hit the fast
      * path (with the per-row line-terminator scan skipped) rather than silently falling back to the regex engine.
      */
     private static List<String> dotAllRegexVariants() {
         return List.of(
             "(?s)^https?://(?:www\\.)?([^/]+)/.*$",
-            "^(?s)https?://(?:www\\.)?([^/]+)/.*$",
             "(?s)\\Ahttps?://(?:www\\.)?([^/]+)/.*$",
             "(?s)^https?://(?:www\\.)?([^/]+)/.*",
             "^https?://(?:www\\.)?([^/]+)/[\\s\\S]*$",
@@ -925,6 +924,7 @@ public class ReplaceCaptureUntilDelimiterTests extends ComputeTestCase {
 
     public void testExtractBailsOnUnmodeledDotAllSpellings() {
         for (String regex : List.of(
+            "^(?s)([^/]+)/.*$", // inline flag right after the anchor: only a leading flag is recognized
             "^([^/]+)/(?s).*$", // inline flag after the capture group
             "^([^/]+)/(?s:.*)$", // scoped flag group
             "(?si)^([^/]+)/.*$", // combined flags

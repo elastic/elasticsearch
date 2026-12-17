@@ -111,7 +111,10 @@ final class ReplaceCaptureUntilDelimiter {
     // real-world prefixes (e.g. "s?", "(?:www\.)?") have at most 1-2.
     private static final int MAX_OPTIONAL_PREFIX_PARTS = 4;
 
-    /** The only inline flag group modeled: it makes {@code .} match line terminators, like {@link Pattern#DOTALL}. */
+    /**
+     * The only inline flag group modeled: it makes {@code .} match line terminators, like {@link Pattern#DOTALL}.
+     * It is recognized only at the very start of the regex, before the anchor; a flag anywhere else bails.
+     */
     private static final String INLINE_DOTALL = "(?s)";
     // Tail wildcards equivalent to ".*" under DOTALL regardless of flags: a class and its complement match any code point.
     private static final String ANY_CHAR_STAR = "[\\s\\S]*";
@@ -150,10 +153,6 @@ final class ReplaceCaptureUntilDelimiter {
             i += 2;
         } else {
             return null;
-        }
-        if (regex.startsWith(INLINE_DOTALL, i)) {
-            dotAll = true; // "^(?s)..." -- applies to everything after it, which includes the tail wildcard.
-            i += INLINE_DOTALL.length();
         }
         if (Replace.containsUnquotedAlternation(regex, i)) {
             return null;

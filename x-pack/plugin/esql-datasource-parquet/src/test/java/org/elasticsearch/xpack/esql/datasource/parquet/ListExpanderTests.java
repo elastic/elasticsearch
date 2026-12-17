@@ -334,7 +334,7 @@ public class ListExpanderTests extends ListReadTestCase {
                 pagesSaying(4, page(reps(0, 1), defs(4, 4), 1))
             );
             assertMalformed(
-                "the pages of [items.y] end before those of [items.x] in the row group after row [100]",
+                "the pages of [items.y] end before the [4] entries it has in the row group after row [100]",
                 shortChild,
                 1,
                 maxEntries

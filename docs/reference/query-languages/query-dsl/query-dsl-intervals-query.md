@@ -322,7 +322,7 @@ The `filter` rule returns intervals based on a query. See [Filter example](#inte
 
 ### Between example [interval-between-rule-ex]
 ```{applies_to}
-stack: ga 9.7
+stack: ga 9.7+
 serverless: ga
 ```
 

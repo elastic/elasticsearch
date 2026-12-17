@@ -271,6 +271,26 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         }
     }
 
+    /**
+     * A scan that expands but reads no element field still asks in its own order. Without a column mapping the page is used
+     * as the reader returns it, so a read in the file's order would put {@code id} where the scan has {@code name}.
+     */
+    public void testASplitReadWithNoChildrenAsksInTheScansOrder() throws IOException {
+        List<Attribute> output = List.of(field("name", DataType.KEYWORD), id);
+        List<ColumnMapping> mappings = new ArrayList<>();
+        mappings.add(null);
+        mappings.add(new ColumnMapping(new int[] { 0, 1 }, null));
+        for (ColumnMapping mapping : mappings) {
+            Recording recording = new Recording();
+            SourceOperatorContext context = context(output).expandedColumns(List.of(ITEMS_NONE))
+                .sliceQueue(new ExternalSliceQueue(List.of(split(mapping, ExpansionContractTestCase.FILE_SCHEMA))))
+                .build();
+            String what = "mapping " + (mapping == null ? "null" : "set");
+            assertEquals(what, expectedRows(output), drive(factory(recording, false), context));
+            assertEquals(what, List.of("name", "id"), recording.reads.getFirst().projectedColumns());
+        }
+    }
+
     /** The rows a scan with {@code output} reads from {@link #ROWS}, expanding {@code items}. */
     private static List<List<Object>> expectedRows(List<Attribute> output) {
         List<List<Object>> rows = new ArrayList<>();
@@ -307,7 +327,7 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
     public void testASplitReadWithoutAnExpansionAsksForTheFileColumnsOnly() {
         assertEquals(
             List.of("id"),
-            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema(), name -> false)
+            AsyncExternalSourceOperatorFactory.perFileQueryProjection(List.of("items.qty", "id"), splitReadSchema(), null)
         );
     }
 

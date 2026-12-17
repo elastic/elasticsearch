@@ -790,7 +790,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     .deferredExtraction(deferredExtraction)
                     // Declared `path` renames, applied to reader-facing names (projection + read schema) at the last mile.
                     .renames(context.declaredReadSpec().renames())
-                    .belowExpandedColumn(belowExpandedColumn)
+                    .belowExpandedColumn(expands ? belowExpandedColumn : null)
                     // How a file's bytes get interpreted, bound to this query's declaration and applied per file by
                     // the operator factory. Computed here because the declared spec lives here; derived rather than
                     // shipped, so both sides reach the same value from what the coordinator already minted.

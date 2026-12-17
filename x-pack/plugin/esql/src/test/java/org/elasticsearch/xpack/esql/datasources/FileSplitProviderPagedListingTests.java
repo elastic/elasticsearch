@@ -5264,10 +5264,9 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         return cachedProvider(reg, new DatasetListingService(Settings.EMPTY, cache, null, null, null));
     }
 
-    public void testWarmAndPrefetchedOwnershipClosesLeasesOnce() throws Exception {
+    public void testWarmEofOwnershipClosesLeasesOnce() throws Exception {
         ExecutorService io = Executors.newFixedThreadPool(2);
         try {
-            // (a) Warm EOF on page 1 closes warmPager and all leases exactly once in both sync and async.
             List<StorageEntry> warmEofFiles = csvFiles(3);
             ListingWalkHarness warmEofHarness = new ListingWalkHarness(warmEofFiles, 10);
             try (
@@ -5304,8 +5303,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     Releasables.close(run, res);
                 }
             }
+        } finally {
+            terminate(io);
+        }
+    }
 
-            // (b) Warm async page-1 failure closes warmPager, listingReservation, and pageReservation once.
+    public void testWarmPage1FailureClosesLeasesOnce() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
             List<StorageEntry> warmFailFiles = List.of(
                 new StorageEntry(StoragePath.of("s3://bucket/logs/f0.csv"), 2L << 20, Instant.EPOCH),
                 new StorageEntry(StoragePath.of("s3://bucket/logs/f1.csv"), 2L << 20, Instant.EPOCH)
@@ -5337,8 +5342,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     Releasables.close(run, res);
                 }
             }
+        } finally {
+            terminate(io);
+        }
+    }
 
-            // (c) Consumed prefetched page failure through FileSourceFactory + ExternalSliceQueue closes listingReservation once.
+    public void testConsumedPrefetchedPageFailureClosesLeasesOnce() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
             List<StorageEntry> prefetchFiles = List.of(
                 entry("s3://bucket/logs/f0.csv"),
                 entry("s3://bucket/logs/f1.csv"),
@@ -5422,11 +5433,9 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
-    public void testProductionWiredRefillClosedBeforeExecutionSkipsListAndPlan() throws Exception {
+    public void testProductionWiredRefillClosedBeforeExecutionSkipsList() throws Exception {
         ExecutorService io = Executors.newFixedThreadPool(2);
         try {
-            // (a) Single-prefix refill queued on executor then queue.close() before execution:
-            // runPagedIo + abortBeforeList must prevent post-close listObjectsPage and reservePage.
             List<StorageEntry> files = csvFiles(4);
             ListingWalkHarness harness = new ListingWalkHarness(files, 2);
             try (
@@ -5458,7 +5467,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
 
                     int listPagesBefore = harness.listObjectPages();
                     int reservesBefore = reserveCalls.get();
-                    SubscribableListener<Void> refill = queue.refill(() -> false);
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    queue.refill(() -> false).addListener(refill);
                     Runnable task = deferredIo.poll(5, TimeUnit.SECONDS);
                     assertNotNull(task);
                     queue.close();
@@ -5468,7 +5478,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         r.run();
                     }
 
-                    assertTrue(refill.isDone());
+                    refill.actionGet(10, TimeUnit.SECONDS);
                     assertEquals("closed queue must not call listObjectsPage", listPagesBefore, harness.listObjectPages());
                     assertEquals("closed queue must not reservePage", reservesBefore, reserveCalls.get());
                     assertEquals(0L, run.held());
@@ -5477,9 +5487,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     Releasables.close(run, res);
                 }
             }
+        } finally {
+            terminate(io);
+        }
+    }
 
-            // (b) Completed prefetch followed by refill then queue.close() before plan executor task runs:
-            // runPagedIo must short-circuit planning without reserving Phase-2 memory.
+    public void testProductionWiredPrefetchRefillClosedBeforeExecutionSkipsPlan() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
             List<StorageEntry> prefetchFiles = csvFiles(6);
             ListingWalkHarness prefetchHarness = new ListingWalkHarness(prefetchFiles, 2);
             try (
@@ -5516,7 +5531,8 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     int listPagesBefore = prefetchHarness.listObjectPages();
                     int reservesBefore = reserveCalls.get();
 
-                    SubscribableListener<Void> refill = queue.refill(() -> false);
+                    PlainActionFuture<Void> refill = new PlainActionFuture<>();
+                    queue.refill(() -> false).addListener(refill);
                     Runnable planTask = deferredIo.poll(5, TimeUnit.SECONDS);
                     assertNotNull(planTask);
                     queue.close();
@@ -5526,7 +5542,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         r.run();
                     }
 
-                    assertTrue(refill.isDone());
+                    refill.actionGet(10, TimeUnit.SECONDS);
                     assertEquals("closed queue must not list after close", listPagesBefore, prefetchHarness.listObjectPages());
                     assertEquals("closed queue must not reservePage for detached prefetch", reservesBefore, reserveCalls.get());
                     assertEquals(0L, run.held());
@@ -5540,7 +5556,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
-    public void testWarmShrinkAndPagerThrowingCloseClosesLeasesOnce() throws Exception {
+    public void testWarmShrinkThrowingListingCloseClosesLeaseOnce() throws Exception {
         ExecutorService io = Executors.newFixedThreadPool(2);
         try {
             List<StorageEntry> warmFiles = csvFiles(4);
@@ -5560,7 +5576,6 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 long limit = warmSnapPlusList + twoPhase2;
                 assertTrue(warmSnapPlusList + fourPhase2 > limit);
 
-                // (a) Warm shrink with throwing listingReservation closes it once.
                 LimitedBreaker breaker1 = new LimitedBreaker("warm-shrink-throw", ByteSizeValue.ofBytes(limit));
                 ExternalPlanningReservation res1 = new ExternalPlanningReservation(breaker1);
                 ExternalPlanningReservation.Run run1 = res1.openRun();
@@ -5578,8 +5593,32 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 } finally {
                     Releasables.close(run1, res1);
                 }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
 
-                // (b) CachedListingPager.close() with throwing snapshotLease clears owner before close.
+    public void testCachedListingPagerThrowingSnapshotCloseClearsOwner() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            List<StorageEntry> warmFiles = csvFiles(4);
+            ListingWalkHarness harness = new ListingWalkHarness(warmFiles, 10);
+            try (
+                ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                StorageProviderRegistry reg = registry(harness)
+            ) {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                ListingCacheKey key = publishWarm(cache, PATTERN, "", "", warmFiles, null);
+                FileList warmList = cache.getListingIfPresent(key);
+                FileSplitProvider fsp = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+                SplitDiscoveryContext baseCtx = pagedContext();
+                long fourPhase2 = Phase2Reservation.bytesForDiscovered(baseCtx.querySchema(), baseCtx.metadataColumnNames(), warmList, 4);
+                long twoPhase2 = Phase2Reservation.bytesForDiscovered(baseCtx.querySchema(), baseCtx.metadataColumnNames(), warmList, 2);
+                long warmSnapPlusList = warmList.planningBytes() + 4L * FileList.LISTING_BYTES_PER_ENTRY;
+                long limit = warmSnapPlusList + twoPhase2;
+                assertTrue(warmSnapPlusList + fourPhase2 > limit);
+
                 LimitedBreaker breaker2 = new LimitedBreaker("warm-pager-throw", ByteSizeValue.ofBytes(limit));
                 ExternalPlanningReservation res2 = new ExternalPlanningReservation(breaker2);
                 ExternalPlanningReservation.Run run2 = res2.openRun();
@@ -5598,6 +5637,50 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     assertEquals(0L, breaker2.getUsed());
                 } finally {
                     Releasables.close(run2, res2);
+                }
+            }
+        } finally {
+            terminate(io);
+        }
+    }
+
+    public void testPlanListedPageThrowingListingCloseReleasesPageReservationAndWarmPager() throws Exception {
+        ExecutorService io = Executors.newFixedThreadPool(2);
+        try {
+            List<StorageEntry> warmFiles = csvFiles(4);
+            ListingWalkHarness harness = new ListingWalkHarness(warmFiles, 10);
+            try (
+                ExternalSourceCacheService cache = new ExternalSourceCacheService(CACHE_SETTINGS);
+                StorageProviderRegistry reg = registry(harness)
+            ) {
+                DatasetListingService ls = new DatasetListingService(CACHE_SETTINGS, cache, null, null, null);
+                ListingCacheKey key = publishWarm(cache, PATTERN, "", "", warmFiles, null);
+                FileList warmList = cache.getListingIfPresent(key);
+                FileSplitProvider fsp = warmProvider(reg, ls, csvFormats(), FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE);
+                SplitDiscoveryContext baseCtx = pagedContext();
+                long fourPhase2 = Phase2Reservation.bytesForDiscovered(baseCtx.querySchema(), baseCtx.metadataColumnNames(), warmList, 4);
+                long twoPhase2 = Phase2Reservation.bytesForDiscovered(baseCtx.querySchema(), baseCtx.metadataColumnNames(), warmList, 2);
+                long warmSnapPlusList = warmList.planningBytes() + 4L * FileList.LISTING_BYTES_PER_ENTRY;
+                long limit = warmSnapPlusList + twoPhase2;
+                assertTrue(warmSnapPlusList + fourPhase2 > limit);
+
+                LimitedBreaker breaker = new LimitedBreaker("plan-listing-throw", ByteSizeValue.ofBytes(limit));
+                ExternalPlanningReservation res = new ExternalPlanningReservation(breaker);
+                ExternalPlanningReservation.Run run = res.openRun();
+                AtomicInteger listingCloseCount = new AtomicInteger();
+                // Reserve #1: snapshotLease; #2: shrunk 4-file listingReservation; #3: 2-file listingReservation; #4: pageReservation.
+                PlanningMemory mem = nthReserveThrowingMemory(run, 3, listingCloseCount, "plan listing close boom");
+                try {
+                    RuntimeException err = expectThrows(
+                        RuntimeException.class,
+                        () -> discoverAsync(fsp, baseCtx.withLive(() -> false, mem), io)
+                    );
+                    assertEquals("plan listing close boom", err.getMessage());
+                    assertEquals("listingReservation must close once", 1, listingCloseCount.get());
+                    assertEquals("pageReservation and warmPager must both be released", 0L, run.held());
+                    assertEquals(0L, breaker.getUsed());
+                } finally {
+                    Releasables.close(run, res);
                 }
             }
         } finally {

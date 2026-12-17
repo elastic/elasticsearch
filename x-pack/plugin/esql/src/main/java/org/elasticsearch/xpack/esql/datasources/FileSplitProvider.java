@@ -1477,13 +1477,8 @@ public class FileSplitProvider implements SplitProvider {
             try {
                 firstPage = pager.nextListedPage(handedContext, isReducingPagedScan(handedContext) ? 0 : CUMULATIVE_DISCOVERED_CAP);
             } catch (CircuitBreakingException ignored) {}
-            if (firstPage == null) {
-                LOGGER.debug("warm cached page 1 hit circuit breaker for [{}]; falling back to live paging", pattern);
-                discoveryWarnings.set(List.of());
-                return null;
-            }
-            handedOff = true;
-            SplitDiscoveryResult result = planListedPage(handedContext, firstPage, pager);
+            handedOff = firstPage != null;
+            SplitDiscoveryResult result = handedOff ? planListedPage(handedContext, firstPage, pager) : null;
             if (result == null) {
                 LOGGER.debug("warm cached page 1 hit circuit breaker for [{}]; falling back to live paging", pattern);
                 discoveryWarnings.set(List.of());
@@ -2587,6 +2582,9 @@ public class FileSplitProvider implements SplitProvider {
             if (warmPager != null && (result.resume() == null || result.resume().fanOut() != warmPager)) {
                 warmPager.close();
             }
+            Releasable lr = listingReservation;
+            listingReservation = null;
+            Releasables.close(lr);
             SplitDiscoveryResult planned = result.withPlanningReservation(pageReservation);
             pageReservation = null;
             return planned;
@@ -2921,7 +2919,6 @@ public class FileSplitProvider implements SplitProvider {
                     planningIo,
                     listed.listingReservation(),
                     listener,
-                    Function.identity(),
                     claimLease -> {
                         claimLease.run();
                         listener.onResponse(planListedPage(handedContext, listed));
@@ -3140,6 +3137,11 @@ public class FileSplitProvider implements SplitProvider {
         }));
     }
 
+    /**
+     * Runs {@code body} on {@code executor} while holding {@code listingReservation}. Before {@code claimLease}
+     * runs, this helper owns {@code listingReservation} and releases it before failing {@code listener}; once
+     * {@code body} invokes {@code claimLease.run()}, ownership transfers to the downstream planner.
+     */
     static <T> void runWithListingLease(
         Executor executor,
         Supplier<ThreadContext.StoredContext> restorable,
@@ -3147,10 +3149,9 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable ExternalPlanningIo planningIo,
         @Nullable Releasable listingReservation,
         ActionListener<T> listener,
-        Function<Exception, Exception> failureWrapper,
         CheckedConsumer<Runnable, Exception> body
     ) {
-        AtomicBoolean leaseClosed = new AtomicBoolean();
+        AtomicReference<Releasable> leaseRef = new AtomicReference<>(listingReservation);
         try {
             Executor restoring = ExternalIoExecutors.restoring(executor, restorable, cancelled);
             restoring.execute(new AbstractRunnable() {
@@ -3160,43 +3161,17 @@ public class FileSplitProvider implements SplitProvider {
                         throw new TaskCancelledException("cancelled");
                     }
                     try (Releasable ignored = ExternalPlanningIo.activate(planningIo)) {
-                        body.accept(() -> leaseClosed.set(true));
+                        body.accept(() -> leaseRef.set(null));
                     }
                 }
 
                 @Override
                 public void onFailure(Exception e) {
-                    closeLeaseAndFail(listingReservation, leaseClosed, failureWrapper.apply(e), listener);
+                    ActionListener.releaseBefore(leaseRef.getAndSet(null), listener).onFailure(e);
                 }
             });
         } catch (Exception e) {
-            closeLeaseAndFail(listingReservation, leaseClosed, failureWrapper.apply(e), listener);
-        }
-    }
-
-    private static <T> void closeLeaseAndFail(
-        @Nullable Releasable listingReservation,
-        AtomicBoolean leaseClosed,
-        Exception e,
-        ActionListener<T> listener
-    ) {
-        Error fatal = null;
-        try {
-            if (leaseClosed.compareAndSet(false, true)) {
-                Releasables.close(listingReservation);
-            }
-        } catch (Throwable closeErr) {
-            if (closeErr instanceof Error err) {
-                fatal = err;
-            }
-            if (e != closeErr) {
-                e.addSuppressed(closeErr);
-            }
-        } finally {
-            listener.onFailure(e);
-        }
-        if (fatal != null) {
-            throw fatal;
+            ActionListener.releaseBefore(leaseRef.getAndSet(null), listener).onFailure(e);
         }
     }
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
@@ -750,11 +751,7 @@ public final class ExternalSliceQueue {
     }
 
     private boolean stopPrefetch() {
-        return kickCancelled() || skipPlan();
-    }
-
-    private boolean kickCancelled() {
-        return taskCancelled() || prefetchDropped || closed;
+        return taskCancelled() || prefetchDropped || closed || skipPlan();
     }
 
     public int lowWater() {
@@ -860,11 +857,7 @@ public final class ExternalSliceQueue {
             return;
         }
         if (alreadyClosed) {
-            if (failure != null) {
-                failRefill(listener, failure);
-            } else {
-                succeedRefill(listener);
-            }
+            settleClosed(listener);
             return;
         }
         if (closed) {
@@ -879,9 +872,15 @@ public final class ExternalSliceQueue {
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
-            }, e -> failRefill(listener, e)));
+            }, e -> {
+                if (isCloseOnlyCancellation(e, isCancelled)) {
+                    succeedRefill(listener);
+                } else {
+                    failRefill(listener, e);
+                }
+            }));
         } catch (Exception e) {
-            closeAndSettleDetached(page, listener, e);
+            closeAndSettleDetached(page, listener, isCloseOnlyCancellation(e, isCancelled) ? null : e);
         }
     }
 
@@ -904,11 +903,7 @@ public final class ExternalSliceQueue {
                 failure.addSuppressed(closeErr);
             }
         } finally {
-            if (failure != null) {
-                failRefill(listener, failure instanceof Exception ex ? ex : new RuntimeException(failure));
-            } else {
-                succeedRefill(listener);
-            }
+            settleClosed(listener, failure);
         }
         if (fatal != null) {
             throw fatal;
@@ -921,11 +916,7 @@ public final class ExternalSliceQueue {
             return;
         }
         if (closed) {
-            if (failure != null) {
-                failRefill(listener, failure);
-            } else {
-                succeedRefill(listener);
-            }
+            settleClosed(listener);
             return;
         }
         if (loader == null) {
@@ -940,10 +931,39 @@ public final class ExternalSliceQueue {
                 } catch (Exception e) {
                     failRefill(listener, e);
                 }
-            }, e -> failRefill(listener, e)));
+            }, e -> {
+                if (isCloseOnlyCancellation(e, isCancelled)) {
+                    succeedRefill(listener);
+                } else {
+                    failRefill(listener, e);
+                }
+            }));
         } catch (Exception e) {
-            failRefill(listener, e);
+            if (isCloseOnlyCancellation(e, isCancelled)) {
+                succeedRefill(listener);
+            } else {
+                failRefill(listener, e);
+            }
         }
+    }
+
+    private void settleClosed(SubscribableListener<Void> listener) {
+        settleClosed(listener, this.failure);
+    }
+
+    private void settleClosed(SubscribableListener<Void> listener, @Nullable Throwable failure) {
+        if (failure != null) {
+            failRefill(listener, failure instanceof Exception ex ? ex : new RuntimeException(failure));
+        } else {
+            succeedRefill(listener);
+        }
+    }
+
+    private boolean isCloseOnlyCancellation(Throwable e, BooleanSupplier isCancelled) {
+        return closed
+            && this.failure == null
+            && isCancelled.getAsBoolean() == false
+            && ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
     }
 
     private void finishAppend(SplitDiscoveryResult result, SubscribableListener<Void> listener) {
@@ -1364,7 +1384,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(this::kickCancelled);
+            refill(this::taskCancelled);
         }
         return claimedSplit;
     }
@@ -1508,7 +1528,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(this::kickCancelled);
+            refill(this::taskCancelled);
         }
         return taken;
     }

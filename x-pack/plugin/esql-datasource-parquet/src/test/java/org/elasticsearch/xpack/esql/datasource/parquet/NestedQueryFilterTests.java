@@ -40,6 +40,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
@@ -198,13 +199,30 @@ public class NestedQueryFilterTests extends ListReadTestCase {
         assertThat(survivors(file, rowCount, query(body, NAME, TAG)), equalTo(expected));
     }
 
+    /** The row masks scale with the row group, so they are charged to the breaker while the filter is open. */
+    public void testRowMasksAreChargedToTheBreakerUntilClosed() throws IOException {
+        File file = file(FIELDS, row(element("ada", "p")), row(element("bob", "p")));
+
+        survivors(file, 2, query(startsWith(NAME, "a"), NAME), filter -> {
+            assertThat(breaker.getUsed() > 0, equalTo(true));
+            filter.close();
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
     // ---- helpers ----
 
     /** The survivors of every row group of the file, as row numbers counted from its first row. */
     private List<Integer> survivors(File file, int rows, ParquetNestedQuery query) throws IOException {
-        NestedQueryFilter filter = NestedQueryFilter.of(query, file.schema(), FILE, blockFactory);
+        return survivors(file, rows, query, filter -> {});
+    }
+
+    /** As {@link #survivors(File, int, ParquetNestedQuery)}, calling {@code beforeClose} once every row group has been read. */
+    private List<Integer> survivors(File file, int rows, ParquetNestedQuery query, Consumer<NestedQueryFilter> beforeClose)
+        throws IOException {
         List<Integer> kept = new ArrayList<>();
         try (
+            NestedQueryFilter filter = NestedQueryFilter.of(query, file.schema(), FILE, blockFactory);
             ParquetFileReader reader = ParquetFileReader.open(
                 new ParquetStorageObjectAdapter(
                     ExpansionPlanTests.storageObject(file.data()),
@@ -227,6 +245,7 @@ public class NestedQueryFilterTests extends ListReadTestCase {
                 before += inGroup;
             }
             assertEquals(rows, (int) before);
+            beforeClose.accept(filter);
         }
         return kept;
     }

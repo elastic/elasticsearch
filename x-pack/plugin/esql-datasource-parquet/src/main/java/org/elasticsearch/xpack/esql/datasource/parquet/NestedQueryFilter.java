@@ -12,6 +12,7 @@ import org.apache.parquet.schema.MessageType;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -35,7 +36,9 @@ import java.util.function.Consumer;
  * their own, read without the page skipping the row columns use, so reading them in step with the row batches would tie
  * the batches to the lists' lengths.
  */
-final class NestedQueryFilter {
+final class NestedQueryFilter implements Releasable {
+
+    private static final String LABEL = "parquet nested filter rows";
 
     /** Entries evaluated at a time, so one batch of element values is held however long a row group's lists are. */
     private static final int BATCH = 8192;
@@ -55,6 +58,7 @@ final class NestedQueryFilter {
     private final WordMask kept = new WordMask();
     private boolean[] hasElement = new boolean[0];
     private long rowsInGroup;
+    private long charged;
 
     private NestedQueryFilter(
         List<ParquetNestedQuery> queries,
@@ -141,6 +145,7 @@ final class NestedQueryFilter {
             );
         }
         this.rowsInGroup = rowsInGroup;
+        chargeRowMasks(rowsInGroup);
         for (WordMask mask : matched) {
             mask.reset((int) rowsInGroup);
         }
@@ -171,6 +176,15 @@ final class NestedQueryFilter {
                 matched[i].negate();
             }
             kept.and(matched[i]);
+        }
+    }
+
+    /** The masks hold a bit per row of the row group and are only ever grown, so the charge follows the largest group seen. */
+    private void chargeRowMasks(long rows) {
+        long needed = (matched.length + 1L) * (((rows + 63) >>> 6) * Long.BYTES);
+        if (needed > charged) {
+            blockFactory.breaker().addEstimateBytesAndMaybeBreak(needed - charged, LABEL);
+            charged = needed;
         }
     }
 
@@ -210,5 +224,11 @@ final class NestedQueryFilter {
     boolean keeps(int row) {
         assert row >= 0 && row < rowsInGroup : row + " of " + rowsInGroup;
         return kept.get(row);
+    }
+
+    @Override
+    public void close() {
+        blockFactory.breaker().addWithoutBreaking(-charged);
+        charged = 0;
     }
 }

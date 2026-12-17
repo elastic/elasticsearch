@@ -242,7 +242,7 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         if (ivfQueryConfigResolver.isAutoCalibrate() && postFilterDelegate == false) {
             Query rescoreQuery = getAutoRescoreQuery(indexSearcher, approxTopN, k, mergeK);
             if (rescoreQuery != null) {
-                // The returned query compares every merged candidate at full precision, but only this query is profiled.
+                // The rescore query is never profiled, so count its exact comparisons here.
                 vectorOpsCount += topK.scoreDocs.length;
             }
             return rescoreQuery;

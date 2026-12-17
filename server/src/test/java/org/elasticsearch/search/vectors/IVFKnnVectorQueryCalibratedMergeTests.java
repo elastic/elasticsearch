@@ -300,11 +300,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
         }
     }
 
-    /**
-     * An auto-calibrated query rescores its merged candidates inside the query it rewrites to, which is never profiled itself,
-     * so those full-precision comparisons have to be reported with the approximate visits. Runs a real search and profiles the
-     * original query afterwards, as the DFS phase does.
-     */
+    /** Vector ops must include the exact rescore, which runs in the rewritten query that is never profiled. */
     public void testAutoCalibrateRescoreIsCountedInVectorOps() throws IOException {
         final int k = 10;
 
@@ -330,7 +326,7 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
                 var resolver = IvfQueryConfigResolver.from(true, false, 4, DenseVectorFieldMapper.DEFAULT_OVERSAMPLE, null);
                 VisitCountingQuery ivfQuery = new VisitCountingQuery(queryVector, k, resolver);
 
-                // Same order as DfsPhase.singleKnnSearch: search (which rewrites), then profile the original query.
+                // As in DfsPhase.singleKnnSearch: search, then profile the original query.
                 TopDocs results = searcher.search(ivfQuery, k);
                 assertThat(results.scoreDocs.length, equalTo(k));
                 assertThat(ivfQuery.rescored.get(), greaterThan((long) k));
@@ -342,10 +338,9 @@ public class IVFKnnVectorQueryCalibratedMergeTests extends ESTestCase {
         }
     }
 
-    /** Sums each leaf's approximate visit count, which the merged top docs report as their total hits. */
+    /** Counts approximate visits and the pool handed to the exact pass, independently of the code under test. */
     private static class VisitCountingQuery extends IVFKnnFloatVectorQuery {
         private final AtomicLong visited = new AtomicLong();
-        /** Candidates handed to the exact pass, counted from the pool itself rather than from the code under test. */
         private final AtomicLong rescored = new AtomicLong();
 
         VisitCountingQuery(float[] query, int k, IvfQueryConfigResolver resolver) {

@@ -13,7 +13,9 @@ import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
+import org.apache.parquet.column.page.DataPageV2;
 import org.apache.parquet.column.page.PageReader;
+import org.apache.parquet.column.values.plain.PlainValuesWriter;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.common.breaker.CircuitBreaker;
@@ -493,6 +495,169 @@ public class ListExpanderTests extends ListReadTestCase {
         for (int batch : new int[] { 1, 64, 1000 }) {
             Map<String, PageReader> pages = Map.of("x", pages(page(reps, xs, 1)), "y", pages(page(reps, ys, 1)));
             assertMalformed("have no element in row [" + (101 + agreed) + "] for different reasons", pages, agreed + 1, batch);
+        }
+    }
+
+    /** Levels of an optional field in an optional struct {@code a} of the element. */
+    private static final int NULL_STRUCT = 3;
+    private static final int NULL_IN_STRUCT = 4;
+    private static final int VALUE_IN_STRUCT = 5;
+
+    private static ExpansionPlan planOf(String fields, String... children) {
+        MessageType schema = MessageTypeParser.parseMessageType(items(fields));
+        DatasetField[] read = Arrays.stream(children).map(name -> value(name, DataType.LONG)).toArray(DatasetField[]::new);
+        return ExpansionPlan.resolve(schema, request(read), FILE).plan();
+    }
+
+    /** A page of one entry per row, with a value counting up from 1 wherever the level is {@code valueLevel}. */
+    private static PageReader structPages(boolean v2, int valueLevel, int... defs) {
+        int[] reps = new int[defs.length];
+        try {
+            BytesInput r = levels(reps, 1);
+            BytesInput d = levels(defs, 3);
+            BytesInput values;
+            try (PlainValuesWriter writer = new PlainValuesWriter(64, 1024, allocator())) {
+                long next = 1;
+                for (int def : defs) {
+                    if (def == valueLevel) {
+                        writer.writeLong(next++);
+                    }
+                }
+                values = BytesInput.copy(writer.getBytes());
+            }
+            if (v2) {
+                int nulls = (int) Arrays.stream(defs).filter(def -> def < valueLevel).count();
+                return pages(DataPageV2.uncompressed(defs.length, nulls, defs.length, 50, r, d, Encoding.PLAIN, values, statistics()));
+            }
+            BytesInput bytes = BytesInput.copy(
+                BytesInput.concat(BytesInput.fromInt((int) r.size()), r, BytesInput.fromInt((int) d.size()), d, values)
+            );
+            int size = (int) bytes.size();
+            return pages(
+                new DataPageV1(bytes, defs.length, size, 50, defs.length, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN)
+            );
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private void assertMalformed(String expected, ExpansionPlan plan, Map<String, PageReader> pages, int rows, int maxEntries) {
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan, pages::get, rows, 100, maxEntries, row -> true, blockFactory)
+        );
+        assertThat(e.getMessage(), containsString("Malformed Parquet LIST column [items] in file [" + FILE + "]"));
+        assertThat(e.getMessage(), containsString(expected));
+    }
+
+    /**
+     * Two children in one struct of the element say the same of it: where one says the struct is null, the other has no
+     * value. Both have the element, so comparing them at the list and the element finds nothing.
+     */
+    public void testChildrenDisagreeingOnASharedStructFail() {
+        ExpansionPlan plan = planOf("optional group a { optional int64 x; optional int64 y; }", "a.x", "a.y");
+        String different = "[items.a.x] and [items.a.y] say different things of the struct [items.a] they are both in, in row [102]";
+        for (boolean v2 : new boolean[] { false, true }) {
+            for (int inStruct : new int[] { NULL_IN_STRUCT, VALUE_IN_STRUCT }) {
+                for (boolean xHasNoStruct : new boolean[] { false, true }) {
+                    int[] without = defs(VALUE_IN_STRUCT, NULL_STRUCT, VALUE_IN_STRUCT);
+                    int[] with = defs(VALUE_IN_STRUCT, inStruct, VALUE_IN_STRUCT);
+                    Map<String, PageReader> pages = Map.of(
+                        "x",
+                        structPages(v2, VALUE_IN_STRUCT, xHasNoStruct ? without : with),
+                        "y",
+                        structPages(v2, VALUE_IN_STRUCT, xHasNoStruct ? with : without)
+                    );
+                    assertMalformed(different, plan, pages, 3, 64);
+                }
+            }
+            // A struct that both say is null, and one in which only one of them is null.
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                structPages(v2, VALUE_IN_STRUCT, VALUE_IN_STRUCT, NULL_STRUCT, NULL_IN_STRUCT, NULL_ELEMENT, VALUE_IN_STRUCT),
+                "y",
+                structPages(v2, VALUE_IN_STRUCT, VALUE_IN_STRUCT, NULL_STRUCT, VALUE_IN_STRUCT, NULL_ELEMENT, NULL_IN_STRUCT)
+            );
+            assertEquals(
+                List.of("0: [1, 1]", "1: [null, null]", "2: [null, 2]", "3: [null, null]", "4: [2, null]"),
+                expand(plan, pages::get, 5, 0, 64, row -> true, blockFactory)
+            );
+        }
+        // After a word of bits, and found whatever the batch is.
+        int agreed = between(64, 200);
+        int[] xs = new int[agreed + 1];
+        Arrays.fill(xs, VALUE_IN_STRUCT);
+        int[] ys = xs.clone();
+        ys[agreed] = NULL_STRUCT;
+        for (int batch : new int[] { 1, 64, 1000 }) {
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                structPages(randomBoolean(), VALUE_IN_STRUCT, xs),
+                "y",
+                structPages(randomBoolean(), VALUE_IN_STRUCT, ys)
+            );
+            assertMalformed("of the struct [items.a] they are both in, in row [" + (101 + agreed) + "]", plan, pages, agreed + 1, batch);
+        }
+    }
+
+    /** A struct in a struct: children are compared at each struct they are both in, and at no other. */
+    public void testChildrenDisagreeingOnAStructInAStructFail() {
+        ExpansionPlan plan = planOf(
+            "optional group a { optional group b { optional int64 x; optional int64 y; } optional int64 z; }",
+            "a.b.x",
+            "a.b.y",
+            "a.z"
+        );
+        // Below b the levels are: no a 3, no b 4, null 5, a value 6. For z: no a 3, null 4, a value 5.
+        for (boolean v2 : new boolean[] { false, true }) {
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                structPages(v2, 6, 6, 4),
+                "y",
+                structPages(v2, 6, 6, randomFrom(5, 6)),
+                "z",
+                structPages(v2, 5, 5, 5)
+            );
+            assertMalformed(
+                "[items.a.b.x] and [items.a.b.y] say different things of the struct [items.a.b] they are both in, in row [102]",
+                plan,
+                pages,
+                2,
+                64
+            );
+            // x and y agree that there is no a, where z has a value in it.
+            pages = Map.of("x", structPages(v2, 6, 6, 3), "y", structPages(v2, 6, 6, 3), "z", structPages(v2, 5, 5, randomFrom(4, 5)));
+            assertMalformed(
+                "[items.a.b.y] and [items.a.z] say different things of the struct [items.a] they are both in, in row [102]",
+                plan,
+                pages,
+                2,
+                64
+            );
+            // No b, in an a that z has a value in: z is not in b.
+            pages = Map.of("x", structPages(v2, 6, 6, 4, 3), "y", structPages(v2, 6, 6, 4, 3), "z", structPages(v2, 5, 5, 5, 3));
+            assertEquals(
+                List.of("0: [1, 1, 1]", "1: [null, null, 2]", "2: [null, null, null]"),
+                expand(plan, pages::get, 3, 0, 64, row -> true, blockFactory)
+            );
+        }
+    }
+
+    /** Children in two structs share neither, so one struct can be null where the other has a value. */
+    public void testChildrenInDifferentStructsAreNotComparedThere() {
+        ExpansionPlan plan = planOf("optional group a { optional int64 x; } optional group b { optional int64 y; }", "a.x", "b.y");
+        assertEquals(List.of(), plan.sharedStructs());
+        for (boolean v2 : new boolean[] { false, true }) {
+            Map<String, PageReader> pages = Map.of(
+                "x",
+                structPages(v2, VALUE_IN_STRUCT, VALUE_IN_STRUCT, NULL_STRUCT, VALUE_IN_STRUCT),
+                "y",
+                structPages(v2, VALUE_IN_STRUCT, VALUE_IN_STRUCT, VALUE_IN_STRUCT, NULL_STRUCT)
+            );
+            assertEquals(
+                List.of("0: [1, 1]", "1: [null, 2]", "2: [2, null]"),
+                expand(plan, pages::get, 3, 0, 64, row -> true, blockFactory)
+            );
         }
     }
 

@@ -67,7 +67,7 @@ import java.util.zip.Inflater;
  * {@code inflate()} is unsafe — the inflate path must not use the inflater after close,
  * the same race class as the dest-buffer close.
  */
-final class PrefetchedPageReader implements PageReader, Releasable {
+final class PrefetchedPageReader implements ReadAheadPages, Releasable {
 
     private static final String DECOMP_BREAKER_LABEL = "parquet page decompression";
     private static final String DICTIONARY_COPY_BREAKER_LABEL = "parquet dictionary page copy";
@@ -272,7 +272,8 @@ final class PrefetchedPageReader implements PageReader, Releasable {
      * As {@link #readPage}, for a caller that is not done with the pages read before: this page is not decompressed over
      * them. Their buffers stay charged until {@link #releaseEarlier}.
      */
-    DataPage readPageKeepingEarlier() {
+    @Override
+    public DataPage readPageKeepingEarlier() {
         if (closed.get()) {
             throw new ParquetDecodingException("PrefetchedPageReader closed");
         }
@@ -285,7 +286,8 @@ final class PrefetchedPageReader implements PageReader, Releasable {
     }
 
     /** The caller is done with every page but the last one read. */
-    void releaseEarlier() {
+    @Override
+    public void releaseEarlier() {
         releaseCharge(keptCharge);
     }
 

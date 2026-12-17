@@ -45,6 +45,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -92,12 +93,14 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
+import java.util.function.IntToLongFunction;
 import java.util.function.IntUnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
 
@@ -318,6 +321,55 @@ public class ParquetListExpandTests extends ESTestCase {
             assertThat(given, containsString(id == 0 ? "[-5]" : "[-6]"));
             assertThat(given, not(containsString(id == 0 ? "[-6]" : "[-5]")));
         }
+    }
+
+    private static final String TIMES = "message m { optional int32 id; optional group items (LIST) { repeated group list {"
+        + " optional group element { optional int64 t (TIMESTAMP(MICROS,true)); optional int64 u (TIMESTAMP(MICROS,true)); } } } }";
+    private static final DatasetField T = DatasetField.value("t", DataType.DATE_NANOS, true);
+    private static final DatasetField U = DatasetField.value("u", DataType.DATE_NANOS, true);
+    /** Microseconds that do not fit in nanoseconds, which the read gives as null with a warning. */
+    private static final long OUT_OF_RANGE = Long.MAX_VALUE / 2;
+
+    /** A file of {@link #TIMES} whose row {@code i} has {@code lengths[i]} elements, with the times {@code time} gives a row. */
+    private byte[] writeTimes(int[] lengths, IntToLongFunction time) throws IOException {
+        return writeSchema(TIMES, lengths.length, 100, (g, i) -> {
+            g.add("id", i);
+            Group items = g.addGroup("items");
+            for (int e = 0; e < lengths[i]; e++) {
+                Group element = items.addGroup("list").addGroup("element");
+                element.add("t", time.applyAsLong(i));
+                element.add("u", time.applyAsLong(i));
+            }
+        });
+    }
+
+    /** A value that the read warns about while it decodes it, in a row that the filter drops, gives no warning. */
+    public void testNoWarningForAValueOutOfRangeInAFilteredRow() throws IOException {
+        int[] lengths = new int[20];
+        Arrays.fill(lengths, 1);
+        byte[] file = writeTimes(lengths, i -> i == 5 ? OUT_OF_RANGE : 1_000L * i);
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.t", "items.u"), 100).build();
+        assertEquals(20, read(reader(T, U), storage(file), ctx).size());
+        assertThat(String.join(";", warnings), containsString("column [items.t]: timestamps outside"));
+        // Rows 0 to 2 and 10 to 12: enough of the batch, in two runs, for a child to be decoded whole and then filtered.
+        Expression kept = new Or(Source.EMPTY, idIn(0, 3), idIn(10, 13));
+        warnings.clear();
+        assertEquals(6, read(reader(T, U).withPushedFilter(new ParquetPushedExpressions(List.of(kept))), storage(file), ctx).size());
+        assertEquals(List.of(), warnings);
+    }
+
+    /** A damaged list fails the read before a value is decoded, so the read does not warn about a value of such a file. */
+    public void testDamagedListFailsBeforeAValueWarns() throws IOException {
+        byte[] base = writeTimes(new int[] { 1, 2, 3 }, i -> i == 0 ? OUT_OF_RANGE : 1_000L);
+        byte[] donor = writeTimes(new int[] { 1, 3, 2 }, i -> i == 0 ? OUT_OF_RANGE : 1_000L);
+        byte[] file = spliceLeaf(base, donor, "u");
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.t", "items.u"), 100).build();
+        Exception e = expectThrows(ListExpansionException.class, () -> read(reader(T, U), storage(file), ctx));
+        assertThat(e.getMessage(), containsString("have different numbers of elements in row [2]"));
+        assertEquals(List.of(), warnings);
+        // The values are read where the list is whole.
+        assertEquals(6, read(reader(T, U), storage(base), ctx).size());
+        assertThat(String.join(";", warnings), containsString("column [items.t]: timestamps outside"));
     }
 
     /** Rows that a filter rejects are no errors, however few errors are allowed. */
@@ -553,6 +605,75 @@ public class ParquetListExpandTests extends ESTestCase {
             Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, batchSize, tooFew));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
         }
+    }
+
+    /**
+     * One batch that drops rows for a filter and rows for a value that cannot be converted, and elements for theirs. A row
+     * counts as an error where it does in a read without the expansion, and then once for each entry it has. That read
+     * converts {@code code} for every row of a batch, so a row whose {@code code} cannot be converted is an error there
+     * whether or not the filter rejects it, and whether or not the filter reads {@code code}.
+     */
+    public void testErrorsOfABatchThatAlsoFilters() throws IOException {
+        List<List<Elem>> rows = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            int row = i;
+            // One element of a kept row has a value that cannot be converted.
+            rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem(row == 2 && e == 3 ? -1L : (long) e, "s")).toList());
+        }
+        byte[] file = write("standard", rows, 20_000, 50, i -> i == 1 || i == 4 || i == 7 ? "bad" : "1");
+        Expression code = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, "code", DataType.LONG),
+            new Literal(Source.EMPTY, 100L, DataType.LONG),
+            null
+        );
+        // Rows 0, 2, 3 and 5 are kept. Rows 1, 4 and 7 have a code that cannot be converted; the filter on id rejects row 7.
+        List<Expression> onId = List.of(idIn(0, 6));
+        List<Expression> onIdAndCode = List.of(idIn(0, 6), code);
+        assertErrorsExactly(
+            3,
+            4,
+            policy -> readWithDeclaredCode(new ParquetFormatReader(blockFactory), List.of("id", "code"), file, 1000, onId, policy)
+        );
+        assertErrorsExactly(
+            3,
+            4,
+            policy -> readWithDeclaredCode(new ParquetFormatReader(blockFactory), List.of("id", "code"), file, 1000, onIdAndCode, policy)
+        );
+        FormatReader expanding = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
+        List<String> columns = List.of("id", "items.x", "code");
+        // With 3, a row goes over four batches, and so do the errors of a row that is dropped for one.
+        for (int batchSize : new int[] { 3, 1000 }) {
+            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onId, policy));
+            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onIdAndCode, policy));
+        }
+    }
+
+    /** The read gives {@code rows} rows when {@code errors} errors are allowed, and fails when one fewer is. */
+    private void assertErrorsExactly(int errors, int rows, CheckedFunction<ErrorPolicy, List<String>, IOException> read)
+        throws IOException {
+        assertEquals(rows, read.apply(new ErrorPolicy(errors, false)).size());
+        Exception e = expectThrows(Exception.class, () -> read.apply(new ErrorPolicy(errors - 1, false)));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+    }
+
+    /** Reads {@code id}, {@code code} declared as a long, and the children {@code reader} expands, under {@code filters}. */
+    private List<String> readWithDeclaredCode(
+        FormatReader reader,
+        List<String> columns,
+        byte[] file,
+        int batchSize,
+        List<Expression> filters,
+        ErrorPolicy policy
+    ) throws IOException {
+        List<DatasetField> schema = List.of(
+            DatasetField.value("id", DataType.INTEGER, true),
+            DatasetField.value("code", DataType.LONG, true)
+        );
+        ParquetFormatReader filtered = (ParquetFormatReader) reader.withDeclaredTypeColumns(Set.of("code"))
+            .withPushedFilter(new ParquetPushedExpressions(filters));
+        RangeReadContext ctx = new RangeReadContext(columns, batchSize, 0, file.length, schema, policy, warnings::add);
+        return drain(filtered.readRange(storage(file), ctx));
     }
 
     /** The same when the whole file is dropped, because its {@code id} cannot be read as declared. */
@@ -799,6 +920,51 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
+    /**
+     * A damaged list fails the same way wherever the read finds it: when the row group is opened, when a batch is cut, when
+     * its children are read, and when a row goes on in the next batch.
+     */
+    public void testMalformedListFailsTheSameFromEveryCall() throws IOException {
+        String counts = "[items.s] has [2] entries in the row group after row [0] where [items.x] has [3]";
+        assertMalformedFrom("startRowGroup", counts, "s", 2, 2, 1, 1, 1);
+        assertMalformedFrom("nextBatch", "[items.x] has more than the [2] rows of the row group after row [0]", "x", 2, 2, 1, 1, 1, 1);
+        String lengths = "[items.s] and [items.x] have different numbers of elements in row [1]";
+        assertMalformedFrom("emit", lengths, "s", 3, 2, 3, 1, 3, 2, 1);
+        assertMalformedFrom("restOfLastRow", lengths, "s", 2, 40, 20, 20, 40);
+    }
+
+    /**
+     * @param site    the method of the read that finds the damage
+     * @param lengths the lengths of the lists of the file's {@code baseRows} rows, then of the rows the {@code leaf} is from
+     */
+    private void assertMalformedFrom(String site, String what, String leaf, int baseRows, int... lengths) throws IOException {
+        Elem elem = new Elem(1L, "a");
+        List<List<Elem>> base = new ArrayList<>();
+        List<List<Elem>> donor = new ArrayList<>();
+        for (int i = 0; i < lengths.length; i++) {
+            (i < baseRows ? base : donor).add(Collections.nCopies(lengths[i], elem));
+        }
+        byte[] file = spliceLeaf(write("standard", base, 20_000, 100, i -> "c"), write("standard", donor, 20_000, 100, i -> "c"), leaf);
+        StorageObject storage = storage(file);
+        for (ErrorPolicy policy : List.of(ErrorPolicy.STRICT, ErrorPolicy.PERMISSIVE)) {
+            FormatReadContext ctx = contextBuilder(List.of("id", "items.x", "items.s"), 16).errorPolicy(policy).build();
+            Exception e = expectThrows(Exception.class, () -> read(reader(X, S), storage, ctx));
+            String where = "in file [" + storage.path().objectName() + "]";
+            assertEquals(
+                site,
+                "Failed to expand [items] at row group [1] "
+                    + where
+                    + ": Malformed Parquet LIST column [items] "
+                    + where
+                    + " row group [1]: "
+                    + what,
+                e.getMessage()
+            );
+            assertEquals(site, ListExpansionException.class, e.getClass());
+            assertThat(site, Arrays.stream(e.getCause().getStackTrace()).map(StackTraceElement::getMethodName).toList(), hasItem(site));
+        }
+    }
+
     /** A child with a null element where another has an element fails the read in every error mode. */
     public void testChildrenDisagreeingOnAnElementFail() throws IOException {
         Elem elem = new Elem(1L, "a");
@@ -810,6 +976,25 @@ public class ParquetListExpandTests extends ESTestCase {
             Exception e = expectThrows(Exception.class, () -> read(reader(X, S), storage(file), ctx));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.s] has no element in row [1] where [items.x] has one"));
         }
+    }
+
+    /**
+     * With a limit only the first pages of a row group are fetched, so the rows of the list are not counted against the row
+     * group's. A list that has fewer rows than the limit reads still fails, when the read asks for a batch it does not have.
+     */
+    public void testListThatEndsBeforeTheRowsALimitReads() throws IOException {
+        Elem elem = new Elem(1L, "a");
+        dictionary = false;
+        codec = CompressionCodecName.UNCOMPRESSED;
+        byte[] base = write("standard", Collections.nCopies(3000, List.of(elem)), 20_000, 3000, i -> "c");
+        byte[] donor = write("standard", Collections.nCopies(50, List.of(elem)), 20_000, 3000, i -> "c");
+        byte[] file = spliceLeaf(base, donor, "x");
+        FormatReadContext ctx = contextBuilder(List.of("id", "items.x"), 20).rowLimit(95).build();
+        Exception e = expectThrows(ListExpansionException.class, () -> read(reader(X), asyncStorage(file, new AtomicLong()), ctx));
+        assertThat(e.getMessage(), containsString("[items.x] has no entries left after row [50] of the row group, where ["));
+        // The whole row group counts the rows instead.
+        Exception all = expectThrows(Exception.class, () -> read(reader(X), storage(file), context(List.of("id", "items.x"), 20)));
+        assertThat(all.getMessage(), containsString("[items.x] has [50] rows in the row group after row [0], which has [3000]"));
     }
 
     /** A list with other rows than the row group fails when the batch is cut, and says where. */

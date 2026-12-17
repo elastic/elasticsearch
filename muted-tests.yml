@@ -418,11 +418,6 @@ tests:
   - :x-pack:plugin:security:test
   method: testThrottleHandlersOmittedWhenDisabled
   issue: https://github.com/elastic/elasticsearch/issues/170172
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/170178
 - class: org.elasticsearch.ingest.iplocation.IngestGeoIpDownloaderIT
   tasks:
   - :modules:ingest-ip-location:internalClusterTest

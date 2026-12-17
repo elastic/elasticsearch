@@ -13,6 +13,7 @@ import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.core.Nullable;
@@ -37,11 +38,13 @@ import java.util.function.BooleanSupplier;
 /// affected by that.
 ///
 /// Once the merge is aborted every read fails with a [MergePolicy.MergeAbortedException], so that an upload in flight does not hold the
-/// aborted merge until it is done. The abort is checked when a slice is opened and when bytes are read, but not when bytes are skipped, so
-/// a skip that has to read a file to verify it, which is not interrupted, takes up to the time to read the file before the abort is
-/// noticed. A stream opened after the last reference is released fails with an [AlreadyClosedException]. Every stream holds a reference
-/// until it is closed, and closing it again has no effect.
+/// aborted merge until it is done. The abort is checked when a slice is opened and every megabyte that a stream reads, but not when bytes
+/// are skipped, so a skip that has to read a file to verify it, which is not interrupted, takes up to the time to read the file before
+/// the abort is noticed. A stream opened after the last reference is released fails with an [AlreadyClosedException]. Every stream holds a
+/// reference until it is closed, and closing it again has no effect.
 final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUploadSource {
+
+    private static final long ABORT_CHECK_INTERVAL_IN_BYTES = ByteSizeUnit.MB.toBytes(1);
 
     private final MergeBlobHeader header;
     private final BlobSlices slices;
@@ -73,6 +76,32 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         int estimatedMaxHeaderSizeInBytes,
         BooleanSupplier isMergeAborted
     ) throws IOException {
+        return create(
+            shardId,
+            primaryTerm,
+            segment,
+            timestampFieldValueRange,
+            useInternalFilesReplicatedContent,
+            cacheRegionSizeInBytes,
+            estimatedMaxHeaderSizeInBytes,
+            isMergeAborted,
+            ABORT_CHECK_INTERVAL_IN_BYTES
+        );
+    }
+
+    /// As [#create(ShardId, long, SegmentCommitInfo, TimestampFieldValueRange, boolean, int, int, BooleanSupplier)], with the number of
+    /// bytes that a stream reads between two checks of whether the merge is aborted.
+    static MergeBlobUploadSource create(
+        ShardId shardId,
+        long primaryTerm,
+        SegmentCommitInfo segment,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        boolean useInternalFilesReplicatedContent,
+        int cacheRegionSizeInBytes,
+        int estimatedMaxHeaderSizeInBytes,
+        BooleanSupplier isMergeAborted,
+        long abortCheckIntervalInBytes
+    ) throws IOException {
         final var directory = segment.info.dir;
         final var blob = new MergeBlob(MergeBlob.blobName(segment.info.getId()), primaryTerm);
         final var files = new TreeSet<InternalFile>();
@@ -97,13 +126,14 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
             }
         };
         final var slices = new BlobSlices();
-        slices.append(new AbortableSliceReader(new HeaderBytesReader(headerBytes), abortCheck));
+        slices.append(new AbortableSliceReader(new HeaderBytesReader(headerBytes), abortCheck, abortCheckIntervalInBytes));
         for (var replicatedRangeReader : replicatedContent.readers()) {
-            slices.append(new AbortableSliceReader(replicatedRangeReader, abortCheck));
+            slices.append(new AbortableSliceReader(replicatedRangeReader, abortCheck, abortCheckIntervalInBytes));
         }
         assert slices.length() == header.contentOffset() : slices.length() + " != " + header.contentOffset();
         for (var file : files) {
-            slices.append(new AbortableSliceReader(new FileSliceReader(file.name(), directory, file.length()), abortCheck));
+            final var fileReader = new FileSliceReader(file.name(), directory, file.length());
+            slices.append(new AbortableSliceReader(fileReader, abortCheck, abortCheckIntervalInBytes));
         }
         assert slices.length() == header.blobLength() : slices.length() + " != " + header.blobLength();
         slices.freeze();
@@ -176,8 +206,9 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         }
     }
 
-    /// A reader of a slice whose streams fail once the merge is aborted: when they are opened and when they are read.
-    private record AbortableSliceReader(BlobSliceInputStreamProvider reader, IORunnable abortCheck)
+    /// A reader of a slice whose streams fail once the merge is aborted: when they are opened and, every `abortCheckIntervalInBytes` bytes,
+    /// when they are read.
+    private record AbortableSliceReader(BlobSliceInputStreamProvider reader, IORunnable abortCheck, long abortCheckIntervalInBytes)
         implements
             BlobSliceInputStreamProvider {
 
@@ -189,35 +220,53 @@ final class MergeBlobUploadSource extends AbstractRefCounted implements BlobUplo
         @Override
         public InputStream getInputStream(long offset, long length) throws IOException {
             abortCheck.run();
-            return new GuardedStream(reader.getInputStream(offset, length), abortCheck);
+            return new AbortableStream(reader.getInputStream(offset, length), abortCheck, abortCheckIntervalInBytes);
         }
 
         @Override
         public InputStream getInputStream() throws IOException {
             abortCheck.run();
-            return new GuardedStream(reader.getInputStream(), abortCheck);
+            return new AbortableStream(reader.getInputStream(), abortCheck, abortCheckIntervalInBytes);
         }
     }
 
-    private static final class GuardedStream extends FilterInputStream {
+    private static final class AbortableStream extends FilterInputStream {
 
         private final IORunnable abortCheck;
+        private final long abortCheckIntervalInBytes;
+        private long bytesReadSinceCheck;
 
-        private GuardedStream(InputStream in, IORunnable abortCheck) {
+        private AbortableStream(InputStream in, IORunnable abortCheck, long abortCheckIntervalInBytes) {
             super(in);
             this.abortCheck = abortCheck;
+            this.abortCheckIntervalInBytes = abortCheckIntervalInBytes;
         }
 
         @Override
         public int read() throws IOException {
-            abortCheck.run();
-            return super.read();
+            checkIfDue();
+            final int b = super.read();
+            if (b != -1) {
+                bytesReadSinceCheck++;
+            }
+            return b;
         }
 
         @Override
         public int read(byte[] b, int off, int len) throws IOException {
-            abortCheck.run();
-            return super.read(b, off, len);
+            checkIfDue();
+            final int read = super.read(b, off, len);
+            if (read > 0) {
+                bytesReadSinceCheck += read;
+            }
+            return read;
+        }
+
+        private void checkIfDue() throws IOException {
+            if (bytesReadSinceCheck >= abortCheckIntervalInBytes) {
+                bytesReadSinceCheck = 0;
+                abortCheck.run();
+            }
         }
     }
 

@@ -52,6 +52,9 @@ import static org.hamcrest.Matchers.nullValue;
 /// is read from the source is parsed back with [MergeBlobHeader#readFromBlob], and every range of it is compared with the files.
 public class MergeBlobUploadSourceTests extends ESTestCase {
 
+    /// An interval of bytes that checks the abort at every read after the first byte of a stream.
+    private static final long EVERY_READ = 1;
+
     private final ShardId shardId = new ShardId("index", randomUUID(), 0);
     private final long primaryTerm = randomLongBetween(1, 42);
     private final AtomicBoolean aborted = new AtomicBoolean();
@@ -127,7 +130,8 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
             replicate,
             replicate ? between(1, 3000) : 0,
             replicate && randomBoolean() ? between(0, 500) : 0,
-            aborted::get
+            aborted::get,
+            EVERY_READ
         );
     }
 
@@ -367,6 +371,32 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
         assertTrue(source.decRef());
     }
 
+    public void testAbortIsCheckedOnceEveryIntervalOfBytesRead() throws IOException {
+        final long interval = between(2, 20);
+        final var segment = mergedSegment(randomBoolean());
+        final var source = MergeBlobUploadSource.create(shardId, primaryTerm, segment, null, false, 0, 0, aborted::get, interval);
+        final long headerLength = assertBlobLayout(segment, source).headerSizeInBytes();
+        assertThat("the header is longer than the interval", headerLength, greaterThan(interval + 1));
+        final var stream = source.openStream();
+        final var ranged = source.openRangedStream(0, source.length());
+
+        // the first read opens the part of the blob, so that the reads that follow are the ones that are checked
+        assertThat(stream.read(), not(equalTo(-1)));
+        assertThat(ranged.read(), not(equalTo(-1)));
+
+        aborted.set(true);
+
+        for (long i = 1; i < interval; i++) {
+            assertThat(stream.read(), not(equalTo(-1)));
+            assertThat(ranged.read(new byte[1], 0, 1), equalTo(1));
+        }
+        expectThrows(MergePolicy.MergeAbortedException.class, stream::read);
+        expectThrows(MergePolicy.MergeAbortedException.class, () -> ranged.read(new byte[1], 0, 1));
+        stream.close();
+        ranged.close();
+        assertTrue(source.decRef());
+    }
+
     public void testRangeInsideAFileOfAnAbortedMergeWhoseFilesAreDeletedFailsWithTheAbort() throws IOException {
         final var segment = mergedSegment(randomBoolean());
         final var source = source(segment, null);
@@ -387,7 +417,7 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
     public void testReplicatedBytesOfAnAbortedMergeFailToo() throws IOException {
         final var segment = mergedSegment(randomBoolean());
         // a cache region of one byte needs the replication of all the files
-        final var source = MergeBlobUploadSource.create(shardId, primaryTerm, segment, null, true, 1, 0, aborted::get);
+        final var source = MergeBlobUploadSource.create(shardId, primaryTerm, segment, null, true, 1, 0, aborted::get, EVERY_READ);
         final var header = assertBlobLayout(segment, source);
         final long replicatedLength = header.contentOffset() - header.headerSizeInBytes();
         assertThat(replicatedLength, greaterThan(0L));

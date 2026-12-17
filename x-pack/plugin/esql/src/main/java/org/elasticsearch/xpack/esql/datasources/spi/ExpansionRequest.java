@@ -27,6 +27,7 @@ public final class ExpansionRequest {
 
     private final String column;
     private final SortedMap<String, DatasetField> children;
+    /** The list to expand inside each element of this one, or {@code null}. */
     @Nullable
     private final ExpansionRequest inner;
     private final SortedMap<String, DatasetField> allChildren;
@@ -151,12 +152,6 @@ public final class ExpansionRequest {
     /** The values to read from each element of this list, by the name a projection uses: {@code <column>.<path>}. */
     public SortedMap<String, DatasetField> children() {
         return children;
-    }
-
-    /** The list to expand inside each element of this one, named {@code <column>.<path>}, or {@code null}. */
-    @Nullable
-    ExpansionRequest inner() {
-        return inner;
     }
 
     /** This list and every list inside it, outermost first. */

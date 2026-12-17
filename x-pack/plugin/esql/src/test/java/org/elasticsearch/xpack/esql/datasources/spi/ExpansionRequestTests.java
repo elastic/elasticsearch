@@ -104,7 +104,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField column = listOf(Map.of("qty", QTY, "detail", detail));
         Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
         assertEquals("cannot expand [orders.items]: [orders.items.detail.parts] is a list or a map", e.getMessage());
-        assertEquals("orders.items.detail.parts", ExpansionRequest.ofChain(column).inner().column());
+        assertEquals("orders.items.detail.parts", ExpansionRequest.ofChain(column).chain().get(1).column());
     }
 
     /** What the element of an inner list may not hold is refused with the inner list's name. */
@@ -131,10 +131,12 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField detail = DatasetField.struct("detail", true, Map.of("parts", parts));
         ExpansionRequest request = ExpansionRequest.ofChain(listOf(Map.of("qty", QTY, "detail", detail)));
         assertEquals(List.of("orders.items.qty"), List.copyOf(request.children().keySet()));
-        ExpansionRequest inner = request.inner();
+        assertEquals(2, request.chain().size());
+        assertSame(request, request.chain().get(0));
+        ExpansionRequest inner = request.chain().get(1);
         assertEquals("orders.items.detail.parts", inner.column());
         assertEquals(List.of("orders.items.detail.parts.amount"), List.copyOf(inner.children().keySet()));
-        assertNull(inner.inner());
+        assertEquals(List.of(inner), inner.chain());
         assertEquals(List.of("orders.items.detail.parts.amount", "orders.items.qty"), List.copyOf(request.allChildren().keySet()));
         assertEquals(inner.children(), inner.allChildren());
         for (String name : List.of("orders.items", "orders.items.qty", "orders.items.detail.parts", "orders.items.detail.parts.amount")) {
@@ -143,8 +145,37 @@ public class ExpansionRequestTests extends ESTestCase {
         }
         assertFalse(request.produces("orders.items.detail"));
         assertFalse(inner.produces("orders.items.qty"));
-        assertNull(ExpansionRequest.ofChain(listOf(Map.of("qty", QTY))).inner());
-        assertNull(ExpansionRequest.of(listOf(Map.of("qty", QTY))).inner());
+        assertEquals(1, ExpansionRequest.ofChain(listOf(Map.of("qty", QTY))).chain().size());
+        assertEquals(1, ExpansionRequest.of(listOf(Map.of("qty", QTY))).chain().size());
+    }
+
+    /** The children that are read are narrowed in every list of a chain, and a list with none left is still expanded. */
+    public void testReadingNarrowsEveryListOfAChain() {
+        DatasetField price = DatasetField.value("price", DataType.DOUBLE, true);
+        DatasetField parts = DatasetField.list(
+            "parts",
+            true,
+            DatasetField.struct("element", true, Map.of("amount", AMOUNT, "price", price))
+        );
+        ExpansionRequest request = ExpansionRequest.ofChain(listOf(Map.of("qty", QTY, "price", price, "parts", parts)));
+        ExpansionRequest some = request.reading(List.of("orders.items.qty", "orders.items.parts.amount"));
+        assertEquals(List.of("orders.items", "orders.items.parts"), some.chain().stream().map(ExpansionRequest::column).toList());
+        assertEquals(List.of("orders.items.qty"), List.copyOf(some.children().keySet()));
+        assertEquals(List.of("orders.items.parts.amount"), List.copyOf(some.chain().get(1).children().keySet()));
+        assertEquals(List.of("orders.items.parts.amount", "orders.items.qty"), List.copyOf(some.allChildren().keySet()));
+        ExpansionRequest outerOnly = request.reading(List.of("orders.items.qty"));
+        assertEquals(List.of("orders.items", "orders.items.parts"), outerOnly.chain().stream().map(ExpansionRequest::column).toList());
+        assertTrue(outerOnly.chain().get(1).children().isEmpty());
+        assertEquals(List.of("orders.items.qty"), List.copyOf(outerOnly.allChildren().keySet()));
+    }
+
+    public void testMapInTheElementIsRefusedByAChain() {
+        DatasetField map = DatasetField.map("attrs", true, DatasetField.value("key", DataType.KEYWORD, true), QTY);
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> ExpansionRequest.ofChain(listOf(Map.of("qty", QTY, "attrs", map)))
+        );
+        assertEquals("cannot expand [orders.items]: [orders.items.attrs] is a list of values or of lists, or a map", e.getMessage());
     }
 
     public void testTwoListsOfStructsInOneElementAreRefused() {

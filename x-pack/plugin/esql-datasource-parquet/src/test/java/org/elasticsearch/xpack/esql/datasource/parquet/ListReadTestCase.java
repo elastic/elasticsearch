@@ -191,12 +191,21 @@ public abstract class ListReadTestCase extends ESTestCase {
         return HeapByteBufferAllocator.getInstance();
     }
 
+    /** Pages of a column that says it has {@code total} entries in the row group, whatever its pages hold. */
+    static PageReader pagesSaying(long total, DataPage... pages) {
+        return new FakePages(total, List.of(pages));
+    }
+
     static final class FakePages implements PageReader {
         private final long total;
         private final List<DataPage> pages;
 
         FakePages(List<DataPage> pages) {
-            this.total = pages.stream().mapToLong(DataPage::getValueCount).sum();
+            this(pages.stream().mapToLong(DataPage::getValueCount).sum(), pages);
+        }
+
+        FakePages(long total, List<DataPage> pages) {
+            this.total = total;
             this.pages = new ArrayList<>(pages);
         }
 

@@ -1,0 +1,5 @@
+area: Search
+issues: []
+pr: 170247
+summary: Add a `between` rule to the `intervals` query
+type: enhancement

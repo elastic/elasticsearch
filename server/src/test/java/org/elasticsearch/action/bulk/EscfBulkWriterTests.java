@@ -917,6 +917,37 @@ public class EscfBulkWriterTests extends ESTestCase {
         expectThrows(IllegalStateException.class, () -> completed(done));
     }
 
+    public void testStopDropsTheRowsNotSentAndFinishesWithoutAFailure() {
+        EscfBulkService service = service(UNBOUNDED);
+        EscfBulkWriter writer = writer(service, new EscfBulkWriter.Policy(1, MAX_TARGET));
+        EscfBulkWriter.Producer producer = writer.newProducer();
+        producer.add(page(0, 1), false);
+        long inFlight = coordinatingBytes(service);
+        producer.add(page(1, 1), false);
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        writer.finish(done);
+
+        // drops the producer's batch and calls the producers back
+        writer.stop();
+        taskQueue.runAllRunnableTasks();
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+        assertThat(capacitySignals.get(), greaterThan(0));
+        assertTrue(producer.hasCapacity());
+        assertNull(writer.failure());
+
+        // rows added after the stop are dropped as well
+        producer.add(page(2, 1), false);
+        assertThat(coordinatingBytes(service), equalTo(inFlight));
+
+        answer();
+        assertThat("only the bulk that was in flight is sent", client.bulks, empty());
+        assertFalse(done.isDone());
+        producer.close();
+        completed(done);
+        assertNull(writer.failure());
+        assertThat(coordinatingBytes(service), equalTo(0L));
+    }
+
     public void testCloseOnceDoneDoesNothing() {
         EscfBulkWriter writer = writer(new EscfBulkWriter.Policy(1, MAX_TARGET));
         try (EscfBulkWriter.Producer producer = writer.newProducer()) {

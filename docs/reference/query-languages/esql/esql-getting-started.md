@@ -412,7 +412,7 @@ It matches each row against a lookup index at query time, so changes to the look
 
 A lookup index is an index created with the `lookup` [index mode](/reference/elasticsearch/index-settings/index-modules.md#index-mode-setting).
 The following requests create a lookup index called `clientips_lookup` that links an IP address to an environment.
-Run them on your own deployment:
+Run them on your own deployment, because the demo environment doesn't include this index:
 
 ```console
 PUT clientips_lookup

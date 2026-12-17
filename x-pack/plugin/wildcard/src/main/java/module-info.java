@@ -8,6 +8,7 @@
 /** Elasticsearch X-Pack Wildcard Plugin. */
 module org.elasticsearch.wildcard {
     requires org.elasticsearch.base;
+    requires org.elasticsearch.logging;
     requires org.elasticsearch.server;
     requires org.elasticsearch.painless.spi;
     requires org.elasticsearch.xcontent;

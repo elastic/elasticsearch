@@ -963,6 +963,7 @@ public final class ExternalSliceQueue {
         return closed
             && this.failure == null
             && isCancelled.getAsBoolean() == false
+            && taskCancelled() == false
             && ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null;
     }
 

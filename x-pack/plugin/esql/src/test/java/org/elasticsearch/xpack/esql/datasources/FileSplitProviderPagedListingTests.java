@@ -5688,6 +5688,38 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         }
     }
 
+    public void testRunWithListingLeaseNotifiesListenerWhenLeaseCloseThrowsError() {
+        AtomicInteger failures = new AtomicInteger();
+        AtomicReference<Exception> seenFailure = new AtomicReference<>();
+        AtomicInteger leaseClosed = new AtomicInteger();
+        Releasable throwingLease = () -> {
+            leaseClosed.incrementAndGet();
+            throw new AssertionError("lease close error");
+        };
+        IllegalStateException bodyFailure = new IllegalStateException("body boom");
+        AssertionError thrown = expectThrows(
+            AssertionError.class,
+            () -> FileSplitProvider.runWithListingLease(
+                Runnable::run,
+                null,
+                () -> false,
+                null,
+                throwingLease,
+                ActionListener.wrap(r -> fail("must not succeed"), e -> {
+                    failures.incrementAndGet();
+                    seenFailure.set(e);
+                }),
+                claimLease -> { throw bodyFailure; }
+            )
+        );
+        assertEquals("lease close error", thrown.getMessage());
+        assertEquals("listing lease must close once", 1, leaseClosed.get());
+        assertEquals("listener.onFailure must still be invoked when lease.close throws Error", 1, failures.get());
+        assertSame(bodyFailure, seenFailure.get());
+        assertEquals(1, bodyFailure.getSuppressed().length);
+        assertSame(thrown, bodyFailure.getSuppressed()[0]);
+    }
+
     private static PlanningMemory strictSingleCloseMemory(ExternalPlanningReservation.Run run, List<AtomicInteger> releaseCounts) {
         return new PlanningMemory() {
             @Override

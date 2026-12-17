@@ -406,25 +406,25 @@ public class SearchLoadMetricsTests extends ESTestCase {
     /** The net CPU deflection of a search copy */
     private static double cpuNet(SearchCopyDemand total, int replicas, SearchCopyDemand measured) {
         final double share = total.cpuDemand() / replicas;
-        return share == 0d ? 0d : (share - measured.cpuDemand()) / share;
+        return share == 0d ? 0d : (measured.cpuDemand() - share) / share;
     }
 
     /** The absolute CPU deflection of a search copy */
     private static double cpuAbsolute(SearchCopyDemand total, int replicas, SearchCopyDemand measured) {
         final double share = total.cpuDemand() / replicas;
-        return share == 0d ? 0d : Math.abs(share - measured.cpuDemand()) / share;
+        return share == 0d ? 0d : Math.abs(measured.cpuDemand() - share) / share;
     }
 
     /** The net thread deflection of a search copy */
     private static double threadNet(SearchCopyDemand total, int replicas, SearchCopyDemand measured) {
         final double share = total.threadDemand() / replicas;
-        return share == 0d ? 0d : (share - measured.threadDemand()) / share;
+        return share == 0d ? 0d : (measured.threadDemand() - share) / share;
     }
 
     /** The absolute thread deflection of a search copy */
     private static double threadAbsolute(SearchCopyDemand total, int replicas, SearchCopyDemand measured) {
         final double share = total.threadDemand() / replicas;
-        return share == 0d ? 0d : Math.abs(share - measured.threadDemand()) / share;
+        return share == 0d ? 0d : Math.abs(measured.threadDemand() - share) / share;
     }
 
     private static List<Measurement> measurements(Fixture fixture, InstrumentType type, String name) {
@@ -830,8 +830,8 @@ public class SearchLoadMetricsTests extends ESTestCase {
             coverage.arsDeflection().get(measuredNodeName),
             equalTo(
                 new SearchLoadMetrics.ArsDeflection(
-                    -measured.cpuDemand() / divisorShare.cpuDemand(),
-                    -measured.threadDemand() / divisorShare.threadDemand(),
+                    measured.cpuDemand() / divisorShare.cpuDemand(),
+                    measured.threadDemand() / divisorShare.threadDemand(),
                     measured.cpuDemand() / divisorShare.cpuDemand(),
                     measured.threadDemand() / divisorShare.threadDemand()
                 )
@@ -1036,10 +1036,10 @@ public class SearchLoadMetricsTests extends ESTestCase {
     /** Net and absolute gaps of one measured copy, each divided by that copy's equal share.  */
     private static SearchLoadMetrics.ArsDeflection deflection(SearchCopyDemand share, SearchCopyDemand measured) {
         return new SearchLoadMetrics.ArsDeflection(
-            fraction(share.cpuDemand() - measured.cpuDemand(), share.cpuDemand()),
-            fraction(share.threadDemand() - measured.threadDemand(), share.threadDemand()),
-            fraction(Math.abs(share.cpuDemand() - measured.cpuDemand()), share.cpuDemand()),
-            fraction(Math.abs(share.threadDemand() - measured.threadDemand()), share.threadDemand())
+            fraction(measured.cpuDemand() - share.cpuDemand(), share.cpuDemand()),
+            fraction(measured.threadDemand() - share.threadDemand(), share.threadDemand()),
+            fraction(Math.abs(measured.cpuDemand() - share.cpuDemand()), share.cpuDemand()),
+            fraction(Math.abs(measured.threadDemand() - share.threadDemand()), share.threadDemand())
         );
     }
 

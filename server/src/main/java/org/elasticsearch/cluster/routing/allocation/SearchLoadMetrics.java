@@ -76,7 +76,7 @@ public class SearchLoadMetrics {
         );
         meterRegistry.registerLongAsyncGauge(
             COPIES_WITH_MEASURED_DEMAND_METRIC_NAME,
-            "Active search copies that have reported their own demand, each charged that measurement.",
+            "Active search copies that have reported their own demand",
             "1",
             this::recordCopiesWithMeasuredDemand
         );
@@ -89,14 +89,14 @@ public class SearchLoadMetrics {
         );
         meterRegistry.registerLongAsyncGauge(
             SHARDS_MISSING_DEMAND_METRIC_NAME,
-            "Shards that have a started search copy and have not reported any demand, so those copies are charged zero.",
+            "Shards that have a started search copy and have not reported any demand. These copies are charged zero.",
             "1",
             this::recordShardsMissingDemand
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_CPU_NET_METRIC_NAME,
-            "How far this search node's CPU demand sits from an equal split. "
-                + "Positive means adaptive replica selection is sending the node less than an equal share.",
+            "How far this search node's CPU demand sits from an equal split. " +
+                "Positive means adaptive replica selection is sending the node above an equal share.",
             "1",
             this::recordCpuNetDeflection
         );
@@ -108,8 +108,8 @@ public class SearchLoadMetrics {
         );
         meterRegistry.registerDoubleAsyncGauge(
             ARS_DEFLECTION_THREADS_NET_METRIC_NAME,
-            "How far this search node's thread demand sits from an equal split. "
-                + "Positive means adaptive replica selection is sending the node less than an equal share.",
+            "How far this search node's thread demand sits from an equal split. " +
+                "Positive means adaptive replica selection is sending the node above an equal share.",
             "1",
             this::recordThreadsNetDeflection
         );
@@ -249,8 +249,8 @@ public class SearchLoadMetrics {
         }
 
         private void addMeasuredGap(SearchCopyDemand share, SearchCopyDemand measured) {
-            final double cpuGap = share.cpuDemand() - measured.cpuDemand();
-            final double threadGap = share.threadDemand() - measured.threadDemand();
+            final double cpuGap = measured.cpuDemand() - share.cpuDemand();
+            final double threadGap = measured.threadDemand() - share.threadDemand();
             netCpu += cpuGap;
             netThreads += threadGap;
             absoluteCpu += Math.abs(cpuGap);
@@ -380,9 +380,9 @@ public class SearchLoadMetrics {
      * their own demand.
      *
      * @param netCpu          how far this node's CPU demand sits from an equal split, as a fraction of the CPU share allocated to
-     *                        it. Positive means adaptive replica selection is sending the node less than an equal share
+     *                        it. Positive means the node is above an equal share
      * @param netThreads      how far this node's thread demand sits from an equal split, as a fraction of the thread share
-     *                        allocated to it. Positive means adaptive replica selection is sending the node less than an equal share
+     *                        allocated to it. Positive means the node is above an equal share
      * @param absoluteCpu     how large this node's CPU gaps are in total, as a fraction of the CPU share allocated to it
      * @param absoluteThreads how large this node's thread gaps are in total, as a fraction of the thread share allocated to it
      */

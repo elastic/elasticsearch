@@ -251,10 +251,30 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
         final Counter held = new Counter();
         withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), options, (metadata, reader) -> {
-            assertNull(((StringColumnMetadata.Plain) metadata).skipper());
+            assertNull(((StringColumnMetadata.Plain) metadata).chunkRanges());
             assertEquals(List.of(0), StringMatchOracle.matched(reader.matchTerm(docSlots[0][0])));
         });
         assertEquals(0, held.get());
+    }
+
+    public void testBoundsAreKeptUpToTheTargetChunkSizeAndNotBeyondIt() throws IOException {
+        final int chunkBytes = 4096;
+        for (int length : new int[] { chunkBytes - 1, chunkBytes, chunkBytes + 1 }) {
+            final BytesRef[][] docSlots = new BytesRef[between(32, 64)][];
+            for (int doc = 0; doc < docSlots.length; doc++) {
+                docSlots[doc] = new BytesRef[] {
+                    new BytesRef(String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(length - 4)) };
+            }
+            final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
+            withColumn(docSlots, options, (metadata, reader) -> {
+                final StringColumnMetadata.Plain.Skipper bounds = ((StringColumnMetadata.Plain) metadata).chunkRanges();
+                if (length <= chunkBytes) {
+                    assertNotNull("a value of " + length + " bytes fits a chunk of " + chunkBytes, bounds);
+                } else {
+                    assertNull("a value of " + length + " bytes does not fit a chunk of " + chunkBytes, bounds);
+                }
+            });
+        }
     }
 
     public void testAnyOfDecodesTheSameBlocksWithAndWithoutTheBounds() throws IOException {

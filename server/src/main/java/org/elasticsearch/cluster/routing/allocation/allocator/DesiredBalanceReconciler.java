@@ -659,8 +659,8 @@ public class DesiredBalanceReconciler {
                 }
             }
 
-            final ObjectLongMap<ShardRouting.Role> retriesExhaustedShardsByRole = new ObjectLongHashMap<>();
-            final ObjectLongMap<ShardRouting.Role> oldestRetriesExhaustedUnassignedTimeMillisByRole = new ObjectLongHashMap<>();
+            final ObjectLongMap<ShardRouting.Role> exhaustedRetriesShardsByRole = new ObjectLongHashMap<>();
+            final ObjectLongMap<ShardRouting.Role> oldestUnassignedWithExhaustedRetriesTimeMillisByRole = new ObjectLongHashMap<>();
             for (final var shardRouting : routingNodes.unassigned().ignored()) {
                 final var unassignedInfo = shardRouting.unassignedInfo();
                 final int failedAllocations = unassignedInfo.failedAllocations();
@@ -670,10 +670,10 @@ public class DesiredBalanceReconciler {
                 final var index = shardRouting.index();
                 if (failedAllocations >= SETTING_ALLOCATION_MAX_RETRY.get(allocation.metadata().indexMetadata(index).getSettings())) {
                     final var role = shardRouting.role();
-                    retriesExhaustedShardsByRole.addTo(role, 1);
-                    final long currentOldest = oldestRetriesExhaustedUnassignedTimeMillisByRole.getOrDefault(role, Long.MAX_VALUE);
+                    exhaustedRetriesShardsByRole.addTo(role, 1);
+                    final long currentOldest = oldestUnassignedWithExhaustedRetriesTimeMillisByRole.getOrDefault(role, Long.MAX_VALUE);
                     if (unassignedInfo.unassignedTimeMillis() < currentOldest) {
-                        oldestRetriesExhaustedUnassignedTimeMillisByRole.put(role, unassignedInfo.unassignedTimeMillis());
+                        oldestUnassignedWithExhaustedRetriesTimeMillisByRole.put(role, unassignedInfo.unassignedTimeMillis());
                     }
                     // report the role even if none of its copies are assigned
                     totalAllocationsByRole.addTo(role, 0);
@@ -691,8 +691,8 @@ public class DesiredBalanceReconciler {
                             lc -> new DesiredBalanceMetrics.RoleAllocationStats(
                                 totalAllocationsByRole.get(lc.key),
                                 undesiredAllocationsExcludingShuttingDownNodesByRole.get(lc.key),
-                                retriesExhaustedShardsByRole.get(lc.key),
-                                oldestRetriesExhaustedUnassignedTimeMillisByRole.get(lc.key)
+                                exhaustedRetriesShardsByRole.get(lc.key),
+                                oldestUnassignedWithExhaustedRetriesTimeMillisByRole.get(lc.key)
                             )
                         )
                     )

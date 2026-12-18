@@ -836,7 +836,7 @@ public class DesiredBalanceReconcilerTests extends ESAllocationTestCase {
         }
     }
 
-    public void testReportsShardsWithRetriesExhausted() {
+    public void testReportsShardsWithExhaustedRetries() {
         // either the replica keeps failing, or the primary is the only copy and never starts
         final boolean failPrimary = randomBoolean();
         final int maxRetries = between(1, 3);
@@ -880,7 +880,7 @@ public class DesiredBalanceReconcilerTests extends ESAllocationTestCase {
             }
             final var copy = failingCopy.apply(state);
             assertTrue(copy.initializing());
-            assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(0L));
+            assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).exhaustedRetriesShards(), equalTo(0L));
             state = allocationService.applyFailedShards(
                 state,
                 List.of(new FailedShard(copy, "test", new RuntimeException("test"), randomBoolean())),
@@ -909,12 +909,12 @@ public class DesiredBalanceReconcilerTests extends ESAllocationTestCase {
         // a further reroute does not try the copy again and still reports it
         state = allocationService.reroute(state, "test", ActionListener.noop());
         assertTrue(failingCopy.apply(state).unassigned());
-        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(1L));
+        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).exhaustedRetriesShards(), equalTo(1L));
 
         // retry_failed resets the counter, so the copy is tried again and no longer reported
         state = allocationService.reroute(state, new AllocationCommands(), false, true, false, ActionListener.noop()).clusterState();
         assertTrue(failingCopy.apply(state).initializing());
-        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).retriesExhaustedShards(), equalTo(0L));
+        assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).exhaustedRetriesShards(), equalTo(0L));
     }
 
     public void testMoveShards() {

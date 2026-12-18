@@ -174,7 +174,7 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         );
     }
 
-    public void testRetriesExhaustedShardsMetrics() {
+    public void testExhaustedRetriesShardsMetrics() {
         final var meterRegistry = new RecordingMeterRegistry();
         final var nowMillis = new AtomicLong(randomLongBetween(0, Long.MAX_VALUE / 2));
         final var metrics = new DesiredBalanceMetrics(meterRegistry, nowMillis::get);
@@ -237,7 +237,7 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         );
     }
 
-    public void testRetriesExhaustedShardsMaxAgeIsCappedAtZero() {
+    public void testExhaustedRetriesShardsMaxAgeIsCappedAtZero() {
         final var meterRegistry = new RecordingMeterRegistry();
         final long nowMillis = randomLongBetween(0, Long.MAX_VALUE / 2);
         final var metrics = new DesiredBalanceMetrics(meterRegistry, () -> nowMillis);

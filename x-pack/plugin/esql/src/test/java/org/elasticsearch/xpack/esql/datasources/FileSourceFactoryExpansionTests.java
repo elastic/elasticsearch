@@ -60,6 +60,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
+import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.listOfStructs;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -314,6 +315,36 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
                 .build();
             String what = "output " + c.output().stream().map(Attribute::name).toList();
             assertEquals(what, c.rows(), drive(factory(recording, false), context));
+        }
+    }
+
+    /**
+     * A file may also have a top-level column whose name is literally that of an element field, such as {@code items.sku}
+     * beside {@code items}, of another type. The scan's {@code items.sku} is still the element field, with its type and values.
+     * The cases are a long column beside a keyword field, and a date column beside a date_nanos field.
+     */
+    public void testATopLevelColumnNamedLikeAnElementFieldKeepsTheFieldsType() throws IOException {
+        record Case(DatasetField expanded, FieldAttribute child, DataType topLevelType, List<List<Object>> rows) {}
+        for (Case c : List.of(
+            new Case(
+                listOfStructs("items", "sku", DataType.KEYWORD),
+                field("items.sku", DataType.KEYWORD),
+                DataType.LONG,
+                List.of(row(1L, "x"), row(1L, "y"), row(2L, null), row(3L, "z"))
+            ),
+            new Case(
+                itemsWithQty(DataType.DATE_NANOS),
+                field("items.qty", DataType.DATE_NANOS),
+                DataType.DATETIME,
+                List.of(row(1L, 10L), row(1L, 20L), row(2L, null), row(3L, 30L))
+            )
+        )) {
+            List<DatasetField> readSchema = new ArrayList<>(splitReadSchema());
+            readSchema.add(DatasetField.value(c.child().name(), c.topLevelType(), true));
+            SourceOperatorContext context = context(List.of(id, c.child())).expandedColumns(List.of(c.expanded()))
+                .sliceQueue(new ExternalSliceQueue(List.of(split(new ColumnMapping(new int[] { 0, 1, 2 }, null), readSchema))))
+                .build();
+            assertEquals(c.child().dataType().typeName(), c.rows(), drive(factory(new Recording(), false), context));
         }
     }
 

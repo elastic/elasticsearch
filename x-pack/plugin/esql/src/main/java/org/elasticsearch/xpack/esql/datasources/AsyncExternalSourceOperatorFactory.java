@@ -1667,7 +1667,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // is not a sufficient proxy (Hive partition keys that are not last keep width and still
         // index into the unprojected page). alignToQuery is correct for the equal-width case too.
         assert perFileCols != null : "perFileQueryProjection always yields a list when a mapping is present";
-        mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
+        mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols, expandedColumns, renames);
         // Identity mappings are no longer short-circuited here: SchemaAdaptingIterator validates
         // output block element types on every page, catching reader bugs (wrong block type for a
         // declared column) before they reach a consumer that casts and throws a bare
@@ -1774,7 +1774,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         // so it is aligned to the scan by name first, as adaptSchema does.
         ColumnMapping mapping = queryDataSchema.isEmpty() || fileSplit.columnMapping() == null
             ? null
-            : ColumnMapping.alignToQuery(queryDataSchema, fileSplit.readSchema(), perFileCols);
+            : ColumnMapping.alignToQuery(queryDataSchema, fileSplit.readSchema(), perFileCols, expandedColumns, renames);
         FormatReader reader = readerForMapping(mapping).withReadConfig(readConfigFingerprinter.apply(fileSplit.readSchema()));
         return wrapForObject(reader, fileSplit.path().objectName());
     }
@@ -3531,7 +3531,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             }
             List<String> perFileCols = perFileQueryProjection(cols, perFileReadSchema, expandedColumns, renames);
             if (mapping != null && queryDataSchema.isEmpty() == false) {
-                mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols);
+                mapping = ColumnMapping.alignToQuery(queryDataSchema, perFileReadSchema, perFileCols, expandedColumns, renames);
             }
             // Filter adaptation uses the query-width mapping. An empty queryDataSchema (COUNT(*),
             // KEEP-partition-only) skips adaptSchema and must not hand mapFilters a unified-width

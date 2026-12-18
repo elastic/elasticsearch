@@ -48,6 +48,7 @@ import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -163,7 +164,7 @@ public class ColumnMappingTests extends ESTestCase {
         List<DatasetField> fileAttrs = schema("name", "age", "city").attributes();
         List<String> perFileCols = List.of("name", "city");
 
-        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
+        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of());
 
         assertEquals("output width matches query", 2, aligned.width());
         assertEquals(0, aligned.localIndex(0));
@@ -179,7 +180,7 @@ public class ColumnMappingTests extends ESTestCase {
         List<DatasetField> fileAttrs = schema("name", "age").attributes();
         List<String> perFileCols = List.of("name");
 
-        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
+        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of());
 
         assertEquals(2, aligned.width());
         assertEquals(0, aligned.localIndex(0));
@@ -207,7 +208,7 @@ public class ColumnMappingTests extends ESTestCase {
         List<DatasetField> fileAttrs = ExternalSchema.fieldsOf(List.of(intAttr("id"), intAttr("value")));
         List<String> perFileCols = List.of("id", "value");
 
-        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
+        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of());
 
         assertEquals(2, aligned.width());
         assertEquals(0, aligned.localIndex(0));
@@ -240,7 +241,7 @@ public class ColumnMappingTests extends ESTestCase {
         List<DatasetField> fileAttrs = schema("a", "city", "b").attributes();
         List<String> perFileCols = List.of("a", "b");
 
-        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
+        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of());
 
         assertEquals(2, aligned.width());
         assertEquals(0, aligned.localIndex(0));
@@ -254,7 +255,7 @@ public class ColumnMappingTests extends ESTestCase {
         // perFileQueryProjection walks the file schema, so the reader's page is [a, b].
         List<String> perFileCols = List.of("a", "b");
 
-        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols);
+        ColumnMapping aligned = ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of());
 
         assertEquals(2, aligned.width());
         assertEquals("b is the second projected block", 1, aligned.localIndex(0));
@@ -269,7 +270,7 @@ public class ColumnMappingTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> ColumnMapping.alignToQuery(query, fileAttrs, perFileCols)
+            () -> ColumnMapping.alignToQuery(query, fileAttrs, perFileCols, List.of(), Map.of())
         );
         assertTrue(
             "message names the unsupported CastType target, got: " + e.getMessage(),

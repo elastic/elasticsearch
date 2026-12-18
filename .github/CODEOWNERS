@@ -23,6 +23,8 @@ server/src/main/java/org/elasticsearch/action/search/SearchLogProducer.java @ela
 x-pack/plugin/esql/src/main/java/org/elasticsearch/xpack/esql/querylog/ @elastic/es-analytical-engine @elastic/stack-monitoring
 x-pack/plugin/sql/src/main/java/org/elasticsearch/xpack/sql/logging/ @elastic/es-analytical-engine @elastic/stack-monitoring
 x-pack/plugin/eql/src/main/java/org/elasticsearch/xpack/eql/logging/ @elastic/es-analytical-engine @elastic/stack-monitoring
+# Query log index templates (logs-elasticsearch.querylog-*)
+x-pack/plugin/core/template-resources/src/main/resources/activitylog @elastic/es-core-infra @elastic/stack-monitoring
 
 # Fleet
 x-pack/plugin/fleet/src/main/java/org/elasticsearch/xpack/fleet @elastic/fleet

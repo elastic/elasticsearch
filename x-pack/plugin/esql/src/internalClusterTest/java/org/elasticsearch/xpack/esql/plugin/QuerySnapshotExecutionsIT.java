@@ -8,7 +8,11 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.IndicesRequest;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.action.admin.indices.alias.IndicesAliasesRequest;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
@@ -17,16 +21,22 @@ import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.tasks.TaskCancellationService;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.AbstractEsqlIntegTestCase;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
 import org.elasticsearch.xpack.esql.view.PutViewAction;
 import org.junit.Before;
@@ -34,6 +44,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -209,6 +220,54 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
             Exception e = expectThrows(Exception.class, () -> values("FROM " + INDEX + " | INLINE STATS c = COUNT(*) | STATS c = MAX(c)"));
             assertThat(e.getMessage(), containsString("failed on purpose"));
         } finally {
+            clearRules();
+        }
+        assertNoSnapshotLeft();
+    }
+
+    /**
+     * A query cancelled while its second execution waits to read, and the bans of the cancel reach the data nodes late. The
+     * data node still finds the snapshot's reader: the query keeps its snapshot until it ends, because its executions may
+     * still read it. So the query fails because it was cancelled, and not because a reader is gone.
+     */
+    public void testCancelledQueryKeepsItsSnapshotUntilItEnds() throws Exception {
+        CountDownLatch secondExecution = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        AtomicInteger requests = new AtomicInteger();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(ComputeService.DATA_ACTION_NAME, (handler, request, channel, task) -> {
+                    if (requests.incrementAndGet() == 2) {
+                        secondExecution.countDown();
+                        safeAwait(resume);
+                    }
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+        HeldBans bans = holdBans();
+        List<ActionFuture<ListTasksResponse>> cancels = new ArrayList<>();
+        try {
+            // a reader that is gone fails the query rather than leaving its shard out
+            EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + INDEX + " | INLINE STATS c = COUNT(*) | STATS c = MAX(c)")
+                .allowPartialResults(false);
+            ActionFuture<EsqlQueryResponse> query = client().execute(EsqlQueryAction.INSTANCE, request);
+            boolean freedWhileRunning;
+            try {
+                safeAwait(secondExecution);
+                cancels.addAll(cancelWithoutWaitingForTheBans());
+                // a snapshot closed by the cancel frees its readers well within this
+                freedWhileRunning = waitUntil(() -> activeContexts() == 0, 1, TimeUnit.SECONDS);
+            } finally {
+                resume.countDown();
+            }
+            Exception e = expectThrows(Exception.class, () -> query.actionGet(30, TimeUnit.SECONDS).close());
+            assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+            assertFalse("the snapshot's readers were freed while the query ran", freedWhileRunning);
+        } finally {
+            bans.release();
+            for (ActionFuture<ListTasksResponse> cancel : cancels) {
+                cancel.actionGet(30, TimeUnit.SECONDS);
+            }
             clearRules();
         }
         assertNoSnapshotLeft();
@@ -506,15 +565,75 @@ public class QuerySnapshotExecutionsIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * Cancels the ES|QL queries that run. The cancels answer once the data nodes took their bans, so they aren't waited for.
+     */
+    private List<ActionFuture<ListTasksResponse>> cancelWithoutWaitingForTheBans() {
+        List<ActionFuture<ListTasksResponse>> cancels = new ArrayList<>();
+        for (TaskInfo task : clusterAdmin().prepareListTasks().setActions(EsqlQueryAction.NAME).get().getTasks()) {
+            CancelTasksRequest request = new CancelTasksRequest().setTargetTaskId(task.taskId()).setReason("test cancel");
+            request.setWaitForCompletion(false);
+            cancels.add(clusterAdmin().execute(TransportCancelTasksAction.TYPE, request));
+        }
+        return cancels;
+    }
+
+    /**
+     * Holds the bans of every cancel on every node, so the data nodes don't know about a cancel until {@link HeldBans#release}.
+     */
+    private HeldBans holdBans() {
+        HeldBans bans = new HeldBans();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(
+                    TaskCancellationService.BAN_PARENT_ACTION_NAME,
+                    (handler, request, channel, task) -> bans.handle(() -> handler.messageReceived(request, channel, task))
+                );
+        }
+        return bans;
+    }
+
+    /**
+     * The bans held until released. Bans, and the unbans of the same action, pass once released.
+     */
+    private static final class HeldBans {
+        private final List<CheckedRunnable<Exception>> held = new ArrayList<>();
+        private boolean released;
+
+        void handle(CheckedRunnable<Exception> ban) throws Exception {
+            synchronized (this) {
+                if (released == false) {
+                    held.add(ban);
+                    return;
+                }
+            }
+            ban.run();
+        }
+
+        void release() throws Exception {
+            List<CheckedRunnable<Exception>> bans;
+            synchronized (this) {
+                released = true;
+                bans = new ArrayList<>(held);
+                held.clear();
+            }
+            for (CheckedRunnable<Exception> ban : bans) {
+                ban.run();
+            }
+        }
+    }
+
+    private int activeContexts() {
+        int contexts = 0;
+        for (SearchService searchService : internalCluster().getInstances(SearchService.class)) {
+            contexts += searchService.getActiveContexts();
+        }
+        return contexts;
+    }
+
     private void assertNoSnapshotLeft() {
         try {
-            assertBusy(() -> {
-                int contexts = 0;
-                for (SearchService searchService : internalCluster().getInstances(SearchService.class)) {
-                    contexts += searchService.getActiveContexts();
-                }
-                assertThat("the snapshot was freed", contexts, equalTo(0));
-            }, 10, TimeUnit.SECONDS);
+            assertBusy(() -> assertThat("the snapshot was freed", activeContexts(), equalTo(0)), 10, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new AssertionError(e);
         }

@@ -14,6 +14,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -57,6 +58,7 @@ import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.HighlightConfig;
 import org.elasticsearch.compute.operator.HighlightOperator;
 import org.elasticsearch.compute.operator.InsertEmptyBucketsOperator;
+import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.LimitOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator.LocalSourceFactory;
@@ -169,6 +171,7 @@ import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -581,6 +584,7 @@ public class LocalExecutionPlanner {
             singleNodeOptimizations,
             sortBound,
             reducingExternalScan,
+            new IdentityHashMap<>(),
             new IdentityHashMap<>()
         );
 
@@ -640,7 +644,7 @@ public class LocalExecutionPlanner {
     ) {
         Holder<ExternalSourceExec> matchSource = new Holder<>();
         localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
-            if (e.matchInitialPage() != null) {
+            if (e.matchInitialPage() != null || (e.listingContinuation() != null && e.listingContinuation().pagedStatsFoldSpec() != null)) {
                 matchSource.set(e);
             }
         });
@@ -652,8 +656,29 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("hybrid MATCH stats page requires an exchange sink");
         }
         ExchangeSinkExec sink = (ExchangeSinkExec) localPhysicalPlan;
-        LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
-        PhysicalOperation matchOp = planLocal(local, context);
+        PhysicalOperation matchOp;
+        if (source.matchInitialPage() != null) {
+            LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
+            matchOp = planLocal(local, context);
+        } else {
+            ExternalSliceQueue queue = context.pagedStatsQueues().get(source);
+            if (queue == null) {
+                throw new IllegalStateException("paged footer-stats fold requires an ExternalSliceQueue");
+            }
+            Layout.Builder layout = new Layout.Builder();
+            layout.append(sink.output());
+            matchOp = PhysicalOperation.fromSource(new SourceOperatorFactory() {
+                @Override
+                public SourceOperator get(DriverContext driverContext) {
+                    return new AsyncMatchSourceOperator(queue);
+                }
+
+                @Override
+                public String describe() {
+                    return "AsyncMatchSourceOperator";
+                }
+            }, layout.build());
+        }
         matchOp = matchOp.withSink(new ExchangeSinkOperatorFactory(exchangeSinkSupplier), matchOp.layout)
             .tagPlanNode(sink.planId().toString());
         context.addDriverFactory(
@@ -766,7 +791,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof ShowExec show) {
             return planShow(show);
         } else if (node instanceof EqlSourceExec eqlSource) {
-            return planEqlSource(eqlSource);
+            return planEqlSource(eqlSource, context);
         } else if (node instanceof ExchangeSourceExec exchangeSource) {
             return planExchangeSource(exchangeSource, exchangeSourceSupplier);
         } else if (node instanceof ExternalSourceExec externalSource) {
@@ -1459,10 +1484,7 @@ public class LocalExecutionPlanner {
         if (sourceKey == null) {
             return null;
         }
-        // Under UNION_BY_NAME widening (e.g. DATETIME widened to DATE_NANOS), ColumnMapping casts
-        // values above the reader, so the reader's raw/file-unit bounds do not match the published
-        // unified-unit threshold. Disable side-channel pruning when the key column needs a cast.
-        if (externalSource.reconciliationCastColumnNames(Set.of(sourceKey.name())).isEmpty() == false) {
+        if (thresholdMatchesFileColumn(externalSource, sourceKey.name()) == false) {
             return null;
         }
         SharedMinCompetitive.Supplier supplier = preexisting != null
@@ -1471,6 +1493,17 @@ public class LocalExecutionPlanner {
         externalSourceFactory.setMinCompetitiveSupplier(supplier, sourceKey.name(), leadingElementType, asc, nullsFirst);
         externalSourceFactory.reorderSplitsForThreshold();
         return supplier;
+    }
+
+    /**
+     * True when the reader can compare a Top-N threshold on {@code columnName} with the file's own values. Two cases fail.
+     * When {@code ColumnMapping} casts the column above the reader, such as DATETIME widened to DATE_NANOS, the threshold and
+     * the file's values are in different units. A field of a column to expand, such as {@code items.qty} under
+     * {@code items}, is not a column of the file at all.
+     */
+    static boolean thresholdMatchesFileColumn(ExternalSourceExec externalSource, String columnName) {
+        return externalSource.isBelowExpandedColumns(columnName) == false
+            && externalSource.reconciliationCastColumnNames(Set.of(columnName)).isEmpty();
     }
 
     /**
@@ -1587,7 +1620,7 @@ public class LocalExecutionPlanner {
         Attribute sourceSortAttribute = sourceOutput.get(0);
         if (source.sourceOperatorFactory instanceof AsyncExternalSourceOperatorFactory externalSourceFactory
             && sourceSortAttribute.id().equals(sortAttribute.id())
-            && externalSource.reconciliationCastColumnNames(Set.of(sourceSortAttribute.name())).isEmpty()) {
+            && thresholdMatchesFileColumn(externalSource, sourceSortAttribute.name())) {
             thresholdSupplier = new SharedNumericThreshold.Supplier(asc, nullsFirst);
             externalSourceFactory.setNumericThresholdSupplier(
                 thresholdSupplier,
@@ -2730,14 +2763,26 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            // The planner, not the query, gives a scan columns to expand, so a source that cannot read them is its mistake
+            if (externalSource.expandedColumns().isEmpty() == false) {
+                throw new IllegalStateException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot expand "
+                        + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2747,7 +2792,8 @@ public class LocalExecutionPlanner {
         }
 
         // ProjectAwayColumns inserts a single synthetic attribute when all real columns are pruned.
-        // Treat it the same as empty, so the decoder takes the row-count-only fast path.
+        // Treat it the same as empty, so the decoder takes the row-count-only fast path. Columns to expand still reach the
+        // reader through expandedColumns below, so the read still gives one row per element.
         if (projectedColumns.size() == 1 && ProjectAwayColumns.ALL_FIELDS_PROJECTED.equals(projectedColumns.getFirst())) {
             projectedColumns = List.of();
         }
@@ -2787,6 +2833,9 @@ public class LocalExecutionPlanner {
         int filteredLimitRampStart = shape.filteredLimitRampStart();
         if (useSliceQueue) {
             sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, shape.lowWater(), shape.coalesceFloor());
+            if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+                context.pagedStatsQueues().put(externalSource, sliceQueue);
+            }
         }
         int effectiveBufferSize = shape.bufferPages();
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
@@ -2826,6 +2875,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .expandedColumns(externalSource.expandedColumns())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)
@@ -2880,7 +2930,7 @@ public class LocalExecutionPlanner {
         return PhysicalOperation.fromSource(new ShowOperator.ShowOperatorFactory(showExec.values()), layout.build());
     }
 
-    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource) {
+    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource, LocalExecutionPlannerContext context) {
         Layout.Builder layout = new Layout.Builder();
         layout.append(eqlSource.output());
         assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
@@ -2888,6 +2938,12 @@ public class LocalExecutionPlanner {
         String[] indices = EqlRequests.searchableIndices(pattern, executionInfo, crossProjectEnabled);
         Set<String> searchedClusters = EqlRequests.searchedClusters(indices, executionInfo.clusterAliases(), crossProjectEnabled);
         EqlSearchRequest request = indices.length == 0 ? null : eqlRequest(eqlSource, indices);
+        int rowSize = 0;
+        for (Attribute attribute : eqlSource.output()) {
+            if (attribute.dataType() != DataType.UNSUPPORTED) {
+                rowSize += attribute.dataType().estimatedSize();
+            }
+        }
         return PhysicalOperation.fromSource(
             new EqlSourceOperator.Factory(
                 client,
@@ -2895,6 +2951,8 @@ public class LocalExecutionPlanner {
                 searchedClusters,
                 eqlSource.mode(),
                 eqlSource.output(),
+                context.pageSize(eqlSource, Math.max(1, rowSize)),
+                context.plannerSettings().valuesLoadingJumboSize().getBytes(),
                 eqlSource.source(),
                 request != null && EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
                 exchangeSinkSupplier != null,
@@ -3057,7 +3115,8 @@ public class LocalExecutionPlanner {
                         context.foldCtx(),
                         filterOperation.layout,
                         context.shardContexts,
-                        context.analysisRegistry()
+                        context.analysisRegistry(),
+                        context.plannerSettings
                     )
                 ),
                 scoreBlock
@@ -4167,7 +4226,8 @@ public class LocalExecutionPlanner {
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
         boolean reducingExternalScan,
-        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion
+        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion,
+        Map<ExternalSourceExec, ExternalSliceQueue> pagedStatsQueues
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -4219,6 +4279,77 @@ public class LocalExecutionPlanner {
             Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize)
         );
         return Math.max(byTarget, floor);
+    }
+
+    /**
+     * Emits the single INITIAL intermediate page accumulated by {@link ExternalSliceQueue} once
+     * paged listing reaches clean EOF, or finishes empty if zero splits folded. Any cancellation,
+     * listing error, or early queue close fails {@link ExternalSliceQueue#waitForStatsFold()} so no
+     * partial {@code COUNT}/{@code MIN}/{@code MAX} is ever emitted.
+     */
+    static final class AsyncMatchSourceOperator extends SourceOperator {
+        private final ExternalSliceQueue queue;
+        private SubscribableListener<Void> pendingWait;
+        private boolean finished;
+
+        AsyncMatchSourceOperator(ExternalSliceQueue queue) {
+            this.queue = queue;
+        }
+
+        @Override
+        public IsBlockedResult isBlocked() {
+            if (finished || queue.isStatsFoldDone()) {
+                return NOT_BLOCKED;
+            }
+            if (pendingWait == null || pendingWait.isDone()) {
+                pendingWait = queue.waitForStatsFold();
+                if (pendingWait.isDone()) {
+                    return NOT_BLOCKED;
+                }
+            }
+            return new IsBlockedResult(pendingWait, "waiting for paged footer stats fold");
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+
+        @Override
+        public boolean isFinished() {
+            return finished;
+        }
+
+        @Override
+        public Page getOutput() {
+            if (finished || queue.isStatsFoldDone() == false) {
+                return null;
+            }
+            finished = true;
+            try {
+                return queue.takeStatsFoldPage();
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("paged footer stats fold failed", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (finished == false) {
+                    queue.close();
+                }
+            } finally {
+                queue.closeStatsFoldConsumer();
+            }
+        }
+
+        @Override
+        public String toString() {
+            return "AsyncMatchSourceOperator";
+        }
     }
 
     record DriverSupplier(

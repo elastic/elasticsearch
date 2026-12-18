@@ -25,6 +25,7 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -39,6 +40,7 @@ import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongSupplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -52,16 +54,26 @@ public class PrimaryReplicaSyncer {
     public static final ByteSizeValue DEFAULT_CHUNK_SIZE = ByteSizeValue.of(512, ByteSizeUnit.KB);
 
     private volatile ByteSizeValue chunkSize = DEFAULT_CHUNK_SIZE;
+    private final LongSupplier maxPreloadedSourceBytes;
 
     @Inject
-    public PrimaryReplicaSyncer(TransportService transportService, TransportResyncReplicationAction syncAction) {
-        this(transportService, (SyncAction) syncAction);
+    public PrimaryReplicaSyncer(
+        TransportService transportService,
+        TransportResyncReplicationAction syncAction,
+        RecoverySettings recoverySettings
+    ) {
+        this(transportService, (SyncAction) syncAction, () -> recoverySettings.getMaxPreloadedSourceSize().getBytes());
     }
 
     // for tests
     public PrimaryReplicaSyncer(TransportService transportService, SyncAction syncAction) {
+        this(transportService, syncAction, () -> RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes());
+    }
+
+    private PrimaryReplicaSyncer(TransportService transportService, SyncAction syncAction, LongSupplier maxPreloadedSourceBytes) {
         this.transportService = transportService;
         this.syncAction = syncAction;
+        this.maxPreloadedSourceBytes = maxPreloadedSourceBytes;
     }
 
     void setChunkSize(ByteSizeValue chunkSize) { // only settable for tests
@@ -81,7 +93,16 @@ public class PrimaryReplicaSyncer {
             // Wrap translog snapshot to make it synchronized as it is accessed by different threads through SnapshotSender.
             // Even though those calls are not concurrent, snapshot.next() uses non-synchronized state and is not multi-thread-compatible
             // Also fail the resync early if the shard is shutting down
-            snapshot = indexShard.newChangesSnapshot("resync", startingSeqNo, Long.MAX_VALUE, false, false, true, chunkSize.getBytes());
+            snapshot = indexShard.newChangesSnapshot(
+                "resync",
+                startingSeqNo,
+                Long.MAX_VALUE,
+                false,
+                false,
+                true,
+                chunkSize.getBytes(),
+                maxPreloadedSourceBytes.getAsLong()
+            );
             final Translog.Snapshot originalSnapshot = snapshot;
             final Translog.Snapshot wrappedSnapshot = new Translog.Snapshot() {
                 @Override

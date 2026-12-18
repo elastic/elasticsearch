@@ -580,3 +580,8 @@ tests:
   - :server:test
   method: testParentTriggersG1GCBeforeBreaking
   issue: https://github.com/elastic/elasticsearch/issues/170974
+- class: org.elasticsearch.index.codec.columnar.ColumnarKeywordCodecTests
+  tasks:
+  - :server:test
+  method: testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+  issue: https://github.com/elastic/elasticsearch/issues/170976

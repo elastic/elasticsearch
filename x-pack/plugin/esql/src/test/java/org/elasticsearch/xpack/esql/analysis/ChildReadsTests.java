@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -600,6 +601,26 @@ public class ChildReadsTests extends ESTestCase {
         )) {
             for (String set : MODES) {
                 flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
+            }
+        }
+    }
+
+    /**
+     * An {@code INLINE STATS} has a grouping with a name of its own a second time, in its aggregates. That copy is the grouping,
+     * so a name in it is a column of the input, also when the grouping has that name. This does not depend on the setting.
+     */
+    public void testInlineStatsGroupingWithTheNameOfAColumnItReads() {
+        LogicalPlan plan = analyzer().addIndex(flatIndex())
+            .minimumTransportVersion(TransportVersion.current())
+            .query("FROM flat | INLINE STATS c = COUNT(*) BY id = id + 1");
+        Aggregate aggregate = EsqlTestUtils.singleValue(plan.collect(Aggregate.class));
+        Expression grouping = EsqlTestUtils.singleValue(aggregate.groupings());
+        assertThat(aggregate.aggregates().contains(grouping), equalTo(true));
+        for (NamedExpression named : aggregate.aggregates()) {
+            if (named.name().equals("id")) {
+                for (Attribute read : named.references()) {
+                    assertThat(read, instanceOf(FieldAttribute.class));
+                }
             }
         }
     }

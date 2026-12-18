@@ -65,14 +65,14 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
     @Override
     protected PhysicalPlan rule(PhysicalPlan plan, LocalPhysicalOptimizerContext ctx) {
         if (plan instanceof LimitExec limit && limit.child() instanceof DatasetNestedExpandExec expand) {
-            PhysicalPlan moved = move(expand, (int) limit.limit().fold(ctx.foldCtx()));
+            PhysicalPlan moved = move(expand, DatasetExpansionChain.limitRows(limit.limit()));
             return moved == expand ? limit : limit.replaceChild(moved);
         }
         return plan instanceof DatasetNestedExpandExec expand ? move(expand, DatasetExpansionChain.ALL_ROWS) : plan;
     }
 
     /** Returns the plan with the expansion in the scan, or {@code expand} itself when it cannot move. */
-    private static PhysicalPlan move(DatasetNestedExpandExec expand, int needed) {
+    private static PhysicalPlan move(DatasetNestedExpandExec expand, long needed) {
         if (DatasetExpansionChain.check(
             expand,
             expand.column(),

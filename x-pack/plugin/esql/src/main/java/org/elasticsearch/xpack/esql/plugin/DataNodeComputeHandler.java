@@ -391,7 +391,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                                 sameNodeAsCoordinator && queryPragmas.singleNodeOptimizations() && Strings.isEmpty(clusterAlias),
                                 List.of(),
                                 0L,
-                                readerContextKeepAlive
+                                readerContextKeepAlive,
+                                null
                             );
                             ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
                             final var sinkPart = computeService.remoteSinkPart(computeService.queryId(parentTask), groupTask);
@@ -1109,6 +1110,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             false,
             splits,
             requiredClusterStateVersion,
+            null,
             null
         );
     }
@@ -2369,7 +2371,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             request.singleNodeOptimizations(),
             request.externalSplits(),
             request.requiredClusterStateVersion(),
-            request.readerContextKeepAlive()
+            request.readerContextKeepAlive(),
+            request.dynamicSplitSourceRef()
         );
         // the sender doesn't support retry on shard failures, so we need to fail fast here. Also when writing, since the other
         // shards would otherwise keep writing for a query that is bound to fail.

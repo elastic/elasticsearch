@@ -71,20 +71,6 @@ public final class ExpandedColumns {
         return false;
     }
 
-    /**
-     * True when the column's name in the file starts with the name of a column to expand and a dot, such as {@code items.qty}
-     * under {@code items}. Unlike {@link #isExpandedOrBelow}, the column to expand itself does not match.
-     */
-    public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
-        String nameInFile = PhysicalNames.translate(columnName, renames);
-        for (DatasetField expanded : expandedColumns) {
-            if (isBelow(expanded, nameInFile)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static boolean isBelow(DatasetField expanded, String nameInFile) {
         return nameInFile.startsWith(expanded.name() + ".");
     }

@@ -38,9 +38,12 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -275,13 +278,17 @@ public final class DatasetExpansionChain {
         long needed,
         Function<P, Step> stepOf
     ) {
+        Set<String> expandedNames = new HashSet<>();
+        for (Attribute attribute : expanded) {
+            expandedNames.add(attribute.name());
+        }
         Failure first = null;
         Attribute current = column;
         P plan = below;
         while (true) {
             Step step = stepOf.apply(plan);
             if (first == null) {
-                first = checkCommand(expansion, plan, step, current, expanded);
+                first = checkCommand(expansion, plan, step, current, expandedNames);
             }
             switch (step) {
                 case Step.Dataset dataset -> {
@@ -313,10 +320,10 @@ public final class DatasetExpansionChain {
     }
 
     @Nullable
-    private static Failure checkCommand(Node<?> expansion, QueryPlan<?> command, Step step, Attribute column, List<Attribute> expanded) {
+    private static Failure checkCommand(Node<?> expansion, QueryPlan<?> command, Step step, Attribute column, Set<String> expandedNames) {
         // Below the expansion, a column with an element column's name, such as items.qty, would clash with it
         for (Attribute attribute : command.output()) {
-            if (expanded.stream().anyMatch(e -> e.name().equals(attribute.name()))) {
+            if (expandedNames.contains(attribute.name())) {
                 return fail(
                     expansion,
                     "[{}] adds a column [{}], so the query cannot use another column of that name before it",
@@ -347,9 +354,15 @@ public final class DatasetExpansionChain {
         DatasetField field = column.field();
         Map<String, String> renames = dataset.renames();
         String inFile = PhysicalNames.translate(field.name(), renames);
+        // Each name, as given or in the file, to the first column that uses it
+        Map<String, String> columns = new HashMap<>();
+        for (String name : dataset.schema()) {
+            columns.putIfAbsent(name, name);
+            columns.putIfAbsent(PhysicalNames.translate(name, renames), name);
+        }
         for (int i = 0; i < expanded.size(); i++) {
             String nameInFile = inFile + "." + paths.get(i);
-            String taken = columnNamed(nameInFile, dataset.schema(), renames, null);
+            String taken = columns.get(nameInFile);
             if (taken != null) {
                 return fail(
                     expansion,

@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
@@ -36,6 +37,7 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -241,6 +243,65 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
         assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));
         assertEquals(List.of(), refusals(rerank.replaceChildrenSameSize(List.of(plain))));
+    }
+
+    /**
+     * A dataset of thousands of columns and an expansion of thousands of element fields. When several columns clash, the
+     * reported one is the same as on a narrow dataset: the first element field in the expansion's order, then the first
+     * column in the dataset's order, whether its name as given or its name in the file matches.
+     */
+    public void testWideDatasetAndExpansion() {
+        int width = 5000;
+        DatasetNestedExpand expand = analyze("FROM ds | NESTED_EXPAND items").collect(DatasetNestedExpand.class).getFirst();
+        List<Attribute> expanded = new ArrayList<>();
+        List<String> paths = new ArrayList<>();
+        for (int i = 0; i < width; i++) {
+            expanded.add(new ReferenceAttribute(Source.EMPTY, "items.f" + i, DataType.KEYWORD));
+            paths.add("f" + i);
+        }
+        List<String> schema = new ArrayList<>(List.of("id", "items"));
+        for (int i = 0; i < width; i++) {
+            schema.add("c" + i);
+        }
+
+        assertNull(check(expand, expanded, paths, schema, Map.of()));
+
+        // items.f3000 is the first column, but items.f10 comes first in the expansion. c7 is items.f10 in the file, and comes
+        // before the column named items.f10
+        List<String> clashing = new ArrayList<>(schema);
+        clashing.addFirst("items.f3000");
+        clashing.add("items.f10");
+        assertEquals(
+            "[NESTED_EXPAND items] cannot add the column [items.f10]: its name in the dataset is [items.f10], "
+                + "which the column [c7] also uses",
+            check(expand, expanded, paths, clashing, Map.of("c7", "items.f10")).message()
+        );
+
+        // The column to expand does not clash with itself, only with c4000, which is items in the file
+        assertEquals(
+            "[NESTED_EXPAND items] cannot expand [items]: its name in the dataset is [items], which the column [c4000] also uses",
+            check(expand, expanded, paths, schema, Map.of("c4000", "items")).message()
+        );
+    }
+
+    private static Failure check(
+        DatasetNestedExpand expand,
+        List<Attribute> expanded,
+        List<String> paths,
+        List<String> schema,
+        Map<String, String> renames
+    ) {
+        return DatasetExpansionChain.check(
+            expand,
+            expand.column(),
+            expanded,
+            paths,
+            expand.child(),
+            DatasetExpansionChain.rowsNeededAbove(null),
+            plan -> plan instanceof ExternalRelation
+                ? new DatasetExpansionChain.Step.Dataset(schema, plan.output(), renames)
+                : DatasetExpansionChain.step(plan)
+        );
     }
 
     private static List<String> refusals(LogicalPlan plan) {

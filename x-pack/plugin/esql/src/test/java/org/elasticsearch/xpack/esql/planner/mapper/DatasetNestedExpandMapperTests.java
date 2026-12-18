@@ -69,6 +69,13 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         assertThat(e.getMessage(), equalTo("NESTED_EXPAND must run where the dataset is read, so it cannot follow [LIMIT 2]"));
     }
 
+    /** Over an index, a limit before the expansion also runs on the coordinator, where no child documents are read. */
+    public void testIndexExpansionRefusedAboveACoordinatorLimit() {
+        LogicalPlan plan = optimize("FROM ne | LIMIT 2 | NESTED_EXPAND items | LIMIT 5");
+        VerificationException e = expectThrows(VerificationException.class, () -> new Mapper().map(new Versioned<>(plan, version())));
+        assertThat(e.getMessage(), equalTo("NESTED_EXPAND must run on the data nodes, so it cannot follow [LIMIT 2]"));
+    }
+
     private TransportVersion version() {
         return minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
     }

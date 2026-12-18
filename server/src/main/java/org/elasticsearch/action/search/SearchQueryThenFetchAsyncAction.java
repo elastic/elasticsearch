@@ -54,6 +54,7 @@ import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.query.QuerySearchResult;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -87,6 +88,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 import static org.elasticsearch.action.search.SearchPhaseController.getTopDocsSize;
@@ -192,10 +194,26 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             request,
             getTask(),
             newShardResponseReservation(getName(), ShardResponseReservation.BREAKER_LABEL),
-            listener,
+            listener.delegateResponse((l, e) -> {
+                takeFailedLoad();
+                l.onFailure(e);
+            }),
             this::trackPhaseResultBytesRead,
             this::trackPhaseRequestBytesWritten
         );
+    }
+
+    /**
+     * Adds the load of the shards that failed on a data node, see {@link FailedSearchLoadHeader}. Taken on the thread of the response,
+     * so that the header does not reach the client.
+     */
+    private void takeFailedLoad() {
+        SearchLoadMetrics load = FailedSearchLoadHeader.take(getSearchTransport().transportService().getThreadPool().getThreadContext());
+        if (load.equals(SearchLoadMetrics.EMPTY) == false) {
+            DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
+            builder.add(SearchLoadMetrics.NAME, load);
+            accumulateDirectoryMetrics(builder.build());
+        }
     }
 
     @Override
@@ -643,6 +661,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleResponse(NodeQueryResponse response) {
+                        takeFailedLoad();
                         if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
                             Exception reductionFailure = response.getReductionFailure();
                             if (reductionFailure != null) {
@@ -684,6 +703,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleException(TransportException e) {
+                        takeFailedLoad();
                         if (reservation != null && reservation.reportTrip()) {
                             // The search has failed. On an older node, bwcHandleException would fail it a second time.
                             return;
@@ -943,7 +963,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
                             setFailure(state, dataNodeLocalIdx, e);
                             doneFuture.onResponse(null);
                         }
-                    }
+                    },
+                    state::addFailedLoad
                 );
             } catch (Exception e) {
                 // TODO this could be done better now, we probably should only make sure to have a single loop running at
@@ -986,6 +1007,8 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
         private final NamedWriteableRegistry namedWriteableRegistry;
         /** Start of the time spent building the response that isn't charged yet. */
         private long mergeStartNanos;
+        /** The load of the shards that failed, which their failures cannot carry. */
+        private final AtomicReference<SearchLoadMetrics> failedLoad = new AtomicReference<>(SearchLoadMetrics.EMPTY);
 
         private QueryPerNodeState(
             QueryPhaseResultConsumer queryPhaseResultConsumer,
@@ -1008,10 +1031,16 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             this.namedWriteableRegistry = namedWriteableRegistry;
         }
 
+        void addFailedLoad(SearchLoadMetrics load) {
+            failedLoad.accumulateAndGet(load, SearchLoadMetrics::merge);
+        }
+
         void onShardDone() {
             if (countDown.countDown() == false) {
                 return;
             }
+            // sent with the response or the failure from this thread
+            FailedSearchLoadHeader.write(dependencies.transportService.getThreadPool().getThreadContext(), failedLoad.get());
             ActionListener<BytesTransportResponse> channelListener = ActionListener.releaseBefore(
                 part,
                 new ChannelActionListener<>(channel)

@@ -64,6 +64,7 @@ import org.elasticsearch.search.query.QuerySearchResult;
 import org.elasticsearch.search.query.ScrollQuerySearchResult;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -791,7 +792,9 @@ public class SearchTransportService {
             (request, channel, task) -> searchService.executeQueryPhase(
                 request,
                 (SearchShardTask) task,
-                channelListener(transportService, channel, searchService.getCircuitBreaker())
+                channelListener(transportService, channel, searchService.getCircuitBreaker()),
+                // on the thread that sends the failure
+                load -> FailedSearchLoadHeader.write(transportService.getThreadPool().getThreadContext(), load)
             )
         );
         TransportActionProxy.registerProxyActionWithDynamicResponseType(

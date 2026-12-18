@@ -41,7 +41,14 @@ import java.util.function.Predicate;
  * @param reference the narrowest child of the innermost step that is read, or another column of its element when none is
  * @param sharedStructs the structs of an element that two children read are both in
  */
-record ExpansionPlan(String column, List<Step> steps, List<Field> fields, ColumnInfo reference, List<SharedStruct> sharedStructs) {
+record ExpansionPlan(
+    String column,
+    List<Step> steps,
+    List<Field> fields,
+    ColumnInfo reference,
+    int innerListDefLevel,
+    List<SharedStruct> sharedStructs
+) {
 
     /**
      * One expanded list.
@@ -251,7 +258,15 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
             .orElseGet(() -> countLeaf(fileColumns, elementPath, steps.getLast().column(), fileLocation));
-        ExpansionPlan plan = new ExpansionPlan(request.column(), List.copyOf(steps), List.copyOf(fields), reference, List.copyOf(shared));
+        int innerList = innerListDefLevel(fileSchema, elementPath, reference.descriptor());
+        ExpansionPlan plan = new ExpansionPlan(
+            request.column(),
+            List.copyOf(steps),
+            List.copyOf(fields),
+            reference,
+            innerList,
+            List.copyOf(shared)
+        );
         checkUnambiguous(fileColumns, plan, fileLocation);
         return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons), List.copyOf(unconvertible));
     }
@@ -419,6 +434,21 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             return null;
         }
         return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, dateFormatter);
+    }
+
+    /**
+     * The definition level from which the first list or repeated field between the element and {@code leaf} has an entry,
+     * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
+     */
+    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+        String[] path = leaf.getPath();
+        for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
+            String[] node = Arrays.copyOf(path, depth);
+            if (fileSchema.getType(node).isRepetition(Type.Repetition.REPEATED)) {
+                return fileSchema.getMaxDefinitionLevel(node);
+            }
+        }
+        return 0;
     }
 
     /**

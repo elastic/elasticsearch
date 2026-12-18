@@ -360,6 +360,29 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** The same when it is the next page that cannot be read: its levels are taken when a batch asks for them. */
+    public void testNothingIsReadAfterAFailedBatch() {
+        DataPage good = v1(reps(0), defs(VALUE), 1);
+        DataPage damaged = v1(reps(0), defs(VALUE + 1), 2);
+        Map<String, PageReader> pages = Map.of("x", pages(good, damaged), "y", pages(good, damaged));
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                2,
+                100,
+                blockFactory
+            )
+        ) {
+            assertTrue(expander.nextBatch(64));
+            expander.read(null, expander.rows(), blockFactory).close();
+            expectThrows(IllegalArgumentException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, expander::hasMore);
+        }
+    }
+
     public void testChildrenDisagreeingOnEntryCountsFail() {
         Map<String, PageReader> pages = Map.of(
             "x",
@@ -372,7 +395,7 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /**
      * With only the first pages of each column, as a limit fetches them, a column's count says nothing of its pages. A child
-     * that then has fewer entries than a batch of the reference still fails.
+     * whose pages end before the reference's still fails: the batch that would need its next entry.
      */
     public void testChildWithFewerEntriesAmongTheFirstPagesFails() {
         Map<String, PageReader> pages = Map.of(
@@ -383,12 +406,11 @@ public class ListExpanderTests extends ListReadTestCase {
         );
         Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
         try (ListExpander expander = expander(plan(), byName, false, 100, 100, blockFactory)) {
+            // A batch ends where a page of any child does, so the first has the two entries both have.
             assertTrue(expander.nextBatch(64));
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
-                () -> expander.read(null, expander.rows(), blockFactory)
-            );
-            assertThat(e.getMessage(), containsString("[items.y] has [2] entries where [items.x] has more, after row [100]"));
+            expander.read(null, expander.rows(), blockFactory).close();
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> expander.nextBatch(64));
+            assertThat(e.getMessage(), containsString("[items.y] has [0] entries where [items.x] has more, after row [101]"));
         }
     }
 
@@ -1067,43 +1089,50 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
-    /** Pages of a few entries do not end a batch: it is cut only to end where a row does, and by the end of the row group. */
-    public void testBatchesGoOnOverPages() {
-        int rows = between(50, 200);
-        List<Integer> reps = new ArrayList<>();
-        List<Integer> defs = new ArrayList<>();
-        for (int r = 0; r < rows; r++) {
-            int elements = between(1, 8);
-            for (int e = 0; e < elements; e++) {
-                reps.add(e == 0 ? 0 : 1);
-                defs.add(VALUE);
-            }
+    /**
+     * A batch ends where a page of the column that drives the batches does, so that no page is read before the values of the
+     * one before are decoded. Rows of four entries in pages of ten: the last row of a page goes on in the next one.
+     */
+    public void testBatchEndsWhereAPageDoes() {
+        int[] reps = new int[30];
+        int[] defs = new int[30];
+        for (int e = 0; e < 30; e++) {
+            reps[e] = e % 4 == 0 ? 0 : 1;
+            defs[e] = VALUE;
         }
-        int maxEntries = between(40, 100);
-        Map<String, PageReader> pages = Map.of("x", cutAnywhere(reps, defs), "y", cutAnywhere(reps, defs));
-        Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
-        try (ListExpander expander = expander(plan(), byName, true, rows, 0, blockFactory)) {
-            int read = 0;
-            while (expander.nextBatch(maxEntries)) {
+        DataPage[] x = new DataPage[3];
+        DataPage[] y = new DataPage[3];
+        for (int p = 0; p < 3; p++) {
+            int[] pageReps = Arrays.copyOfRange(reps, p * 10, p * 10 + 10);
+            int[] pageDefs = Arrays.copyOfRange(defs, p * 10, p * 10 + 10);
+            x[p] = page(pageReps, pageDefs, 1 + p * 10);
+            y[p] = page(pageReps, pageDefs, 101 + p * 10);
+        }
+        Map<String, PageReader> inPages = Map.of("x", pages(x), "y", pages(y));
+        Function<ColumnDescriptor, PageReader> byName = leaf -> inPages.get(leaf.getPath()[leaf.getPath().length - 1]);
+        List<String> batches = new ArrayList<>();
+        try (ListExpander expander = expander(plan(), byName, true, 8, 0, blockFactory)) {
+            while (expander.nextBatch(25)) {
                 try (Expanded expanded = expander.read(null, expander.rows(), blockFactory)) {
-                    read += expanded.rows().length;
-                    if (read < reps.size()) {
-                        // A row has 8 entries at most, so a row starts that close to the end of a full batch.
-                        assertThat(expanded.rows().length, greaterThan(maxEntries - 8));
-                        assertFalse(expanded.lastRowGoesOn());
-                    }
+                    batches.add(
+                        expanded.rows().length + (expander.continuesRow() ? " more" : "") + (expanded.lastRowGoesOn() ? " open" : "")
+                    );
                 }
             }
-            assertEquals(reps.size(), read);
         }
+        // The first page ends inside the third row, and the two entries left of that row come alone. The second page ends
+        // where a row does, which only the third page can say, so its last row is kept open too.
+        assertEquals(List.of("10 open", "2 more", "8 open", "10"), batches);
+        Map<String, PageReader> whole = Map.of("x", pages(page(reps, defs, 1)), "y", pages(page(reps, defs, 101)));
+        Map<String, PageReader> again = Map.of("x", pages(x), "y", pages(y));
+        assertEquals(expandFake(whole, 8, 25), expandFake(again, 8, 25));
     }
 
     /**
-     * Pages from the reader of a real file, which decompresses each page into the buffer of the one before. A batch covers
-     * several pages, so their levels are read ahead of the values: the values must still be those of each page, and the
-     * buffers kept for that must be released as the values are decoded, not when the row group ends.
+     * Pages from the reader of a real file, which decompresses each page into the buffer of the one before. Each child
+     * holds one page at a time, as any column does, however many pages the batches that are asked for would cover.
      */
-    public void testReadsAheadInPagesThatShareABuffer() throws IOException {
+    public void testChildrenHoldOnePageAtATime() throws IOException {
         int pageCount = between(30, 40);
         int perPage = 512;
         List<DataPageV1> x = new ArrayList<>();
@@ -1148,14 +1177,14 @@ public class ListExpanderTests extends ListReadTestCase {
                             }
                         }
                         row += expander.rows();
-                        // Each child holds the page it decodes and the ones a batch reads ahead of it.
-                        assertThat(breaker.getUsed(), lessThan(2 * 8 * pageBytes));
+                        // One page for each of the two children, and what their levels take.
+                        assertThat(breaker.getUsed(), lessThan(3 * pageBytes));
                     }
                 }
                 assertEquals(expected, out);
             }
             assertEquals(0, breaker.getUsed());
-            // Closed in the middle, with pages read ahead: they are released then.
+            // Closed in the middle: what the children hold is released then.
             try (PrefetchedPageReader px = gzipped(codecs, x); PrefetchedPageReader py = gzipped(codecs, y)) {
                 Map<String, PageReader> pages = Map.of("x", px, "y", py);
                 Function<ColumnDescriptor, PageReader> byName = leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]);
@@ -1163,7 +1192,7 @@ public class ListExpanderTests extends ListReadTestCase {
                     assertTrue(expander.nextBatch(maxEntries));
                     expander.read(null, expander.rows(), blockFactory).close();
                     assertTrue(expander.nextBatch(maxEntries));
-                    assertThat(breaker.getUsed(), greaterThan(3 * pageBytes));
+                    assertThat(breaker.getUsed(), greaterThan(0L));
                 }
             }
             assertEquals(0, breaker.getUsed());
@@ -1227,7 +1256,7 @@ public class ListExpanderTests extends ListReadTestCase {
         assertEquals(0, limited.getUsed());
     }
 
-    /** An {@code Error} while the children are read gives back what the rows of the batch were charged, and closing twice once. */
+    /** An {@code Error} while a batch reads the pages it needs leaves nothing more charged, and closing a batch twice releases once. */
     public void testRowsChargeIsReleasedOnceOnEveryExit() {
         ExpansionPlan plan = plan();
         int[] reps = reps(0, 1, 1, 1);
@@ -1256,11 +1285,10 @@ public class ListExpanderTests extends ListReadTestCase {
             };
         };
         try (ListExpander expander = expander(plan, failing, true, 1, 0, blockFactory)) {
-            assertTrue(expander.nextBatch(4));
             long held = breaker.getUsed();
-            // The child that does not end the batches reads its first page now.
+            // Every child reads its first page for the first batch.
             noRoom[0] = true;
-            expectThrows(OutOfMemoryError.class, () -> expander.read(null, expander.rows(), blockFactory));
+            expectThrows(OutOfMemoryError.class, () -> expander.nextBatch(4));
             assertEquals(held, breaker.getUsed());
         }
         long before = breaker.getUsed();

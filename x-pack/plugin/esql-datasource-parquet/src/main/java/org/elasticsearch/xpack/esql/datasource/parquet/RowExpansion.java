@@ -134,10 +134,11 @@ final class RowExpansion implements RowEmitter {
         /** The last row of the last batch, one position per column, while its list may go on in the next one and it is kept. */
         @Nullable
         private Block[] heldRow;
-        /** Whether the last row of the last batch that started one was dropped for an error. A row that goes on stays as it was. */
-        private boolean lastRowFailed;
-        /** Whether that row is already an error of the read: it was dropped, or one of its elements was in a batch before. */
-        private boolean lastRowIsError;
+        /**
+         * Whether that row is already an error of the read, having lost an element in a batch before. A row that was dropped
+         * needs no such mark: it is not kept, so no element of it is read to be lost.
+         */
+        private boolean continuedRowIsError;
 
         ExpandedRows(int rowGroupOrdinal, ListExpander expander) {
             this.rowGroupOrdinal = rowGroupOrdinal;
@@ -182,7 +183,16 @@ final class RowExpansion implements RowEmitter {
                         blocks[col] = blockFactory.newConstantNullBlock(1);
                     }
                 }
-                return emit(blocks, new ReadRows(1, null, 1, lastRowFailed ? 1 : 0, row -> lastRowFailed));
+                // Whether the row is kept was decided where it started, so no kept rows are named.
+                try (ListExpander.Expanded expanded = readChildren(null, 1)) {
+                    if (expanded.lastRowGoesOn()) {
+                        holdRow(blocks, 0);
+                    }
+                    // A batch that continues a row has that row only, which may be an error already.
+                    int errors = continuedRowIsError ? 0 : expanded.rowsLosingElements();
+                    continuedRowIsError |= expanded.lastRowLosesElements();
+                    return new Emitted(expand(blocks, expanded, 1), 0, errors);
+                }
             } catch (RuntimeException | Error e) {
                 ParquetReadFailures.closePreservingCause(e, blocks);
                 throw e;
@@ -193,41 +203,42 @@ final class RowExpansion implements RowEmitter {
         // row is one error when it is dropped or loses an element, however many elements and whichever batch they are in.
         @Override
         public Emitted emit(Block[] blocks, ReadRows rows) {
-            boolean continues = expander.continuesRow();
-            if (continues == false) {
-                lastRowFailed = rows.failed() > 0 && rows.failedRow().test(rows.read() - 1);
-                lastRowIsError = false;
-            }
-            try (ListExpander.Expanded expanded = readChildren(rows)) {
+            assert expander.continuesRow() == false : "a batch that continues a row is the rest of that row";
+            try (ListExpander.Expanded expanded = readChildren(rows.kept(), rows.keptCount())) {
                 releaseHeldRow();
                 if (expanded.lastRowGoesOn()) {
                     holdRow(blocks, rows.keptCount() - 1);
                 }
-                try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), rows.keptCount())) {
-                    for (int col = 0; col < blocks.length; col++) {
-                        Block row = blocks[col];
-                        int child = childOfColumn[col];
-                        if (child < 0) {
-                            blocks[col] = repeater.repeat(row);
-                        } else {
-                            blocks[col] = expanded.children()[child];
-                            blocks[col].incRef();
-                        }
-                        row.close();
-                    }
-                }
-                // A batch that continues a row has that row only, which may be an error already.
-                int errors = continues
-                    ? (lastRowIsError ? 0 : expanded.rowsLosingElements())
-                    : rows.failed() + expanded.rowsLosingElements();
-                lastRowIsError = (continues ? lastRowIsError : lastRowFailed) || expanded.lastRowLosesElements();
-                return new Emitted(new Page(expanded.rows().length, blocks), continues ? 0 : rows.read(), errors);
+                continuedRowIsError = expanded.lastRowLosesElements();
+                return new Emitted(expand(blocks, expanded, rows.keptCount()), rows.read(), rows.failed() + expanded.rowsLosingElements());
             }
         }
 
-        private ListExpander.Expanded readChildren(ReadRows rows) {
+        /**
+         * The page of a batch: each child in its column, and every other column repeated for the elements of its row.
+         *
+         * @param rows how many rows the blocks of the other columns hold
+         */
+        private Page expand(Block[] blocks, ListExpander.Expanded expanded, int rows) {
+            try (RowRepeater repeater = new RowRepeater(blockFactory, expanded.rows(), rows)) {
+                for (int col = 0; col < blocks.length; col++) {
+                    Block row = blocks[col];
+                    int child = childOfColumn[col];
+                    if (child < 0) {
+                        blocks[col] = repeater.repeat(row);
+                    } else {
+                        blocks[col] = expanded.children()[child];
+                        blocks[col].incRef();
+                    }
+                    row.close();
+                }
+            }
+            return new Page(expanded.rows().length, blocks);
+        }
+
+        private ListExpander.Expanded readChildren(@Nullable int[] keptRows, int keptCount) {
             try {
-                return expander.read(rows.kept(), rows.keptCount(), blockFactory);
+                return expander.read(keptRows, keptCount, blockFactory);
             } catch (RuntimeException e) {
                 throw failure(e);
             }

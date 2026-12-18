@@ -23,7 +23,6 @@ import org.elasticsearch.core.Releasables;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayDeque;
 
 /**
  * The pages of one leaf below a list, as pages of a flat column with one position per list entry, so that
@@ -38,7 +37,7 @@ final class ChildPageReader implements PageReader, Releasable {
     /** Levels decoded at a time; keeps the masks small however large a page is. */
     private static final int CHUNK = 4096;
 
-    private final ReadAheadPages pages;
+    private final PageReader pages;
     private final ColumnDescriptor descriptor;
     private final long totalLevels;
     private long levelsRead;
@@ -48,8 +47,8 @@ final class ChildPageReader implements PageReader, Releasable {
 
     private final Levels rows;
     private final Entries entries;
-    /** The pages {@link #readAhead} took the levels out of, for {@link #readPage} to give. */
-    private final ArrayDeque<DataPage> ahead = new ArrayDeque<>();
+    /** Whether the list inside the element had no entry at the last level read, for the first level of the next word. */
+    private long lastWithoutInnerEntry;
 
     /**
      * @param listDepth how many lists the list whose entries are the positions is in, itself included
@@ -64,7 +63,7 @@ final class ChildPageReader implements PageReader, Releasable {
         MissingElements missing
     ) {
         assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
-        this.pages = ReadAheadPages.of(pages);
+        this.pages = pages;
         this.descriptor = descriptor;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
@@ -104,34 +103,11 @@ final class ChildPageReader implements PageReader, Releasable {
     }
 
     /**
-     * Takes the levels out of the next page while the values of the pages before it are still to be decoded, so that a
-     * batch can go on over the end of a page. Such a page keeps bytes of its own: reading it must not overwrite theirs.
-     *
-     * @return {@code false} after the last page
+     * The next page, after taking its levels out of it. One page at a time, like any column: whoever decodes the values asks
+     * for a page when it is done with the one before, so the bytes of that one can be given up.
      */
-    boolean readAhead() {
-        DataPage page = flattened(pages.readPageKeepingEarlier());
-        if (page == null) {
-            return false;
-        }
-        ahead.add(page);
-        return true;
-    }
-
-    /** How many pages {@link #readAhead} read that {@link #readPage} has not given yet. */
-    int pagesAhead() {
-        return ahead.size();
-    }
-
     @Override
     public DataPage readPage() {
-        // Whoever decodes the values asks for a page when it is done with the one before.
-        DataPage next = ahead.poll();
-        if (next != null) {
-            pages.releaseEarliest();
-            return next;
-        }
-        pages.releaseEarlier();
         return flattened(pages.readPage());
     }
 
@@ -220,6 +196,13 @@ final class ChildPageReader implements PageReader, Releasable {
                 if (levelsRead == 0 && left == count && w == 0 && (entry & 1L) == 0) {
                     throw new IllegalArgumentException("the row group starts inside a list of an element");
                 }
+                // A level that is no entry goes on in a list inside the element, which must have an entry there and before.
+                long goesOn = ~entry & (-1L >>> -bits);
+                long without = missing.withoutInnerEntry(w);
+                if ((goesOn & (without | (without << 1) | lastWithoutInnerEntry)) != 0) {
+                    throw new IllegalArgumentException("a list inside an element goes on where it has no entry");
+                }
+                lastWithoutInnerEntry = (without >>> (bits - 1)) & 1L;
                 rowStarts.appendSelected(rows.word(0, w), entry);
                 missing.append(w, entry);
             }

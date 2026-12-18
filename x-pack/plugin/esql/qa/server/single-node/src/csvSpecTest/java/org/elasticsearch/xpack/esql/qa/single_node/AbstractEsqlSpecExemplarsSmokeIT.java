@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS_EXEMPLAR_SOURCE_COLUMN;
 import static org.elasticsearch.xpack.esql.action.EsqlCapabilities.Cap.EXEMPLARS_SETTING_RELEASE;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.anyOf;
@@ -97,9 +98,13 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
     @Override
     protected void shouldSkipTest(String testName) throws IOException {
         super.shouldSkipTest(testName);
+        // The specs these queries come from don't require the exemplars capabilities, so the columns asserted here are gated on them.
         CsvTestUtils.assumeTrueLogging(
-            "Cluster needs to support the exemplars setting",
-            hasCapabilities(adminClient(), List.of(EXEMPLARS_SETTING_RELEASE.capabilityName()))
+            "Cluster needs to support the exemplars setting and return the exemplar_source column",
+            hasCapabilities(
+                adminClient(),
+                List.of(EXEMPLARS_SETTING_RELEASE.capabilityName(), EXEMPLARS_EXEMPLAR_SOURCE_COLUMN.capabilityName())
+            )
         );
     }
 

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.xpack.esql.core.util.ListenerChains;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.LogicalPlanPostOptimizerRule;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.postoptimizer.SplitTimeSeriesByTsid;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -32,11 +33,13 @@ public class LogicalPlanPostOptimizer {
             listener.onFailure(new IllegalStateException("Expected optimized plan"));
             return;
         }
-        SubscribableListener<LogicalPlan> chain = SubscribableListener.newSucceeded(plan);
-        for (LogicalPlanPostOptimizerRule rule : rules) {
-            chain = chain.andThen((l, p) -> rule.apply(p, context, l));
-        }
-        chain.addListener(listener.delegateFailureAndWrap((l, p) -> {
+        ListenerChains.runChain(plan, start -> {
+            SubscribableListener<LogicalPlan> chain = start;
+            for (LogicalPlanPostOptimizerRule rule : rules) {
+                chain = chain.andThen((l, p) -> rule.apply(p, context, l));
+            }
+            return chain;
+        }, listener.delegateFailureAndWrap((l, p) -> {
             p.setOptimized();
             l.onResponse(p);
         }));

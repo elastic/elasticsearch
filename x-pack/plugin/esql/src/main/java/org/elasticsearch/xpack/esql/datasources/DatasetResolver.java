@@ -23,6 +23,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.xpack.esql.action.EsqlResolveDatasetAction;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
+import org.elasticsearch.xpack.esql.core.util.ListenerChains;
 import org.elasticsearch.xpack.esql.datasources.DatasetRewriter.DatasetResolution;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
@@ -44,6 +45,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.Executor;
+import java.util.function.Function;
 
 import static org.elasticsearch.rest.RestUtils.REST_MASTER_TIMEOUT_DEFAULT;
 
@@ -207,46 +209,49 @@ public class DatasetResolver {
         // before the next dispatches. (The walk may visit the same relation instance more than once in a degenerate
         // tree; the map dedups by identity.)
         Map<UnresolvedRelation, DatasetResolution> resolutions = new IdentityHashMap<>();
-        SubscribableListener<Void> chain = SubscribableListener.newForked(l -> l.onResponse(null));
-        for (ScopedRelation scoped : relations) {
-            UnresolvedRelation relation = scoped.relation();
-            chain = chain.andThen((l, ignored) -> {
-                if (resolutions.containsKey(relation)) {
-                    l.onResponse(null);
-                    return;
-                }
-                var request = new EsqlResolveDatasetAction.Request(
-                    REST_MASTER_TIMEOUT_DEFAULT,
-                    DatasetRewriter.patternsOf(relation).toArray(String[]::new),
-                    scoped.wildcardsMatchDatasets()
-                );
-                client.execute(
-                    EsqlResolveDatasetAction.TYPE,
-                    request,
-                    // Metered inside the fork, so planning CPU is measured on the SEARCH thread, not the transport thread.
-                    new ThreadedActionListener<>(
-                        executor,
-                        PlanningCpuTracker.inheritMeteredCpu(l.delegateFailureAndWrap((delegate, response) -> {
-                            resolutions.put(
-                                relation,
-                                new DatasetResolution(response.datasets(), response.nonDatasetNames(), response.explicitUnauthorized())
-                            );
-                            delegate.onResponse(null);
-                        }))
-                    )
-                );
-            });
-        }
         Map<WildcardsStop, Set<String>> stoppedMatches = new LinkedHashMap<>();
-        for (StoppedRelation stopped : stoppedRelations) {
-            chain = chain.andThen((l, ignored) -> probeStoppedWildcards(stopped, projectMetadata, stoppedMatches, l));
-        }
+        Function<SubscribableListener<Void>, SubscribableListener<Void>> wiring = start -> {
+            SubscribableListener<Void> chain = start;
+            for (ScopedRelation scoped : relations) {
+                UnresolvedRelation relation = scoped.relation();
+                chain = chain.andThen((l, ignored) -> {
+                    if (resolutions.containsKey(relation)) {
+                        l.onResponse(null);
+                        return;
+                    }
+                    var request = new EsqlResolveDatasetAction.Request(
+                        REST_MASTER_TIMEOUT_DEFAULT,
+                        DatasetRewriter.patternsOf(relation).toArray(String[]::new),
+                        scoped.wildcardsMatchDatasets()
+                    );
+                    client.execute(
+                        EsqlResolveDatasetAction.TYPE,
+                        request,
+                        // Metered inside the fork, so planning CPU is measured on the SEARCH thread, not the transport thread.
+                        new ThreadedActionListener<>(
+                            executor,
+                            PlanningCpuTracker.inheritMeteredCpu(l.delegateFailureAndWrap((delegate, response) -> {
+                                resolutions.put(
+                                    relation,
+                                    new DatasetResolution(response.datasets(), response.nonDatasetNames(), response.explicitUnauthorized())
+                                );
+                                delegate.onResponse(null);
+                            }))
+                        )
+                    );
+                });
+            }
+            for (StoppedRelation stopped : stoppedRelations) {
+                chain = chain.andThen((l, ignored) -> probeStoppedWildcards(stopped, projectMetadata, stoppedMatches, l));
+            }
+            return chain;
+        };
         // A dataset on another cluster is invisible rather than detected (see EsqlResolveFieldsAction). This resolver
         // only does the LOCAL rewrite + read-authz; under CPS it additionally preserves the remote half of a matched
         // dataset (see DatasetRewriter.rewrite, crossProjectEnabled=true), which is how a remote INDEX of the same name
         // still federates in.
         boolean crossProjectEnabled = crossProjectModeDecider.crossProjectEnabled();
-        chain.andThenApply(ignored -> {
+        ListenerChains.runChain(null, wiring, listener.map(ignored -> {
             // Record federation usage only now that resolution has confirmed at least one dataset was matched.
             // A closed dataset is refused or skipped by the rewrite below, so it is not a use of federation.
             boolean anyDatasetResolved = resolutions.values()
@@ -269,7 +274,7 @@ public class DatasetResolver {
                 )
             );
             return DatasetRewriter.rewrite(parsed, projectMetadata, resolutions, crossProjectEnabled, pragmas, flags);
-        }).addListener(listener);
+        }));
     }
 
     /** The names of the registered datasets that are open, on first use. Only a wildcard needs them. */

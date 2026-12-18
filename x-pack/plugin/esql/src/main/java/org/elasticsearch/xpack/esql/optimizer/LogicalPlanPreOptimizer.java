@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.xpack.esql.core.util.ListenerChains;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.preoptimizer.FoldInferenceFunctions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.preoptimizer.LogicalPlanPreOptimizerRule;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.preoptimizer.WarnNullMisuse;
@@ -59,10 +60,12 @@ public class LogicalPlanPreOptimizer {
      * @param listener the listener returning the pre-optimized plan when pre-optimization is complete
      */
     private void doPreOptimize(LogicalPlan plan, ActionListener<LogicalPlan> listener) {
-        SubscribableListener<LogicalPlan> rulesListener = SubscribableListener.newSucceeded(plan);
-        for (LogicalPlanPreOptimizerRule preOptimizerRule : preOptimizerRules) {
-            rulesListener = rulesListener.andThen((l, p) -> preOptimizerRule.apply(p, l));
-        }
-        rulesListener.addListener(listener);
+        ListenerChains.runChain(plan, start -> {
+            SubscribableListener<LogicalPlan> rulesListener = start;
+            for (LogicalPlanPreOptimizerRule preOptimizerRule : preOptimizerRules) {
+                rulesListener = rulesListener.andThen((l, p) -> preOptimizerRule.apply(p, l));
+            }
+            return rulesListener;
+        }, listener);
     }
 }

@@ -369,18 +369,84 @@ public final class Page implements Writeable, Releasable {
      */
     public Page filter(boolean mayContainDuplicates, int[] positions, int offset, int length) {
         Block[] filteredBlocks = new Block[blocks.length];
+        java.util.IdentityHashMap<IntVector, CompactedOrdinals> shared = null;
+        // a label container keeps its dictionary, so the small columns sharing its ordinals keep theirs too and stay aligned
+        // with it entry by entry
+        java.util.Set<IntVector> keep = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        for (int i = 0; i < blocks.length; i++) {
+            if (getBlock(i) instanceof OrdinalBytesRefBlock ordinal) {
+                OrdinalBytesRefVector vector = ordinal.asVector();
+                if (vector != null && OrdinalBytesRefBlock.keepDictionary(vector)) {
+                    keep.add(vector.getOrdinalsVector());
+                }
+            }
+        }
         boolean success = false;
         try {
             for (int i = 0; i < blocks.length; i++) {
+                if (keep.isEmpty() == false && getBlock(i) instanceof OrdinalBytesRefBlock ordinal) {
+                    OrdinalBytesRefVector vector = ordinal.asVector();
+                    if (vector != null
+                        && keep.contains(vector.getOrdinalsVector())
+                        && OrdinalBytesRefBlock.isDense(length, vector.getDictionaryVector().getPositionCount())) {
+                        // columns over one ordinals vector (a series' labels and its label container) are compacted once and
+                        // keep sharing the result, so functions of several of them still line up entry by entry
+                        if (shared == null) {
+                            shared = new java.util.IdentityHashMap<>();
+                        }
+                        CompactedOrdinals compacted = shared.get(vector.getOrdinalsVector());
+                        if (compacted == null) {
+                            compacted = CompactedOrdinals.of(vector, positions, offset, length);
+                            shared.put(vector.getOrdinalsVector(), compacted);
+                        }
+                        filteredBlocks[i] = compacted.apply(vector.getDictionaryVector(), vector.isRetained());
+                        continue;
+                    }
+                }
                 filteredBlocks[i] = getBlock(i).filter(mayContainDuplicates, positions, offset, length);
             }
             success = true;
         } finally {
+            if (shared != null) {
+                for (CompactedOrdinals c : shared.values()) {
+                    c.ordinals.decRef();
+                }
+            }
             if (success == false) {
                 Releasables.closeExpectNoException(filteredBlocks);
             }
         }
         return new Page(false, length, filteredBlocks, batchMetadata);
+    }
+
+    /** Ordinals picked at some positions and renumbered onto the dictionary entries they reference. */
+    private record CompactedOrdinals(IntVector ordinals, int[] referenced, int distinct) {
+        static CompactedOrdinals of(OrdinalBytesRefVector vector, int[] positions, int offset, int length) {
+            IntVector source = vector.getOrdinalsVector();
+            int[] renumbered = new int[vector.getDictionaryVector().getPositionCount()];
+            int[] referenced = new int[Math.min(renumbered.length, length)];
+            int distinct = 0;
+            try (IntVector.FixedBuilder builder = source.blockFactory().newIntVectorFixedBuilder(length)) {
+                for (int i = 0; i < length; i++) {
+                    int ord = source.getInt(positions[offset + i]);
+                    int id = renumbered[ord];
+                    if (id == 0) {
+                        referenced[distinct] = ord;
+                        id = ++distinct;
+                        renumbered[ord] = id;
+                    }
+                    builder.appendInt(id - 1);
+                }
+                return new CompactedOrdinals(builder.build(), referenced, distinct);
+            }
+        }
+
+        Block apply(BytesRefVector dictionary, boolean retained) {
+            BytesRefVector compacted = dictionary.filter(false, referenced, 0, distinct);
+            ordinals.incRef();
+            OrdinalBytesRefVector result = new OrdinalBytesRefVector(ordinals, compacted);
+            return (retained ? result.retain() : result).asBlock();
+        }
     }
 
     /**

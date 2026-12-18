@@ -39,7 +39,7 @@ public final class EsqlDataSourcesCapabilities {
     /**
      * Advertises that the {@code local} data source type is registered on this node
      * (i.e. the {@code esql_external_datasources_local} feature flag is enabled).
-     * Guards YAML tests that send {@code type: "local"} and expect {@code status: "untestable"}.
+     * Guards YAML tests that send {@code type: "local"} and expect a successful (empty) test response.
      */
     public static final String DATA_SOURCE_LOCAL_TYPE = "data_source_local_type";
 

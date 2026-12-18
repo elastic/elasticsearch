@@ -7,9 +7,13 @@
 
 package org.elasticsearch.xpack.esql.datasource.s3;
 
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.http.SdkHttpResponse;
+import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
@@ -17,6 +21,9 @@ import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.sts.StsClient;
+import software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.common.settings.Settings;
@@ -30,10 +37,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.InvalidListingContinuationEx
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.instanceOf;
@@ -281,31 +288,68 @@ public class S3StorageProviderFailureTests extends ESTestCase {
             .build();
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSkipsProbe() {
         S3Configuration config = S3Configuration.fromFields(null, null, null, null, "anonymous");
         S3StorageProvider provider = new S3StorageProvider(config, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        // No credentials to verify: returns without building an STS client.
+        provider.testConnection();
     }
 
-    public void testTestConnectionAccessDeniedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception accessDenied = (S3Exception) S3Exception.builder()
+    public void testTestConnectionCustomEndpointWithoutStsEndpointSkipsProbe() {
+        // S3-compatible stores (MinIO and similar) do not implement the Security Token Service.
+        S3Configuration config = S3Configuration.fromFields("key", "secret", "http://localhost:9000", null);
+        S3StorageProvider provider = new S3StorageProvider(config, null);
+        provider.testConnection();
+    }
+
+    public void testTestConnectionCallsGetCallerIdentity() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        when(sts.getCallerIdentity()).thenReturn(GetCallerIdentityResponse.builder().arn("arn:aws:iam::123456789012:user/u").build());
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        provider.testConnection(sts);
+        verify(sts).getCallerIdentity();
+    }
+
+    public void testTestConnectionFailurePropagatesAwsMessage() {
+        // Mock needed: StsClient would call the real Security Token Service; no local fake exists for it.
+        StsClient sts = mock(StsClient.class);
+        StsException invalidToken = (StsException) StsException.builder()
             .statusCode(403)
-            .message("Access Denied")
-            .awsErrorDetails(
-                AwsErrorDetails.builder()
-                    .errorCode("AccessDenied")
-                    .sdkHttpResponse(SdkHttpResponse.builder().statusCode(403).build())
-                    .build()
-            )
+            .message("The security token included in the request is invalid.")
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode("InvalidClientTokenId").build())
             .build();
-        when(client.listBuckets()).thenThrow(accessDenied);
-        // Non-anonymous config so the short-circuit does not fire; we test the 403-AccessDenied branch.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AccessDenied"));
+        when(sts.getCallerIdentity()).thenThrow(invalidToken);
+        S3StorageProvider provider = new S3StorageProvider(S3Configuration.fromFields("key", "secret", null, null), null);
+        StsException ex = expectThrows(StsException.class, () -> provider.testConnection(sts));
+        assertThat(ex.getMessage(), containsString("The security token included in the request is invalid."));
+    }
+
+    public void testStsClientRegionAndEndpoint() {
+        AwsCredentialsProvider creds = StaticCredentialsProvider.create(AwsBasicCredentials.create("key", "secret"));
+        // sts_region wins over region; sts_endpoint is honored.
+        S3Configuration federated = S3Configuration.fromFederatedFields(
+            "arn:aws:iam::123456789012:role/r",
+            null,
+            null,
+            "https://sts.eu-west-3.amazonaws.com",
+            "eu-west-3",
+            null,
+            "us-west-2"
+        );
+        try (StsClient sts = S3StorageProvider.buildStsClient(federated, creds, 1)) {
+            assertEquals(Region.EU_WEST_3, sts.serviceClientConfiguration().region());
+            assertEquals(URI.create("https://sts.eu-west-3.amazonaws.com"), sts.serviceClientConfiguration().endpointOverride().get());
+        }
+        // No sts_region: falls back to region.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, "us-west-2"), creds, 1)) {
+            assertEquals(Region.US_WEST_2, sts.serviceClientConfiguration().region());
+            assertTrue(sts.serviceClientConfiguration().endpointOverride().isEmpty());
+        }
+        // Neither: us-east-1.
+        try (StsClient sts = S3StorageProvider.buildStsClient(S3Configuration.fromFields("key", "secret", null, null), creds, 1)) {
+            assertEquals(Region.US_EAST_1, sts.serviceClientConfiguration().region());
+        }
     }
 
     public void testListObjectsPageContinuationTokenRejectionClassification() throws IOException {
@@ -369,14 +413,4 @@ public class S3StorageProviderFailureTests extends ESTestCase {
             .build();
     }
 
-    public void testTestConnectionAuthorizationHeaderMalformedIsUntestable() {
-        S3Client client = mock(S3Client.class);
-        S3Exception authMalformed = s3FailureWithErrorCode(400, "AuthorizationHeaderMalformed", "eu-west-1");
-        when(client.listBuckets()).thenThrow(authMalformed);
-        // Non-anonymous config so the anonymous short-circuit does not fire.
-        S3Configuration config = S3Configuration.fromFields("key", "secret", null, null);
-        S3StorageProvider provider = new S3StorageProvider(config, client);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("AuthorizationHeaderMalformed"));
-    }
 }

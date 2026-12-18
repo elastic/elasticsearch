@@ -23,7 +23,6 @@ import org.elasticsearch.workloadidentity.spi.WorkloadIdentityRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceConfiguration.AuthMode;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.datasources.spi.TestConnectionNotSupportedException;
 import org.junit.After;
 
 import java.io.IOException;
@@ -299,22 +298,29 @@ public class GcsStorageProviderTests extends ESTestCase {
         assertNull(provider.listChildren(StoragePath.of("gs://bucket/data"), 2));
     }
 
-    public void testTestConnectionAnonymousIsUntestable() {
+    public void testTestConnectionAnonymousSucceeds() {
         GcsConfiguration config = GcsConfiguration.fromFields(null, null, null, null, "anonymous");
         GcsStorageProvider provider = new GcsStorageProvider(config, null);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("anonymous"));
+        provider.testConnection();
     }
 
-    public void testTestConnection403IsUntestable() {
+    public void testTestConnection403Succeeds() {
         // A 403 on list-buckets means the credentials are valid but bucket-scoped. The probe should
-        // report untestable rather than failure so working credentials aren't flagged as broken.
+        // succeed rather than fail so working credentials aren't flagged as broken.
+        // Mock needed: Storage is the Google Cloud client and would call the real service; the test only scripts the error it throws.
         Storage storage = mock(Storage.class);
         when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(new StorageException(403, "Forbidden"));
         GcsStorageProvider provider = new GcsStorageProvider(storage);
-        TestConnectionNotSupportedException ex = expectThrows(TestConnectionNotSupportedException.class, provider::testConnection);
-        assertThat(ex.getMessage(), containsString("403"));
-        assertThat(ex.userReason(), containsString("dataset"));
+        provider.testConnection();
+    }
+
+    public void testTestConnectionOtherFailurePropagatesMessage() {
+        // Mock needed: Storage is the Google Cloud client and would call the real service; the test only scripts the error it throws.
+        Storage storage = mock(Storage.class);
+        when(storage.list(any(Storage.BucketListOption[].class))).thenThrow(new StorageException(401, "Invalid Credentials"));
+        GcsStorageProvider provider = new GcsStorageProvider(storage);
+        StorageException ex = expectThrows(StorageException.class, provider::testConnection);
+        assertThat(ex.getMessage(), containsString("Invalid Credentials"));
     }
 
 }

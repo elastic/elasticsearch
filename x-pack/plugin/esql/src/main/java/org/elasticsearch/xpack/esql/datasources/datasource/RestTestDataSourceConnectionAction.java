@@ -30,8 +30,7 @@ import static org.elasticsearch.rest.RestRequest.Method.POST;
  * Accepts the full data source configuration in the request body and opens a live connection to verify
  * the settings are reachable. The data source does not need to exist in cluster state — this endpoint
  * is intended for validating a new configuration before saving it.
- * Response: {@code {"status": "success"}}, {@code {"status": "failure", "error": "..."}}, or
- * {@code {"status": "untestable"[, "message": "..."]}}. Returns 400 for an unregistered type.
+ * Response: {@code {}} on success; a failed probe, an unregistered type or invalid settings return a 400 error.
  *
  * <p>Registration is gated by {@link #ESQL_DATA_SOURCE_TEST_CONNECTION_FEATURE_FLAG} (snapshot-on,
  * release-off). When the flag is off the handler is not registered. With federation still on,

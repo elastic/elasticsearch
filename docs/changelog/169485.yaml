@@ -1,0 +1,19 @@
+area: Network
+breaking:
+  area: REST API
+  details: >-
+    Elasticsearch now uses Netty 4.1.142.Final. Since Netty 4.1.140, the HTTP decoder rejects a request whose request line
+    contains a raw control character (0x00-0x1F) or DEL (0x7F), as RFC 9112 requires. Elasticsearch previously accepted these
+    characters unencoded in the request URI, for example in index names, document IDs or query parameter values. Such a request
+    now fails with an HTTP 400 error before Elasticsearch processes it. Percent-encoded control characters, such as `%00`, are
+    still accepted and decoded as before.
+  impact: >-
+    Clients must percent-encode control characters in request URIs. Standard HTTP clients, including curl and the Elasticsearch
+    language clients, already do this or refuse to send a raw control character. Existing indices whose names contain control
+    characters remain accessible using the percent-encoded name.
+  notable: false
+  title: HTTP requests with raw control characters in the request line are rejected
+issues: []
+pr: 169485
+summary: Upgrade Netty to 4.1.142.Final
+type: breaking

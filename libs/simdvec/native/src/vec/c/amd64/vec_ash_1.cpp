@@ -13,6 +13,7 @@
 #include <immintrin.h>
 #include <algorithm>
 #include "vec.h"
+#include "ash_corrections.h"
 #include "amd64/amd64_ash_common.h"
 
 // Scores a block of 32 vectors whose codes and tables are in the org.elasticsearch.simdvec.AshFastScan layout, 32 bytes of
@@ -49,4 +50,22 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         _mm256_storeu_ps(results + 16 * H, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x20)));
         _mm256_storeu_ps(results + 16 * H + 8, _mm256_cvtepi32_ps(_mm256_permute2x128_si256(lo, hi, 0x31)));
     });
+}
+
+EXPORT f32_t vec_ash_apply_corrections_bulk(
+    const int8_t* corrections,
+    const int32_t count,
+    const int32_t mask,
+    const int32_t mode,
+    const f32_t queryScale,
+    const f32_t queryBias,
+    const f32_t queryDotCentroid,
+    const f32_t queryCentroidSqDist,
+    const f32_t centroidNormSq,
+    f32_t* __restrict scores
+) {
+    return ash_apply_corrections<8>(
+        corrections, count, mask, mode, queryScale, queryBias,
+        queryDotCentroid, queryCentroidSqDist, centroidNormSq, scores
+    );
 }

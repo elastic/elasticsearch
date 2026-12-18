@@ -14,7 +14,6 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.search.KnnCollector;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
-import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.index.codec.vectors.diskbbq.DocIdsWriter;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
@@ -26,6 +25,7 @@ import org.elasticsearch.simdvec.AshBlockScorer;
 import org.elasticsearch.simdvec.AshD4Q8;
 import org.elasticsearch.simdvec.AshFastScan;
 import org.elasticsearch.simdvec.AshPreparedQuery;
+import org.elasticsearch.simdvec.AshScoreCorrections;
 import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.simdvec.ScoringQuery;
@@ -59,11 +59,6 @@ import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
  * </pre>
  */
 public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
-
-    /** Bytes of correction data per vector: scale and offset, plus vecCentroidDot and vecCentroidSqDist for EUCLIDEAN. */
-    private static int correctionBytes(VectorSimilarityFunction similarityFunction) {
-        return similarityFunction == VectorSimilarityFunction.EUCLIDEAN ? 4 * Float.BYTES : 2 * Float.BYTES;
-    }
 
     /**
      * Factory method that creates a fully-configured {@link AshPostingsVisitor}, encapsulating query projection and
@@ -189,11 +184,7 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
     final DocIdsWriter idsWriter = new DocIdsWriter();
     final int[] docIdsScratch = new int[BULK_SIZE];
     private final float[] scores = new float[BULK_SIZE];
-    // Per-vector corrections of a block, read field by field
-    private final float[] scales = new float[BULK_SIZE];
-    private final float[] offsets = new float[BULK_SIZE];
-    private final float[] vecCentroidDots = new float[BULK_SIZE];
-    private final float[] vecCentroidSqDists = new float[BULK_SIZE];
+    private final AshScoreCorrections corrections;
 
     // Per-posting-list state
     int vectors;
@@ -227,12 +218,13 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
         this.indexInput = indexInput;
         this.acceptDocs = acceptDocs;
         this.packedCodeBytes = packedCodeBytes;
-        this.bytesPerVector = packedCodeBytes + correctionBytes(similarityFunction);
+        this.bytesPerVector = packedCodeBytes + AshScoreCorrections.bytesPerVector(similarityFunction);
         this.similarityFunction = similarityFunction;
         this.query = query;
         this.centroidReader = centroidReader;
         this.scorer = scorer;
         this.preparedQuery = preparedQuery;
+        this.corrections = AshScoreCorrections.create(indexInput, similarityFunction, preparedQuery);
     }
 
     @Override
@@ -295,46 +287,19 @@ public class AshPostingsVisitor implements IVFVectorsReader.PostingVisitor {
             scorer.scoreBulk(scorerQuery, blockSize, scores);
         }
 
-        // Step 2: Read corrections in SoA order (IndexInput is now past the codes, at the corrections)
-        indexInput.readFloats(scales, 0, blockSize);
-        indexInput.readFloats(offsets, 0, blockSize);
-        if (similarityFunction == VectorSimilarityFunction.EUCLIDEAN) {
-            indexInput.readFloats(vecCentroidDots, 0, blockSize);
-            indexInput.readFloats(vecCentroidSqDists, 0, blockSize);
-        }
-
-        // Step 3: Apply per-vector corrections and similarity conversion
-        float maxScore = Float.NEGATIVE_INFINITY;
-        for (int j = 0; j < blockSize; j++) {
-            if (docIdsScratch[j] != -1) {
-                float approxDotProduct = Math.fma(preparedQuery.dotProduct(scores[j]), scales[j], currentQueryDotCentroid + offsets[j]);
-                scores[j] = score(approxDotProduct, j);
-                if (scores[j] > maxScore) {
-                    maxScore = scores[j];
-                }
-            }
-        }
-
+        // Correct and convert only the selected scores using this posting list's centroid.
+        float maxScore = corrections.apply(
+            scores,
+            blockSize,
+            mask,
+            currentQueryDotCentroid,
+            currentQueryCentroidSqDist,
+            currentCentroidNormSq
+        );
         if (knnCollector.minCompetitiveSimilarity() < maxScore) {
             collectBulk(knnCollector, blockSize, mask, docsToScore, maxScore);
         }
         return docsToScore;
-    }
-
-    /** Converts the approximate dot product of vector {@code j} of the block to its score. */
-    private float score(float dotProduct, int j) {
-        return switch (similarityFunction) {
-            case EUCLIDEAN -> {
-                float sqDist = Math.fma(
-                    -2,
-                    dotProduct - vecCentroidDots[j] - currentQueryDotCentroid + currentCentroidNormSq,
-                    currentQueryCentroidSqDist + vecCentroidSqDists[j]
-                );
-                yield 1 / (1 + Math.max(0, sqDist));
-            }
-            case COSINE, DOT_PRODUCT -> VectorUtil.normalizeToUnitInterval(dotProduct);
-            case MAXIMUM_INNER_PRODUCT -> VectorUtil.scaleMaxInnerProductScore(dotProduct);
-        };
     }
 
     // package-private so SlicedAshPostingsVisitor can override

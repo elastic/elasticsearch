@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 169895
+pr: 169942
+summary: Apply ASH score corrections in native batches and use the correct centroid for sliced postings
+type: enhancement

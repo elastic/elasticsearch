@@ -530,6 +530,7 @@ final class ListExpander implements Releasable {
      */
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
         checkNoReadFailed();
+        assert continuesRow || keptRows != null || keptCount == 0 || keptCount == rows : "[" + keptCount + "] of [" + rows + "] rows";
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         long rowBytes = (long) entries * Integer.BYTES;
         failed.clear();

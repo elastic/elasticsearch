@@ -13,6 +13,7 @@ import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.filter.UnboundRecordFilter;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
@@ -168,7 +169,7 @@ public class ParquetListExpandTests extends ESTestCase {
                 }
             }
             List<String> expected = expected(rows, columns, keep);
-            int limit = randomBoolean() ? FormatReader.NO_LIMIT : between(1, expected.size() + 5);
+            int limit = randomBoolean() ? FormatReader.NO_LIMIT : between(0, expected.size() + 5);
             if (limit != FormatReader.NO_LIMIT) {
                 expected = expected.subList(0, Math.min(limit, expected.size()));
             }
@@ -1378,7 +1379,9 @@ public class ParquetListExpandTests extends ESTestCase {
         Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
         assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
         FormatReadContext permissive = contextBuilder(columns, 4).errorPolicy(ErrorPolicy.PERMISSIVE).build();
-        assertEquals(20, read(reader, storage(file), permissive).size());
+        // The child that cannot be converted reads null, and the other keeps its values.
+        List<String> nulls = IntStream.range(0, 20).mapToObj(i -> i % 2 == 0 ? "null,a" : "null,b").toList();
+        assertEquals(nulls, read(reader, storage(file), permissive));
         assertThat(warnings, hasItem(containsString("items.x")));
         // The file is dropped, and is its ten rows in the budget.
         assertEquals(List.of(), read(reader, storage(file), contextBuilder(columns, 4).errorPolicy(new ErrorPolicy(10, false)).build()));
@@ -1391,6 +1394,13 @@ public class ParquetListExpandTests extends ESTestCase {
 
     public void testRefusals() throws IOException {
         byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        // A filter whose columns cannot be listed cannot be shown to leave the list alone.
+        FilterCompat.Filter unbound = FilterCompat.get((UnboundRecordFilter) readers -> null);
+        IllegalStateException notAPredicate = expectThrows(
+            IllegalStateException.class,
+            () -> reader(X).withPushedFilter(unbound).read(storage(file), context(List.of("id", "items.x"), 4))
+        );
+        assertEquals("a filter that is not a predicate cannot be pushed to a read that expands [items]", notAPredicate.getMessage());
         IllegalStateException asColumn = expectThrows(
             IllegalStateException.class,
             () -> reader(X).read(storage(file), context(List.of("id", "items"), 4))

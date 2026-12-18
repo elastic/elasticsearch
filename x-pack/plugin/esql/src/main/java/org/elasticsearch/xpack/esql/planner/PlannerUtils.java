@@ -22,13 +22,17 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
+import org.elasticsearch.index.mapper.IndexFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.TextFieldMapper;
+import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.CoordinatorRewriteContext;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
@@ -45,8 +49,8 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -59,7 +63,9 @@ import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -96,12 +102,17 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference.DOC_VALUES;
 import static org.elasticsearch.index.mapper.MappedFieldType.FieldExtractPreference.NONE;
@@ -505,38 +516,6 @@ public class PlannerUtils {
         List<? extends ExternalSplit> externalSplits,
         PlanTimeProfile planTimeProfile
     ) {
-        return localPlan(
-            plannerSettings,
-            flags,
-            configuration,
-            foldCtx,
-            plan,
-            searchStats,
-            formatReaderRegistry,
-            externalSplits,
-            planTimeProfile,
-            null
-        );
-    }
-
-    /**
-     * The production entry: besides the split injection above, every {@link ExternalSourceExec} is rebound to this node's
-     * registered dataset definition by {@code datasetConfigResolver} before anything reads its config, whether the plan
-     * arrived over the wire or is the coordinator's own local scan. See {@link DatasetConfigResolver} for what that
-     * refuses and why.
-     */
-    public static PhysicalPlan localPlan(
-        PlannerSettings plannerSettings,
-        EsqlFlags flags,
-        Configuration configuration,
-        FoldContext foldCtx,
-        PhysicalPlan plan,
-        SearchStats searchStats,
-        FormatReaderRegistry formatReaderRegistry,
-        List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile,
-        @Nullable DatasetConfigResolver datasetConfigResolver
-    ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
         );
@@ -551,7 +530,7 @@ public class PlannerUtils {
             )
         );
 
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null, datasetConfigResolver);
+        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null);
     }
 
     /**
@@ -625,25 +604,6 @@ public class PlannerUtils {
         PlanTimeProfile planTimeProfile,
         @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized
     ) {
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, onLogicalPlanOptimized, null);
-    }
-
-    public static PhysicalPlan localPlan(
-        PhysicalPlan plan,
-        LocalLogicalPlanOptimizer logicalOptimizer,
-        LocalPhysicalPlanOptimizer physicalOptimizer,
-        List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile,
-        @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized,
-        @Nullable DatasetConfigResolver datasetConfigResolver
-    ) {
-        if (datasetConfigResolver != null) {
-            // An ExternalSourceExec that arrived already materialized (the coordinator ships that shape when it
-            // distributes discovered splits) sits outside any FragmentExec, so the walk below never sees it and it
-            // skips local physical optimization altogether; its config is read only at the operator build. Rebind it
-            // here. A FragmentExec is a leaf of the physical tree, so this pass leaves its logical fragment alone.
-            plan = plan.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
-        }
         var isCoordPlan = new Holder<>(Boolean.TRUE);
         Set<PhysicalPlan> lookupJoinExecRightChildren = plan.collect(LookupJoinExec.class::isInstance)
             .stream()
@@ -674,26 +634,36 @@ public class PlannerUtils {
             if (filter != null) {
                 physicalFragment = physicalFragment.transformUp(
                     EsSourceExec.class,
-                    query -> new EsSourceExec(Source.EMPTY, query.indexPattern(), query.indexMode(), query.output(), filter)
+                    query -> new EsSourceExec(
+                        Source.EMPTY,
+                        query.indexPattern(),
+                        query.indexMode(),
+                        query.output(),
+                        filter,
+                        query.pruningConditionsHolder()
+                    )
                 );
             }
 
-            if (externalSplits.isEmpty() == false) {
-                @SuppressWarnings("unchecked")
-                List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
-                // Always the node-assigned list. Filling only empty execs would keep a coordinator
-                // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
-                // on each data node (#161409).
-                physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> exec.withSplits(typedSplits));
-            }
-            if (datasetConfigResolver != null) {
-                // After the splits, which the rebind checks against the dataset's resource, and before the physical
-                // optimizer, whose rules read the exec's config (error policy) and must see the registered one. The
-                // stamp above puts the node's whole split list on every exec; the check holds because a fragment carries
-                // one dataset (a second exchange is refused in breakPlanBetweenCoordinatorAndDataNode), so a fragment
-                // with two datasets would need the splits assigned per exec first.
-                physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
-            }
+            ListingContinuation fragmentContinuation = listingContinuationFrom(f.fragment());
+            // Split inject stays gated on a non-empty assignment. Continuation inject is independent:
+            // an empty first page must not strip the resume {@code ExternalRelation.toPhysicalExec} copied,
+            // and if mapping dropped it this restamps the one continuation the fragment still holds.
+            physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> {
+                ExternalSourceExec next = exec;
+                if (externalSplits.isEmpty() == false) {
+                    @SuppressWarnings("unchecked")
+                    List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
+                    // Always the node-assigned list. Filling only empty execs would keep a coordinator
+                    // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
+                    // on each data node (#161409).
+                    next = next.withSplits(typedSplits);
+                }
+                if (next.listingContinuation() == null && fragmentContinuation != null) {
+                    next = next.withListingContinuation(fragmentContinuation);
+                }
+                return next;
+            });
 
             // Physical optimization
             long physicalStartNanos = profilingEnabled ? System.nanoTime() : 0;
@@ -707,6 +677,24 @@ public class PlannerUtils {
 
         PhysicalPlan resultPlan = isCoordPlan.get() ? plan : localPhysicalPlan;
         return resultPlan;
+    }
+
+    /**
+     * The listing resume a fragment still holds, if there is exactly one. Two continuations in one
+     * fragment cannot be stamped onto every exec; each {@link ExternalRelation#toPhysicalExec()}
+     * already copies its own.
+     */
+    @Nullable
+    private static ListingContinuation listingContinuationFrom(LogicalPlan fragment) {
+        ListingContinuation[] found = { null };
+        int[] count = { 0 };
+        fragment.forEachDown(ExternalRelation.class, relation -> {
+            if (relation.listingContinuation() != null) {
+                found[0] = relation.listingContinuation();
+                count[0]++;
+            }
+        });
+        return count[0] == 1 ? found[0] : null;
     }
 
     /**
@@ -742,38 +730,112 @@ public class PlannerUtils {
             }
             // detect filter inside the query
             fe.fragment().forEachUp(Filter.class, f -> {
-                // the only filter that can be pushed down is that on top of the relation
-                // reuses the logic from LocalPhysicalPlanOptimizer#PushFiltersToSource
-                // but get executed on the logical plan
-                List<Expression> matches = new ArrayList<>();
-                if (f.child() instanceof EsRelation) {
-                    var conjunctions = Predicates.splitAnd(f.condition());
-                    // look only at expressions that contain literals and the target field
-                    for (var exp : conjunctions) {
-                        var refsBuilder = AttributeSet.builder().addAll(exp.references());
-                        // remove literals or attributes that match by name
-                        boolean matchesField = refsBuilder.removeIf(e -> fieldName.test(e.name()));
-                        // the expression only contains the target reference
-                        // and the expression is pushable (functions can be fully translated)
-                        if (matchesField
-                            && refsBuilder.isEmpty()
-                            && translatable(exp, ctx).finish() == TranslationAware.FinishedTranslatable.YES) {
-                            matches.add(exp);
-                        }
-                    }
-                }
-                if (matches.isEmpty() == false) {
-                    Query qlQuery = TRANSLATOR_HANDLER.asQuery(ctx, Predicates.combineAnd(matches));
-                    QueryBuilder builder = qlQuery.toQueryBuilder();
-                    if (qlQuery.containsPlan()) {
-                        builder = new PlanStreamWrapperQueryBuilder(configuration, builder);
-                    }
+                QueryBuilder builder = relationFilter(f, ctx, fieldName, configuration);
+                if (builder != null) {
                     requestFilters.add(builder);
                 }
             });
         });
 
         return Queries.combine(FILTER, requestFilters);
+    }
+
+    /**
+     * The part of {@code f} a coordinator can skip shards with, when {@code f} filters a relation, or {@code null}.
+     */
+    @Nullable
+    private static QueryBuilder relationFilter(
+        Filter f,
+        LucenePushdownPredicates ctx,
+        Predicate<String> fieldName,
+        Configuration configuration
+    ) {
+        // the only filter that can be pushed down is that on top of the relation
+        // reuses the logic from LocalPhysicalPlanOptimizer#PushFiltersToSource
+        // but get executed on the logical plan
+        if (f.child() instanceof EsRelation == false) {
+            return null;
+        }
+        List<Expression> matches = new ArrayList<>();
+        // look only at expressions that contain literals and the target field
+        for (var exp : Predicates.splitAnd(f.condition())) {
+            var refsBuilder = AttributeSet.builder().addAll(exp.references());
+            // remove literals or attributes that match by name
+            boolean matchesField = refsBuilder.removeIf(e -> fieldName.test(e.name()));
+            // the expression only contains the target reference
+            // and the expression is pushable (functions can be fully translated)
+            if (matchesField && refsBuilder.isEmpty() && translatable(exp, ctx).finish() == TranslationAware.FinishedTranslatable.YES) {
+                matches.add(exp);
+            }
+        }
+        if (matches.isEmpty()) {
+            return null;
+        }
+        Query qlQuery = TRANSLATOR_HANDLER.asQuery(ctx, Predicates.combineAnd(matches));
+        QueryBuilder builder = qlQuery.toQueryBuilder();
+        if (qlQuery.containsPlan()) {
+            builder = new PlanStreamWrapperQueryBuilder(configuration, builder);
+        }
+        return builder;
+    }
+
+    /**
+     * The filter the snapshot of {@code plan} skips shards with: the request filter, and the filter on top of each relation, limited
+     * to its indices. The request filter is left out when it applies to a view's output, see {@link #integrateEsFilterIntoFragment}.
+     */
+    @Nullable
+    public static QueryBuilder snapshotFilter(
+        EsqlFlags flags,
+        Configuration configuration,
+        TransportVersion minTransportVersion,
+        LogicalPlan plan,
+        @Nullable QueryBuilder requestFilter
+    ) {
+        LucenePushdownPredicates ctx = LucenePushdownPredicates.forCanMatch(minTransportVersion, flags);
+        Map<EsRelation, QueryBuilder> filters = new IdentityHashMap<>();
+        plan.forEachDown(Filter.class, f -> {
+            QueryBuilder builder = relationFilter(f, ctx, CoordinatorRewriteContext.SUPPORTED_FIELDS::contains, configuration);
+            if (builder != null) {
+                filters.put((EsRelation) f.child(), builder);
+            }
+        });
+        BoolQueryBuilder relations = QueryBuilders.boolQuery().minimumShouldMatch(1);
+        for (EsRelation relation : snapshotRelations(plan)) {
+            QueryBuilder relationFilter = filters.get(relation);
+            QueryBuilder indices = QueryBuilders.termsQuery(IndexFieldMapper.NAME, qualifiedIndices(relation));
+            relations.should(relationFilter == null ? indices : QueryBuilders.boolQuery().filter(indices).filter(relationFilter));
+        }
+        boolean viewBranches = plan.anyMatch(
+            p -> p instanceof BranchPlan branch && IntStream.range(0, branch.children().size()).anyMatch(branch::isViewBranch)
+        );
+        QueryBuilder indexFilter = viewBranches && ViewRequestFilterRewriter.supportsRewrite(minTransportVersion) ? null : requestFilter;
+        return Queries.combine(FILTER, Arrays.asList(indexFilter, relations));
+    }
+
+    /**
+     * The relations a snapshot of {@code plan} covers: those read through data node requests.
+     */
+    public static List<EsRelation> snapshotRelations(LogicalPlan plan) {
+        List<EsRelation> relations = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relation -> {
+            if (relation.indexMode() != IndexMode.LOOKUP && relation.concreteIndices().isEmpty() == false) {
+                relations.add(relation);
+            }
+        });
+        return relations;
+    }
+
+    /**
+     * The concrete indices of {@code relation}, qualified by their cluster.
+     */
+    public static Set<String> qualifiedIndices(EsRelation relation) {
+        Set<String> indices = new TreeSet<>();
+        relation.concreteIndices().forEach((cluster, names) -> {
+            for (String name : names) {
+                indices.add(RemoteClusterAware.buildRemoteIndexName(cluster.isEmpty() ? null : cluster, name));
+            }
+        });
+        return indices;
     }
 
     /**
@@ -811,6 +873,7 @@ public class PlannerUtils {
             case BOOLEAN -> ElementType.BOOLEAN;
             case DOC_DATA_TYPE -> ElementType.DOC;
             case TSID_DATA_TYPE, TIME_SERIES_METADATA_DATA_TYPE -> ElementType.BYTES_REF;
+            case NESTED -> ElementType.NULL;
             case GEO_POINT, CARTESIAN_POINT -> fieldExtractPreference == DOC_VALUES ? ElementType.LONG : ElementType.BYTES_REF;
             case GEO_SHAPE, CARTESIAN_SHAPE -> switch (fieldExtractPreference) {
                 case EXTRACT_SPATIAL_BOUNDS -> ElementType.INT;

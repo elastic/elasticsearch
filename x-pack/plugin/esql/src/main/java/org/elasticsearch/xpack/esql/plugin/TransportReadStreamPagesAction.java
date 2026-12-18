@@ -39,7 +39,6 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
@@ -47,6 +46,7 @@ import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -57,17 +57,23 @@ import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.lucene.queries.BinaryDocValuesQueries;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.LeakTracker;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
+import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -90,6 +96,14 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * Reads a batch of pages of a stored result straight from the shard holding it. The pages are returned as they were stored and are
  * decoded by the caller. Their bytes are charged to the request breaker until the response is released. Stateless clusters read from the
  * indexing shard, others from any copy.
+ * <p>
+ * The stream index is not refreshed while a stream runs, so the pages of a running stream are not visible to a search. When a read
+ * finds no page and the result has not ended, a request that allows it refreshes the shard and reads again. If that read is still
+ * empty, a request with a wait timeout waits for a write of the stream and refreshes again, see {@link WaitingPageReader}.
+ * <p>
+ * A page read must follow a consistent (realtime) read of the stream metadata, see
+ * {@code SystemIndexStreamReader#getStreamMetadata}. Without it a read cannot tell a missing stream, a running stream and a finished
+ * stream apart, as all of them look like a read without pages.
  */
 public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     TransportReadStreamPagesAction.Request,
@@ -99,12 +113,11 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     public static final ActionType<Response> TYPE = new ActionType<>(NAME);
 
     static final String BREAKER_LABEL = "esql_stored_result_pages";
-    public static final int MAX_BATCH_ROWS = 1000;
-    public static final long MAX_BATCH_BYTES = ByteSizeValue.ofMb(1).getBytes();
 
     private final IndicesService indicesService;
     private final CircuitBreaker breaker;
     private final boolean stateless;
+    private final WaitingPageReader waitingReader;
 
     @Inject
     public TransportReadStreamPagesAction(
@@ -115,7 +128,9 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         ThreadPool threadPool,
         ActionFilters actionFilters,
         ProjectResolver projectResolver,
-        IndexNameExpressionResolver indexNameExpressionResolver
+        IndexNameExpressionResolver indexNameExpressionResolver,
+        StreamWriteNotifier notifier,
+        ShardRefresher refresher
     ) {
         super(
             NAME,
@@ -131,6 +146,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         this.indicesService = indicesService;
         this.breaker = circuitBreakerService.getBreaker(CircuitBreaker.REQUEST);
         this.stateless = DiscoveryNode.isStateless(clusterService.getSettings());
+        this.waitingReader = new WaitingPageReader(
+            threadPool,
+            notifier,
+            refresher,
+            threadPool.executor(ThreadPool.Names.GET),
+            WaitingPageReader.MAX_WAITING_READS
+        );
     }
 
     @Override
@@ -175,9 +197,24 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         return clusterService.operationRouting().getShards(project, request.concreteIndex(), shard, "result:" + streamId);
     }
 
+    @Override
+    protected void asyncShardOperation(Task task, Request request, ShardId shardId, ActionListener<Response> listener) {
+        IndexShard shard = indicesService.indexServiceSafe(shardId.getIndex()).getShard(shardId.id());
+        waitingReader.read(
+            (CancellableTask) task,
+            shardId,
+            request.streamId,
+            request.waitTimeout,
+            request.refreshIfEmpty,
+            () -> shard.state() == IndexShardState.CLOSED,
+            () -> shardOperation(request, shardId),
+            listener
+        );
+    }
+
     /**
-     * Reads the pages from {@code fromSeq} on, or from the first stored page if it is later, while they are stored and within
-     * {@code maxRows} and {@code maxBytes}. The first page is read whatever its size. A page that trips the breaker fails the read.
+     * Reads the pages from {@code fromSeq} on while they are stored and within {@code maxRows} and {@code maxBytes}.
+     * The first page is read whatever its size. A page that trips the breaker fails the read.
      * The response tells whether the result ends with the last page read, or before it if there is none.
      */
     @Override
@@ -197,8 +234,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             );
             PageDocumentReader reader = new PageDocumentReader(context);
             List<Run> runs = runs(searcher, context, request.streamId);
-            int requestedSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
-            int fromSeq = Math.max(requestedSeq, firstStoredSeq(reader, runs));
+            int fromSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
             List<PageDocumentLocation> locations = consecutive(findPages(reader, runs, fromSeq, fromSeq + request.maxRows - 1), fromSeq);
             if (locations.isEmpty()) {
                 return new Response(List.of(), endsBefore(searcher, context, reader, runs, fromSeq), () -> {});
@@ -407,21 +443,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         return row < offset + size ? (int) seq : (int) seq + 1;
     }
 
-    /**
-     * The first stored page in all segments, or -1 if there is none. Pages before it are never stored.
-     */
-    private static int firstStoredSeq(PageDocumentReader reader, List<Run> runs) throws IOException {
-        int first = -1;
-        for (Run run : runs) {
-            int doc = firstAbove(reader.seq, run, run.from, METADATA_SEQ);
-            if (doc < run.to) {
-                int seq = (int) value(reader.seq.load(run.leaf).getLongValues(), doc);
-                first = first < 0 ? seq : Math.min(first, seq);
-            }
-        }
-        return first;
-    }
-
     private static long value(SortedNumericLongValues values, int doc) throws IOException {
         if (values.advanceExact(doc) == false) {
             throw new IllegalStateException("page document [" + doc + "] is missing a value");
@@ -547,27 +568,57 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
      * A read of the pages of a result from a given page or from the page that holds a row, up to a number of rows and bytes.
      */
     public static class Request extends SingleShardRequest<Request> {
+        public static final TimeValue MAX_WAIT_TIMEOUT = GetStreamResultRequest.MAX_WAIT_TIMEOUT;
+
+        static final TransportVersion ESQL_STREAM_READ_WAIT_TIMEOUT = TransportVersion.fromName("esql_stream_read_wait_timeout");
+
         private final String streamId;
         private final int fromSeq;
         private final long fromRow;
         private final int maxRows;
         private final long maxBytes;
+        private final TimeValue waitTimeout;
+        private final boolean refreshIfEmpty;
 
-        public static Request fromSeq(String streamId, int fromSeq) {
-            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        public static Request fromSeq(
+            String streamId,
+            int fromSeq,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
+            return new Request(streamId, fromSeq, -1, maxRows, maxBytes, waitTimeout, refreshIfEmpty);
         }
 
-        public static Request fromRow(String streamId, long fromRow) {
-            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        public static Request fromRow(
+            String streamId,
+            long fromRow,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
+            return new Request(streamId, METADATA_SEQ, fromRow, maxRows, maxBytes, waitTimeout, refreshIfEmpty);
         }
 
-        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes) {
+        private Request(
+            String streamId,
+            int fromSeq,
+            long fromRow,
+            int maxRows,
+            long maxBytes,
+            TimeValue waitTimeout,
+            boolean refreshIfEmpty
+        ) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;
             this.fromSeq = fromSeq;
             this.fromRow = fromRow;
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
+            this.waitTimeout = waitTimeout;
+            this.refreshIfEmpty = refreshIfEmpty;
         }
 
         Request(StreamInput in) throws IOException {
@@ -577,6 +628,13 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             this.fromRow = in.readZLong();
             this.maxRows = in.readVInt();
             this.maxBytes = in.readVLong();
+            if (in.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
+                this.waitTimeout = in.readTimeValue();
+                this.refreshIfEmpty = in.readBoolean();
+            } else {
+                this.waitTimeout = TimeValue.ZERO;
+                this.refreshIfEmpty = false;
+            }
         }
 
         @Override
@@ -587,6 +645,23 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeZLong(fromRow);
             out.writeVInt(maxRows);
             out.writeVLong(maxBytes);
+            if (out.getTransportVersion().supports(ESQL_STREAM_READ_WAIT_TIMEOUT)) {
+                out.writeTimeValue(waitTimeout);
+                out.writeBoolean(refreshIfEmpty);
+            }
+        }
+
+        @Override
+        public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+            return new CancellableTask(id, type, action, "", parentTaskId, headers);
+        }
+
+        TimeValue waitTimeout() {
+            return waitTimeout;
+        }
+
+        boolean refreshIfEmpty() {
+            return refreshIfEmpty;
         }
 
         String streamId() {
@@ -626,6 +701,12 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             }
             if (maxBytes < 1) {
                 e = addValidationError("[maxBytes] must be at least 1, got [" + maxBytes + "]", e);
+            }
+            if (waitTimeout.millis() < 0 || waitTimeout.compareTo(MAX_WAIT_TIMEOUT) > 0) {
+                e = addValidationError("[waitTimeout] must be between 0 and [" + MAX_WAIT_TIMEOUT + "], got [" + waitTimeout + "]", e);
+            }
+            if (waitTimeout.millis() > 0 && refreshIfEmpty == false) {
+                e = addValidationError("[refreshIfEmpty] must be set with a [waitTimeout], got [" + waitTimeout + "]", e);
             }
             return e;
         }

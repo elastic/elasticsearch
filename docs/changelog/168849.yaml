@@ -1,0 +1,5 @@
+area: Columnar
+issues: []
+pr: 168849
+summary: "Fix(fielddata): size array order scratch by retained values"
+type: bug

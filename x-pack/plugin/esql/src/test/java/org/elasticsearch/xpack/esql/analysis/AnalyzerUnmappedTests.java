@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter;
 import org.hamcrest.Matcher;
@@ -642,6 +643,40 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
                    (WHERE message == "Connected to 10.1.0.3!" | KEEP message, unmapped_message)
             | KEEP message, unmapped_message
             """);
+    }
+
+    public void testForkSkipsInSubqueryUnmappedField() {
+        for (String mode : List.of("nullify", "load", "LOAD_ALL")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE foo IS NULL AND message == "42" | KEEP message))
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            assertThat(mode, Expressions.names(plan.output()), not(hasItem("foo")));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("foo")))
+            );
+        }
+    }
+
+    public void testForkMaterializedUnmappedFieldNamesSkipsInSubquery() {
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = partialMappingTest().statement(Strings.format("""
+                SET unmapped_fields="%s";
+                FROM partial_mapping_sample_data
+                | FORK (WHERE message IN (FROM partial_mapping_sample_data | WHERE unmapped_message == "43" | KEEP message)
+                        | EVAL unmapped_message = "from_eval")
+                       (WHERE message == "Connected to 10.1.0.1!")
+                """, mode));
+            IndependentSubqueryJoin.forEachDownInMainScope(
+                plan,
+                EsRelation.class,
+                esr -> assertThat(mode, Expressions.names(esr.output()), not(hasItem("unmapped_message")))
+            );
+        }
     }
 
     // FORK inside the IN subquery is rejected later (post-optimization); this asserts the left-key load itself resolves at analysis.
@@ -1742,6 +1777,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
             DataType.DOC_DATA_TYPE,     // internal _doc type
             DataType.TSID_DATA_TYPE,    // internal _tsid type
             DataType.TIME_SERIES_METADATA_DATA_TYPE, // internal _timeseries type
+            DataType.NESTED,            // internal type of the parent of a nested object, which has no value
             DataType.SOURCE,            // internal _source type
             DataType.DATE_PERIOD,       // ESQL-internal, not an ES mapping type
             DataType.TIME_DURATION,     // ESQL-internal, not an ES mapping type

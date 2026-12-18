@@ -17,7 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -243,8 +243,8 @@ public class Mapper {
             );
         }
 
-        // A nested predicate reads child documents from the parent row, so its WHERE or EVAL has to stay inside the data-node fragment.
-        if ((unary instanceof Filter || unary instanceof Eval) && NestedPredicate.usedBy(unary)) {
+        // A nested predicate reads the elements of each row, so its WHERE or EVAL has to stay inside the data-node fragment.
+        if ((unary instanceof Filter || unary instanceof Eval) && AbstractNestedPredicate.usedBy(unary)) {
             throw new VerificationException("NESTED_ANY must run on the data nodes, so it cannot follow [{}]", unary.child().sourceText());
         }
 
@@ -402,7 +402,8 @@ public class Mapper {
     /**
      * Wraps a bare {@link FragmentExec} in an {@link ExchangeExec} so that ComputeService routes it to data nodes.
      * Subplans(from IN subquery) that contain only streaming operators (no pipeline breakers like Limit/Aggregate)
-     * map to a bare FragmentExec and need this wrapping before execution.
+     * map to a bare FragmentExec and need this wrapping before execution. So does the main plan of a query that returns
+     * unlimited results, as it has no implicit Limit to make the exchange.
      */
     public static PhysicalPlan ensureExchangeForSubPlan(PhysicalPlan plan) {
         if (plan instanceof FragmentExec) {

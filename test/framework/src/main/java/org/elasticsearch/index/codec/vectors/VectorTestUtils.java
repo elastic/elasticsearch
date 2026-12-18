@@ -9,15 +9,41 @@
 
 package org.elasticsearch.index.codec.vectors;
 
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.indices.breaker.BreakerSettings;
+import org.elasticsearch.indices.breaker.CircuitBreakerMetrics;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Random;
 
 public class VectorTestUtils {
 
     private VectorTestUtils() {}
+
+    /** A segment build breaker that refuses reservations over {@code limitBytes}. */
+    public static CircuitBreaker segmentBuildBreaker(long limitBytes) {
+        Settings settings = Settings.builder().put(HierarchyCircuitBreakerService.USE_REAL_MEMORY_USAGE_SETTING.getKey(), false).build();
+        // the breaker is defined by the DiskBBQ plugin, so tests register it the way a plugin does
+        BreakerSettings breakerSettings = new BreakerSettings(
+            "segment_build",
+            limitBytes,
+            1.0,
+            CircuitBreaker.Type.MEMORY,
+            CircuitBreaker.Durability.TRANSIENT
+        );
+        return new HierarchyCircuitBreakerService(
+            CircuitBreakerMetrics.NOOP,
+            settings,
+            List.of(breakerSettings),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS)
+        ).getBreaker("segment_build");
+    }
 
     public static float[] randomFloatVector(int dims) {
         return randomFloatVector(ESTestCase.random(), dims);

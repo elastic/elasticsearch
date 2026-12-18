@@ -307,10 +307,9 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
     }
 
     public void testWaitsForOfflineWarmingOfRelocatingSearchShard() {
-        // recovery only waits for offline warming on the internal replicated-files path, and the suite randomises both settings
+        // recovery only waits for offline warming on the internal replicated-files path, which the suite randomises
         final var nodeSettings = Settings.builder()
             .put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), true)
             .build();
         final String indexNode = startMasterAndIndexNode(nodeSettings);
         final String sourceSearchNode = startSearchNode(nodeSettings);
@@ -493,6 +492,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
             Runnable onShardOpenReady,
+            SubscribableListener<Map<String, Object>> warmDurationAttributes,
             ActionListener<Void> fullWarmingListener
         ) {
             final var currentHold = hold.get();
@@ -508,6 +508,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 onShardOpenReady,
+                warmDurationAttributes,
                 held ? fullWarmingListener.delegateFailure((l, ignored) -> currentHold.addListener(l)) : fullWarmingListener
             );
         }

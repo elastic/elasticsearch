@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.sql.session.Cursor.Page;
 
 import java.util.List;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.common.Strings.hasText;
 import static org.elasticsearch.transport.RemoteClusterAware.buildRemoteIndexName;
@@ -145,20 +146,15 @@ public class SqlSession implements Session {
         }
 
         PreAnalysis preAnalysis = preAnalyzer.preAnalyze(parsed);
+        // Recorded before the indices are resolved, so that a query that fails to resolve them still reports what it asked for
+        recordIndexPattern(preAnalysis.indices);
         // TODO we plan to support joins in the future when possible, but for now we'll just fail early if we see one
         if (preAnalysis.indices.size() > 1) {
             // Note: JOINs are not supported but we detect them when
             listener.onFailure(new MappingException("Queries with multiple indices are not supported"));
         } else if (preAnalysis.indices.size() == 1) {
             TableInfo tableInfo = preAnalysis.indices.get(0);
-            TableIdentifier table = tableInfo.id();
-
-            String cluster = table.cluster();
-            cluster = hasText(cluster) ? cluster : configuration.catalog();
-
-            String indexPattern = hasText(cluster) && cluster.equals(configuration.clusterName()) == false
-                ? buildRemoteIndexName(cluster, table.index())
-                : table.index();
+            String indexPattern = indexPattern(tableInfo.id());
 
             boolean includeFrozen = configuration.includeFrozen() || tableInfo.isFrozen();
             indexResolver.resolveAsMergedMapping(
@@ -178,6 +174,27 @@ public class SqlSession implements Session {
                 listener.onFailure(ex);
             }
         }
+    }
+
+    /** The index pattern of a table, qualified with its cluster unless that is the local one. */
+    private String indexPattern(TableIdentifier table) {
+        String cluster = table.cluster();
+        cluster = hasText(cluster) ? cluster : configuration.catalog();
+
+        return hasText(cluster) && cluster.equals(configuration.clusterName()) == false
+            ? buildRemoteIndexName(cluster, table.index())
+            : table.index();
+    }
+
+    /**
+     * Records the index pattern the query reads from on its task, where query logging picks it up. A valid query reads a single
+     * table, so this is that table's pattern; a query over several tables is about to be rejected, and reports all of them.
+     */
+    private void recordIndexPattern(List<TableInfo> tables) {
+        if (configuration.task() == null || tables.isEmpty()) {
+            return;
+        }
+        configuration.task().setIndexPattern(tables.stream().map(table -> indexPattern(table.id())).collect(Collectors.joining(",")));
     }
 
     public void optimizedPlan(LogicalPlan verified, ActionListener<LogicalPlan> listener) {

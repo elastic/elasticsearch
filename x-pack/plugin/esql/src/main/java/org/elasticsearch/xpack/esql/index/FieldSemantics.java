@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.index;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.Collection;
 import java.util.Collections;
@@ -20,25 +21,28 @@ import java.util.SortedSet;
 import java.util.TreeSet;
 
 /**
- * What the mappings say about how a field should be used, merged across the indices of a pattern.
+ * What the mappings say about how a field should be used, merged across the indices of a pattern, or what a dataset
+ * schema says about one of its columns.
  * <p>
- * Built from field caps on the coordinator and never serialized. It backs {@code DESCRIBE} and the
+ * Built from field caps or a dataset schema on the coordinator and never serialized. It backs {@code DESCRIBE} and the
  * {@code _meta.field} column metadata, so agents can tell a counter from a gauge, a dimension from a
  * free-text field, and read units, without a second API.
  *
- * @param field        the field name in the mapping
+ * @param field        the field name in the mapping or the dataset schema
  * @param role         how the field is meant to be used, see {@link Role}
  * @param metricType   {@code counter}, {@code gauge} or {@code histogram} when the mapping declares {@code time_series_metric}
  * @param units        every {@code meta.unit} of the field; more than one when the indices disagree
  * @param descriptions every {@code meta.description} of the field; more than one when the indices disagree.
  *                     Units and descriptions are collected independently and are not aligned by position.
+ * @param origin       whether the field is mapped in an index or a column of a dataset
  */
 public record FieldSemantics(
     String field,
     Role role,
     @Nullable String metricType,
     SortedSet<String> units,
-    SortedSet<String> descriptions
+    SortedSet<String> descriptions,
+    Origin origin
 ) {
 
     /**
@@ -64,9 +68,22 @@ public record FieldSemantics(
         }
     }
 
+    /**
+     * Where a field comes from.
+     */
+    public enum Origin {
+        MAPPED,
+        DATASET;
+
+        public String label() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
     public FieldSemantics {
         Objects.requireNonNull(field);
         Objects.requireNonNull(role);
+        Objects.requireNonNull(origin);
         units = Collections.unmodifiableSortedSet(new TreeSet<>(units));
         descriptions = Collections.unmodifiableSortedSet(new TreeSet<>(descriptions));
     }
@@ -89,23 +106,38 @@ public record FieldSemantics(
             addMeta(fc.meta(), "unit", units);
             addMeta(fc.meta(), "description", descriptions);
         }
-        return new FieldSemantics(field, role == null ? Role.OTHER : role, metricType, units, descriptions);
+        return new FieldSemantics(field, role == null ? Role.OTHER : role, metricType, units, descriptions, Origin.MAPPED);
     }
 
     /**
-     * Merges the semantics of one field read by two branches of a query, as {@link #from} merges indices.
-     * Returns null when the branches read different fields.
+     * The semantics of a dataset column. A dataset schema declares no roles, units or descriptions, so the column's role
+     * follows from its type, as an index field's does when its mapping declares no role.
+     */
+    public static FieldSemantics from(String field, DataType type) {
+        return new FieldSemantics(
+            field,
+            typeRole(field, type.esType()),
+            null,
+            Collections.emptySortedSet(),
+            Collections.emptySortedSet(),
+            Origin.DATASET
+        );
+    }
+
+    /**
+     * Merges the semantics of one field read by two branches of a query, as {@link #from(String, List)} merges indices.
+     * Returns null when the branches read different fields, or one reads an index and the other a dataset.
      */
     @Nullable
     public static FieldSemantics merge(FieldSemantics a, FieldSemantics b) {
-        if (a.field.equals(b.field) == false) {
+        if (a.field.equals(b.field) == false || a.origin != b.origin) {
             return null;
         }
         Role role = a.role == b.role ? a.role : Role.MIXED;
         String metricType = a.metricType == null ? b.metricType
             : b.metricType == null || a.metricType.equals(b.metricType) ? a.metricType
             : "mixed";
-        return new FieldSemantics(a.field, role, metricType, union(a.units, b.units), union(a.descriptions, b.descriptions));
+        return new FieldSemantics(a.field, role, metricType, union(a.units, b.units), union(a.descriptions, b.descriptions), a.origin);
     }
 
     private static SortedSet<String> union(SortedSet<String> a, SortedSet<String> b) {
@@ -127,7 +159,17 @@ public record FieldSemantics(
         if (fc.isInference()) {
             return Role.SEMANTIC;
         }
-        return switch (fc.type()) {
+        return typeRole(field, fc.type());
+    }
+
+    /**
+     * The role a field of type {@code esType}, as field caps spell it, has when nothing declares one.
+     */
+    private static Role typeRole(String field, @Nullable String esType) {
+        if (esType == null) {
+            return Role.OTHER;
+        }
+        return switch (esType) {
             case "date", "date_nanos" -> MetadataAttribute.TIMESTAMP_FIELD.equals(field) ? Role.TIME : Role.ATTRIBUTE;
             case "keyword", "constant_keyword", "wildcard", "ip", "boolean", "version", "geo_point", "geo_shape" -> Role.ATTRIBUTE;
             case "long", "integer", "short", "byte", "double", "float", "half_float", "scaled_float", "unsigned_long",

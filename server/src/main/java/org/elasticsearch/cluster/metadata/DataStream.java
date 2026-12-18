@@ -520,17 +520,16 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
         if (writeIndexMetadata == null) {
             return template;
         }
-        // raw read: the setting rejects true when the slice feature flag is off
-        final String key = IndexSettings.SLICE_ENABLED.getKey();
-        final boolean writeIndexSliceEnabled = writeIndexMetadata.getSettings().getAsBoolean(key, false);
-        final boolean templateSliceEnabled = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates())
-            .getAsBoolean(key, false);
+        final boolean writeIndexSliceEnabled = IndexSettings.SLICE_ENABLED.get(writeIndexMetadata.getSettings());
+        final boolean templateSliceEnabled = IndexSettings.SLICE_ENABLED.get(
+            MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates())
+        );
         if (writeIndexSliceEnabled == templateSliceEnabled) {
             return template;
         }
         final boolean writeIndexRequiresRouting = writeIndexMetadata.isRoutingRequired();
         final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
-        return template.mergeSettings(Settings.builder().put(key, writeIndexSliceEnabled).build())
+        return template.mergeSettings(Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), writeIndexSliceEnabled).build())
             .toBuilder()
             .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(dataStreamTemplate.isHidden(), writeIndexRequiresRouting))
             .build();

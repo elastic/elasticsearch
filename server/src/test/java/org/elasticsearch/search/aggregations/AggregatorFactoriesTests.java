@@ -39,6 +39,7 @@ import org.elasticsearch.search.aggregations.pipeline.AbstractPipelineAggregatio
 import org.elasticsearch.search.aggregations.pipeline.BucketScriptPipelineAggregationBuilder;
 import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator;
 import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator.PipelineTree;
+import org.elasticsearch.search.aggregations.support.FieldCardinalityResolver;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.test.AbstractQueryTestCase;
 import org.elasticsearch.test.ESTestCase;
@@ -57,7 +58,6 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -553,7 +553,7 @@ public class AggregatorFactoriesTests extends ESTestCase {
     }
 
     public void testSupportsParallelCollection() {
-        ToLongFunction<String> randomCardinality = name -> randomLongBetween(1, 200);
+        FieldCardinalityResolver randomCardinality = (name, limit) -> randomLongBetween(1, 200);
         {
             AggregatorFactories.Builder builder = new AggregatorFactories.Builder();
             assertTrue(builder.supportsParallelCollection(randomCardinality));

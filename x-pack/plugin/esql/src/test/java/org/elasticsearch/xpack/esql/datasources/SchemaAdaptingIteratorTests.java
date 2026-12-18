@@ -23,10 +23,9 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnarRowDropHelper;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.SharedErrorBudget;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -35,8 +34,11 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.referenceAttribute;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -49,7 +51,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         .build();
 
     public void testIdentityPassThrough() {
-        List<Attribute> schema = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1 }, null);
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(42, 3);
@@ -70,7 +72,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testColumnReorder() {
-        List<Attribute> unified = List.of(attr("b", DataType.KEYWORD), attr("a", DataType.INTEGER));
+        List<DatasetField> unified = List.of(attr("b", DataType.KEYWORD), attr("a", DataType.INTEGER));
         ColumnMapping mapping = new ColumnMapping(new int[] { 1, 0 }, null);
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(10, 2);
@@ -87,7 +89,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testMissingColumnNullFill() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER), attr("missing", DataType.LONG), attr("b", DataType.KEYWORD));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER), attr("missing", DataType.LONG), attr("b", DataType.KEYWORD));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, 1 }, null);
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(1, 4);
@@ -106,7 +108,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testCastIntToLong() {
-        List<Attribute> unified = List.of(attr("val", DataType.LONG));
+        List<DatasetField> unified = List.of(attr("val", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.LONG });
 
         IntBlock intBlock = blockFactory.newConstantIntBlockWith(123, 2);
@@ -121,7 +123,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testCastIntToDouble() {
-        List<Attribute> unified = List.of(attr("val", DataType.DOUBLE));
+        List<DatasetField> unified = List.of(attr("val", DataType.DOUBLE));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DOUBLE });
 
         IntBlock intBlock = blockFactory.newConstantIntBlockWith(42, 3);
@@ -136,7 +138,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testCastDatetimeToDateNanos() {
-        List<Attribute> unified = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> unified = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
 
         long millisValue = 1711800000000L;
@@ -166,7 +168,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * ColumnMapping marks c as missing (localIndex = -1). Adapter null-fills c.
      */
     public void testUnionByNameMissingColumn() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD), attr("c", DataType.LONG));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD), attr("c", DataType.LONG));
         // Reader emits a page in file-local layout [a, b]; mapping says c is missing.
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, 1, -1 }, null);
 
@@ -193,7 +195,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * ColumnMapping says a is at local index 1, b is at local index 0.
      */
     public void testUnionByNameReorderedColumns() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD));
         // File emits [b, a]; mapping reorders to [a, b] for unified output.
         ColumnMapping mapping = new ColumnMapping(new int[] { 1, 0 }, null);
 
@@ -215,7 +217,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * ColumnMapping casts INT → LONG.
      */
     public void testUnionByNameWideningIntToLong() {
-        List<Attribute> unified = List.of(attr("a", DataType.LONG));
+        List<DatasetField> unified = List.of(attr("a", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.LONG });
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(2_000_000_001, 2);
@@ -235,7 +237,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * widens (a INT → LONG), and null-fills (c missing).
      */
     public void testUnionByNameMixedReorderMissingAndWidening() {
-        List<Attribute> unified = List.of(attr("a", DataType.LONG), attr("b", DataType.KEYWORD), attr("c", DataType.KEYWORD));
+        List<DatasetField> unified = List.of(attr("a", DataType.LONG), attr("b", DataType.KEYWORD), attr("c", DataType.KEYWORD));
         // unified[0]=a → local 1 with cast to LONG; unified[1]=b → local 0, no cast; unified[2]=c → missing.
         ColumnMapping mapping = new ColumnMapping(new int[] { 1, 0, -1 }, new DataType[] { DataType.LONG, null, null });
 
@@ -264,7 +266,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testEmptyPage() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, null);
 
         IntBlock emptyBlock = blockFactory.newConstantIntBlockWith(0, 0);
@@ -278,7 +280,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testMemoryCleanupOnFailure() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER), attr("b", DataType.LONG));
         // VERSION is the cast target because this test only needs *a* failing cast: it pins that the blocks built
         // before the failure are released, not any particular pair's support status. VERSION is not a declarable
         // type and has no coercion arm, so it cannot drift into the supported set and quietly stop failing — which
@@ -296,7 +298,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
     }
 
     public void testCloseDelegation() {
-        List<Attribute> unified = List.of(attr("a", DataType.INTEGER));
+        List<DatasetField> unified = List.of(attr("a", DataType.INTEGER));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, null);
 
         AtomicBoolean closed = new AtomicBoolean(false);
@@ -333,7 +335,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * at local position 0 and idBlock at local position 1.
      */
     public void testDataColumnSubListWithPartitionSuffix() {
-        List<Attribute> dataColumns = List.of(attr("id", DataType.INTEGER), attr("name", DataType.KEYWORD));
+        List<DatasetField> dataColumns = List.of(attr("id", DataType.INTEGER), attr("name", DataType.KEYWORD));
         // mapping[0]=1: output slot 0 (id) comes from local slot 1; mapping[1]=0: output slot 1 (name) from local slot 0.
         ColumnMapping mapping = new ColumnMapping(new int[] { 1, 0 }, null);
 
@@ -342,12 +344,12 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         IntBlock idBlock = blockFactory.newConstantIntBlockWith(7, 2);
         Page inputPage = new Page(2, new Block[] { nameBlock, idBlock });
 
-        List<Attribute> fullAttributes = List.of(
+        List<DatasetField> fullAttributes = List.of(
             attr("id", DataType.INTEGER),
             attr("name", DataType.KEYWORD),
             attr("year", DataType.INTEGER)
         );
-        List<Attribute> subList = fullAttributes.subList(0, dataColumns.size());
+        List<DatasetField> subList = fullAttributes.subList(0, dataColumns.size());
         assertThat(subList.size(), equalTo(2));
 
         try (SchemaAdaptingIterator iter = new SchemaAdaptingIterator(singlePageIterator(inputPage), subList, mapping, blockFactory)) {
@@ -371,12 +373,12 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      */
     public void testCollisionDataOnlySchemaMatchesMappingWidth() {
         List<Attribute> fullAttributes = List.of(
-            attr("id", DataType.INTEGER),
-            attr("value", DataType.KEYWORD),
-            attr("year", DataType.INTEGER) // partition column appended at tail; shadows a physical 'year'
+            referenceAttribute("id", DataType.INTEGER),
+            referenceAttribute("value", DataType.KEYWORD),
+            referenceAttribute("year", DataType.INTEGER) // partition column appended at tail; shadows a physical 'year'
         );
         // Mirrors AsyncExternalSourceOperatorFactory#queryDataSchema: data-only, partition excluded.
-        List<Attribute> dataOnly = ExternalSchema.dataAttributesOf(fullAttributes, java.util.Set.of("year")).attributes();
+        List<DatasetField> dataOnly = ExternalSchema.dataAttributesOf(fullAttributes, Set.of("year")).attributes();
         assertThat(dataOnly.size(), equalTo(2));
 
         // Non-identity mapping (reorder) so adaptSchema does not short-circuit; width matches data-only.
@@ -398,11 +400,11 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
 
     /**
      * Verifies the constructor rejects a schema whose size doesn't match the mapping's
-     * column count. This guards against accidentally passing the full attributes list
+     * column count. This guards against accidentally passing the full column list
      * (including partition columns) instead of just the data column prefix.
      */
     public void testConstructorRejectsMismatchedSchemaSize() {
-        List<Attribute> threeColumnSchema = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD), attr("c", DataType.LONG));
+        List<DatasetField> threeColumnSchema = List.of(attr("a", DataType.INTEGER), attr("b", DataType.KEYWORD), attr("c", DataType.LONG));
         ColumnMapping twoColumnMapping = new ColumnMapping(new int[] { 0, 1 }, null);
 
         CloseableIterator<Page> emptyIter = new CloseableIterator<>() {
@@ -501,7 +503,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         // must be allocated BEFORE the incRef at unified index 1, so when assertSingleThread
         // trips on the very first allocation no partial state has been built up — the outer
         // finally simply releases filePage and we exit cleanly with no ref-counted leak.
-        List<Attribute> unified = List.of(attr("missing", DataType.LONG), attr("a", DataType.INTEGER));
+        List<DatasetField> unified = List.of(attr("missing", DataType.LONG), attr("a", DataType.INTEGER));
         ColumnMapping mapping = new ColumnMapping(new int[] { -1, 0 }, null);
 
         IntBlock aBlock = readerFactory.newConstantIntBlockWith(1, 4);
@@ -520,7 +522,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * ClassCastException somewhere inside the compute engine.
      */
     public void testBlockTypeMismatchIdentityMappingThrowsWithColumnName() {
-        List<Attribute> schema = List.of(attr("emp_no", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("emp_no", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, null); // identity, no cast
 
         IntBlock wrongBlock = blockFactory.newConstantIntBlockWith(42, 2); // INT, not LONG
@@ -539,7 +541,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * must appear in the message.
      */
     public void testBlockTypeMismatchNonIdentityPassThroughThrowsWithColumnName() {
-        List<Attribute> schema = List.of(attr("b", DataType.KEYWORD), attr("salary", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("b", DataType.KEYWORD), attr("salary", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 1, 0 }, null); // reorder, no cast
 
         // File emits [salary_as_int, b]; after reorder, position 1 in output is salary_as_int (INT).
@@ -560,7 +562,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * the type check even when the declared type differs — null-fill is valid for any declared type.
      */
     public void testConstantNullBlockExemptFromTypeCheck() {
-        List<Attribute> schema = List.of(attr("a", DataType.INTEGER), attr("absent", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("a", DataType.INTEGER), attr("absent", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, null);
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(1, 2);
@@ -578,7 +580,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * even though the source block type (INT) differs from the declared output type (LONG).
      */
     public void testCastSlotOutputTypePassesCheck() {
-        List<Attribute> schema = List.of(attr("val", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("val", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.LONG });
 
         IntBlock intBlock = blockFactory.newConstantIntBlockWith(7, 2); // INT source, LONG declared
@@ -599,7 +601,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * DATETIME instant past 2262 has no nanosecond representation, so the cell nulls and a warning names the column.
      */
     public void testCastWarningsUseProvidedSink() {
-        List<Attribute> schema = List.of(attr("value", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("value", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long year3000Millis = 32_503_680_000_000L; // 3000-01-01T00:00:00Z, beyond the date_nanos range (~2262)
         Block valueBlock = blockFactory.newConstantLongBlockWith(year3000Millis, 1);
@@ -637,7 +639,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * entirely pruned by predicate statistics do not emit spurious warnings.
      */
     public void testAbsentColumnWarningDeferredToFirstPage() {
-        List<Attribute> schema = List.of(attr("emp_no", DataType.INTEGER), attr("department", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attr("emp_no", DataType.INTEGER), attr("department", DataType.KEYWORD));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, null); // department absent
 
         List<String> warnings = new ArrayList<>();
@@ -668,7 +670,11 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * Multiple absent columns must each emit their own warning.
      */
     public void testMultipleAbsentColumnsEachWarn() {
-        List<Attribute> schema = List.of(attr("emp_no", DataType.INTEGER), attr("dept", DataType.KEYWORD), attr("salary", DataType.LONG));
+        List<DatasetField> schema = List.of(
+            attr("emp_no", DataType.INTEGER),
+            attr("dept", DataType.KEYWORD),
+            attr("salary", DataType.LONG)
+        );
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1, -1 }, null);
 
         List<String> warnings = new ArrayList<>();
@@ -700,7 +706,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         // semantically null and do not represent a user-visible declared column.
         List<String> emitted = new ArrayList<>();
 
-        List<Attribute> schema = List.of(
+        List<DatasetField> schema = List.of(
             attr("real", DataType.LONG),
             attr("nullTyped", DataType.NULL),
             attr("unsupportedTyped", DataType.UNSUPPORTED)
@@ -731,7 +737,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * with no NullPointerException.
      */
     public void testNoWarningWhenSinkIsNull() {
-        List<Attribute> schema = List.of(attr("a", DataType.INTEGER), attr("absent", DataType.KEYWORD));
+        List<DatasetField> schema = List.of(attr("a", DataType.INTEGER), attr("absent", DataType.KEYWORD));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0, -1 }, null);
 
         IntBlock aBlock = blockFactory.newConstantIntBlockWith(5, 2);
@@ -751,7 +757,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * the nanosecond epoch) must drop the whole row rather than null-filling the cell.
      */
     public void testSkipRowDropsRowWithFailedReconciliationCast() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long year3000Millis = 32_503_680_000_000L;
         LongBlock tsBlock = blockFactory.newConstantLongBlockWith(year3000Millis, 1);
@@ -787,7 +793,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * Under {@code error_mode: skip_row}, a successful reconciliation cast keeps the row intact.
      */
     public void testSkipRowKeepsRowsWithSuccessfulCast() {
-        List<Attribute> schema = List.of(attr("val", DataType.LONG));
+        List<DatasetField> schema = List.of(attr("val", DataType.LONG));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.LONG });
         IntBlock intBlock = blockFactory.newConstantIntBlockWith(42, 3);
         Page inputPage = new Page(3, new Block[] { intBlock });
@@ -823,7 +829,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * successful casts survive.
      */
     public void testSkipRowDropsOnlyFailedRows() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
 
         long goodMillis = 1_711_800_000_000L; // a date well before 2262
@@ -870,7 +876,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * {@link ParsingException}.
      */
     public void testSkipRowRespectsMaxErrors() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long year3000Millis = 32_503_680_000_000L;
 
@@ -907,7 +913,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * when the cumulative error count exceeds N, even if each individual page stays within N.
      */
     public void testSkipRowBudgetAccumulatesAcrossPages() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long goodMillis = 1_711_800_000_000L;
         long year3000Millis = 32_503_680_000_000L;
@@ -958,7 +964,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * then drive a single adapter error to push the combined total past max_errors=1.
      */
     public void testSkipRowSharedBudgetCoversAdapterDrops() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long year3000Millis = 32_503_680_000_000L;
 
@@ -1001,7 +1007,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      * and keeps the row (unchanged behavior — not affected by this fix).
      */
     public void testNullFieldStillNullFillsReconciliationCast() {
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
         long year3000Millis = 32_503_680_000_000L;
         LongBlock tsBlock = blockFactory.newConstantLongBlockWith(year3000Millis, 1);
@@ -1038,7 +1044,7 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
      */
     public void testSkipRowWithRowPositionChannelFiltersRowPositionToo() {
         // Schema has one column; the file page carries [tsBlock, rowPosBlock] where rowPos is at index 1.
-        List<Attribute> schema = List.of(attr("ts", DataType.DATE_NANOS));
+        List<DatasetField> schema = List.of(attr("ts", DataType.DATE_NANOS));
         ColumnMapping mapping = new ColumnMapping(new int[] { 0 }, new DataType[] { DataType.DATE_NANOS });
 
         long goodMillis = 1_711_800_000_000L;
@@ -1098,8 +1104,8 @@ public class SchemaAdaptingIteratorTests extends ESTestCase {
         return enabled;
     }
 
-    private static Attribute attr(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type);
+    private static DatasetField attr(String name, DataType type) {
+        return datasetColumn(name, type, false);
     }
 
     private static CloseableIterator<Page> pagesIterator(Page... pages) {

@@ -131,7 +131,7 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
 
                 var datasetSegment = arena.allocateAtPageEnd(dataset);
                 var querySegment = arena.allocateAtPageEnd(packQuery(unpackedQuery));
-                var scoresSegment = arena.allocate((long) numVecs * Float.BYTES);
+                var scoresSegment = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
 
                 dotProductBulk(datasetSegment, querySegment, documentBytes, numVecs, scoresSegment);
 
@@ -160,7 +160,7 @@ public class SimdVecLibraryBBQGuardPageTests extends ESTestCase {
                 var unpackedQuery = randomUnpacked(dims, maxQueryValue);
 
                 var querySegment = arena.allocateAtPageEnd(packQuery(unpackedQuery));
-                var scoresSegment = arena.allocate((long) numVecs * Float.BYTES);
+                var scoresSegment = arena.allocate((long) numVecs * Float.BYTES, Float.BYTES);
 
                 library.dotProductD1Q4BulkSparse(addressesSegment, querySegment, documentBytes, numVecs, scoresSegment);
 

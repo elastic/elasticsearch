@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.rest;
 
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
@@ -14,6 +14,7 @@ import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.io.IOException;
 import java.math.BigInteger;
@@ -182,7 +183,7 @@ public class UsageRecordsParserTests extends ESTestCase {
         List<Integer> indices = new ArrayList<>();
         String json = json(List.of(record("id-0"), record("id-1"), record("id-2")));
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
-            List<UsageRecord> records = UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
+            List<StoreUsageAction.UsageRecord> records = UsageRecordsParser.parse(parser, (index, id, usageTimestamp, type, quantity) -> {
                 assertThat(parsed(type, id, usageTimestamp, quantity), equalTo(parsed("workflows", "id-" + index, NOW, 3)));
                 indices.add(index);
                 return parsed("validated", id, NOW, 3);
@@ -290,20 +291,20 @@ public class UsageRecordsParserTests extends ESTestCase {
         }
     }
 
-    private static List<UsageRecord> parse(List<Map<String, Object>> records) throws IOException {
+    private static List<StoreUsageAction.UsageRecord> parse(List<Map<String, Object>> records) throws IOException {
         return parse(json(records));
     }
 
     /** The record as the parser builds it, with the id as sent. */
-    private static UsageRecord parsed(int index, String id, Instant usageTimestamp, String type, long quantity) {
+    private static StoreUsageAction.UsageRecord parsed(int index, String id, Instant usageTimestamp, String type, long quantity) {
         return parsed(type, id, usageTimestamp, quantity);
     }
 
-    private static UsageRecord parsed(String type, String id, Instant usageTimestamp, long quantity) {
-        return new UsageRecord(type, id, usageTimestamp, quantity);
+    private static StoreUsageAction.UsageRecord parsed(String type, String id, Instant usageTimestamp, long quantity) {
+        return new StoreUsageAction.UsageRecord(type, id, usageTimestamp, quantity);
     }
 
-    private static List<UsageRecord> parse(String json) throws IOException {
+    private static List<StoreUsageAction.UsageRecord> parse(String json) throws IOException {
         try (XContentParser parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, json)) {
             return UsageRecordsParser.parse(parser, UsageRecordsParserTests::parsed);
         }

@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.transport;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionRequestValidationException;
@@ -74,13 +74,13 @@ public class TransportGetUsageTotalsActionTests extends ESTestCase {
             UNTIL,
             Map.of(
                 "restored-uuid",
-                Map.of("workflows", new UsageTotal(7, LocalDate.of(2027, 2, 1))),
+                Map.of("workflows", new GetUsageTotalsAction.UsageTotal(7, LocalDate.of(2027, 2, 1))),
                 "own-uuid",
                 Map.of(
                     "workflows",
-                    new UsageTotal(12345, LocalDate.of(2027, 1, 4)),
+                    new GetUsageTotalsAction.UsageTotal(12345, LocalDate.of(2027, 1, 4)),
                     "agent_builder",
-                    new UsageTotal(0, LocalDate.of(2027, 3, 5))
+                    new GetUsageTotalsAction.UsageTotal(0, LocalDate.of(2027, 3, 5))
                 )
             )
         );

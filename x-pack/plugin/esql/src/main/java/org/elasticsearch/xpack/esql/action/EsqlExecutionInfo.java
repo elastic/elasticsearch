@@ -158,6 +158,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * response, which is read back on another node, still shows the cost of the query in its profile.
      */
     private volatile boolean externalSource;
+    // Whether the query writes with INTO. Only read where the query is stopped, on the coordinator, so it is not sent anywhere.
+    private volatile boolean writesInto;
     /**
      * The cap on the CPU time of the query in nanoseconds, or {@code -1} for none: {@code esql.external.max_query_cpu_time} as it was
      * when the query started, so that the whole query is held to one value. Coordinator-only, not serialized.
@@ -319,6 +321,15 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     /** Marks that the analyzed plan contained an external relation. One-way: it is never cleared. */
     public void markExternalSource() {
         this.externalSource = true;
+    }
+
+    public void markWritesInto() {
+        this.writesInto = true;
+    }
+
+    /** Whether the query writes with {@code INTO}, whose writes an async {@code STOP} ends without closing their exchange. */
+    public boolean writesInto() {
+        return writesInto;
     }
 
     /** @return whether the analyzed plan contained an external relation, whether or not anything was scanned */

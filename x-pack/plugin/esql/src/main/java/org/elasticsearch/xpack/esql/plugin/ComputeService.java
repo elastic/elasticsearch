@@ -225,6 +225,7 @@ public class ComputeService {
     public static final String REDUCE_DESCRIPTION = "node_reduce";
     public static final String DATA_ACTION_NAME = EsqlQueryAction.NAME + "/data";
     public static final String CLUSTER_ACTION_NAME = EsqlQueryAction.NAME + "/cluster";
+    public static final String NEXT_EXTERNAL_SPLITS_ACTION_NAME = "internal:data/read/esql/external/next_splits";
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
@@ -382,6 +383,7 @@ public class ComputeService {
     private final ClusterService clusterService;
     private final ProjectResolver projectResolver;
     private final AtomicLong childSessionIdGenerator = new AtomicLong();
+    private final ExternalSplitBrokerRegistry externalSplitBrokerRegistry = new ExternalSplitBrokerRegistry();
     private final DataNodeComputeHandler dataNodeComputeHandler;
     private final ClusterComputeHandler clusterComputeHandler;
     private final ExchangeService exchangeService;
@@ -488,6 +490,16 @@ public class ComputeService {
         );
         this.fetchService.registerHandlers();
         this.searchTransportService = searchTransportService;
+        transportService.registerRequestHandler(
+            NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            searchExecutor,
+            NextExternalSplitsRequest::new,
+            (request, channel, task) -> externalSplitBrokerRegistry.handleRequest(request, channel, task)
+        );
+    }
+
+    ExternalSplitBrokerRegistry externalSplitBrokerRegistry() {
+        return externalSplitBrokerRegistry;
     }
 
     /** The minimum transport version of the nodes that may read the splits planned here. */
@@ -2943,12 +2955,26 @@ public class ComputeService {
                     l.onFailure(exceeded);
                 }), capWatcher::close);
             }
+            // The drivers of another node's query have no task to register with. Their stop hooks run when the source of the
+            // exchange that they fill asks its sinks to stop their inputs, which is how an async STOP ends the writes of an INTO.
+            // Registered last, so that nothing that fails between here and the drivers leaves them behind.
+            final Releasable sinkStopHooks;
+            if (task instanceof EsqlQueryTask == false) {
+                List<BooleanSupplier> hooks = new ArrayList<>(drivers.size());
+                for (Driver d : drivers) {
+                    hooks.add(d::runStopHooks);
+                }
+                sinkStopHooks = exchangeService.addSinkStopHooks(DataNodeComputeHandler.exchangeIdOf(context.sessionId()), hooks);
+            } else {
+                sinkStopHooks = () -> {};
+            }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
                     for (BooleanSupplier hook : registeredStopHooks) {
                         hookExecInfo.removeStopHook(hook);
                     }
                 }
+                sinkStopHooks.close();
                 try (computePart) {
                     Releasables.close(drivers);
                 }

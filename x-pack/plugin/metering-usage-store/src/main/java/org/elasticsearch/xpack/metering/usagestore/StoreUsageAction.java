@@ -7,13 +7,17 @@
 
 package org.elasticsearch.xpack.metering.usagestore;
 
+import org.apache.lucene.index.IndexWriter;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.core.Nullable;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
 
@@ -59,6 +63,69 @@ public class StoreUsageAction extends ActionType<ActionResponse.Empty> {
         @Override
         public void writeTo(StreamOutput out) {
             TransportAction.localOnly();
+        }
+    }
+
+    /**
+     * Usage record for persistence.
+     *
+     * @param type usage type
+     * @param id deduplication id; prefixed with type by the REST api; otherwise obligation of the producer
+     * @param usageTimestamp usage timestamp
+     * @param quantity metered quantity
+     */
+    public record UsageRecord(String type, String id, Instant usageTimestamp, long quantity) {
+
+        /** The longest id. Ids are ASCII: one byte per char. */
+        public static final int MAX_ID_LENGTH = IndexRequest.MAX_DOCUMENT_ID_LENGTH_IN_BYTES;
+
+        /** The longest type: a keyword term over Lucene's limit fails the document. Types are ASCII: one byte per char. */
+        public static final int MAX_TYPE_LENGTH = IndexWriter.MAX_TERM_LENGTH;
+
+        /** What makes a record unindexable. */
+        public enum Violation {
+            EMPTY_ID("id must not be empty"),
+            ID_TOO_LONG("id must not exceed " + MAX_ID_LENGTH + " characters"),
+            TYPE_TOO_LONG("type must not exceed " + MAX_TYPE_LENGTH + " characters");
+
+            private final String description;
+
+            Violation(String description) {
+                this.description = description;
+            }
+
+            public String description() {
+                return description;
+            }
+        }
+
+        public UsageRecord {
+            Objects.requireNonNull(type, "type");
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(usageTimestamp, "usageTimestamp");
+        }
+
+        @Nullable
+        public Violation violation() {
+            assert isAscii(type, true) : "type must be printable ASCII";
+            assert isAscii(id, false) : "id must be ASCII";
+            if (id.isEmpty()) {
+                return Violation.EMPTY_ID;
+            }
+            if (type.length() > MAX_TYPE_LENGTH) {
+                return Violation.TYPE_TOO_LONG;
+            }
+            if (id.length() > MAX_ID_LENGTH) {
+                return Violation.ID_TOO_LONG;
+            }
+            return null;
+        }
+
+        /**
+         * @param printableOnly {@code 0x20} to {@code 0x7E} only if true, otherwise any ASCII including control characters
+         */
+        public static boolean isAscii(String value, boolean printableOnly) {
+            return value.chars().allMatch(c -> printableOnly ? c >= 0x20 && c <= 0x7E : c <= 0x7F);
         }
     }
 }

@@ -31,6 +31,7 @@ import org.elasticsearch.search.internal.ShardSearchRequest;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskManager;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
@@ -149,7 +150,8 @@ public class MockSearchService extends SearchService {
         CircuitBreakerService circuitBreakerService,
         ExecutorSelector executorSelector,
         OnlinePrewarmingService onlinePrewarmingService,
-        TaskManager taskManager
+        TaskManager taskManager,
+        MeterRegistry meterRegistry
     ) {
         super(
             clusterService,
@@ -161,7 +163,8 @@ public class MockSearchService extends SearchService {
             circuitBreakerService,
             executorSelector,
             onlinePrewarmingService,
-            taskManager
+            taskManager,
+            meterRegistry
         );
     }
 

@@ -14,6 +14,9 @@ import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -861,8 +864,72 @@ public class QuerySchedulerTests extends ESTestCase {
         assertThat(scheduler.coordinatingQueries(), equalTo(0));
     }
 
+    /**
+     * The gauges report the coordinating-query count and the query-breaker bytes admission reads, split by query
+     * language. A query records its peak once it is forgotten, including after it has already released those bytes.
+     */
+    public void testAdmissionMetricsReportTheValuesTheCheckReads() {
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        QueryScheduler tracked = new QueryScheduler(System::nanoTime);
+        try (QueryAdmissionMetrics metrics = QueryAdmissionMetrics.create(registry, tracked)) {
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.DSL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.ESQL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.DSL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.ESQL, 0);
+            assertThat(recordedPeaks(registry), empty());
+
+            QueryScheduler.QueryPart coordination = tracked.admit(queryId("q"), searchTask(1));
+            coordination.breaker().addWithoutBreaking(30);
+            coordination.breaker().addWithoutBreaking(50);
+            coordination.breaker().addWithoutBreaking(-40);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.DSL, 1);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.ESQL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.DSL, 40);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.ESQL, 0);
+            assertThat(recordedPeaks(registry), empty());
+
+            coordination.close();
+            coordination.breaker().addWithoutBreaking(-40);
+            assertThat(recordedPeaks(registry), contains(peak(80L, QueryAdmissionMetrics.DSL)));
+
+            QueryScheduler.QueryPart esql = tracked.admit(queryId("e"), esqlTask(2));
+            esql.breaker().addWithoutBreaking(10);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.DSL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, QueryAdmissionMetrics.ESQL, 1);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.DSL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, QueryAdmissionMetrics.ESQL, 10);
+            esql.close();
+            esql.breaker().addWithoutBreaking(-10);
+            assertThat(recordedPeaks(registry), contains(peak(10L, QueryAdmissionMetrics.ESQL)));
+        }
+    }
+
+    private static List<Measurement> recordedPeaks(RecordingMeterRegistry registry) {
+        return registry.getRecorder().getMeasurements(InstrumentType.LONG_HISTOGRAM, QueryAdmissionMetrics.MEMORY_PEAK_HISTOGRAM);
+    }
+
+    private static Measurement peak(long bytes, String language) {
+        return new Measurement(bytes, Map.of(QueryAdmissionMetrics.LANGUAGE_ATTRIBUTE, language), false);
+    }
+
+    private static void assertGauge(RecordingMeterRegistry registry, String name, String language, long expected) {
+        registry.getRecorder().resetCalls();
+        registry.getRecorder().collect();
+        Long value = null;
+        for (Measurement measurement : registry.getRecorder().getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, name)) {
+            if (language.equals(measurement.attributes().get(QueryAdmissionMetrics.LANGUAGE_ATTRIBUTE))) {
+                value = measurement.getLong();
+            }
+        }
+        assertThat(language, value, equalTo(expected));
+    }
+
     private static SearchTask searchTask(long id) {
         return new SearchTask(id, "transport", "indices:data/read/search", () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+    }
+
+    private static SearchTask esqlTask(long id) {
+        return new SearchTask(id, "transport", "indices:data/read/esql", () -> "", TaskId.EMPTY_TASK_ID, Map.of());
     }
 
     private QueryScheduler.QueryExecutor executor(String query, Executor pool, Waits... shards) {

@@ -182,8 +182,11 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             }
         }
 
-        // Sharing a cutoff only helps when more than one leaf can search.
-        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 ? new SharedMinCompetitiveScore() : null;
+        // Sharing a cutoff only helps when more than one leaf can search. Post-filter delegates do not share one:
+        // PostFilterKnnQuery reads the un-merged per-leaf candidates, and those below a shared cutoff depend on leaf timing.
+        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 && postFilterDelegate == false
+            ? new SharedMinCompetitiveScore()
+            : null;
         final int maxLeafBudget = leafCollectorBudget(maxRescoreOversampleAcrossLeaves);
 
         List<Callable<TopDocs>> tasks = new ArrayList<>(leafReaderContexts.size());

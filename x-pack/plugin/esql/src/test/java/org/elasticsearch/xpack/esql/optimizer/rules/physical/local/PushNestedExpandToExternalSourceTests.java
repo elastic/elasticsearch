@@ -303,6 +303,23 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
+    /**
+     * {@code ds_dots} has a column named {@code items.sku}, here {@code code} in the file, while {@code items} is {@code lst}.
+     * The element field is {@code lst.sku} in the file, so the scan reads it under that name and not the column {@code code}.
+     */
+    public void testElementColumnNamedLikeARenamedColumn() {
+        LogicalPlan analyzed = withRenames(
+            analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.sku"),
+            Map.of("items", "lst", "items.sku", "code")
+        );
+        PhysicalPlan plan = localPlan(analyzed);
+        assertMoved(plan);
+        ExternalSourceExec scan = scan(plan);
+        assertThat(expanded(scan).name(), equalTo("lst"));
+        assertThat(names(scan.output()), contains("lst.sku"));
+        assertThat(plan.output(), equalTo(analyzed.output()));
+    }
+
     /** A limit before the expansion that is at least the limit after it does not stop the move. Every limit ends up 5. */
     public void testLimitBeforeThatIsLargeEnough() {
         for (String query : List.of(

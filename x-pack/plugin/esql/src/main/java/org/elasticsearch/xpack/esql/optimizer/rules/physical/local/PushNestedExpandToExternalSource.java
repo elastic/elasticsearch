@@ -49,8 +49,17 @@ import java.util.Set;
  * <p>
  * This is a pushdown, like a filter or a limit. It runs after every other rule of the local physical optimizer, so each of
  * those rules sees an ordinary scan below the expansion. {@link DatasetExpansionChain} decides which commands may sit
- * between the two, and the coordinator uses it too. It also lists the plans this rule declines beyond those. A plan this
- * rule leaves unchanged fails when it is turned into operators.
+ * between the two, and the coordinator uses it too, so both accept the same commands. A plan this rule leaves unchanged
+ * fails when it is turned into operators.
+ * <p>
+ * This rule can still decline a plan for a reason it only sees where the scan is built. It declines when:
+ * <ul>
+ *     <li>a filter given to the reader reads the column to expand or a column below it. The coordinator refuses every query
+ *     that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
+ *     <li>the scan already expands a column.</li>
+ * </ul>
+ * The two walks also see different schemas: the coordinator's has the partition columns and the scan's does not. So a name
+ * that only a partition column takes is refused on the coordinator alone.
  * <p>
  * Until this rule runs, the expansion is a separate step. A rule that matches a fixed shape over the scan, such as a filter,
  * a limit or an aggregate directly above it, cannot see the scan through the expansion, so it needs no guard. Code that
@@ -93,7 +102,7 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
 
     /**
      * Rebuilds the chain that {@link DatasetExpansionChain#check} accepted, over the expanding scan. Returns {@code null} when
-     * the scan cannot be built: {@link #expandScan} declines the two plans that {@link DatasetExpansionChain} lists. The
+     * the scan cannot be built: {@link #expandScan} declines the two plans listed on this class. The
      * commands in between are decided by the shared walk; this second pass rebuilds them, which needs each physical node's
      * own constructor.
      *

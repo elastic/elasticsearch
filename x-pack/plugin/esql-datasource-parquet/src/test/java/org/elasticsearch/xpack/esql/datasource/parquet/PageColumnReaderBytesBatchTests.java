@@ -55,17 +55,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  */
 public class PageColumnReaderBytesBatchTests extends ESTestCase {
 
-    public void testSinglePassGrowRewindDirectAndAliasSafety() throws Exception {
-        testSinglePassSkewedGrowAndBoundedSlack();
-        testMidChunkCapCrossingRewindsToExactSlowPath();
-        testSkewedPartialPageParityAndBoundedRetainedCapacity();
-        testNonEmptyOverEstimateWithinActualCapDoesNotEject();
-        testDirectByteBufferPageStaysOnExactPath();
-        testEndsReuseAcrossOptionalRequiredAndConstantBatches();
-        testZeroPayloadOffsetsOnlyBoundary();
-    }
-
-    private void testSinglePassSkewedGrowAndBoundedSlack() throws IOException {
+    public void testSinglePassSkewedGrowAndBoundedSlack() throws IOException {
         // 1. Single skewed page: wide prefix (25 x 200 B = 5,000 B) + short unread tail (40 x 2 B = 80 B).
         // Reading the first 25 rows gives bound = 5,080 B, meanTotal = 1,954 B, initialEst = 2,140 B < 5,000 B,
         // forcing multiple growTail + resume steps on an initially empty accumulator.
@@ -147,7 +137,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         assertEquals(0L, breaker.used());
     }
 
-    private void testMidChunkCapCrossingRewindsToExactSlowPath() throws IOException {
+    public void testMidChunkCapCrossingRewindsToExactSlowPath() throws IOException {
         // Chunk 1 (page 1): 8 distinct 10 B values -> 80 B committed in flat.
         // Chunk 2 (page 2): 6 short 4 B values (24 B) + 4 wide 40 B values (160 B) -> total 184 B.
         // Chunk 3 (same page 2): 3 values read in the next batch to verify post-batch decoder position.
@@ -190,7 +180,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         }
     }
 
-    private void testSkewedPartialPageParityAndBoundedRetainedCapacity() throws IOException {
+    public void testSkewedPartialPageParityAndBoundedRetainedCapacity() throws IOException {
         // 4 distinct 10 B values followed by 4 unread 100 B values under a 70 B cap (50 B payload after
         // 5 int offsets = 20 B): initialEst = 297 B > 50 B cap, while actual 40 B <= 50 B cap.
         // Heap and direct must both return DirectBytesRefVector and retain <= 50 B payload backing.
@@ -244,7 +234,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         }
     }
 
-    private void testNonEmptyOverEstimateWithinActualCapDoesNotEject() throws IOException {
+    public void testNonEmptyOverEstimateWithinActualCapDoesNotEject() throws IOException {
         // Page 1: 4 distinct 10 B values = 40 B committed in flat.
         // Page 2: 4 distinct 5 B values (20 B) + 4 unread 100 B values (400 B) in the same page:
         // reading 4 from page 2 yields bound = 420 B, meanTotal = 210 B, initialEst = 287 B > remaining 30 B cap,
@@ -294,7 +284,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         assertEquals(0L, breaker.used());
     }
 
-    private void testDirectByteBufferPageStaysOnExactPath() throws IOException {
+    public void testDirectByteBufferPageStaysOnExactPath() throws IOException {
         int totalRows = 30;
         List<BytesRef> values = new ArrayList<>(totalRows);
         for (int i = 0; i < 20; i++) {
@@ -324,7 +314,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         assertEquals(0L, breaker.used());
     }
 
-    private void testEndsReuseAcrossOptionalRequiredAndConstantBatches() throws IOException {
+    public void testEndsReuseAcrossOptionalRequiredAndConstantBatches() throws IOException {
         // 1. Optional reader sharing one DecodeBuffers.ends array across a batch with nulls (nonNull=32)
         // and a following null-free batch at smaller n=8 (into flat).
         List<BytesRef> optExpected = new ArrayList<>();
@@ -455,7 +445,7 @@ public class PageColumnReaderBytesBatchTests extends ESTestCase {
         assertEquals(expected.size(), row);
     }
 
-    private void testZeroPayloadOffsetsOnlyBoundary() throws IOException {
+    public void testZeroPayloadOffsetsOnlyBoundary() throws IOException {
         int maxRows = 4;
         long offsetsBytes = (maxRows + 1L) * Integer.BYTES;
         List<BytesRef> emptyValues = List.of(new BytesRef(), new BytesRef(), new BytesRef(), new BytesRef());

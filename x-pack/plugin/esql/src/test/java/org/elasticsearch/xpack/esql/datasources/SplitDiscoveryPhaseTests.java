@@ -453,8 +453,15 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(List.of(), guarded.filters());
         assertEquals(FormatReader.NO_LIMIT, guarded.rowLimit());
 
-        LogicalPlan copied = new Limit(SRC, five, expand(new Limit(SRC, five, relation, false, true), items));
-        assertEquals(5, SplitDiscoveryPhase.guardedRelations(copied).getFirst().rowLimit());
+        // A limit directly above the expansion stops there too
+        Literal three = new Literal(SRC, 3, DataType.INTEGER);
+        LogicalPlan direct = new Limit(SRC, three, expand(relation, items));
+        assertEquals(FormatReader.NO_LIMIT, SplitDiscoveryPhase.guardedRelations(direct).getFirst().rowLimit());
+
+        // The outer limit is the smaller one, so it would win if it crossed the expansion
+        Literal seven = new Literal(SRC, 7, DataType.INTEGER);
+        LogicalPlan copied = new Limit(SRC, three, expand(new Limit(SRC, seven, relation, false, true), items));
+        assertEquals(7, SplitDiscoveryPhase.guardedRelations(copied).getFirst().rowLimit());
     }
 
     /**
@@ -474,6 +481,11 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertDiscovered(new FilterExec(SRC, DatasetExpansionFixtures.expandItems(scan), year), 0, FormatReader.NO_LIMIT);
         assertDiscovered(new LimitExec(SRC, DatasetExpansionFixtures.expandItems(scan), five, null), 0, FormatReader.NO_LIMIT);
+        // The outer limit is the smaller one, so it would win if it crossed the expansion
+        Literal three = new Literal(SRC, 3, DataType.INTEGER);
+        Literal seven = new Literal(SRC, 7, DataType.INTEGER);
+        PhysicalPlan inner = DatasetExpansionFixtures.expandItems(new LimitExec(SRC, scan, seven, null));
+        assertDiscovered(new LimitExec(SRC, inner, three, null), 0, 7);
     }
 
     private static void assertDiscovered(PhysicalPlan plan, int filterHints, int rowLimit) {

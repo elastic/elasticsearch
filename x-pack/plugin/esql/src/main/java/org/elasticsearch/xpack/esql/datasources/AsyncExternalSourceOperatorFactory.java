@@ -1589,7 +1589,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 inFile.add(attr.name());
             }
             for (String name : queryProjection) {
-                if (inFile.contains(name) || ExpandedColumns.isBelow(expandedColumns, name, renames)) {
+                if (inFile.contains(name) || ExpandedColumns.isExpandedOrBelow(expandedColumns, name, renames)) {
                     result.add(name);
                 }
             }

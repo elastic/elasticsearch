@@ -116,6 +116,10 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new PushCountByKeywordToSource()
         );
 
+        // A dataset's NESTED_EXPAND moves into its scan here, after the pushdowns: each of those rules sees a scan that reads
+        // file rows, with the expansion above it. Every rule after this batch must be right on a scan that reads element rows.
+        var datasetExpansion = new Batch<>("Expand in the dataset scan", Limiter.ONCE, new PushNestedExpandToExternalSource());
+
         // add the field extraction in just one pass
         // add it at the end after all the other rules have run
         var fieldExtraction = new Batch<>(
@@ -141,9 +145,6 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new InjectRowPositionForRecordRef()
         );
 
-        // A dataset's NESTED_EXPAND moves into its scan last. Every earlier rule sees a scan that reads file rows.
-        var datasetExpansion = new Batch<>("Expand in the dataset scan", Limiter.ONCE, new PushNestedExpandToExternalSource());
-
-        return List.of(pushdown, substitutionRules, fieldExtraction, datasetExpansion);
+        return List.of(pushdown, substitutionRules, datasetExpansion, fieldExtraction);
     }
 }

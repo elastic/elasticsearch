@@ -257,10 +257,11 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
     static ExternalSourceExec findExternalSource(PhysicalPlan start) {
         PhysicalPlan p = start;
         while (true) {
+            // A scan that expands a column cannot read a column late; its constructor refuses it
             if (p instanceof ExternalSourceExec es) {
-                return es;
+                return es.expandedColumns().isEmpty() ? es : null;
             }
-            // The scan below may still be made to expand the column, and a scan that expands a column reads no column late
+            // The scan below may still be made to expand the column
             if (p instanceof DatasetNestedExpandExec) {
                 return null;
             }

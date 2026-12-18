@@ -38,15 +38,30 @@ public final class ExpandedColumns {
     private ExpandedColumns() {}
 
     /**
-     * True when the column's name in the file starts with the name of a column to expand, such as {@code items.qty} under
-     * {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a top-level file column whose
-     * name happens to start with {@code items.} matches too. A scan cannot read such a column, since {@link #check} refuses
-     * it. So among a scan's own columns this is true exactly for the element fields.
+     * True when the column's name in the file is a column to expand, or starts with one, such as {@code items} or
+     * {@code items.qty} under {@code items}. {@code renames} gives the name in the file. The match is wide on purpose: a
+     * top-level file column whose name happens to start with {@code items.} matches too. A scan cannot read such a column,
+     * nor the column to expand itself, since {@link #check} refuses both. So among a scan's own columns this is true exactly
+     * for the element fields.
      */
-    public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
+    public static boolean isExpandedOrBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
         if (expandedColumns.isEmpty()) {
             return false;
         }
+        String nameInFile = PhysicalNames.translate(columnName, renames);
+        for (DatasetField expanded : expandedColumns) {
+            if (ExpansionRequest.covers(expanded.name(), nameInFile)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * True when the column's name in the file starts with the name of a column to expand and a dot, such as {@code items.qty}
+     * under {@code items}. Unlike {@link #isExpandedOrBelow}, the column to expand itself does not match.
+     */
+    public static boolean isBelow(List<DatasetField> expandedColumns, String columnName, Map<String, String> renames) {
         String nameInFile = PhysicalNames.translate(columnName, renames);
         for (DatasetField expanded : expandedColumns) {
             if (isBelow(expanded, nameInFile)) {
@@ -80,27 +95,25 @@ public final class ExpandedColumns {
     }
 
     /**
-     * Fails when a filter given to the reader reads an element field. This guards against a planner mistake: a rule that
-     * pushes such a filter into a scan that expands, or that moves an expansion into a scan that already has such a filter.
-     * For example, a scan that expands {@code items} cannot give the reader the filter {@code items.qty > 5}. The reader
-     * matches a filter against the file's own columns and statistics, and {@code items.qty} is not among them.
+     * Fails when a filter given to the reader reads a column to expand or an element field. This guards against a planner
+     * mistake: a rule that pushes such a filter into a scan that expands, or that moves an expansion into a scan that already
+     * has such a filter. For example, a scan that expands {@code items} cannot give the reader the filter
+     * {@code items.qty > 5}, nor {@code items IS NOT NULL}. The reader matches a filter against the file's rows, and the scan
+     * returns element rows.
      *
      * @throws IllegalStateException when {@code pushed} has such a filter
      */
-    public static void checkNoneBelow(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
+    public static void checkNoFilterOnExpanded(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
+        if (expandedColumns.isEmpty()) {
+            return;
+        }
         for (Expression filter : pushed) {
-            if (referencesBelow(expandedColumns, filter, renames)) {
+            if (filter.references().stream().anyMatch(a -> isExpandedOrBelow(expandedColumns, a.name(), renames))) {
                 throw new IllegalStateException(
                     "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
                 );
             }
         }
-    }
-
-    /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
-    public static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
-        return expandedColumns.isEmpty() == false
-            && expression.references().stream().anyMatch(a -> isBelow(expandedColumns, a.name(), renames));
     }
 
     /**
@@ -135,6 +148,33 @@ public final class ExpandedColumns {
         // Only after the loop above: a column below another one to expand would also fail the check of each column
         for (DatasetField expanded : expandedColumns) {
             check(expanded, columns, renames);
+        }
+        for (DatasetField expanded : expandedColumns) {
+            checkElementColumns(expanded, columns, renames);
+        }
+    }
+
+    /** Fails when an element field's column does not have the field's type. */
+    private static void checkElementColumns(DatasetField expanded, List<Attribute> columns, Map<String, String> renames) {
+        Map<String, DatasetField> fields = ExpansionRequest.of(expanded).children();
+        for (Attribute column : columns) {
+            DatasetField field = fields.get(PhysicalNames.translate(column.name(), renames));
+            if (field == null) {
+                continue;
+            }
+            if (column.dataType() != field.dataType()) {
+                throw new IllegalStateException(
+                    "a scan that expands ["
+                        + expanded.name()
+                        + "] cannot read ["
+                        + column.name()
+                        + "] as ["
+                        + column.dataType().typeName()
+                        + "], the field is ["
+                        + field.dataType().typeName()
+                        + "]"
+                );
+            }
         }
     }
 

@@ -87,7 +87,7 @@ processingCommand
     | {this.isDevVersion()}? lookupCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
-    | {this.isDevVersion()}? nestedExpandCommand
+    | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
     | {this.isDevVersion()}? decisionCommand
     ;
 

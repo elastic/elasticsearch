@@ -500,6 +500,121 @@ ${cases}
       expect(report.perTest[0].exemptReason).toBe(entry.reason);
     });
   });
+
+  describe("iteration-dependent rows", () => {
+    const CLASS = "org.example.LeakTests";
+    // One letter per testcase: P pass, S skipped, F assertion failure, E error, O failure without a type,
+    // T suite-timeout marker, D temp-dir-exhausted marker.
+    const testcase = (code: string, name: string, className = CLASS) => {
+      const failure = (tag: string, type: string, message: string) =>
+        `  <testcase classname="${className}" name="${name}"><${tag}${type && ` type="${type}"`} message="${message}"/></testcase>`;
+      switch (code) {
+        case "P":
+          return `  <testcase classname="${className}" name="${name}"/>`;
+        case "S":
+          return `  <testcase classname="${className}" name="${name}"><skipped/></testcase>`;
+        case "F":
+          return failure("failure", "java.lang.AssertionError", "boom");
+        case "E":
+          return failure("error", "java.lang.RuntimeException", "kaboom");
+        case "O":
+          return failure("failure", "", "boom");
+        case "T":
+          return failure("failure", "java.lang.Exception", "Test abandoned because suite timeout was reached.");
+        case "D":
+          return failure("failure", "java.lang.RuntimeException", "Failed to get a temporary name too many times");
+      }
+      throw new Error(`unknown testcase code ${code}`);
+    };
+    const cases = (name: string, codes: string) => codes.split(" ").map((code) => testcase(code, name));
+    const suite = (testcases: string[]) => ({
+      path: `server/build/test-results/test/TEST-${CLASS}.xml`,
+      body: `<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="${CLASS}" tests="${testcases.length}">\n${testcases.join("\n")}\n</testsuite>`,
+    });
+    // Each report file in its own root, read in the given order.
+    const analyze = async (files: string[][], nonBlockingTests: Parameters<typeof analyzeReports>[2] = []) =>
+      analyzeReports(await Promise.all(files.map((f) => mkTmpReports([suite(f)]))), undefined, nonBlockingTests);
+
+    test.each([
+      ["passes first and fails every repeat", ["P F F"], true],
+      ["fails first", ["F F F"], false],
+      ["passes again after failing", ["P F F P"], false],
+      ["passes twice before failing", ["P P F F"], false],
+      ["fails only once", ["P F"], false],
+      ["fails once in each of two files", ["P F", "P F"], true],
+      ["fails once, with another file that only passes", ["P F", "P"], false],
+      ["keeps the pattern, with a single pass or no counted case in other files", ["P F F", "P", "S T D"], true],
+      ["breaks the pattern in an earlier file", ["F F", "P F F"], false],
+      ["breaks the pattern in a later file", ["P F F", "F F"], false],
+      ["has skipped cases and markers, also as its first cases", ["T D S P S F T D F"], true],
+      ["has skipped cases and markers but only one failure", ["P F S T D"], false],
+      ["fails first with an error", ["E F F"], false],
+      ["fails first with an error, then passes and fails", ["E P F F"], false],
+      ["fails first with a failure without a type", ["O F F"], false],
+      ["fails with an error and a failure without a type after the first pass", ["P E O"], true],
+      ["has one case per file, as REST and YAML re-runs do", ["P", "F", "F"], false],
+      ["has no failures", ["P"], false],
+    ])("a row that %s", async (_, files, expected) => {
+      const report = await analyze(files.map((codes) => cases("testLeaks", codes)));
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([expected]);
+    });
+
+    test("rows are keyed by class and method, so another class and each parameterised variant are separate", async () => {
+      const OTHER = "org.example.OtherTests";
+      const report = await analyze([
+        [
+          testcase("P", "testShared"),
+          testcase("F", "testShared", OTHER),
+          testcase("P", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("P", "testShared", OTHER),
+          testcase("F", "testParam {p0=a}"),
+          testcase("P", "testParam {p0=b}"),
+          testcase("F", "testShared"),
+          testcase("F", "testParam {p0=a}"),
+          testcase("F", "testParam {p0=b}"),
+        ],
+      ]);
+      expect(report.perTest.map((t) => [t.className, t.method, t.iterationDependent])).toEqual([
+        ["org.example.LeakTests", "testShared", true],
+        ["org.example.OtherTests", "testShared", false],
+        ["org.example.LeakTests", "testParam {p0=a}", true],
+        ["org.example.LeakTests", "testParam {p0=b}", false],
+      ]);
+    });
+
+    test("exempted failures count toward the pattern", async () => {
+      const report = await analyze([[...cases("testListed", "P F F"), ...cases("testFailsFirst", "F P F")]], [
+        { className: CLASS, reason: "Leaks." },
+      ]);
+      expect(report.perTest.map((t) => [t.method, t.exemptReason, t.iterationDependent])).toEqual([
+        ["testListed", "Leaks.", true],
+        ["testFailsFirst", "Leaks.", false],
+      ]);
+    });
+
+    test("a flagged real failure keeps its counts, its error severity and its flaky_detected outcome", async () => {
+      const { severity } = await import("./render.ts");
+      const { payloadFromSummary, summarizeJobReport } = await import("../entrypoints/analyze.ts");
+      const report = await analyze([cases("testLeaks", "P F F")]);
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([true]);
+      expect(report.totals).toEqual({
+        iterations: 3,
+        realFailures: 2,
+        exemptedFailures: 0,
+        suiteTimeoutMarkers: 0,
+        tempDirExhaustedMarkers: 0,
+        successfulCases: 1,
+      });
+      expect(report.batches.map(({ reportPath: _, ...counts }) => counts)).toEqual([
+        { totalCases: 3, failed: 2, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0 },
+      ]);
+      expect(severity(report)).toBe("error");
+      const status = { jobId: "job-1", stepKey: "flakiness-test-1", kind: "test", rc: 1, durationSec: 60, oomDetected: false, taskSkipped: false };
+      expect(payloadFromSummary(status, summarizeJobReport(report)).outcome).toBe("flaky_detected");
+    });
+  });
 });
 
 describe("StripSystemStreams", () => {

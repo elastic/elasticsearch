@@ -56,6 +56,8 @@ public class XPackRestIT extends AbstractXPackRestTest {
         .feature(FeatureFlag.ESQL_DATA_SOURCE_TEST_CONNECTION)
         // ASH is gated by a feature flag (release-off); enable so 46_knn_search_bbq_ivf_ash.yml runs in release builds.
         .feature(FeatureFlag.ASH_QUANTIZATION)
+        // ES|QL nested is gated by a feature flag (release-off); enable so the nested esql yaml tests run in release builds.
+        .feature(FeatureFlag.ESQL_NESTED)
         .configFile("testnode.pem", Resource.fromClasspath("org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.pem"))
         .configFile("testnode.crt", Resource.fromClasspath("org/elasticsearch/xpack/security/transport/ssl/certs/simple/testnode.crt"))
         .configFile("service_tokens", Resource.fromClasspath("service_tokens"))

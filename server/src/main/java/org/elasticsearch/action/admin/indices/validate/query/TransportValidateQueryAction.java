@@ -110,7 +110,8 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
 
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
-            super.doExecute(task, request, listener);
+            // Construction throws on cluster blocks; convert to listener failure.
+            ActionListener.run(listener, l -> super.doExecute(task, request, l));
         }, ex -> {
             if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
                 listener.onFailure(ex);

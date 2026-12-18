@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -141,6 +142,8 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceResolution;
 import org.elasticsearch.xpack.esql.inference.InferenceService;
 import org.elasticsearch.xpack.esql.into.IntoDestinationAuthorizer;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.into.IntoPageWriter;
 import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
@@ -851,6 +854,9 @@ public class EsqlSession {
         } catch (Exception e) {
             listener.onFailure(e);
             return;
+        }
+        if (hasInto) {
+            executionInfo.markWritesInto();
         }
         if (hasInto && request.allowPartialResultsRequested()) {
             HeaderWarning.addWarning("INTO does not return partial results, so [allow_partial_results] is ignored");
@@ -4169,9 +4175,44 @@ public class EsqlSession {
         if (planTimeProfile != null) {
             planTimeProfile.addLogicalOptimizationPlanTime(System.nanoTime() - start);
         }
+        checkIntoColumnsAddedByOptimization(logicalPlan, plan);
         LOGGER.debug("Optimized logicalPlan plan:\n{}", plan);
         PlanJsonLog.debug(PlanJsonLog.Stage.OPTIMIZED_LOGICAL, plan);
         return plan;
+    }
+
+    /**
+     * The destination of an INTO is checked against the columns of its query when the query is analyzed. Optimization can add
+     * columns to those, as approximation does with the confidence intervals of its estimates, so the ones it added are checked
+     * here. Otherwise a destination that cannot take them would only refuse the rows when they are written.
+     */
+    private void checkIntoColumnsAddedByOptimization(LogicalPlan analyzed, LogicalPlan optimized) {
+        if (projectMetadata == null || analyzed instanceof Into == false || optimized instanceof Into == false) {
+            return;
+        }
+        Into into = (Into) optimized;
+        Set<String> checked = new HashSet<>();
+        for (Attribute column : ((Into) analyzed).child().output()) {
+            checked.add(column.name());
+        }
+        List<Attribute> added = new ArrayList<>();
+        for (Attribute column : into.child().output()) {
+            if (checked.contains(column.name()) == false) {
+                added.add(column);
+            }
+        }
+        if (added.isEmpty()) {
+            return;
+        }
+        IntoDestinationMapping mapping = IntoDestinationMapping.resolve(projectMetadata, into.destination());
+        if (mapping == null) {
+            return;
+        }
+        Failures failures = new Failures();
+        IntoMappingCheck.check(into, added, mapping, failures, warning -> HeaderWarning.addWarning("{}", warning));
+        if (failures.hasFailures()) {
+            throw new VerificationException(failures);
+        }
     }
 
     private void preOptimizedPlan(

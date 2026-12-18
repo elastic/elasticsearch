@@ -20,14 +20,19 @@ import org.elasticsearch.compute.operator.exchange.LocalExchange;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.QueryCpuCap;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchContexts;
+import org.elasticsearch.xpack.esql.fetch.QueryFetchScope;
+import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
+import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
 import org.elasticsearch.xpack.esql.planner.SubPlan;
 import org.elasticsearch.xpack.esql.plugin.ComputeContext.CpuCap;
 import org.elasticsearch.xpack.esql.session.Configuration;
@@ -84,6 +89,10 @@ import static org.elasticsearch.xpack.esql.plugin.ComputeService.LOCAL_CLUSTER;
  * If the query is stopped or the parent exchange is already finished ({@code LIMIT} satisfied), the visit completes the node without
  * {@code runCompute} / {@code executePlan}; a stopped skip marks the response partial. Failure cancels the root task; remaining nodes
  * observe that and fail without starting new work.
+ * <p>
+ * When the root merge fetches, after the cut of a {@code FORK}, the leaves send the documents of their rows instead of some of their
+ * columns. The documents name the readers of the query's snapshot, which every leaf reads, so the fetch reads them after the leaves
+ * ended. The snapshot frees them when the query ends.
  */
 final class SubPlansExecutor {
     private final ComputeService computeService;
@@ -351,6 +360,22 @@ final class SubPlansExecutor {
                     listener.onResponse(DriverCompletionInfo.EMPTY);
                     return;
                 }
+                final FetchOperatorProvider fetchOperators;
+                if (plan.anyMatch(FetchExec.class::isInstance)) {
+                    assert parent == null && execInfo.querySnapshot() != null : "only the root merge fetches, from the query's snapshot";
+                    // the fetch sends its requests as children of the query's task, and counts its drivers as this merge's
+                    fetchOperators = computeService.fetchOperators(
+                        new QueryFetchScope(
+                            rootTask,
+                            childSessionId,
+                            configuration,
+                            computeListener::acquireCompute,
+                            QueryFetchContexts.QUERY_SNAPSHOT
+                        )
+                    );
+                } else {
+                    fetchOperators = FetchOperatorProvider.UNSUPPORTED;
+                }
                 // runCompute doesn't throw
                 computeService.runCompute(
                     rootTask,
@@ -365,7 +390,12 @@ final class SubPlansExecutor {
                         foldContext,
                         exchange::exchangeSource,
                         parent == null ? null : () -> parent.exchange.exchangeSink(() -> {}),
-                        false
+                        false,
+                        null,
+                        null,
+                        fetchOperators,
+                        null,
+                        new QueryLoad()
                     )
                         // not the execution info itself: this compute must not report to it. The plan of a merge reads only
                         // exchanges, so it cannot show that the query is external

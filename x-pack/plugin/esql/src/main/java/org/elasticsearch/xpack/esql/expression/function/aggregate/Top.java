@@ -99,6 +99,8 @@ public class Top extends AggregateFunction
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Top.class)
         .quaternary(Top::new)
         .capabilities("output_field_string")
+        // Fix the type of TOP when the output field is null, it must stay the type of the aggregated field.
+        .capabilities("fix_null_output_field")
         .name("top");
 
     private static final String ORDER_ASC = "ASC";
@@ -367,7 +369,11 @@ public class Top extends AggregateFunction
 
     @Override
     public DataType dataType() {
-        return outputField() == null ? field().dataType().noText() : outputField().dataType().noText();
+        // A NULL-typed output field (e.g. a field nullified by unmapped_fields="nullify") makes TOP evaluate to null.
+        // Keep the type of the aggregated field so the result has a usable type instead of NULL.
+        return outputField() == null || DataType.isNull(outputField().dataType())
+            ? field().dataType().noText()
+            : outputField().dataType().noText();
     }
 
     @Override

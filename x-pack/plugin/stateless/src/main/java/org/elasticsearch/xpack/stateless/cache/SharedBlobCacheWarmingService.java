@@ -1036,7 +1036,7 @@ public class SharedBlobCacheWarmingService {
                     totalBytesToWarm,
                     shardSizeBucket,
                     metricAttributes,
-                    recoveryCancelled,
+                    () -> recoveryCancelled.set(true),
                     fullWarmingDone
                 )
             );
@@ -1306,8 +1306,8 @@ public class SharedBlobCacheWarmingService {
      * {@code resumeRecoveryListener}.
      *
      * <p>
-     * Sets {@code recoveryCancelled} when the wait ends because the recovery was cancelled. The recovery then fails right after the
-     * wait (see {@code TransportStatelessUnpromotableRelocationAction}), so the warming it waited on can stop early. It is not set after
+     * Runs {@code onRecoveryCancelled} when the wait ends because the recovery was cancelled. The recovery then fails right after the
+     * wait (see {@code TransportStatelessUnpromotableRelocationAction}), so the warming it waited on can stop early. It is not run after
      * any other outcome: the recovery goes on, and may not check for cancellation again, so a later cancellation must not stop the warming.
      *
      * <p>
@@ -1321,7 +1321,7 @@ public class SharedBlobCacheWarmingService {
         IndexShard indexShard,
         BlobStoreCacheDirectory directory,
         long bytesToWarm,
-        AtomicBoolean recoveryCancelled,
+        Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
         return searchRecoveryWarmingListener(
@@ -1332,7 +1332,7 @@ public class SharedBlobCacheWarmingService {
             bytesToWarm,
             shardSizeBucket(directory.estimateDataSetSizeInBytes()),
             ActionListener.noop(),
-            recoveryCancelled,
+            onRecoveryCancelled,
             resumeRecoveryListener
         );
     }
@@ -1345,7 +1345,7 @@ public class SharedBlobCacheWarmingService {
         long bytesToWarm,
         String shardSizeBucket,
         ActionListener<Map<String, Object>> metricAttributesListener,
-        AtomicBoolean recoveryCancelled,
+        Runnable onRecoveryCancelled,
         ActionListener<Void> resumeRecoveryListener
     ) {
         assert initialPlan.awaitWarming();
@@ -1381,7 +1381,7 @@ public class SharedBlobCacheWarmingService {
         recoveryWait.addListener(metricAttributesListener.map(result -> result.metricAttributes().toMap()));
         recoveryWait.addListener(ActionListener.wrap(result -> {
             if (result.metricAttributes().outcome() == SearchRecoveryWaitOutcome.RECOVERY_CANCELLED) {
-                recoveryCancelled.set(true);
+                onRecoveryCancelled.run();
             }
         }, e -> {
             assert false : e; // the wait is only ever completed with a result: a warming failure travels inside it

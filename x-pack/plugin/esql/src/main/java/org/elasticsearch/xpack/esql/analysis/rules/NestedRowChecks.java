@@ -64,15 +64,15 @@ public final class NestedRowChecks {
     }
 
     /**
-     * Whether {@code plan} or a plan that made its rows matches {@code test}. The rows of a join are those of its left side: its right
-     * side, such as an {@code IN} subquery or a lookup index, has rows of its own. Those of a merge are those of all its branches.
+     * Whether {@code plan} or a plan that made its rows matches {@code predicate}. The rows of a join are those of its left side: its
+     * right side, such as an {@code IN} subquery or a lookup index, has rows of its own. Those of a merge are those of all its branches.
      */
-    public static boolean anyAlongRows(LogicalPlan plan, Predicate<LogicalPlan> test) {
-        if (test.test(plan)) {
+    public static boolean anyMatchAlongRows(LogicalPlan plan, Predicate<LogicalPlan> predicate) {
+        if (predicate.test(plan)) {
             return true;
         }
         List<LogicalPlan> inputs = plan instanceof Join join ? List.of(join.left()) : plan.children();
-        return inputs.stream().anyMatch(input -> anyAlongRows(input, test));
+        return inputs.stream().anyMatch(input -> anyMatchAlongRows(input, predicate));
     }
 
     private static boolean containsAttribute(LogicalPlan plan, NameId id) {

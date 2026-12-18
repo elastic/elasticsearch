@@ -36,10 +36,9 @@ public interface PromqlPlan {
     PromqlDataType returnType();
 
     /**
-     * Translates this node into an ES|QL plan. {@code translation} carries what the enclosing node
-     * {@link TranslationContext#required() requires} of this node's labels and the shared services: recursion into the child
-     * under a requirement, and the aggregation and {@link TranslationContext#eval eval} helpers
-     * every node composes its result from. Each node owns its translation the way it owns its {@link #output()}.
+     * Translates this node into an ES|QL plan. {@code translation} carries the shared services: recursion into the child, the
+     * label container helpers, and the aggregation and {@link TranslationContext#eval eval} helpers every node composes its
+     * result from. Each node owns its translation the way it owns its {@link #output()}.
      */
     TranslationContext.IntermediateResult translate(TranslationContext translation);
 

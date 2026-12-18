@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.core.Strings;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -18,8 +17,6 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.junit.Before;
 
 import java.util.List;
-
-import static org.hamcrest.Matchers.containsString;
 
 public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -61,7 +58,6 @@ public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
      * ordered by its own value.
      */
     public void testInstantSortBelowValuePreservingStepsInjectsOrderBy() {
-        assumeTrue("sort below the top level requires the label container functions", containerFunctions());
         for (String query : List.of(
             "label_replace(sort(sum by (cluster) (network.bytes_in)), \"dst\", \"$1\", \"cluster\", \"(.*)\")",
             "sort(network.bytes_in) > 100",
@@ -74,7 +70,6 @@ public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
 
     /** Below a step that changes the values or the series, ordering by the result's value would not give the sort's order. */
     public void testInstantSortBelowOtherStepsDoesNotInjectOrderBy() {
-        assumeTrue("sort below the top level requires the label container functions", containerFunctions());
         for (String query : List.of(
             "abs(sort(network.bytes_in))",
             "sort(network.bytes_in) * 2",
@@ -88,21 +83,11 @@ public class PromqlPlanSortTests extends AbstractPromqlPlanOptimizerTests {
 
     /** Below a step that decides the order itself a sort passes its input through: the plan is the one without the sort. */
     public void testSortBelowTopLevelPlansAsItsInput() {
-        assumeTrue("sort below the top level requires the label container functions", containerFunctions());
         for (String function : List.of("sort", "sort_desc")) {
             for (String query : List.of("abs(%s)", "sum by (cluster) (%s)", "topk(1, %s)", "%s * 2")) {
                 String sorted = Strings.format(query, function + "(network.bytes_in)");
                 assertEquals(sorted, nodeNames(planInstant(Strings.format(query, "network.bytes_in"))), nodeNames(planInstant(sorted)));
             }
-        }
-    }
-
-    /** Where a node does not know the label container functions, a sort below the top level is rejected as before them. */
-    public void testSortBelowTopLevelIsRejectedWithoutContainerFunctions() {
-        assumeFalse("sort below the top level is accepted with the label container functions", containerFunctions());
-        for (String query : List.of("abs(sort(network.bytes_in))", "sum(sort_desc(network.bytes_in))", "sort(network.bytes_in) > 100")) {
-            var e = expectThrows(VerificationException.class, () -> planInstant(query));
-            assertThat(query, e.getMessage(), containsString("is only supported at the top-level at this time"));
         }
     }
 

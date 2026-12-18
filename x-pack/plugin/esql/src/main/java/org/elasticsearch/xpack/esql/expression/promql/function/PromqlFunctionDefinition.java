@@ -369,14 +369,6 @@ public final class PromqlFunctionDefinition {
         "Accepts additional {{es}} field types (for example `keyword`, `ip`, and `date`) and returns counter inputs "
             + "unchanged rather than rejecting or converting them.";
     /**
-     * Shared "Differences from Prometheus" fragment for the histogram functions that estimate from buckets
-     * ({@code histogram_quantile}, {@code histogram_fraction}).
-     */
-    public static final String HISTOGRAM_OVER_SELECTION_NOT_SUPPORTED_YET =
-        "{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` An argument computed by `topk`, `bottomk`, `limitk`, "
-            + "`limit_ratio`, or `without(...)`, such as `histogram_quantile(0.9, topk(5, a))`, isn't supported yet. Aggregate with "
-            + "`by(...)` first, such as `histogram_quantile(0.9, topk(5, sum by (job, le) (a)))`.";
-    /**
      * Shared "Differences from Prometheus" note for the native-histogram component functions ({@code histogram_count},
      * {@code histogram_sum}, {@code histogram_avg}).
      */

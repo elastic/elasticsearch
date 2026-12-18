@@ -165,9 +165,7 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
      * {@link #translate} so a new family cannot inherit this lowering by accident.
      */
     protected final IntermediateResult translateValueFunction(TranslationContext context) {
-        IntermediateResult child = dropsMetricName()
-            ? context.withoutMetricName(context.withoutMetricName().translate(child()))
-            : context.translate(child());
+        IntermediateResult child = dropsMetricName() ? context.withoutMetricName(context.translate(child())) : context.translate(child());
         if (child.kind().constant) {
             return child;
         }

@@ -341,6 +341,33 @@ public class QueryFetchClientTests extends ComputeTestCase {
         assertThat(freed, contains(lastRead.contextId()));
     }
 
+    /**
+     * The documents of a query that reads a snapshot name the snapshot's readers, which the snapshot frees once the query
+     * ends. So the requests don't ask the nodes to free them, and the ends of the input and of the fetch free nothing.
+     */
+    public void testTheReadersOfTheQuerySnapshotAreNeverFreed() {
+        assertTrue("an execution with fetch contexts frees them", client((t, r, p, l) -> {}).freeAfterFetch());
+        FetchResponse response = new FetchResponse(List.of(), FETCH_DRIVERS, 0, 0);
+        try {
+            QueryFetchClient client = new QueryFetchClient(
+                (target, request, parentTask, listener) -> listener.onResponse(response),
+                threadContext,
+                () -> DiscoveryNodes.builder().add(NODE).build(),
+                new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, QueryFetchContexts.QUERY_SNAPSHOT),
+                new OriginalIndices(new String[] { "logs-*" }, SearchRequest.DEFAULT_INDICES_OPTIONS)
+            );
+            assertFalse(client.freeAfterFetch());
+
+            client.fetch(NODE, List.of(SHARD), List.of(), ActionListener.noop());
+            client.inputEnded(Set.of(SHARD.contextId()));
+            client.fetchEnded();
+
+            assertThat(freed, empty());
+        } finally {
+            response.decRef();
+        }
+    }
+
     private static FetchRequest.ShardDocs freedAfterFetch(FetchRequest.ShardDocs shard) {
         return new FetchRequest.ShardDocs(shard.shardId(), shard.contextId(), true, shard.segments(), shard.docs());
     }

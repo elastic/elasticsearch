@@ -12,6 +12,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.CsvSpecReader.CsvTestCase;
 import org.elasticsearch.xpack.esql.CsvTestUtils;
+import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
 import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase;
 import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.RequestObjectBuilder;
 
@@ -77,25 +78,28 @@ public abstract class AbstractEsqlSpecExemplarsSmokeIT extends AbstractEsqlSpecI
         super(fileName, groupName, testName, lineNumber, testCase, instructions);
     }
 
+    /**
+     * Keeps the metrics queries the exemplars setting can run on. Hides {@link EsqlSpecTestCase#readScriptSpec(String)}.
+     */
+    protected static List<Object[]> readScriptSpec(String specFile) throws Exception {
+        return readScriptSpec(
+            specFile,
+            testCase -> isMetricsQuery(testCase.query)
+                // Tests of the exemplars setting itself run as they are.
+                && testCase.requiredCapabilities.contains(EXEMPLARS_SETTING_RELEASE.capabilityName()) == false
+                // Dataset-backed specs are covered by the external-source suites.
+                && testCase.datasetSources.isEmpty()
+                // The redirect to the exemplars fixture doesn't see a PROMQL index passed as a query parameter.
+                && testCase.hasPromqlIndexParam() == false
+        );
+    }
+
     @Override
     protected void shouldSkipTest(String testName) throws IOException {
         super.shouldSkipTest(testName);
         CsvTestUtils.assumeTrueLogging(
             "Cluster needs to support the exemplars setting",
             hasCapabilities(adminClient(), List.of(EXEMPLARS_SETTING_RELEASE.capabilityName()))
-        );
-        CsvTestUtils.assumeFalseLogging(
-            "Tests of the exemplars setting itself run as they are",
-            testCase.requiredCapabilities.contains(EXEMPLARS_SETTING_RELEASE.capabilityName())
-        );
-        CsvTestUtils.assumeFalseLogging(
-            "dataset-backed spec; covered by the external-source suites",
-            testCase.datasetSources.isEmpty() == false
-        );
-        CsvTestUtils.assumeTrueLogging("Only TS ... | STATS and PROMQL queries aggregate metrics", isMetricsQuery(testCase.query));
-        CsvTestUtils.assumeFalseLogging(
-            "The redirect to the exemplars fixture doesn't see a PROMQL index passed as a query parameter",
-            testCase.hasPromqlIndexParam()
         );
     }
 

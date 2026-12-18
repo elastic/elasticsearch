@@ -9,7 +9,9 @@
 
 package org.elasticsearch.test;
 
+import org.elasticsearch.core.Assertions;
 import org.elasticsearch.transport.LeakTracker;
+import org.junit.Before;
 
 import java.io.IOException;
 import java.util.List;
@@ -19,6 +21,11 @@ import static org.hamcrest.Matchers.instanceOf;
 
 /** Covers how suite teardown reports leaks alongside failures from deferred resource cleanup. */
 public class ESTestCaseSuiteLeakTests extends ESTestCase {
+
+    @Before
+    public void onlyRunWhenAssertionsAreEnabled() {
+        assumeTrue("Leak tracking requires assertions", Assertions.ENABLED);
+    }
 
     public void testSuiteLeakIsReportedEvenIfCleanupFails() {
         var window = LeakTracker.newSuiteWindow();

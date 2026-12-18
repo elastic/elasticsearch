@@ -181,11 +181,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFailedDeploymentStats
   issue: https://github.com/elastic/elasticsearch/issues/157341
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -438,3 +433,23 @@ tests:
   - :qa:mixed-cluster:v9.5.9#yamlRestTest
   method: test {yaml=search/380_sort_segments_on_timestamp/Test that index segments are NOT sorted on timestamp field when @timestamp field is dynamically added}
   issue: https://github.com/elastic/elasticsearch/issues/170512
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testFlushesDeprecationsOnceTemplateAndPolicyExist
+  issue: https://github.com/elastic/elasticsearch/issues/170735
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testCloseDoesNotWaitWhenFlushNeverEnabled
+  issue: https://github.com/elastic/elasticsearch/issues/170931
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testCloseDoesNotWaitForBatchPendingAtStop
+  issue: https://github.com/elastic/elasticsearch/issues/170733
+- class: org.elasticsearch.index.codec.vectors.es818.ES818HnswBinaryQuantizedVectorsFormatTests
+  tasks:
+  - :server:test
+  method: testRandomWithUpdatesAndGraph
+  issue: https://github.com/elastic/elasticsearch/issues/160380

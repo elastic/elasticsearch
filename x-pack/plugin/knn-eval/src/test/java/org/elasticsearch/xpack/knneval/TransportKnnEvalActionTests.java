@@ -815,6 +815,46 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         assertEquals(new TaskId(clusterService.localNode().getId(), task.getId()), client.searchParentTask);
     }
 
+    /** Cancelling the task fails its in-flight child search; the caller sees the cancellation, not a wrapped search failure. */
+    public void testCancellationDuringASearchReportsTheCancellation() {
+        RecordingClient client = new RecordingClient();
+        TransportService transportService = MockUtils.setupTransportServiceWithThreadpoolExecutor();
+        TransportKnnEvalAction action = new TransportKnnEvalAction(
+            ActionFilters.EMPTY,
+            client,
+            transportService,
+            clusterService(true),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+            TestIndexNameExpressionResolver.newInstance()
+        );
+        KnnEvalRequest request = new KnnEvalRequest(
+            specWithBaseline(new KnnEvalSettings(20.0f, null, null, false)),
+            new String[] { "index" }
+        );
+        CancellableTask task = (CancellableTask) request.createTask(
+            1L,
+            "transport",
+            KnnEvalPlugin.KNN_EVAL_ACTION.name(),
+            TaskId.EMPTY_TASK_ID,
+            Map.of()
+        );
+        client.onEvaluationSearch = () -> TaskCancelHelper.cancel(task, "test");
+        client.searchFailure = new SearchPhaseExecutionException(
+            "fetch",
+            "all shards failed",
+            new ShardSearchFailure[] { new ShardSearchFailure(new TaskCancelledException("cancelled")) }
+        );
+        PlainActionFuture<KnnEvalResponse> future = new PlainActionFuture<>();
+
+        action.doExecute(task, request, future);
+
+        TaskCancelledException e = expectThrows(TaskCancelledException.class, () -> future.actionGet(TEST_REQUEST_TIMEOUT));
+        assertThat(e.getMessage(), containsString("task cancelled [test]"));
+        assertEquals(1, client.evaluationSearchesAttempted);
+        assertEquals(0, client.candidateSearches);
+        assertTrue(client.pointInTimeClosed);
+    }
+
     private static KnnEvalSpec specWithBaseline(KnnEvalSettings baseline) {
         return new KnnEvalSpec(
             "emb",
@@ -1121,6 +1161,8 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         private int baselineSearchesRemaining = 1;
         private int candidateSearches;
         private int evaluationSearchesAttempted;
+        /** Runs as each evaluation search arrives, before it is answered. */
+        private Runnable onEvaluationSearch = () -> {};
 
         /** Consecutive searches sharing a settings entry, collapsed to one per pass. */
         private List<Pass> passes() {
@@ -1228,6 +1270,7 @@ public class TransportKnnEvalActionTests extends ESTestCase {
         private void evaluationSearch(SearchRequest request, ActionListener<SearchResponse> listener) {
             evaluationSearchesAttempted++;
             searchParentTask = request.getParentTask();
+            onEvaluationSearch.run();
             if (failSearch || searchFailure != null) {
                 listener.onFailure(searchFailure == null ? new ElasticsearchException("search rejected") : searchFailure);
                 return;

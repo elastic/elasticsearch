@@ -159,7 +159,6 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("not possible to tell which objects are missing"));
     }
 
-    /** The object of a dotted key that is left in {@code _source} is where the vector goes: there is one nested document and no gap. */
     /** The document of a dotted key keeps no object of its own in {@code _source}, which used to fail with a null pointer. */
     public void testVectorInObjectOfDottedKeyFailsClearly() {
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> {

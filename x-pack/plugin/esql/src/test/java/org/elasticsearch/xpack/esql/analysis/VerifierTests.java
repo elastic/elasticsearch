@@ -2555,6 +2555,69 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    private static final String FUSED = "from test metadata _id, _index, _score "
+        + "| eval t = to_text(concat(title, body)) "
+        + "| fork (where title : \"a\" | limit 10) (where body : \"b\" | limit 10) "
+        + "| fuse ";
+
+    public void testRuntimeSearchRejectedAfterFuse() {
+        // a mapped text field
+        checkSearchRejectedAfterFuse("| where match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where title : \"data\"", "[:] operator");
+        checkSearchRejectedAfterFuse("| where match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        checkSearchRejectedAfterFuse("| where knn(vector, [1, 2, 3])", "[KNN] function");
+        // a keyword field
+        checkSearchRejectedAfterFuse("| where match(tags, \"data\")", "[MATCH] function");
+        // a column computed before FUSE
+        checkSearchRejectedAfterFuse("| where match(t, \"data\")", "[MATCH] function");
+        // a column computed after FUSE: the rule goes by position, not by the column searched
+        checkSearchRejectedAfterFuse("| eval t2 = to_text(concat(title, \"\")) | where match(t2, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| eval v = to_dense_vector([1, 2, 3]) | where knn(v, [1, 2, 3]) | limit 5", "[KNN] function");
+        // other commands between FUSE and the search
+        checkSearchRejectedAfterFuse("| keep title | sort title | limit 5 | where match(title, \"data\")", "[MATCH] function");
+        // combined with other conditions
+        checkSearchRejectedAfterFuse("| where id > 1 and match(title, \"data\")", "[MATCH] function");
+        checkSearchRejectedAfterFuse("| where tags == \"x\" or not match_phrase(title, \"data\")", "[MATCH_PHRASE] function");
+        // in the filter of an aggregate function
+        checkSearchRejectedAfterFuse("| stats c = count(*) where match(title, \"data\")", "[MATCH] function");
+    }
+
+    public void testRuntimeSearchRejectedAfterFuseInSubquery() {
+        fullText().error(
+            "from (" + FUSED + ") | where match(title, \"data\")",
+            containsString("[MATCH] function cannot be used after FUSE")
+        );
+    }
+
+    public void testFunctionsWithoutRuntimeSearchRejectedAfterFuse() {
+        checkSearchRejectedAfterFuse("| where qstr(\"title: data\")", "[QSTR] function");
+        checkSearchRejectedAfterFuse("| where kql(\"title: data\")", "[KQL] function");
+        checkSearchRejectedAfterFuse("| eval s = score(match(title, \"data\"))", "[SCORE] function");
+    }
+
+    private void checkSearchRejectedAfterFuse(String commandsAfterFuse, String function) {
+        fullText().error(FUSED + commandsAfterFuse, containsString(function + " cannot be used after FUSE"));
+    }
+
+    public void testSearchAllowedBeforeFuse() {
+        fullText().query(FUSED);
+        fullText().query(FUSED + "| where title like \"*data*\"");
+        // the FUSE is in a subquery of its own, so the rows searched do not come from it
+        fullText().query(
+            "from test | eval t = to_text(concat(title, body)) "
+                + "| where id in ("
+                + FUSED
+                + "| keep id) "
+                + "| limit 10 "
+                + "| where match(t, \"data\")"
+        );
+    }
+
+    public void testHighlightAllowedAfterFuse() {
+        supportsHighlight(fullText()).query(FUSED + "| highlight \"data\" on title");
+        supportsHighlight(fullText()).query(FUSED + "| highlight match(title, \"data\") on title");
+    }
+
     public void testNonFieldBasedFullTextFunctionsNotAllowedAfterCommands() throws Exception {
         checkNonFieldBasedFullTextFunctionsNotAllowedAfterCommands("QSTR", "qstr(\"field_name: Meditation\")");
         checkNonFieldBasedFullTextFunctionsNotAllowedAfterCommands("KQL", "kql(\"field_name: Meditation\")");

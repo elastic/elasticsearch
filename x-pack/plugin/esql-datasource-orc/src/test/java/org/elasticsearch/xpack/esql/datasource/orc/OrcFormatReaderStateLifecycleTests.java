@@ -72,6 +72,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withPushedFilter", WitherLifecycle.CREATES_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withNestedFilters", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDynamicThreshold", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredDateFormats", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.CREATES_COPY),
@@ -229,6 +230,7 @@ public class OrcFormatReaderStateLifecycleTests extends ESTestCase {
             case "withPushedFilter" -> new Object[] { new OrcPushedExpressions(List.of()) };
             case "withExpansion" -> new Object[] { List.of() };
             case "withPruningConditions" -> new Object[] { List.of() };
+            case "withNestedFilters" -> new Object[] { List.of() };
             // null is accepted by withDynamicThreshold and always produces a copy (no identity shortcut).
             case "withDynamicThreshold" -> new Object[] { null };
             case "withDeclaredDateFormats" -> new Object[] { Map.of("x", "yyyy-MM-dd") };

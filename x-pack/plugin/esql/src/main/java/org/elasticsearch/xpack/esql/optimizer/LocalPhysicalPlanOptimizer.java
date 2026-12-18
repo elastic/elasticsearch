@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushFiltersTo
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushLimitToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushMinMaxStatsToLocalSource;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedAnyToExternalSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushNestedPredicateToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushSampleToSource;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToExternalSource;
@@ -140,6 +141,9 @@ public class LocalPhysicalPlanOptimizer extends ParameterizedRuleExecutor<Physic
             new InjectRowPositionForRecordRef()
         );
 
-        return List.of(pushdown, substitutionRules, fieldExtraction);
+        // A dataset's NESTED_ANY moves into its scan last. Every earlier rule sees an ordinary filter over the scan.
+        var datasetNestedFilter = new Batch<>("Filter in the dataset scan", Limiter.ONCE, new PushNestedAnyToExternalSource());
+
+        return List.of(pushdown, substitutionRules, fieldExtraction, datasetNestedFilter);
     }
 }

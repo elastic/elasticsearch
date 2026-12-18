@@ -65,6 +65,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
@@ -72,6 +73,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
@@ -830,6 +832,40 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
     public void testCountDoesNotFoldOnComputedDataColumnFilter() {
         ExternalSourceExec ext = externalSourceWithSplits(Map.of(), buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L));
         assertComputedFilterNotFolded(ext, alias("computed_age", new Abs(Source.EMPTY, AGE)));
+    }
+
+    /** A NESTED_ANY waits in the filter until a later rule moves it into the scan, and file statistics cannot answer it. */
+    public void testCountDoesNotFoldThroughANestedAny() {
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L));
+        var agg = aggregateExec(new FilterExec(Source.EMPTY, ext, nestedAny()), countStarAlias());
+
+        as(applyRule(agg), AggregateExec.class);
+    }
+
+    public void testCountDoesNotFoldWhenANestedAnySitsBesideARecheckComparison() {
+        SplitStats split1 = buildSplitStatsWithMinMax("age", 30L, 50L, 500L, 0L);
+        SplitStats split2 = buildSplitStatsWithMinMax("age", 60L, 80L, 500L, 0L);
+        Expression comparison = greaterThanOf(AGE, of(20));
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), split1, split2).withPushedFilterAndExpressions(
+            "opaque-recheck",
+            List.of(comparison)
+        );
+        var agg = aggregateExec(new FilterExec(Source.EMPTY, ext, new And(Source.EMPTY, comparison, nestedAny())), countStarAlias());
+
+        as(applyRule(agg), AggregateExec.class);
+    }
+
+    private static Expression nestedAny() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        return new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            null,
+            TEST_CFG
+        );
     }
 
     public void testCountFoldsThroughRecheckPushedComparison() {

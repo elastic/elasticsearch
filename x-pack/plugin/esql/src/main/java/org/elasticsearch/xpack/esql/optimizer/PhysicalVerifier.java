@@ -12,15 +12,19 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -81,6 +85,10 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
             }
         });
 
+        if (isLocal) {
+            checkNestedAnyOverDatasetIsInTheScan(optimizedPlan, failures);
+        }
+
         if (isLocal == false) {
             checkDocumentsLeaveTheirNodeOnlyForAFetch(optimizedPlan, failures);
             checkFetchesReadDocumentsThatLeftTheirNode(optimizedPlan, failures);
@@ -88,6 +96,28 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                 failures.add(fail(optimizedPlan, "document identity [_doc] cannot be returned, found {}", optimizedPlan.output()));
             }
         }
+    }
+
+    /**
+     * A dataset runs a {@code NESTED_ANY} only in its scan, where a reader drops the file rows it rejects. One that is left in
+     * any node, such as an {@code EVAL}, a filter the scan could not take or a node above a join, has nothing to evaluate it.
+     * An index's predicate is not checked here: an index evaluates its own.
+     */
+    private static void checkNestedAnyOverDatasetIsInTheScan(PhysicalPlan plan, Failures failures) {
+        plan.forEachDown(
+            node -> node.forEachExpression(
+                DatasetNestedPredicate.class,
+                predicate -> failures.add(
+                    fail(predicate, "NESTED_ANY over [{}] cannot be pushed to the [{}] source", predicate.path(), sourceTypeBelow(node))
+                )
+            )
+        );
+    }
+
+    private static String sourceTypeBelow(PhysicalPlan node) {
+        List<ExternalSourceExec> scans = new ArrayList<>();
+        node.forEachDown(ExternalSourceExec.class, scans::add);
+        return scans.isEmpty() ? "dataset" : scans.getFirst().sourceType();
     }
 
     /**

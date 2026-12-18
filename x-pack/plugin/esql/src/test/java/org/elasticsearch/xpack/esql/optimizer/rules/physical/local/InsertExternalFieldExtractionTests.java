@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
@@ -33,6 +34,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalFieldExtractExec;
@@ -303,6 +306,32 @@ public class InsertExternalFieldExtractionTests extends ESTestCase {
         ExternalSourceExec narrowed = (ExternalSourceExec) rewrittenFilter.child();
         List<String> narrowedNames = narrowed.output().stream().map(Attribute::name).toList();
         assertEquals(List.of("id", "a", ColumnExtractor.ROW_POSITION_COLUMN), narrowedNames);
+    }
+
+    /**
+     * A NESTED_ANY waits in the filter until a later rule moves it into the scan. It reads elements of a list, not columns of the
+     * scan, so no scan column has to stay eager for it.
+     */
+    public void testNestedAnyInTheFilterKeepsNoColumnEager() {
+        List<Attribute> schema = sixColumnSchema();
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        NestedPredicate nested = new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            null,
+            EsqlTestUtils.TEST_CFG
+        );
+        FilterExec filter = new FilterExec(Source.EMPTY, parquetSource(schema, null), nested);
+        TopNExec topN = topN(schema.get(0), 100, filter);
+
+        ExternalFieldExtractExec extract = (ExternalFieldExtractExec) applyRule(topN, columnExtractorAwareRegistry());
+
+        assertEquals(List.of("a", "b", "c", "d", "e"), extract.attributesToExtract().stream().map(Attribute::name).toList());
+        FilterExec rewrittenFilter = (FilterExec) ((TopNExec) extract.child()).child();
+        assertSame(nested, rewrittenFilter.condition());
     }
 
     public void testNoOpWhenRowPositionNameAlreadyUsed() {

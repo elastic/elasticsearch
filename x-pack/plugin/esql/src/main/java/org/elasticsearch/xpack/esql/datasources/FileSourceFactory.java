@@ -688,6 +688,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 if (expands) {
                     format = format.withExpansion(context.expandedColumns());
                 }
+                // Set on the base reader, so every per-file reader the operator factory derives from it keeps the filters.
+                if (context.nestedFilters().isEmpty() == false) {
+                    format = format.withNestedFilters(context.nestedFilters());
+                }
                 ErrorPolicy errorPolicy = resolveErrorPolicy(config, format);
 
                 Map<String, Object> partitionValues = Map.of();

@@ -14,7 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 
@@ -28,13 +28,11 @@ import java.util.Set;
  * rows with none when negated. The meaning of {@code NESTED_ANY} stays in the engine, so {@link #translate} says how much of the
  * predicate this filter covers, as the translation to a nested query does for an index.
  *
- * @param path the list, as a dotted path from the root of the file
- * @param fields the element fields the conjuncts read, each by its path inside the element
+ * @param fields the element fields the conjuncts read
  * @param conjuncts the child conjuncts the reader takes, over the attributes of {@code fields}
  * @param negated whether the rows kept are those with no matching element, and no unknown one
  */
-record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conjuncts, boolean negated) {
-    record Field(String path, Attribute attribute) {}
+record ParquetNestedQuery(List<Attribute> fields, List<Expression> conjuncts, boolean negated) {
 
     /** The filter is {@code null} when the pushability is {@link Pushability#NO}. */
     record Translation(Pushability pushability, ParquetNestedQuery filter) {
@@ -50,7 +48,7 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
      * is final only when the predicate is never null, as {@code PushNestedPredicateToSource} does for an index, because the
      * reader cannot tell a row with no match from a row with an unknown one.
      */
-    static Translation translate(NestedPredicate predicate, boolean negated) {
+    static Translation translate(DatasetNestedPredicate predicate, boolean negated) {
         List<Attribute> inputs = predicate.inputs();
         if (inputs.size() != predicate.relativePaths().size()) {
             return Translation.NO;
@@ -85,14 +83,14 @@ record ParquetNestedQuery(String path, List<Field> fields, List<Expression> conj
         if (negated && complete == false) {
             return Translation.NO;
         }
-        List<Field> fields = new ArrayList<>();
-        for (int i = 0; i < inputs.size(); i++) {
-            if (read.contains(inputs.get(i).id())) {
-                fields.add(new Field(predicate.relativePaths().get(i), inputs.get(i)));
+        List<Attribute> fields = new ArrayList<>();
+        for (Attribute input : inputs) {
+            if (read.contains(input.id())) {
+                fields.add(input);
             }
         }
         boolean answered = complete && (negated == false || predicate.nullable() == Nullability.FALSE);
         Pushability pushability = answered ? Pushability.YES : Pushability.RECHECK;
-        return new Translation(pushability, new ParquetNestedQuery(predicate.path(), List.copyOf(fields), List.copyOf(taken), negated));
+        return new Translation(pushability, new ParquetNestedQuery(List.copyOf(fields), List.copyOf(taken), negated));
     }
 }

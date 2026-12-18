@@ -24,6 +24,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -47,6 +48,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -62,6 +64,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.io.InputStream;
@@ -538,6 +542,70 @@ public class FileSourceFactoryTests extends ESTestCase {
         assertEquals(1, captured.get().size());
     }
 
+    /** The filters go to the base reader, so every per-file reader derived from it applies them. */
+    public void testNestedFiltersReachTheReader() {
+        AtomicReference<List<NestedFilter>> captured = new AtomicReference<>();
+        FileSourceFactory factory = factoryWith(new StubFormatReader("test-parquet", ".parquet", null, null, captured));
+        NestedFilter filter = nestedFilter();
+
+        factory.operatorFactory().create(contextWith(List.of(filter)));
+
+        assertEquals(List.of(filter), captured.get());
+    }
+
+    public void testScanWithoutNestedFiltersNeverAsksTheReaderToFilter() {
+        AtomicReference<List<NestedFilter>> captured = new AtomicReference<>();
+        FileSourceFactory factory = factoryWith(new StubFormatReader("test-parquet", ".parquet", null, null, captured));
+
+        factory.operatorFactory().create(contextWith(List.of()));
+
+        assertNull(captured.get());
+    }
+
+    /** A reader that ignores a filter would return the rows it rejects, so the default hook refuses. */
+    public void testReaderThatCannotFilterRefusesTheScan() {
+        FileSourceFactory factory = factoryWith(new StubFormatReader("test-parquet", ".parquet"));
+
+        UnsupportedOperationException e = expectThrows(
+            UnsupportedOperationException.class,
+            () -> factory.operatorFactory().create(contextWith(List.of(nestedFilter())))
+        );
+
+        assertEquals("format [test-parquet] cannot filter by NESTED_ANY over [answers]", e.getMessage());
+    }
+
+    private static FileSourceFactory factoryWith(FormatReader reader) {
+        FormatReaderRegistry formats = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formats.registerLazy("test-parquet", (s, bf) -> reader, Settings.EMPTY, null);
+        formats.registerExtension(".parquet", "test-parquet");
+        StorageProviderRegistry storages = new StorageProviderRegistry(Settings.EMPTY);
+        storages.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+        return new FileSourceFactory(storages, formats, new DecompressionCodecRegistry(), Settings.EMPTY);
+    }
+
+    private static SourceOperatorContext contextWith(List<NestedFilter> nestedFilters) {
+        return SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/data.parquet"))
+            .attributes(List.of(field("id", DataType.INTEGER)))
+            .nestedFilters(nestedFilters)
+            .executor(Runnable::run)
+            .build();
+    }
+
+    private static NestedFilter nestedFilter() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        DatasetNestedPredicate predicate = DatasetNestedPredicates.of(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            EsqlTestUtils.TEST_CFG
+        );
+        return NestedFilter.of(predicate, false);
+    }
+
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
@@ -570,6 +638,8 @@ public class FileSourceFactoryTests extends ESTestCase {
         private final AtomicReference<FormatReadContext> captured;
         @Nullable
         private final AtomicReference<List<Expression>> capturedPruning;
+        @Nullable
+        private final AtomicReference<List<NestedFilter>> capturedNested;
 
         StubFormatReader(String formatName, String extension) {
             this(formatName, extension, null, null);
@@ -585,10 +655,30 @@ public class FileSourceFactoryTests extends ESTestCase {
             @Nullable AtomicReference<FormatReadContext> captured,
             @Nullable AtomicReference<List<Expression>> capturedPruning
         ) {
+            this(formatName, extension, captured, capturedPruning, null);
+        }
+
+        StubFormatReader(
+            String formatName,
+            String extension,
+            @Nullable AtomicReference<FormatReadContext> captured,
+            @Nullable AtomicReference<List<Expression>> capturedPruning,
+            @Nullable AtomicReference<List<NestedFilter>> capturedNested
+        ) {
             this.formatName = formatName;
             this.extensions = List.of(extension);
             this.captured = captured;
             this.capturedPruning = capturedPruning;
+            this.capturedNested = capturedNested;
+        }
+
+        @Override
+        public FormatReader withNestedFilters(List<NestedFilter> filters) {
+            if (capturedNested == null) {
+                return NoConfigFormatReader.super.withNestedFilters(filters);
+            }
+            capturedNested.set(filters);
+            return this;
         }
 
         @Override

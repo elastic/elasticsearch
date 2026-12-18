@@ -76,7 +76,8 @@ public record SourceOperatorContext(
     TransportVersion minTransportVersion,
     @Nullable TaskId queryId,
     List<Expression> pruningConditions,
-    List<DatasetField> expandedColumns
+    List<DatasetField> expandedColumns,
+    List<NestedFilter> nestedFilters
 ) {
     /**
      * Datasources-side fallback for {@code external_max_concurrent_open_segments} when the planner did not
@@ -100,6 +101,7 @@ public record SourceOperatorContext(
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
         pruningConditions = pruningConditions != null ? List.copyOf(pruningConditions) : List.of();
         expandedColumns = expandedColumns != null ? List.copyOf(expandedColumns) : List.of();
+        nestedFilters = nestedFilters != null ? List.copyOf(nestedFilters) : List.of();
 
         if (batchSize <= 0) {
             throw new IllegalArgumentException("batchSize must be positive, got: " + batchSize);
@@ -165,6 +167,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -212,6 +215,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -258,6 +262,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -301,6 +306,7 @@ public record SourceOperatorContext(
             DeclaredReadSpec.NONE,
             TransportVersion.current(),
             null,
+            List.of(),
             List.of(),
             List.of()
         );
@@ -346,6 +352,7 @@ public record SourceOperatorContext(
         private TaskId queryId;
         private List<Expression> pruningConditions;
         private List<DatasetField> expandedColumns;
+        private List<NestedFilter> nestedFilters;
 
         public Builder sourceType(String sourceType) {
             this.sourceType = sourceType;
@@ -536,6 +543,15 @@ public record SourceOperatorContext(
             return this;
         }
 
+        /**
+         * The {@code NESTED_ANY} filters the reader applies to file rows. Empty when the scan has none. The file source hands
+         * them to {@link FormatReader#withNestedFilters}.
+         */
+        public Builder nestedFilters(List<NestedFilter> nestedFilters) {
+            this.nestedFilters = nestedFilters;
+            return this;
+        }
+
         public SourceOperatorContext build() {
             return new SourceOperatorContext(
                 sourceType,
@@ -567,7 +583,8 @@ public record SourceOperatorContext(
                 minTransportVersion,
                 queryId,
                 pruningConditions,
-                expandedColumns
+                expandedColumns,
+                nestedFilters
             );
         }
     }

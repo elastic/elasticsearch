@@ -10,10 +10,12 @@ package org.elasticsearch.xpack.esql.plan.physical;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -21,6 +23,10 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -92,6 +98,109 @@ public class ExternalSourceExecTests extends ESTestCase {
         );
         ExternalSourceExec narrowed = original.withAttributes(List.of());
         assertEquals(List.of(), narrowed.output());
+    }
+
+    public void testNestedFiltersSurviveTheCopiesOfTheScan() {
+        FieldAttribute id = field("id", DataType.LONG);
+        ExternalSourceExec original = scan(id).withNestedFilters(List.of(nestedFilter()));
+
+        assertEquals(original.nestedFilters(), original.withAttributes(List.of(id)).nestedFilters());
+        assertEquals(original.nestedFilters(), original.withPushedLimit(5).nestedFilters());
+        assertEquals(original.nestedFilters(), original.withDeferredExtraction().nestedFilters());
+        assertEquals(original.nestedFilters(), original.withPruningConditions(List.of()).nestedFilters());
+        assertEquals(original.nestedFilters(), original.withListingContinuation(null).nestedFilters());
+        assertEquals(original.nestedFilters(), ((ExternalSourceExec) original.estimateRowSize(rowSizeState())).nestedFilters());
+    }
+
+    public void testNestedFiltersSurviveARewriteOfTheScansAttributes() {
+        FieldAttribute id = field("id", DataType.LONG);
+        ExternalSourceExec original = scan(id).withNestedFilters(List.of(nestedFilter()));
+
+        ExternalSourceExec rewritten = (ExternalSourceExec) original.transformExpressionsOnly(
+            Attribute.class,
+            a -> a.withName("x" + a.name())
+        );
+
+        assertEquals("xid", rewritten.output().getFirst().name());
+        assertEquals(original.nestedFilters(), rewritten.nestedFilters());
+    }
+
+    public void testNestedFiltersTakePartInEquality() {
+        FieldAttribute id = field("id", DataType.LONG);
+        NestedFilter filter = nestedFilter();
+
+        assertNotEquals(scan(id), scan(id).withNestedFilters(List.of(filter)));
+        assertEquals(scan(id).withNestedFilters(List.of(filter)), scan(id).withNestedFilters(List.of(filter)));
+        assertEquals(scan(id).withNestedFilters(List.of(filter)).hashCode(), scan(id).withNestedFilters(List.of(filter)).hashCode());
+    }
+
+    public void testNodeStringNamesTheListOfANestedFilter() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilter()));
+
+        assertTrue(scan.toString(), scan.toString().contains("[nested=answers]"));
+    }
+
+    public void testNodeStringNamesTheFullPathOfANestedList() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilterBelowItems()));
+
+        assertTrue(scan.toString(), scan.toString().contains("[nested=items.shipments]"));
+    }
+
+    public void testRefusalToSendANestedFilterNamesTheFullPathOfItsList() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilterBelowItems()));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.writeTo(new BytesStreamOutput()));
+
+        assertEquals("a scan that filters by NESTED_ANY over [items.shipments] cannot be sent to another node", e.getMessage());
+    }
+
+    /** The wire format has no slot for the filters, and a receiving node would read every row. */
+    public void testScanWithANestedFilterCannotBeSentToAnotherNode() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilter()));
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> scan.writeTo(new BytesStreamOutput()));
+
+        assertEquals("a scan that filters by NESTED_ANY over [answers] cannot be sent to another node", e.getMessage());
+    }
+
+    private static ExternalSourceExec scan(Attribute... output) {
+        return new ExternalSourceExec(Source.EMPTY, "file:///x.parquet", "parquet", List.of(output), Map.of(), Map.of(), null, 10);
+    }
+
+    private static NestedFilter nestedFilterBelowItems() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "items.shipments.ttl", DataType.LONG);
+        DatasetField shipments = DatasetField.list(
+            "shipments",
+            true,
+            DatasetField.struct(DatasetField.ELEMENT_NAME, true, Map.of("ttl", DatasetField.value("ttl", DataType.LONG, true)))
+        );
+        DatasetNestedPredicate predicate = new DatasetNestedPredicate(
+            Source.EMPTY,
+            "items.shipments",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            shipments,
+            EsqlTestUtils.TEST_CFG
+        );
+        return NestedFilter.of(predicate, false);
+    }
+
+    private static NestedFilter nestedFilter() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        DatasetNestedPredicate predicate = DatasetNestedPredicates.of(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            EsqlTestUtils.TEST_CFG
+        );
+        return NestedFilter.of(predicate, false);
+    }
+
+    private static EstimatesRowSize.State rowSizeState() {
+        return new EstimatesRowSize.State();
     }
 
     public void testNodePropertiesOmitsSecretsSecureStringPath() {
@@ -171,7 +280,14 @@ public class ExternalSourceExecTests extends ESTestCase {
         copies.put("withEstimatedRowSize", e -> e.withEstimatedRowSize(99));
         copies.put("withPruningConditions", e -> e.withPruningConditions(List.of(Literal.TRUE)));
         copies.put("withExpandedColumns", e -> e.withExpandedColumns(e.expandedColumns()));
+        copies.put("withNestedFilters", e -> e.withNestedFilters(e.nestedFilters()));
         return copies;
+    }
+
+    /** Every copy keeps the NESTED_ANY filters. A copy that lost them would return the rows the query excludes. */
+    public void testEveryCopyKeepsTheNestedFilters() {
+        ExternalSourceExec scan = scan(field("id", DataType.LONG)).withNestedFilters(List.of(nestedFilter()));
+        copies().forEach((name, copy) -> assertEquals(name, scan.nestedFilters(), copy.apply(scan).nestedFilters()));
     }
 
     /** Every copy keeps the columns to expand. A copy that lost them would read one row per file row. */

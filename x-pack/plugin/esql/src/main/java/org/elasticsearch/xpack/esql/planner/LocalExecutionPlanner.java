@@ -176,6 +176,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
@@ -2763,7 +2764,8 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        // Only that factory hands the columns to expand to its reader. Any other would read one row per source row.
+        // Only that factory hands the columns to expand and the filters to its reader. Any other would read one row per source row
+        // and return the rows the filters exclude.
         if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
             if (externalSource.datasetName() != null) {
                 throw new IllegalArgumentException(
@@ -2781,6 +2783,14 @@ public class LocalExecutionPlanner {
                         + externalSource.sourceType()
                         + "] cannot expand "
                         + externalSource.expandedColumns().stream().map(DatasetField::name).toList()
+                );
+            }
+            if (externalSource.nestedFilters().isEmpty() == false) {
+                throw new IllegalStateException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot filter by NESTED_ANY over "
+                        + externalSource.nestedFilters().stream().map(NestedFilter::path).toList()
                 );
             }
         }
@@ -2876,6 +2886,7 @@ public class LocalExecutionPlanner {
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
             .expandedColumns(externalSource.expandedColumns())
+            .nestedFilters(externalSource.nestedFilters())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

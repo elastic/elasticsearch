@@ -19,9 +19,11 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
@@ -55,43 +57,42 @@ public class ParquetNestedQueryTests extends ESTestCase {
     private final Attribute question = new ReferenceAttribute(Source.EMPTY, "question", DataType.KEYWORD);
 
     public void testConjunctsThatPushdownRunsExactlyAreTranslatedExactly() {
-        NestedPredicate predicate = predicate(and(startsWithC(), endsWithName()), type);
+        DatasetNestedPredicate predicate = predicate(and(startsWithC(), endsWithName()), type);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.YES));
         ParquetNestedQuery filter = translation.filter();
-        assertThat(filter.path(), equalTo("answers"));
         assertThat(filter.conjuncts(), equalTo(List.of(startsWithC(), endsWithName())));
-        assertThat(filter.fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(filter.fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type")));
         assertThat(filter.negated(), equalTo(false));
     }
 
     public void testConjunctsThatPushdownRechecksAreTranslatedAsARecheck() {
-        NestedPredicate predicate = predicate(and(isCname(), isShort()), type, ttl);
+        DatasetNestedPredicate predicate = predicate(and(isCname(), isShort()), type, ttl);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(isCname(), isShort())));
-        assertThat(translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type", "ttl")));
+        assertThat(translation.filter().fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type", "answers.ttl")));
     }
 
     public void testConjunctOverAnUnsupportedFieldIsLeftToARecheck() {
-        NestedPredicate predicate = predicate(and(startsWithC(), isLocated()), type, location);
+        DatasetNestedPredicate predicate = predicate(and(startsWithC(), isLocated()), type, location);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(startsWithC())));
-        assertThat(translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(translation.filter().fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type")));
     }
 
     public void testConjunctThatPushdownDoesNotConvertIsLeftToARecheck() {
-        NestedPredicate predicate = predicate(and(startsWithC(), absoluteTtlIsLong()), type, ttl);
+        DatasetNestedPredicate predicate = predicate(and(startsWithC(), absoluteTtlIsLong()), type, ttl);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(startsWithC())));
-        assertThat(translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(translation.filter().fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type")));
     }
 
     public void testConjunctOverAnOuterColumnIsLeftToARecheck() {
         Expression sameQuestion = new Equals(Source.EMPTY, question, keyword("r0"), null);
-        NestedPredicate predicate = predicate(and(startsWithC(), sameQuestion), type);
+        DatasetNestedPredicate predicate = predicate(and(startsWithC(), sameQuestion), type);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(startsWithC())));
@@ -147,7 +148,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
         ParquetNestedQuery.Translation some = ParquetNestedQuery.translate(predicate(and(either, startsWithC()), type, location), false);
         assertThat(some.pushability(), equalTo(Pushability.RECHECK));
         assertThat(some.filter().conjuncts(), equalTo(List.of(startsWithC())));
-        assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(some.filter().fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type")));
     }
 
     public void testNegatedTrueBodyIsTranslated() {
@@ -193,7 +194,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
 
     public void testConjunctThatMixesElementAndOuterColumnsIsLeftOut() {
         Expression sameAsQuestion = new Equals(Source.EMPTY, type, question, null);
-        NestedPredicate predicate = predicate(and(startsWithC(), sameAsQuestion), type);
+        DatasetNestedPredicate predicate = predicate(and(startsWithC(), sameAsQuestion), type);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.RECHECK));
         assertThat(translation.filter().conjuncts(), equalTo(List.of(startsWithC())));
@@ -203,12 +204,12 @@ public class ParquetNestedQueryTests extends ESTestCase {
     public void testFieldsKeepTheirPathInsideTheElementAndTheOrderOfTheInputs() {
         Attribute code = new ReferenceAttribute(Source.EMPTY, "answers.meta.code", DataType.KEYWORD);
         Expression codeStartsWithC = new StartsWith(Source.EMPTY, code, keyword("C"));
-        NestedPredicate predicate = predicate(and(codeStartsWithC, startsWithC()), type, code);
+        DatasetNestedPredicate predicate = predicate(and(codeStartsWithC, startsWithC()), type, code);
         ParquetNestedQuery.Translation translation = ParquetNestedQuery.translate(predicate, false);
         assertThat(translation.pushability(), equalTo(Pushability.YES));
         assertThat(
-            translation.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(),
-            equalTo(List.of("type", "meta.code"))
+            translation.filter().fields().stream().map(Attribute::name).toList(),
+            equalTo(List.of("answers.type", "answers.meta.code"))
         );
         assertThat(translation.filter().conjuncts(), equalTo(List.of(codeStartsWithC, startsWithC())));
     }
@@ -223,7 +224,7 @@ public class ParquetNestedQueryTests extends ESTestCase {
         );
         assertThat(some.pushability(), equalTo(Pushability.RECHECK));
         assertThat(some.filter().conjuncts(), equalTo(List.of(startsWithC())));
-        assertThat(some.filter().fields().stream().map(ParquetNestedQuery.Field::path).toList(), equalTo(List.of("type")));
+        assertThat(some.filter().fields().stream().map(Attribute::name).toList(), equalTo(List.of("answers.type")));
         assertThat(ParquetNestedQuery.translate(predicate(isShortCasted, castedTtl), false).pushability(), equalTo(Pushability.NO));
     }
 
@@ -247,7 +248,20 @@ public class ParquetNestedQueryTests extends ESTestCase {
     }
 
     public void testInputsWithoutPathsAreNotTranslated() {
-        NestedPredicate predicate = new NestedPredicate(Source.EMPTY, "answers", isCname(), List.of(type), List.of(), null, TEST_CFG);
+        DatasetField list = DatasetField.list(
+            "answers",
+            true,
+            DatasetField.struct("answers", true, Map.of("type", DatasetField.value("type", DataType.KEYWORD, true)))
+        );
+        DatasetNestedPredicate predicate = new DatasetNestedPredicate(
+            Source.EMPTY,
+            "answers",
+            isCname(),
+            List.of(type),
+            List.of(),
+            list,
+            TEST_CFG
+        );
         assertThat(ParquetNestedQuery.translate(predicate, false).pushability(), equalTo(Pushability.NO));
     }
 
@@ -283,8 +297,8 @@ public class ParquetNestedQueryTests extends ESTestCase {
         return new Literal(Source.EMPTY, new BytesRef(value), DataType.KEYWORD);
     }
 
-    private static NestedPredicate predicate(Expression body, Attribute... inputs) {
+    private static DatasetNestedPredicate predicate(Expression body, Attribute... inputs) {
         List<String> relative = List.of(inputs).stream().map(input -> input.name().substring("answers.".length())).toList();
-        return new NestedPredicate(Source.EMPTY, "answers", body, List.of(inputs), relative, null, TEST_CFG);
+        return DatasetNestedPredicates.of(Source.EMPTY, "answers", body, List.of(inputs), relative, TEST_CFG);
     }
 }

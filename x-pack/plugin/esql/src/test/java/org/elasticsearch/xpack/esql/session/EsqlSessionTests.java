@@ -7,43 +7,74 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.compute.data.BlockFactoryProvider;
+import org.elasticsearch.compute.data.BlockUtils;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
+import org.elasticsearch.compute.operator.PlanProfile;
+import org.elasticsearch.compute.operator.PlanTimeProfile;
+import org.elasticsearch.compute.test.FakeCpuClock;
+import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.iplocation.api.IpLocationService;
+import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.scheduling.QueryLoad;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.useragent.api.UserAgentParserRegistry;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
+import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
+import org.elasticsearch.xpack.esql.approximation.ApproximationVerifier;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
@@ -68,11 +99,20 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.index.MappingException;
+import org.elasticsearch.xpack.esql.inference.InferenceService;
+import org.elasticsearch.xpack.esql.inference.InferenceSettings;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
@@ -88,17 +128,32 @@ import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.planner.PlannerUtils;
+import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
+import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.telemetry.Metrics;
+import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -113,15 +168,20 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.elasticsearch.xpack.esql.core.tree.Source.EMPTY;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 public class EsqlSessionTests extends ESTestCase {
 
@@ -1406,6 +1466,26 @@ public class EsqlSessionTests extends ESTestCase {
         );
     }
 
+    public void testPreAnalyzeExternalSourcesForwardsExternalPagedReducers() {
+        String path = "s3://bucket/logs/*/*.csv";
+        LogicalPlan plan = new Aggregate(
+            EMPTY,
+            new UnresolvedExternalRelation(EMPTY, Literal.keyword(EMPTY, path), Map.of()),
+            List.of(),
+            List.of()
+        );
+
+        assertFalse("default configuration disables external_paged_reducers", captureExternalResolve(plan, path).externalPagedReducers());
+
+        QueryPragmas pagedPragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.EXTERNAL_PAGED_REDUCERS.getKey(), true).build());
+        Configuration pagedCfg = EsqlTestUtils.configuration(pagedPragmas, "", TEST_PARSER.createStatement("FROM test"));
+        assertEquals(
+            "preAnalyzeExternalSources must forward pragmas().externalPagedReducers()",
+            Build.current().isSnapshot(),
+            captureExternalResolve(plan, path, null, pagedCfg).externalPagedReducers()
+        );
+    }
+
     /**
      * The pruning inputs are per spec, not per resource. Two datasets over one path whose {@code partition_spec}
      * binds a different column each get the hints and folder range their own spec earns: one binds
@@ -1482,11 +1562,12 @@ public class EsqlSessionTests extends ESTestCase {
         Set<ExternalSourceSpec> specsRequiringStats,
         Set<ExternalSourceSpec> specsReadingNoRows,
         Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>> filterHints,
-        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges
+        Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+        boolean externalPagedReducers
     ) {}
 
     private static CapturedExternalResolve captureExternalResolve(LogicalPlan plan, String path) {
-        return captureExternalResolve(plan, path, null);
+        return captureExternalResolve(plan, path, null, TEST_CFG);
     }
 
     private static CapturedExternalResolve captureExternalResolve(
@@ -1494,12 +1575,22 @@ public class EsqlSessionTests extends ESTestCase {
         String path,
         @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds
     ) {
+        return captureExternalResolve(plan, path, listingBounds, TEST_CFG);
+    }
+
+    private static CapturedExternalResolve captureExternalResolve(
+        LogicalPlan plan,
+        String path,
+        @Nullable QueryDslTimestampBoundsExtractor.TimestampBounds listingBounds,
+        Configuration configuration
+    ) {
         AtomicReference<List<ExternalSourceSpec>> capturedSpecs = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedStats = new AtomicReference<>();
         AtomicReference<Set<ExternalSourceSpec>> capturedNoRows = new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, List<PartitionFilterHintExtractor.PartitionFilterHint>>> capturedHints =
             new AtomicReference<>();
         AtomicReference<Map<ExternalSourceSpec, FolderRangePredicate>> capturedFolderRanges = new AtomicReference<>();
+        AtomicBoolean capturedPagedReducers = new AtomicBoolean();
         AtomicBoolean resolveCalled = new AtomicBoolean();
         // The one resolve the resolver has, so a fake overriding it cannot be bypassed by a narrower overload.
         ExternalSourceResolver capturingResolver = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, null) {
@@ -1511,6 +1602,7 @@ public class EsqlSessionTests extends ESTestCase {
                 Set<ExternalSourceSpec> specsRequiringStats,
                 Set<ExternalSourceSpec> specsReadingNoRows,
                 Map<ExternalSourceSpec, FolderRangePredicate> folderRanges,
+                boolean externalPagedReducers,
                 ActionListener<ExternalSourceResolution> listener
             ) {
                 resolveCalled.set(true);
@@ -1519,6 +1611,7 @@ public class EsqlSessionTests extends ESTestCase {
                 capturedNoRows.set(specsReadingNoRows);
                 capturedHints.set(filterHints);
                 capturedFolderRanges.set(folderRanges);
+                capturedPagedReducers.set(externalPagedReducers);
                 listener.onResponse(ExternalSourceResolution.EMPTY);
             }
         };
@@ -1546,7 +1639,7 @@ public class EsqlSessionTests extends ESTestCase {
             preAnalysis,
             result,
             future,
-            TEST_CFG,
+            configuration,
             new EsqlFunctionRegistry(),
             listingBounds
         );
@@ -1565,7 +1658,8 @@ public class EsqlSessionTests extends ESTestCase {
             capturedStats.get(),
             capturedNoRows.get(),
             capturedHints.get(),
-            capturedFolderRanges.get()
+            capturedFolderRanges.get(),
+            capturedPagedReducers.get()
         );
     }
 
@@ -1920,5 +2014,410 @@ public class EsqlSessionTests extends ESTestCase {
 
         assertThat(executionInfo.datasets(), containsInAnyOrder("sales", "returns", "clicks"));
         assertThat(executionInfo.dataSources(), containsInAnyOrder("s3_main", "gcs_web"));
+    }
+
+    /**
+     * Two sibling IN subqueries over an aliased {@code Project} execute their dependency-free subplans
+     * without running the post-substitution pass, then invoke it exactly once on the completed main plan.
+     */
+    public void testPostSubstitutionInvokedOnceForTwoSubqueries() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        FieldAttribute month = getFieldAttribute("month", DataType.INTEGER);
+        EsRelation leftSource = new EsRelation(
+            EMPTY,
+            "ds",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("ds")),
+            Map.of(),
+            List.of(id, year, month)
+        );
+        Alias yAlias = new Alias(EMPTY, "y", year);
+        Alias mAlias = new Alias(EMPTY, "m", month);
+        Project aliased = new Project(EMPTY, leftSource, List.of(id, yAlias, mAlias));
+
+        FieldAttribute wantedYear = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation yearSubquery = new EsRelation(
+            EMPTY,
+            "wanted_years",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_years")),
+            Map.of(),
+            List.of(wantedYear)
+        );
+        FieldAttribute wantedMonth = getFieldAttribute("month", DataType.INTEGER);
+        EsRelation monthSubquery = new EsRelation(
+            EMPTY,
+            "wanted_months",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_months")),
+            Map.of(),
+            List.of(wantedMonth)
+        );
+
+        SemiJoin first = new SemiJoin(EMPTY, aliased, yearSubquery, List.of(yAlias.toAttribute()), List.of(wantedYear));
+        SemiJoin second = new SemiJoin(EMPTY, first, monthSubquery, List.of(mAlias.toAttribute()), List.of(wantedMonth));
+        LogicalPlan optimized = new Limit(EMPTY, Literal.integer(EMPTY, 1000), second);
+        optimized.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> invokedOn = new ArrayList<>();
+        runSubPlansWithCounter(optimized, invokedOn);
+
+        assertThat("two sibling subqueries must invoke postSubstitutionFilterPushdown exactly once", invokedOn, hasSize(1));
+        LogicalPlan completed = invokedOn.getFirst();
+        assertThat(completed.anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
+        completed.forEachDown(node -> assertThat(node.optimized(), is(true)));
+        Filter pushed = completed.collect(Filter.class).getFirst();
+        assertThat("both substituted filters must combine and push past Project onto EsRelation", pushed.child(), sameInstance(leftSource));
+        assertThat(pushed.condition().collect(In.class), hasSize(2));
+    }
+
+    /**
+     * Plain queries with no subplans and approximation-only queries must never invoke {@code postSubstitutionFilterPushdown()}.
+     */
+    public void testPostSubstitutionNotInvokedForNoSubstitutionOrApproximationOnly() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        EsRelation relation = new EsRelation(
+            EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("test")),
+            Map.of(),
+            List.of(id)
+        );
+        LogicalPlan plain = new Limit(EMPTY, Literal.integer(EMPTY, 10), relation);
+        plain.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> plainInvocations = new ArrayList<>();
+        runSubPlansWithCounter(plain, plainInvocations);
+        assertThat("no-substitution plan must not invoke postSubstitutionFilterPushdown", plainInvocations, empty());
+
+        Aggregate aggregate = new Aggregate(EMPTY, relation, List.of(), List.of(new Alias(EMPTY, "s", new Sum(EMPTY, id))));
+        LogicalPlan approxInput = new Limit(EMPTY, Literal.integer(EMPTY, 1000), aggregate);
+        LogicalPlan approxPlan = ApproximationPlan.get(
+            approxInput,
+            ApproximationVerifier.verifyPlan(approxInput, TransportVersion.current()),
+            ApproximationSettings.DEFAULT
+        );
+        approxPlan.forEachUp(LogicalPlan::setOptimized);
+
+        List<LogicalPlan> approxInvocations = new ArrayList<>();
+        Configuration approxCfg = EsqlTestUtils.configuration(
+            TEST_CFG.pragmas(),
+            "FROM test | STATS s = SUM(id)",
+            TEST_PARSER.createStatement("SET approximation = true; FROM test | STATS s = SUM(id)")
+        );
+        runSubPlansWithCounter(approxPlan, approxCfg, approxInvocations);
+        assertThat("approximation-only plan must not invoke postSubstitutionFilterPushdown", approxInvocations, empty());
+    }
+
+    private static EsRelation leftSourceWithIdAndYear(FieldAttribute id, FieldAttribute year) {
+        return new EsRelation(EMPTY, "ds", IndexMode.STANDARD, Map.of(), Map.of("", List.of("ds")), Map.of(), List.of(id, year));
+    }
+
+    private static LogicalPlan nestedInlineJoinPlan(EsRelation leftSource, FieldAttribute id, FieldAttribute year) {
+        Alias yAlias = new Alias(EMPTY, "y", year);
+        Project aliased = new Project(EMPTY, leftSource, List.of(id, yAlias));
+        FieldAttribute wantedYear = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation yearSubquery = new EsRelation(
+            EMPTY,
+            "wanted_years",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of("", List.of("wanted_years")),
+            Map.of(),
+            List.of(wantedYear)
+        );
+        SemiJoin innerSemi = new SemiJoin(EMPTY, aliased, yearSubquery, List.of(yAlias.toAttribute()), List.of(wantedYear));
+        LogicalPlan inlineRight = new Aggregate(
+            EMPTY,
+            new StubRelation(EMPTY, List.of(id, yAlias.toAttribute())),
+            List.of(),
+            List.of(new Alias(EMPTY, "c", new Count(EMPTY, id)))
+        );
+        LogicalPlan optimized = new InlineJoin(EMPTY, innerSemi, inlineRight, JoinTypes.LEFT, List.of(), List.of());
+        optimized.forEachUp(LogicalPlan::setOptimized);
+        return optimized;
+    }
+
+    /**
+     * When a nested intermediate phase ({@code InlineJoin} depending on an inner {@code SemiJoin}) becomes
+     * runnable, it invokes {@code postSubstitutionFilterPushdown()} once on that holder-free intermediate plan
+     * and once on the completed main plan.
+     */
+    public void testPostSubstitutionInvokedForAffectedNestedIntermediatePlan() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        EsRelation leftSource = leftSourceWithIdAndYear(id, year);
+        LogicalPlan optimized = nestedInlineJoinPlan(leftSource, id, year);
+
+        List<LogicalPlan> invokedOn = new ArrayList<>();
+        runSubPlansWithCounter(optimized, invokedOn);
+
+        assertThat("expected 1 invocation on runnable nested intermediate subplan + 1 on completed main plan", invokedOn, hasSize(2));
+        for (LogicalPlan plan : invokedOn) {
+            assertThat(plan.anyMatch(p -> p instanceof SubPlanHolder || p instanceof StubRelation), is(false));
+            plan.forEachDown(node -> assertThat(node.optimized(), is(true)));
+            Filter pushed = plan.collect(Filter.class).getFirst();
+            assertThat(pushed.child(), sameInstance(leftSource));
+        }
+    }
+
+    /**
+     * Verifies that post-substitution optimization at both the nested intermediate phase and the completed main plan
+     * is metered in {@code planningCpuNanos} (including after {@code finish()} and across repeated {@code finish()})
+     * and {@link PlanTimeProfile#logicalOptimizationNanos()}, that earlier returned phase profiles do not inherit
+     * timing added by later phases, and that driver execution and pass failures behave correctly.
+     */
+    public void testPostSubstitutionOptimizationMetersPlanningCpuAndProfileTime() throws Exception {
+        FieldAttribute id = getFieldAttribute("id", DataType.INTEGER);
+        FieldAttribute year = getFieldAttribute("year", DataType.INTEGER);
+        LogicalPlan optimized = nestedInlineJoinPlan(leftSourceWithIdAndYear(id, year), id, year);
+
+        // Success path: Site A (nested phase) + Site B (main plan) burn 200 + 300 ns; runner burns 10_000 ns (excluded).
+        FakeCpuClock clock = new FakeCpuClock();
+        EsqlExecutionInfo successInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        PlanTimeProfile successProfile = new PlanTimeProfile();
+        int[] passCpu = { 200, 300 };
+        int[] callCount = { 0 };
+        Result finalResult = runSubPlans(
+            optimized,
+            TEST_CFG,
+            new PlanningCpuTracker(clock),
+            () -> clock.burn(1000L),
+            successInfo,
+            successProfile,
+            (plan, ctx, superCall) -> {
+                clock.burn(passCpu[callCount[0]++]);
+                // Advance at least 1 ns tick so nested and main phase logicalOptimizationNanos are strictly distinct.
+                long t0 = System.nanoTime();
+                while (System.nanoTime() == t0) {
+                    Thread.onSpinWait();
+                }
+                return superCall.get();
+            },
+            () -> clock.burn(10_000L)
+        );
+        assertEquals(2, callCount[0]);
+        assertEquals(1500L, successInfo.queryProfile().planningCpuNanos());
+        assertThat(successProfile.logicalOptimizationNanos(), greaterThan(0L));
+
+        // Earlier phase profiles must snapshot timing at capture and never report later phases' logical optimization time.
+        List<PlanProfile> phases = finalResult.completionInfo().planProfiles();
+        assertThat(phases, hasSize(3));
+        assertEquals("semi_join", phases.get(0).phaseKind());
+        assertEquals(0L, phases.get(0).planTimeProfile().logicalOptimizationNanos());
+        assertEquals("inline_join", phases.get(1).phaseKind());
+        long nestedLogicalNanos = phases.get(1).planTimeProfile().logicalOptimizationNanos();
+        assertThat(nestedLogicalNanos, greaterThan(0L));
+        assertEquals("main", phases.get(2).phaseKind());
+        assertThat(phases.get(2).planTimeProfile().logicalOptimizationNanos(), greaterThan(nestedLogicalNanos));
+        assertEquals(successProfile.logicalOptimizationNanos(), phases.get(2).planTimeProfile().logicalOptimizationNanos());
+
+        // Failure path: post-substitution throws after burning 175 ns -> CPU and profile timer still recorded.
+        FakeCpuClock failClock = new FakeCpuClock();
+        EsqlExecutionInfo failInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        PlanTimeProfile failProfile = new PlanTimeProfile();
+        RuntimeException thrown = expectThrows(
+            RuntimeException.class,
+            () -> runSubPlans(
+                optimized,
+                TEST_CFG,
+                new PlanningCpuTracker(failClock),
+                () -> failClock.burn(1000L),
+                failInfo,
+                failProfile,
+                (plan, ctx, superCall) -> {
+                    failClock.burn(175L);
+                    throw new RuntimeException("post-substitution failure");
+                },
+                () -> failClock.burn(10_000L)
+            )
+        );
+        assertThat(thrown.getMessage(), containsString("post-substitution failure"));
+        assertEquals(1175L, failInfo.queryProfile().planningCpuNanos());
+        assertThat(failProfile.logicalOptimizationNanos(), greaterThan(0L));
+    }
+
+    @FunctionalInterface
+    private interface PostSubstitutionHook {
+        LogicalPlan apply(LogicalPlan plan, LogicalOptimizerContext ctx, java.util.function.Supplier<LogicalPlan> superCall);
+    }
+
+    private void runSubPlansWithCounter(LogicalPlan optimizedPlan, List<LogicalPlan> invokedOn) throws Exception {
+        runSubPlansWithCounter(optimizedPlan, TEST_CFG, invokedOn);
+    }
+
+    private void runSubPlansWithCounter(LogicalPlan optimizedPlan, Configuration cfg, List<LogicalPlan> invokedOn) throws Exception {
+        runSubPlans(
+            optimizedPlan,
+            cfg,
+            null,
+            () -> {},
+            new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER),
+            new PlanTimeProfile(),
+            (plan, ctx, superCall) -> {
+                LogicalPlan rewritten = superCall.get();
+                invokedOn.add(rewritten);
+                return rewritten;
+            },
+            () -> {}
+        );
+    }
+
+    private Result runSubPlans(
+        LogicalPlan optimizedPlan,
+        Configuration cfg,
+        @Nullable PlanningCpuTracker testTracker,
+        Runnable initialPlanningBurn,
+        EsqlExecutionInfo executionInfo,
+        PlanTimeProfile planTimeProfile,
+        PostSubstitutionHook hook,
+        Runnable onRunnerInvoke
+    ) throws Exception {
+        Set<Setting<?>> settings = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        settings.addAll(InferenceSettings.getSettings());
+        settings.addAll(PlannerSettings.settings());
+        settings.addAll(EsqlFlags.ALL_ESQL_FLAGS_SETTINGS);
+        var threadPool = new TestThreadPool(getTestName());
+        try {
+            ClusterService clusterService = ClusterServiceUtils.createClusterService(
+                threadPool,
+                new ClusterSettings(Settings.EMPTY, settings)
+            );
+            try {
+                TransportService transportService = mock(TransportService.class);
+                doReturn(threadPool).when(transportService).getThreadPool();
+                TransportActionServices services = new TransportActionServices(
+                    mock(Client.class),
+                    transportService,
+                    mock(SearchService.class),
+                    null,
+                    clusterService,
+                    mock(ProjectResolver.class),
+                    mock(IndexNameExpressionResolver.class),
+                    new org.elasticsearch.usage.UsageService(),
+                    new InferenceService(mock(Client.class), clusterService),
+                    UserAgentParserRegistry.NOOP,
+                    IpLocationService.NOOP,
+                    new BlockFactoryProvider(PlannerUtils.NON_BREAKING_BLOCK_FACTORY),
+                    new PlannerSettings.Holder(clusterService),
+                    CrossProjectModeDecider.NOOP,
+                    null,
+                    null
+                );
+                EsqlSession session = new EsqlSession(
+                    "test-session",
+                    TransportVersion.current(),
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    TEST_PARSER,
+                    null,
+                    TEST_FUNCTION_REGISTRY,
+                    PromqlFunctionRegistry.INSTANCE,
+                    EsqlTestUtils.TEST_ANALYSIS_REGISTRY,
+                    new Mapper(),
+                    EsqlTestUtils.TEST_VERIFIER,
+                    new Metrics(TEST_FUNCTION_REGISTRY, true, true),
+                    new PlanTelemetry(TEST_FUNCTION_REGISTRY, List.of()),
+                    (indicesOptions, indexExpressions, returnLocalAll) -> Map.of(),
+                    ProjectMetadata.builder(ProjectId.DEFAULT).build(),
+                    PlannerSettings.DEFAULTS,
+                    services
+                ) {
+                    @Override
+                    PlanningCpuTracker planningCpu() {
+                        return testTracker != null ? testTracker : super.planningCpu();
+                    }
+
+                    @Override
+                    LogicalPlan optimizePostSubstitution(LogicalPlan plan, LogicalOptimizerContext ctx) {
+                        return hook.apply(plan, ctx, () -> super.optimizePostSubstitution(plan, ctx));
+                    }
+                };
+                LogicalOptimizerContext optCtx = new LogicalOptimizerContext(
+                    cfg,
+                    FoldContext.small(),
+                    TransportVersion.current(),
+                    new EsqlFlags(clusterService.getClusterSettings())
+                );
+                PhysicalPlanOptimizer physicalOptimizer = new PhysicalPlanOptimizer(
+                    new PhysicalOptimizerContext(cfg, TransportVersion.current())
+                );
+                EsqlSession.PlanRunner runner = (role, plan, configuration, foldContext, profile, maxResultSize, listener) -> {
+                    onRunnerInvoke.run();
+                    List<Attribute> schema = plan.output();
+                    List<Page> pages = List.of();
+                    if (role == EsqlSession.PlanRunner.Role.INTERMEDIATE) {
+                        var blocks = new org.elasticsearch.compute.data.Block[schema.size()];
+                        for (int i = 0; i < schema.size(); i++) {
+                            blocks[i] = switch (schema.get(i).dataType()) {
+                                case INTEGER -> BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), 2025, 1);
+                                case LONG -> BlockUtils.constantBlock(TestBlockFactory.getNonBreakingInstance(), 0L, 1);
+                                default -> throw new AssertionError("unexpected intermediate schema attribute: " + schema.get(i));
+                            };
+                        }
+                        pages = List.of(new Page(blocks));
+                    }
+                    DriverCompletionInfo completionInfo = DriverCompletionInfo.includingProfiles(
+                        List.of(),
+                        role.name(),
+                        "cluster",
+                        "node",
+                        role.name(),
+                        null,
+                        profile,
+                        0L,
+                        new QueryLoad(),
+                        0L,
+                        false,
+                        null,
+                        null
+                    );
+                    listener.onResponse(new Result(schema, pages, null, configuration, completionInfo, null, null));
+                };
+                PlainActionFuture<Result> future = new PlainActionFuture<>();
+                Runnable execute = () -> session.executeSubPlans(
+                    optimizedPlan,
+                    cfg,
+                    FoldContext.small(),
+                    new Holder<>(),
+                    runner,
+                    executionInfo,
+                    new EsqlQueryRequest(),
+                    optCtx,
+                    physicalOptimizer,
+                    planTimeProfile,
+                    future
+                );
+                if (testTracker != null) {
+                    // Simulate initial planning freezing before executeSubPlans, while an outer measurement stays open.
+                    session.planningCpu().meteredCpu(() -> {
+                        initialPlanningBurn.run();
+                        executionInfo.queryProfile().planningCpuNanos(session.planningCpu().finish());
+                        execute.run();
+                        future.actionGet(TEST_REQUEST_TIMEOUT);
+                    });
+                    // Repeated finish() (as in CCS failover / failure handler) must preserve the post-substitution CPU.
+                    assertEquals(executionInfo.queryProfile().planningCpuNanos(), session.planningCpu().finish());
+                    return future.actionGet(TEST_REQUEST_TIMEOUT);
+                } else {
+                    execute.run();
+                    return future.actionGet(TEST_REQUEST_TIMEOUT);
+                }
+            } finally {
+                clusterService.close();
+            }
+        } finally {
+            terminate(threadPool);
+        }
     }
 }

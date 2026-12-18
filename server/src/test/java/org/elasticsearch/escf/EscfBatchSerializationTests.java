@@ -71,14 +71,19 @@ public class EscfBatchSerializationTests extends ESTestCase {
         }
     }
 
-    /** Stored spellings of floating-point values in a dense DOUBLE column travel through the wire format (#163555). */
+    /**
+     * Stored spellings of floating-point values travel through the wire format, in a dense DOUBLE column and in an ARRAY
+     * column's DOUBLE child.
+     */
     public void testLexicalFormsSurviveSerialization() throws IOException {
-        String[] docs = { "{\"d\":-1.90,\"s\":\"a\"}", "{\"d\":3.14}", "{\"d\":1e3,\"s\":\"b\"}" };
+        String[] docs = { "{\"d\":-1.90,\"arr\":[12.40,1.90]}", "{\"d\":3.14,\"arr\":[2.5,1.0e2]}", "{\"d\":1e3,\"arr\":[]}" };
         try (EscfBatch inMemory = encode(docs)) {
             assertEquals(EscfColumnKind.DOUBLE, columnKind(inMemory, "d"));
+            assertEquals(EscfColumnKind.ARRAY, columnKind(inMemory, "arr"));
             BytesReference bytes = inMemory.data();
             try (EscfBatch parsed = EscfBatch.parse(bytes, () -> {})) {
                 assertEquals(List.of("-1.90", "3.14", "1e3"), spellings(parsed, "d"));
+                assertEquals(List.of("12.40", "1.90", "2.5", "1.0e2"), spellings(parsed, "arr"));
                 for (int i = 0; i < docs.length; i++) {
                     assertEquals("row " + i + " vs source", asMap(docs[i]), reconstruct(parsed, i));
                 }
@@ -87,6 +92,7 @@ public class EscfBatchSerializationTests extends ESTestCase {
             // a slice re-serializes the sidecar at its new base
             try (EscfBatch reparsed = EscfBatch.parse(inMemory.slice(1, 3).data(), () -> {})) {
                 assertEquals(List.of("3.14", "1e3"), spellings(reparsed, "d"));
+                assertEquals(List.of("2.5", "1.0e2"), spellings(reparsed, "arr"));
             }
         }
     }

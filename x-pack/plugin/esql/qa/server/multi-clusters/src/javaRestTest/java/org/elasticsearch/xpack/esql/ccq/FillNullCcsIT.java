@@ -31,7 +31,6 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 import static org.elasticsearch.xpack.esql.ccq.Clusters.REMOTE_CLUSTER_NAME;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
@@ -162,24 +161,45 @@ public class FillNullCcsIT extends ESRestTestCase {
      * field is left unchanged and reported in a warning, while the other columns are filled.
      */
     public void testMixedTypeFieldWithStarIsLeftUnchanged() throws IOException {
-        // DEFAULT fills every column with its type default, so the only field it cannot apply to is the ambiguous mixed:
-        // the warning must name mixed specifically, not just any unfillable field. Grouping by the filled keyword local_only
-        // then proves ON * did run: the formerly-null rows (l2 and both remote rows) land in the filled "" group, which
-        // would be the null group if ON * had skipped them.
-        AssertWarnings warnings = new AssertWarnings.AllowedRegexes(
-            List.of(Pattern.compile(".*\\[FILLNULL\\] the fill value could not be applied to the following fields.*\\bmixed\\b.*"))
+        // The query keeps mixed in its output: a column that a later command drops is never resolved, so FILLNULL would not
+        // see it to report it. Every other kept column is a keyword, which DEFAULT can fill, so the warning names mixed and
+        // nothing else. The filled "" in local_only for l2 and both remote rows proves ON * did run.
+        // A coordinator that predates the warning (the oldToNew BWC run) leaves mixed unchanged without one.
+        boolean reportsUnsupported = hasCapabilities(
+            adminClient(),
+            List.of(EsqlCapabilities.Cap.FILLNULL_REPORTS_UNSUPPORTED_COLUMNS.capabilityName())
         );
+        AssertWarnings warnings = reportsUnsupported
+            ? new AssertWarnings.ExactStrings(
+                List.of(
+                    "Line 2:3: [FILLNULL] the following fields have no default fill value for their type and were left unchanged: "
+                        + "[mixed]; provide an explicit value"
+                )
+            )
+            : new AssertWarnings.NoWarnings();
         Map<String, Object> result = runEsql(Strings.format("""
             FROM %s,*:%s
             | FILLNULL DEFAULT ON *
-            | STATS filled = COUNT(*) BY local_only
-            | SORT local_only
+            | KEEP name, local_only, mixed
+            | SORT name
             """, LOCAL_INDEX, REMOTE_INDEX), warnings);
         assertEquals(
-            List.of(Map.of("name", "filled", "type", "long"), Map.of("name", "local_only", "type", "keyword")),
+            List.of(
+                Map.of("name", "name", "type", "keyword"),
+                Map.of("name", "local_only", "type", "keyword"),
+                Map.of("name", "mixed", "type", "unsupported", "original_types", List.of("keyword", "long"), "suggested_cast", "keyword")
+            ),
             result.get("columns")
         );
-        assertEquals(List.of(List.of(3, ""), List.of(1, "L")), result.get("values"));
+        assertEquals(
+            List.of(
+                Arrays.asList("l1", "L", null),
+                Arrays.asList("l2", "", null),
+                Arrays.asList("r1", "", null),
+                Arrays.asList("r2", "", null)
+            ),
+            result.get("values")
+        );
     }
 
     /**

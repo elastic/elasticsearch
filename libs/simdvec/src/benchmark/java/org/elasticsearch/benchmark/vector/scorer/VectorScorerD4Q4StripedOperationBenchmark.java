@@ -142,7 +142,7 @@ public class VectorScorerD4Q4StripedOperationBenchmark {
 
         masks = BenchmarkUtils.generateBlockMasks(numVectorsToScore, selected, new Random(vectorData.maskSeed));
 
-        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES);
+        resultsSeg = arena.allocate((long) bulkSize * Float.BYTES, Float.BYTES);
         scores = new float[bulkSize];
     }
 

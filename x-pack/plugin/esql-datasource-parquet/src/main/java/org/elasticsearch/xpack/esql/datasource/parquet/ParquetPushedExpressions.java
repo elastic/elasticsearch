@@ -23,6 +23,8 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
+import org.elasticsearch.common.network.CIDRUtils;
+import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -47,6 +49,7 @@ import org.elasticsearch.compute.data.OrdinalBytesRefBlock;
 import org.elasticsearch.compute.data.UninitializedArrays;
 import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Tuple;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -58,6 +61,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvGreater;
@@ -92,6 +96,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
@@ -138,6 +143,27 @@ final class ParquetPushedExpressions {
      * automaton run, which executes outside the lock against the immutable {@link ByteRunAutomaton}.
      */
     private final IdentityHashMap<WildcardLike, CompiledWildcard> automatonCache = new IdentityHashMap<>();
+    private static final IpIntervalSetPredicate INVALID_CIDR_PREDICATE = IpIntervalSetPredicate.empty();
+    static final int MAX_NATIVE_CIDR_INTERVALS = 64;
+    private static final byte[] IPV4_MAPPED_MIN = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 0, 0, 0, 0 };
+    private static final byte[] IPV4_MAPPED_MAX = {
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (byte) 0xFF,
+        (byte) 0xFF,
+        (byte) 0xFF,
+        (byte) 0xFF,
+        (byte) 0xFF,
+        (byte) 0xFF };
+    private final IdentityHashMap<CIDRMatch, IpIntervalSetPredicate> cidrIntervalCache = new IdentityHashMap<>();
 
     /**
      * Literal sets of the {@link In} and {@link MvIntersects} expressions, built once instead of on every batch. Keyed and
@@ -635,6 +661,11 @@ final class ParquetPushedExpressions {
         return boundColumns == null || boundColumns.contains(ne.name());
     }
 
+    /** Defensive guard for unanalyzed/unit-test expressions where implicit casting has not run. */
+    private static boolean isIncompatibleIpLiteral(DataType fieldType, Expression literal) {
+        return fieldType == DataType.IP && literal.dataType() != DataType.IP;
+    }
+
     private TranslatedExpr translateExpressionWithExactness(
         Expression expr,
         MessageType schema,
@@ -653,6 +684,9 @@ final class ParquetPushedExpressions {
             }
             String name = ne.name();
             DataType dataType = ne.dataType();
+            if (isIncompatibleIpLiteral(dataType, bc.right())) {
+                return TranslatedExpr.NONE;
+            }
             Object value = literalValueOf(bc.right());
 
             if (value == null) {
@@ -747,7 +781,16 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
-            FilterPredicate fp = translateIn(ne.name(), ne.dataType(), inExpr.list(), schema, formats, allowBinary, boundPhysicalPaths);
+            FilterPredicate fp = translateIn(
+                ne.name(),
+                ne.dataType(),
+                inExpr.list(),
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths,
+                underNot
+            );
             BinaryCheckMode checkMode = underNot ? BinaryCheckMode.NO_REPLACEMENT_CHAR : BinaryCheckMode.POSITIVE_EXACT;
             boolean exact = fp != null
                 && exactDecodedDomain(
@@ -856,6 +899,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (isIncompatibleIpLiteral(ne.dataType(), mvContains.right())) {
+                return TranslatedExpr.NONE;
+            }
             Object value = scalarBoundOf(mvContains.right());
             if (value == null || value instanceof List) {
                 return TranslatedExpr.NONE; // a list-valued mv_contains is "contains all of these" — not the equality bound
@@ -892,6 +938,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (isIncompatibleIpLiteral(ne.dataType(), mvIntersects.right())) {
+                return TranslatedExpr.NONE;
+            }
             // The value set arrives as ONE list-valued Literal, unlike In, which carries a list of literals.
             Object value = literalValueOrNull(mvIntersects.right());
             List<Object> rawValues = new ArrayList<>();
@@ -907,7 +956,16 @@ final class ParquetPushedExpressions {
             if (rawValues.isEmpty()) {
                 return TranslatedExpr.NONE;
             }
-            FilterPredicate fp = translateRawIn(ne.name(), ne.dataType(), rawValues, schema, formats, allowBinary, boundPhysicalPaths);
+            FilterPredicate fp = translateRawIn(
+                ne.name(),
+                ne.dataType(),
+                rawValues,
+                schema,
+                formats,
+                allowBinary,
+                boundPhysicalPaths,
+                false
+            );
             boolean exact = fp != null
                 && exactDecodedDomain(
                     ne,
@@ -926,6 +984,9 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof MvInRange mvInRange && mvInRange.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            if (ne.dataType() == DataType.IP) {
                 return TranslatedExpr.NONE;
             }
             // Both bounds pushed INCLUSIVE regardless of the include_lower / include_upper options: a closed interval
@@ -981,6 +1042,9 @@ final class ParquetPushedExpressions {
             if (isBound(boundColumns, ne) == false) {
                 return TranslatedExpr.NONE;
             }
+            if (isIncompatibleIpLiteral(ne.dataType(), mvGreater.bound())) {
+                return TranslatedExpr.NONE;
+            }
             Object bound = scalarBoundOf(mvGreater.bound());
             FilterPredicate fp = bound == null
                 ? null
@@ -1004,6 +1068,9 @@ final class ParquetPushedExpressions {
         }
         if (expr instanceof MvLess mvLess && mvLess.field() instanceof NamedExpression ne) {
             if (isBound(boundColumns, ne) == false) {
+                return TranslatedExpr.NONE;
+            }
+            if (isIncompatibleIpLiteral(ne.dataType(), mvLess.bound())) {
                 return TranslatedExpr.NONE;
             }
             Object bound = scalarBoundOf(mvLess.bound());
@@ -1198,6 +1265,35 @@ final class ParquetPushedExpressions {
                 );
             return new TranslatedExpr(fp, exact);
         }
+        if (underNot == false && expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
+            if (isBound(boundColumns, ne) == false || ne.dataType() != DataType.IP) {
+                return TranslatedExpr.NONE;
+            }
+            ResolvedLeaf resolved = resolvePushableLeaf(schema, ne.name(), DataType.IP, formats, allowBinary, boundPhysicalPaths);
+            if (resolved == null) {
+                return TranslatedExpr.NONE;
+            }
+            if (isNumericIpLeaf(resolved.type())) {
+                FilterPredicate fp = buildNumericCidrPredicate(ne.name(), resolved.type(), schema, cm);
+                return fp != null ? new TranslatedExpr(fp, false) : TranslatedExpr.NONE;
+            }
+            if (allowBinary == false) {
+                return TranslatedExpr.NONE;
+            }
+            ParquetColumnDecoding.IpDecode ipDecode = ParquetColumnDecoding.ipDecodeFor(resolved.type());
+            if (ipDecode == ParquetColumnDecoding.IpDecode.STRING_CAST) {
+                if (isStringBackedIpLeaf(resolved.type()) == false) {
+                    return TranslatedExpr.NONE;
+                }
+                IpIntervalSetPredicate udp = cachedCidrPredicate(cm);
+                if (udp == null) {
+                    return TranslatedExpr.NONE;
+                }
+                return new TranslatedExpr(FilterApi.userDefined(binaryColumn(schema, ne.name()), udp), false);
+            }
+            FilterPredicate fp = buildRawBinaryCidrPredicate(ne.name(), cm, ipDecode, schema);
+            return fp == null ? TranslatedExpr.NONE : new TranslatedExpr(fp, false);
+        }
         // WildcardLike has no native Parquet FilterPredicate translation: Parquet only supports
         // ordered comparisons, equality, and IN. The pattern is evaluated during late materialization
         // by evaluateWildcardLike. A future enhancement could derive a prefix range from
@@ -1235,25 +1331,13 @@ final class ParquetPushedExpressions {
         if (value == null && op.isOrdered()) {
             return null;
         }
-        boolean pruning = allowBinary == false;
-        ResolvedLeaf resolved = resolveLeaf(schema, columnName, pruning);
         // IS NULL / IS NOT NULL (null-valued EQ/NOT_EQ) over a list must decline: a 3-level LIST
         // attribute is a group (resolver returns null); a 2-level repeated leaf is a primitive that
-        // parquet-mr still rejects (maxRepLevel > 0). resolveLeaf covers both.
+        // parquet-mr still rejects (maxRepLevel > 0). resolvePushableLeaf covers both.
         // FilterExec's MV-safe evaluator answers instead of a false footer null_count.
+        ResolvedLeaf resolved = resolvePushableLeaf(schema, columnName, dataType, formats, allowBinary, boundPhysicalPaths);
         if (resolved == null) {
             return null;
-        }
-        if (pruning) {
-            if (boundPhysicalPaths != null && boundPhysicalPaths.containsKey(columnName)) {
-                String[] scanPath = boundPhysicalPaths.get(columnName);
-                if (scanPath == null || Arrays.equals(scanPath, resolved.path()) == false) {
-                    return null;
-                }
-            }
-            if (isPruningDeclinedForTypeOrRepresentation(resolved.type(), dataType, formats.get(columnName))) {
-                return null;
-            }
         }
         return switch (dataType) {
             case INTEGER -> buildIntPredicate(columnName, value, op, schema);
@@ -1295,8 +1379,356 @@ final class ParquetPushedExpressions {
             }
             case DATETIME -> buildDatetimePredicate(columnName, value, op, schema, formats);
             case DATE_NANOS -> buildDateNanosPredicate(columnName, value, op, schema, formats);
+            case IP -> buildIpPredicate(columnName, value, op, resolved.type(), schema, allowBinary);
             default -> null;
         };
+    }
+
+    /**
+     * Single source of truth for whether a resolved physical leaf stores string-encoded IP text
+     * compatible with {@link IpIntervalSetPredicate} (excludes {@code FIXED_LEN_BYTE_ARRAY},
+     * {@code UUID}, {@code DECIMAL}, {@code BSON}, {@code FLOAT16}, {@code INTERVAL}, etc.).
+     */
+    static boolean isStringBackedIpLeaf(PrimitiveType ptype) {
+        if (ptype.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.BINARY) {
+            return false;
+        }
+        LogicalTypeAnnotation logical = ptype.getLogicalTypeAnnotation();
+        return logical == null
+            || logical instanceof LogicalTypeAnnotation.StringLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.EnumLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.JsonLogicalTypeAnnotation;
+    }
+
+    private static boolean isUnsignedInt32IpLeaf(PrimitiveType ptype) {
+        return ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32 && ParquetColumnDecoding.isUnsignedInt32(ptype);
+    }
+
+    private static boolean isInt64IpLeaf(PrimitiveType ptype) {
+        if (ptype.getPrimitiveTypeName() != PrimitiveType.PrimitiveTypeName.INT64) {
+            return false;
+        }
+        LogicalTypeAnnotation logical = ptype.getLogicalTypeAnnotation();
+        return logical == null
+            || (logical instanceof LogicalTypeAnnotation.IntLogicalTypeAnnotation il && il.isSigned() && il.getBitWidth() == 64);
+    }
+
+    private static boolean isNumericIpLeaf(PrimitiveType ptype) {
+        return isUnsignedInt32IpLeaf(ptype) || isInt64IpLeaf(ptype);
+    }
+
+    /**
+     * Extracts the unsigned 32-bit IPv4 value in {@code [0, 0xFFFFFFFFL]} from a 16-byte
+     * IPv4-mapped IPv6 address ({@code ::ffff:a.b.c.d}), or {@code -1L} for non-IPv4 addresses.
+     */
+    static long extractIpv4Long(@Nullable byte[] ip16) {
+        if (ip16 == null || ip16.length != 16) {
+            return -1L;
+        }
+        for (int i = 0; i < 10; i++) {
+            if (ip16[i] != 0) {
+                return -1L;
+            }
+        }
+        if (ip16[10] != (byte) 0xFF || ip16[11] != (byte) 0xFF) {
+            return -1L;
+        }
+        return ((ip16[12] & 0xFFL) << 24) | ((ip16[13] & 0xFFL) << 16) | ((ip16[14] & 0xFFL) << 8) | (ip16[15] & 0xFFL);
+    }
+
+    @Nullable
+    private static ResolvedLeaf resolvePushableLeaf(
+        MessageType schema,
+        String columnName,
+        DataType dataType,
+        Map<String, String> formats,
+        boolean allowBinary,
+        @Nullable Map<String, String[]> boundPhysicalPaths
+    ) {
+        boolean pruning = allowBinary == false;
+        ResolvedLeaf resolved = resolveLeaf(schema, columnName, pruning);
+        if (resolved == null) {
+            return null;
+        }
+        if (pruning) {
+            if (boundPhysicalPaths != null && boundPhysicalPaths.containsKey(columnName)) {
+                String[] scanPath = boundPhysicalPaths.get(columnName);
+                if (scanPath == null || Arrays.equals(scanPath, resolved.path()) == false) {
+                    return null;
+                }
+            }
+            if (isPruningDeclinedForTypeOrRepresentation(resolved.type(), dataType, formats.get(columnName))) {
+                return null;
+            }
+        }
+        return resolved;
+    }
+
+    @Nullable
+    private static FilterPredicate buildIpPredicate(
+        String columnName,
+        @Nullable Object value,
+        PredicateOp op,
+        PrimitiveType ptype,
+        MessageType schema,
+        boolean allowBinary
+    ) {
+        boolean u32 = isUnsignedInt32IpLeaf(ptype);
+        if (u32 || isInt64IpLeaf(ptype)) {
+            if (value == null) {
+                // UINT_32 -> IP is total (decodeCanNull == false); INT64 -> IP can null out-of-range values.
+                if (op == PredicateOp.NOT_EQ) {
+                    return u32
+                        ? FilterApi.notEq(intColumn(schema, columnName), null)
+                        : FilterApi.notEq(longColumn(schema, columnName), null);
+                }
+                return u32 && op == PredicateOp.EQ ? FilterApi.eq(intColumn(schema, columnName), null) : null;
+            }
+            long ipv4 = extractIpv4Long(IpIntervalSetPredicate.extractIpBytes(value));
+            if (ipv4 < 0L) {
+                return null;
+            }
+            return u32
+                ? orderedPredicate(intColumn(schema, columnName), (int) ipv4, op)
+                : orderedPredicate(longColumn(schema, columnName), ipv4, op);
+        }
+        if (allowBinary == false) {
+            return null;
+        }
+        ParquetColumnDecoding.IpDecode ipDecode = ParquetColumnDecoding.ipDecodeFor(ptype);
+        if (value == null) {
+            if (ipDecode != ParquetColumnDecoding.IpDecode.STRING_CAST) {
+                return orderedPredicate(binaryColumn(schema, columnName), null, op);
+            }
+            // IS NULL declines: string-backed BINARY can decode unparseable text to null (ParquetColumnDecoding.decodeCanNull).
+            return op == PredicateOp.NOT_EQ && ptype.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
+                ? FilterApi.notEq(binaryColumn(schema, columnName), null)
+                : null;
+        }
+        byte[] ip = IpIntervalSetPredicate.extractIpBytes(value);
+        if (ip == null) {
+            return null;
+        }
+        if (ipDecode == ParquetColumnDecoding.IpDecode.STRING_CAST) {
+            if (isStringBackedIpLeaf(ptype) == false) {
+                return null;
+            }
+            IpIntervalSetPredicate udp = switch (op) {
+                case EQ, NOT_EQ -> IpIntervalSetPredicate.points(ip);
+                case GT, GTE -> IpIntervalSetPredicate.bound(ip, true, op == PredicateOp.GTE);
+                case LT, LTE -> IpIntervalSetPredicate.bound(ip, false, op == PredicateOp.LTE);
+            };
+            FilterPredicate fp = FilterApi.userDefined(binaryColumn(schema, columnName), udp);
+            return op == PredicateOp.NOT_EQ ? FilterApi.not(fp) : fp;
+        }
+        byte[] encoded = ipDecode == ParquetColumnDecoding.IpDecode.RAW_FLBA_4 ? ParquetColumnDecoding.extractIpv4Bytes(ip) : ip;
+        return encoded == null ? null : orderedPredicate(binaryColumn(schema, columnName), Binary.fromConstantByteArray(encoded), op);
+    }
+
+    @Nullable
+    private static FilterPredicate translateIpIn(
+        String columnName,
+        List<Object> rawValues,
+        PrimitiveType ptype,
+        MessageType schema,
+        boolean allowBinary,
+        boolean underNot
+    ) {
+        boolean u32 = isUnsignedInt32IpLeaf(ptype);
+        if (u32 || isInt64IpLeaf(ptype)) {
+            Set<Integer> ints = u32 ? new HashSet<>() : null;
+            Set<Long> longs = u32 ? null : new HashSet<>();
+            for (Object v : rawValues) {
+                byte[] ip = IpIntervalSetPredicate.extractIpBytes(v);
+                if (ip == null) {
+                    return null;
+                }
+                long ipv4 = extractIpv4Long(ip);
+                if (ipv4 >= 0L) {
+                    if (u32) {
+                        ints.add((int) ipv4);
+                    } else {
+                        longs.add(ipv4);
+                    }
+                }
+            }
+            return u32
+                ? (ints.isEmpty() ? null : FilterApi.in(intColumn(schema, columnName), ints))
+                : (longs.isEmpty() ? null : FilterApi.in(longColumn(schema, columnName), longs));
+        }
+        if (allowBinary == false) {
+            return null;
+        }
+        ParquetColumnDecoding.IpDecode ipDecode = ParquetColumnDecoding.ipDecodeFor(ptype);
+        if (ipDecode == ParquetColumnDecoding.IpDecode.STRING_CAST) {
+            if (isStringBackedIpLeaf(ptype) == false) {
+                return null;
+            }
+            byte[][] points = new byte[rawValues.size()][];
+            for (int i = 0; i < rawValues.size(); i++) {
+                byte[] ip = IpIntervalSetPredicate.extractIpBytes(rawValues.get(i));
+                if (ip == null) {
+                    return null;
+                }
+                points[i] = ip;
+            }
+            return FilterApi.userDefined(binaryColumn(schema, columnName), IpIntervalSetPredicate.points(points));
+        }
+        Set<Binary> values = new HashSet<>(rawValues.size());
+        for (Object raw : rawValues) {
+            byte[] ip = IpIntervalSetPredicate.extractIpBytes(raw);
+            if (ip == null) {
+                return null;
+            }
+            if (ipDecode == ParquetColumnDecoding.IpDecode.RAW_FLBA_4) {
+                ip = ParquetColumnDecoding.extractIpv4Bytes(ip);
+                if (ip == null) {
+                    if (underNot) {
+                        return null;
+                    }
+                    continue;
+                }
+            }
+            values.add(Binary.fromConstantByteArray(ip));
+        }
+        return values.isEmpty() ? null : FilterApi.in(binaryColumn(schema, columnName), values);
+    }
+
+    @Nullable
+    private static FilterPredicate buildRawBinaryCidrPredicate(
+        String columnName,
+        CIDRMatch cm,
+        ParquetColumnDecoding.IpDecode ipDecode,
+        MessageType schema
+    ) {
+        byte[][] rawIntervals = parseCidrIntervals(cm);
+        if (rawIntervals == null) {
+            return null;
+        }
+        List<byte[][]> merged = mergeCidrIntervals(rawIntervals);
+        Operators.BinaryColumn col = binaryColumn(schema, columnName);
+        List<FilterPredicate> arms = new ArrayList<>(Math.min(merged.size(), MAX_NATIVE_CIDR_INTERVALS));
+        for (byte[][] interval : merged) {
+            byte[] lo = interval[0];
+            byte[] hi = interval[1];
+            if (ipDecode == ParquetColumnDecoding.IpDecode.RAW_FLBA_4) {
+                byte[] clippedLo = Arrays.compareUnsigned(lo, IPV4_MAPPED_MIN) >= 0 ? lo : IPV4_MAPPED_MIN;
+                byte[] clippedHi = Arrays.compareUnsigned(hi, IPV4_MAPPED_MAX) <= 0 ? hi : IPV4_MAPPED_MAX;
+                if (Arrays.compareUnsigned(clippedLo, clippedHi) > 0) {
+                    continue;
+                }
+                lo = Arrays.copyOfRange(clippedLo, 12, 16);
+                hi = Arrays.copyOfRange(clippedHi, 12, 16);
+            }
+            if (arms.size() >= MAX_NATIVE_CIDR_INTERVALS) {
+                return null;
+            }
+            Binary loBin = Binary.fromConstantByteArray(lo);
+            arms.add(
+                Arrays.equals(lo, hi)
+                    ? FilterApi.eq(col, loBin)
+                    : FilterApi.and(FilterApi.gtEq(col, loBin), FilterApi.ltEq(col, Binary.fromConstantByteArray(hi)))
+            );
+        }
+        return arms.isEmpty() ? null : balancedOr(arms, 0, arms.size());
+    }
+
+    private static List<byte[][]> mergeCidrIntervals(byte[][] rawIntervals) {
+        int count = rawIntervals.length / 2;
+        List<byte[][]> sorted = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            sorted.add(new byte[][] { rawIntervals[2 * i], rawIntervals[2 * i + 1] });
+        }
+        sorted.sort((a, b) -> {
+            int c = Arrays.compareUnsigned(a[0], b[0]);
+            return c != 0 ? c : Arrays.compareUnsigned(a[1], b[1]);
+        });
+        List<byte[][]> merged = new ArrayList<>(count);
+        for (byte[][] cur : sorted) {
+            if (merged.isEmpty()) {
+                merged.add(cur);
+                continue;
+            }
+            byte[][] prev = merged.getLast();
+            byte[] next = IpIntervalSetPredicate.increment(prev[1]);
+            if (Arrays.compareUnsigned(cur[0], prev[1]) <= 0 || (next != null && Arrays.equals(next, cur[0]))) {
+                if (Arrays.compareUnsigned(cur[1], prev[1]) > 0) {
+                    prev[1] = cur[1];
+                }
+            } else {
+                merged.add(cur);
+            }
+        }
+        return merged;
+    }
+
+    @Nullable
+    private static FilterPredicate buildNumericCidrPredicate(String columnName, PrimitiveType ptype, MessageType schema, CIDRMatch cm) {
+        boolean u32 = isUnsignedInt32IpLeaf(ptype);
+        if (u32 == false && isInt64IpLeaf(ptype) == false) {
+            return null;
+        }
+        byte[][] rawPairs = parseCidrIntervals(cm);
+        if (rawPairs == null) {
+            return null;
+        }
+        List<long[]> ipv4Intervals = new ArrayList<>();
+        for (int i = 0; i < rawPairs.length; i += 2) {
+            byte[] lo = rawPairs[i];
+            byte[] hi = rawPairs[i + 1];
+            if (Arrays.compareUnsigned(hi, 0, 16, IPV4_MAPPED_MIN, 0, 16) < 0
+                || Arrays.compareUnsigned(lo, 0, 16, IPV4_MAPPED_MAX, 0, 16) > 0) {
+                continue;
+            }
+            long loVal = Arrays.compareUnsigned(lo, 0, 16, IPV4_MAPPED_MIN, 0, 16) <= 0 ? 0L : extractIpv4Long(lo);
+            long hiVal = Arrays.compareUnsigned(hi, 0, 16, IPV4_MAPPED_MAX, 0, 16) >= 0 ? 0xFFFFFFFFL : extractIpv4Long(hi);
+            assert loVal >= 0L && hiVal >= loVal : "clipped CIDR interval must be valid IPv4 range";
+            ipv4Intervals.add(new long[] { loVal, hiVal });
+        }
+        if (ipv4Intervals.isEmpty()) {
+            return null;
+        }
+        ipv4Intervals.sort((a, b) -> {
+            int cmp = Long.compare(a[0], b[0]);
+            return cmp != 0 ? cmp : Long.compare(a[1], b[1]);
+        });
+        List<FilterPredicate> arms = new ArrayList<>(Math.min(ipv4Intervals.size(), MAX_NATIVE_CIDR_INTERVALS));
+        long curLo = ipv4Intervals.get(0)[0];
+        long curHi = ipv4Intervals.get(0)[1];
+        for (int i = 1; i < ipv4Intervals.size(); i++) {
+            long nextLo = ipv4Intervals.get(i)[0];
+            long nextHi = ipv4Intervals.get(i)[1];
+            if (nextLo <= curHi + 1L) {
+                curHi = Math.max(curHi, nextHi);
+            } else {
+                arms.add(numericCidrArm(schema, columnName, u32, curLo, curHi));
+                if (arms.size() >= MAX_NATIVE_CIDR_INTERVALS) {
+                    return null;
+                }
+                curLo = nextLo;
+                curHi = nextHi;
+            }
+        }
+        arms.add(numericCidrArm(schema, columnName, u32, curLo, curHi));
+        return balancedOr(arms, 0, arms.size());
+    }
+
+    private static FilterPredicate numericCidrArm(MessageType schema, String columnName, boolean u32, long lo, long hi) {
+        if (u32) {
+            var col = intColumn(schema, columnName);
+            return lo == hi ? FilterApi.eq(col, (int) lo) : FilterApi.and(FilterApi.gtEq(col, (int) lo), FilterApi.ltEq(col, (int) hi));
+        }
+        var col = longColumn(schema, columnName);
+        return lo == hi ? FilterApi.eq(col, lo) : FilterApi.and(FilterApi.gtEq(col, lo), FilterApi.ltEq(col, hi));
+    }
+
+    private static FilterPredicate balancedOr(List<FilterPredicate> arms, int from, int to) {
+        int count = to - from;
+        if (count == 1) {
+            return arms.get(from);
+        }
+        int mid = from + (count >>> 1);
+        return FilterApi.or(balancedOr(arms, from, mid), balancedOr(arms, mid, to));
     }
 
     /**
@@ -1336,7 +1768,7 @@ final class ParquetPushedExpressions {
      * {@code double}, so a declared {@code keyword} over it reads the rendered number ({@code "12.34"}) while its
      * statistics hold the unscaled two's-complement integer, and a pushed keyword bound would prune matching row groups.
      */
-    private static boolean binaryStatsHoldKeyword(MessageType schema, String columnName) {
+    static boolean binaryStatsHoldKeyword(MessageType schema, String columnName) {
         PrimitiveType primitive = resolveNestedPrimitive(schema, columnName);
         return primitive != null
             && primitive.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
@@ -1534,6 +1966,15 @@ final class ParquetPushedExpressions {
         return resolved == null ? null : resolved.path();
     }
 
+    @Nullable
+    static String[] resolveUnambiguousFlatPath(MessageType schema, String dottedName) {
+        ResolvedLeaf resolved = resolveLeaf(schema, dottedName, true);
+        if (resolved == null || isAmbiguousDottedLeaf(schema, dottedName, resolved.path())) {
+            return null;
+        }
+        return schema.getColumnDescription(resolved.path()).getMaxRepetitionLevel() == 0 ? resolved.path() : null;
+    }
+
     private record ResolvedLeaf(PrimitiveType type, String[] path) {}
 
     @Nullable
@@ -1615,8 +2056,11 @@ final class ParquetPushedExpressions {
         if (targetType == DataType.DATETIME || targetType == DataType.DATE_NANOS) {
             return false;
         }
+        if (targetType == DataType.IP && declaredFormat == null && isNumericIpLeaf(ptype)) {
+            return false;
+        }
         DataType fileType = ParquetFormatReader.convertParquetTypeToEsql(ptype);
-        return DeclaredTypeCoercions.needsBlockCast(fileType, targetType, declaredFormat != null);
+        return ParquetColumnDecoding.needsBlockCast(fileType, targetType, declaredFormat != null);
     }
 
     /**
@@ -1961,13 +2405,17 @@ final class ParquetPushedExpressions {
         MessageType schema,
         Map<String, String> formats,
         boolean allowBinary,
-        @Nullable Map<String, String[]> boundPhysicalPaths
+        @Nullable Map<String, String[]> boundPhysicalPaths,
+        boolean underNot
     ) {
         List<Object> rawValues = new ArrayList<>();
         for (Expression item : items) {
             if (item instanceof Literal lit) {
                 Object val = lit.value();
                 if (val != null) {
+                    if (isIncompatibleIpLiteral(dataType, lit)) {
+                        return null;
+                    }
                     rawValues.add(val);
                 }
             } else {
@@ -1980,7 +2428,7 @@ final class ParquetPushedExpressions {
         if (rawValues.isEmpty()) {
             return null;
         }
-        return translateRawIn(columnName, dataType, rawValues, schema, formats, allowBinary, boundPhysicalPaths);
+        return translateRawIn(columnName, dataType, rawValues, schema, formats, allowBinary, boundPhysicalPaths, underNot);
     }
 
     /**
@@ -1995,23 +2443,12 @@ final class ParquetPushedExpressions {
         MessageType schema,
         Map<String, String> formats,
         boolean allowBinary,
-        @Nullable Map<String, String[]> boundPhysicalPaths
+        @Nullable Map<String, String[]> boundPhysicalPaths,
+        boolean underNot
     ) {
-        boolean pruning = allowBinary == false;
-        ResolvedLeaf resolved = resolveLeaf(schema, columnName, pruning);
+        ResolvedLeaf resolved = resolvePushableLeaf(schema, columnName, dataType, formats, allowBinary, boundPhysicalPaths);
         if (resolved == null) {
             return null;
-        }
-        if (pruning) {
-            if (boundPhysicalPaths != null && boundPhysicalPaths.containsKey(columnName)) {
-                String[] scanPath = boundPhysicalPaths.get(columnName);
-                if (scanPath == null || Arrays.equals(scanPath, resolved.path()) == false) {
-                    return null;
-                }
-            }
-            if (isPruningDeclinedForTypeOrRepresentation(resolved.type(), dataType, formats.get(columnName))) {
-                return null;
-            }
         }
         return switch (dataType) {
             case INTEGER -> translateIntIn(columnName, rawValues, schema);
@@ -2036,6 +2473,7 @@ final class ParquetPushedExpressions {
                 : null;
             case DATETIME -> translateDatetimeIn(columnName, rawValues, schema, formats);
             case DATE_NANOS -> translateDateNanosIn(columnName, rawValues, schema, formats);
+            case IP -> translateIpIn(columnName, rawValues, resolved.type(), schema, allowBinary, underNot);
             default -> null;
         };
     }
@@ -2239,6 +2677,9 @@ final class ParquetPushedExpressions {
         boolean allowBinary,
         @Nullable Map<String, String[]> boundPhysicalPaths
     ) {
+        if (dataType == DataType.IP) {
+            return null;
+        }
         Object lower = literalValueOf(range.lower());
         Object upper = literalValueOf(range.upper());
 
@@ -2284,7 +2725,29 @@ final class ParquetPushedExpressions {
     Set<String> predicateColumnNames() {
         Set<String> names = new HashSet<>();
         for (Expression expr : expressions) {
-            collectColumnNames(expr, names);
+            if (ParquetFilterPushdownSupport.isRootCidr(expr)) {
+                CIDRMatch cm = (CIDRMatch) (expr instanceof Not not ? not.field() : expr);
+                if (cm.ipField() instanceof NamedExpression ne) {
+                    names.add(ne.name());
+                }
+            } else {
+                collectPredicateColumnNames(expr, names, false);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Returns the subset of {@link #predicateColumnNames()} evaluated row-by-row during late
+     * materialization (the union of {@link #columnNamesOf(Expression)} across all pushed
+     * expressions). Unlike {@link #predicateColumnNames()}, this excludes columns referenced only
+     * by nested {@link CIDRMatch} arms evaluated solely at row-group / dictionary level, keeping
+     * them out of Phase 1 eager decoding under {@code ErrorPolicy.STRICT}.
+     */
+    Set<String> lateMaterializationColumnNames() {
+        Set<String> names = new HashSet<>();
+        for (Expression expr : expressions) {
+            collectRootColumnNames(expr, names);
         }
         return names;
     }
@@ -2299,13 +2762,108 @@ final class ParquetPushedExpressions {
     }
 
     /**
+     * Column and per-dictionary-entry matcher for a positive {@link StartsWith}, {@link EndsWith},
+     * {@link Contains}, or {@link WildcardLike} leaf, or {@code null} when this leaf cannot drop a
+     * row group by itself. Same bytes the late-mat evaluator tests. An empty needle matches every
+     * non-null value, so it is not a probe. A virtual column is not a probe: the file may hold a
+     * physical column of the same name while ES|QL reads the virtual value.
+     */
+    @Nullable
+    DictionaryProbe dictionaryProbe(Expression expr) {
+        if (expr instanceof StartsWith sw) {
+            return needleProbe(keywordName(sw.singleValueField()), sw.prefix(), ByteMatchers::startsWith);
+        }
+        if (expr instanceof EndsWith ew) {
+            return needleProbe(keywordName(ew.singleValueField()), ew.suffix(), ByteMatchers::endsWith);
+        }
+        if (expr instanceof Contains c) {
+            return needleProbe(keywordName(c.singleValueField()), c.substr(), ByteMatchers::containsLiteral);
+        }
+        if (expr instanceof WildcardLike wl) {
+            String column = keywordName(wl.field());
+            if (column == null) {
+                return null;
+            }
+            CompiledWildcard compiled = automatonFor(wl);
+            if (compiled.matcher == null || compiled.matchesAll) {
+                return null;
+            }
+            return new DictionaryProbe(column, matcherFor(compiled));
+        }
+        return null;
+    }
+
+    /**
+     * A string dictionary probe: the keyword column name and the matcher applied to each sanitized entry.
+     */
+    record DictionaryProbe(String column, Predicate<BytesRef> matcher) {}
+
+    @Nullable
+    private static String keywordName(Expression field) {
+        if (field instanceof NamedExpression ne && ne.dataType() == DataType.KEYWORD && PushdownPredicates.isVirtualColumn(ne) == false) {
+            return ne.name();
+        }
+        return null;
+    }
+
+    @Nullable
+    private static DictionaryProbe needleProbe(@Nullable String column, Expression literal, BiPredicate<BytesRef, BytesRef> op) {
+        if (column == null || literal instanceof Literal == false) {
+            return null;
+        }
+        Predicate<BytesRef> matcher = needleMatcher(literalValueOf(literal), op);
+        return matcher == null ? null : new DictionaryProbe(column, matcher);
+    }
+
+    @Nullable
+    private static Predicate<BytesRef> needleMatcher(@Nullable Object literal, BiPredicate<BytesRef, BytesRef> op) {
+        if (literal == null) {
+            return null;
+        }
+        BytesRef needle = toByteRef(literal);
+        if (needle.length == 0) {
+            return null;
+        }
+        return value -> op.test(value, needle);
+    }
+
+    /**
      * Returns the set of column names referenced by a single expression.
      * Used by multi-stage Phase 1 to group expressions into per-column stages.
      */
     static Set<String> columnNamesOf(Expression expr) {
         Set<String> names = new HashSet<>();
-        collectColumnNames(expr, names);
+        collectRootColumnNames(expr, names);
         return names;
+    }
+
+    private static void collectRootColumnNames(Expression expr, Set<String> names) {
+        if (ParquetFilterPushdownSupport.isRootCidr(expr)) {
+            CIDRMatch cm = (CIDRMatch) (expr instanceof Not not ? not.field() : expr);
+            if (cm.ipField() instanceof NamedExpression ne) {
+                names.add(ne.name());
+            }
+            return;
+        }
+        collectColumnNames(expr, names);
+    }
+
+    private static void collectPredicateColumnNames(Expression expr, Set<String> names, boolean underNot) {
+        if (expr instanceof And and) {
+            collectPredicateColumnNames(and.left(), names, underNot);
+            collectPredicateColumnNames(and.right(), names, underNot);
+        } else if (expr instanceof Or or) {
+            collectPredicateColumnNames(or.left(), names, underNot);
+            collectPredicateColumnNames(or.right(), names, underNot);
+        } else if (expr instanceof Not not) {
+            collectPredicateColumnNames(not.field(), names, true);
+        } else if (expr instanceof CIDRMatch cm && cm.ipField() instanceof NamedExpression ne) {
+            if (underNot == false && parseCidrIntervals(cm) != null) {
+                names.add(ne.name());
+            }
+        } else {
+            collectColumnNames(expr, names, false);
+        }
     }
 
     private static void collectColumnNames(Expression expr, Set<String> names) {
@@ -2406,7 +2964,9 @@ final class ParquetPushedExpressions {
         lastEvaluateExpressionCalls = 0;
         int evaluated = 0;
         for (Expression expr : subset) {
-            WordMask exprResult = evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
+            WordMask exprResult = ParquetFilterPushdownSupport.isRootCidrStructure(expr)
+                ? evaluateRootCidr(expr, predicateBlocks, rowCount)
+                : evaluateExpression(expr, predicateBlocks, rowCount, reusable, dictCache);
             evaluated++;
             if (exprResult != null) {
                 reusable.and(exprResult);
@@ -2864,6 +3424,101 @@ final class ParquetPushedExpressions {
             : "predicate blocks are decoded at exactly rowCount positions; got " + block.getPositionCount() + " for " + rowCount;
         assert mask.isEmpty() : "caller must reset the mask before the short-circuit";
         return block.areAllValuesNull();
+    }
+
+    @Nullable
+    static byte[][] parseCidrIntervals(CIDRMatch cm) {
+        if (!(cm.ipField() instanceof NamedExpression field)
+            || PushdownPredicates.isVirtualColumn(field)
+            || field.dataType() != DataType.IP
+            || cm.matches() == null
+            || cm.matches().isEmpty()) {
+            return null;
+        }
+        byte[][] intervals = new byte[cm.matches().size() * 2][];
+        for (int i = 0; i < cm.matches().size(); i++) {
+            if (!(cm.matches().get(i) instanceof Literal lit)) {
+                return null;
+            }
+            Object val = lit.value();
+            String cidr = val instanceof BytesRef br ? br.utf8ToString() : (val instanceof String s ? s : null);
+            if (cidr == null) {
+                return null;
+            }
+            try {
+                if (cidr.contains("/")) {
+                    Tuple<byte[], byte[]> range = CIDRUtils.getLowerUpper(InetAddresses.parseCidr(cidr));
+                    intervals[2 * i] = CIDRUtils.encode(range.v1());
+                    intervals[2 * i + 1] = CIDRUtils.encode(range.v2());
+                } else {
+                    byte[] addr = CIDRUtils.encode(InetAddresses.forString(cidr).getAddress());
+                    intervals[2 * i] = addr;
+                    intervals[2 * i + 1] = addr;
+                }
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        return intervals;
+    }
+
+    @Nullable
+    private IpIntervalSetPredicate cachedCidrPredicate(CIDRMatch cm) {
+        synchronized (cidrIntervalCache) {
+            IpIntervalSetPredicate cached = cidrIntervalCache.get(cm);
+            if (cached != null) {
+                return cached == INVALID_CIDR_PREDICATE ? null : cached;
+            }
+            byte[][] parsed = parseCidrIntervals(cm);
+            IpIntervalSetPredicate predicate = parsed != null ? IpIntervalSetPredicate.of(parsed) : INVALID_CIDR_PREDICATE;
+            cidrIntervalCache.put(cm, predicate);
+            return parsed != null ? predicate : null;
+        }
+    }
+
+    @Nullable
+    private WordMask evaluateRootCidr(Expression expr, Map<String, Block> blocks, int rowCount) {
+        lastEvaluateExpressionCalls++;
+        boolean negated = expr instanceof Not;
+        CIDRMatch cm = (CIDRMatch) (negated ? ((Not) expr).field() : expr);
+        Block block = namedBlock(cm.ipField(), blocks);
+        if (block == null) {
+            return cachedCidrPredicate(cm) == null ? null : missingColumnMask(cm.ipField(), blocks, rowCount);
+        }
+        WordMask mask = evaluateCidrMatch(cm, block, rowCount);
+        if (mask == null) {
+            return null;
+        }
+        return negated ? tvlNegate(mask, block, rowCount) : mask;
+    }
+
+    @Nullable
+    private WordMask evaluateCidrMatch(CIDRMatch cm, Block block, int rowCount) {
+        WordMask mask = new WordMask();
+        mask.reset(rowCount);
+        if (allNullShortCircuit(block, rowCount, mask)) {
+            return mask;
+        }
+        IpIntervalSetPredicate predicate = cachedCidrPredicate(cm);
+        if (predicate == null || !(block instanceof BytesRefBlock bb)) {
+            return null;
+        }
+        // Phase 1 declared ip blocks hold 16-byte StringUtils.parseIP-encoded BytesRefs; decline non-16-byte values.
+        boolean mayHaveMv = block.mayHaveMultivaluedFields();
+        BytesRef scratch = new BytesRef();
+        for (int i = 0; i < rowCount; i++) {
+            if (mayHaveMv ? block.getValueCount(i) != 1 : block.isNull(i)) {
+                continue;
+            }
+            BytesRef br = bb.getBytesRef(mayHaveMv ? block.getFirstValueIndex(i) : i, scratch);
+            if (br.length != 16) {
+                return null;
+            }
+            if (predicate.contains(br.bytes, br.offset)) {
+                mask.set(i);
+            }
+        }
+        return mask;
     }
 
     static WordMask evaluateComparison(
@@ -4025,6 +4680,12 @@ final class ParquetPushedExpressions {
     int automatonCacheSizeForTesting() {
         synchronized (automatonCache) {
             return automatonCache.size();
+        }
+    }
+
+    int cidrIntervalCacheSizeForTesting() {
+        synchronized (cidrIntervalCache) {
+            return cidrIntervalCache.size();
         }
     }
 

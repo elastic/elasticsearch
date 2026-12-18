@@ -407,7 +407,7 @@ public sealed interface IdLoader permits IdLoader.TsIdLoader, IdLoader.StoredIdL
 
         @Override
         public BlockLoader blockLoader(ByteSizeValue ordinalsByteSize) {
-            return new BlockStoredFieldsReader.IdBlockLoader();
+            return new BlockStoredFieldsReader.IdBlockLoader(false);
         }
     }
 
@@ -423,7 +423,7 @@ public sealed interface IdLoader permits IdLoader.TsIdLoader, IdLoader.StoredIdL
 
         @Override
         public BlockLoader blockLoader(ByteSizeValue ordinalsByteSize) {
-            return new BlockStoredFieldsReader.IdBlockLoader();
+            return new BlockStoredFieldsReader.IdBlockLoader(true);
         }
     }
 

@@ -4269,7 +4269,12 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 this.warmer.warm(reader);
             }
         };
-        final boolean isTimeBasedIndex = mapperService == null ? false : mapperService.mappingLookup().getTimestampFieldType() != null;
+        final MappingLookup mappingLookup = mapperService == null ? MappingLookup.EMPTY : mapperService.mappingLookup();
+        final boolean hasTimestampField = mappingLookup.getTimestampFieldType() != null;
+        // A @timestamp field alone doesn't imply that documents are appended in time order.
+        final boolean isTimeBasedIndex = hasTimestampField
+            && (mappingLookup.isDataStreamTimestampFieldEnabled()
+                || indexSettings.getIndexVersionCreated().before(IndexVersions.TIME_BASED_MERGE_POLICY_REQUIRES_DATA_STREAM));
         return EngineConfig.builder()
             .shardId(shardId)
             .threadPool(threadPool)
@@ -4294,7 +4299,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
             .retentionLeasesSupplier(replicationTracker::getRetentionLeases)
             .primaryTermSupplier(this::getOperationPrimaryTerm)
             .snapshotCommitSupplier(snapshotCommitSupplier)
-            .leafSorter(isTimeBasedIndex ? TIMESERIES_LEAF_READERS_SORTER : null)
+            .leafSorter(hasTimestampField ? TIMESERIES_LEAF_READERS_SORTER : null)
             .relativeTimeInNanosSupplier(relativeTimeInNanosSupplier)
             .indexCommitListener(indexCommitListener)
             .promotableToPrimary(routingEntry().isPromotableToPrimary())
@@ -5315,6 +5320,15 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
     @Deprecated
     public void waitForSegmentGeneration(long segmentGeneration, ActionListener<Long> listener) {
         waitForPrimaryTermAndGeneration(getOperationPrimaryTerm(), segmentGeneration, listener);
+    }
+
+    /// Notifies listeners waiting on [#waitForEngineOrClosedShard(ActionListener)] once an unpromotable shard's engine
+    /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
+    public void notifyEngineOpenedForUnpromotableRecovery() {
+        assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
+        assert withEngineOrNull(Objects::nonNull) || state == IndexShardState.CLOSED
+            : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
+        checkAndCallWaitForEngineOrClosedShardListeners();
     }
 
     private void checkAndCallWaitForEngineOrClosedShardListeners() {

@@ -296,6 +296,9 @@ public final class SplitFilterClassifier {
         if (columnName == null) {
             return SplitMatch.AMBIGUOUS;
         }
+        if (ExternalSourceAggregatePushdown.readsAsNull(isNull.field())) {
+            return SplitMatch.MATCH;
+        }
         if (ExternalSourceAggregatePushdown.columnStatUnservable(splitStats, columnName, implicitNullsForAbsentColumn)) {
             return SplitMatch.AMBIGUOUS;
         }
@@ -321,6 +324,9 @@ public final class SplitFilterClassifier {
         String columnName = extractColumnName(isNotNull.field());
         if (columnName == null) {
             return SplitMatch.AMBIGUOUS;
+        }
+        if (ExternalSourceAggregatePushdown.readsAsNull(isNotNull.field())) {
+            return SplitMatch.MISS;
         }
         if (ExternalSourceAggregatePushdown.columnStatUnservable(splitStats, columnName, implicitNullsForAbsentColumn)) {
             return SplitMatch.AMBIGUOUS;

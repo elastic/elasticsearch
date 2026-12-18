@@ -9,41 +9,61 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
+import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeResponse;
+import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
+import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.monitor.jvm.JvmInfo;
+import org.elasticsearch.node.ResponseCollectorService;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskAwareRequest;
 import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancellationService;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.transport.MockTransport;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.AbstractSimpleTransportTestCase;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.NodeNotConnectedException;
@@ -67,19 +87,26 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
+import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -90,7 +117,13 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class DataNodeComputeHandlerTests extends ESTestCase {
 
@@ -1045,5 +1078,317 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         );
         assertTrue(DataNodeComputeHandler.isPagedEmptyExternal(dynamicEmpty));
         assertNull(DataNodeComputeHandler.externalRequestRefusal(dynamicEmpty, TransportSettings.DEFAULT_PROFILE, threadContext));
+    }
+
+    /**
+     * Cancelling the parent query task while {@code openExchange} is parked releases the retained
+     * first-page reservation immediately without waiting for the open RPC callback.
+     */
+    public void testStartExternalComputeReleasesReservationOnParkedOpenCancellation() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord", threadPool);
+        MockTransportService worker = startExternalTransport("worker", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+            worker.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> ch.sendResponse(new TaskCancelledException("cancelled"))
+            );
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+
+            CountDownLatch openSeen = new CountDownLatch(1);
+            AtomicReference<Runnable> releaseOpen = new AtomicReference<>();
+            worker.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                releaseOpen.set(() -> threadPool.executor(ThreadPool.Names.SEARCH).execute(() -> {
+                    try {
+                        handler.messageReceived(request, channel, task);
+                    } catch (Exception e) {
+                        channel.sendResponse(e);
+                    }
+                }));
+                openSeen.countDown();
+            });
+
+            CancellableTask parentTask = registerParentTask(coordinator);
+            ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+            var localExchangeSource = exchangeSource.createExchangeSource();
+            parentTask.addListener(localExchangeSource::finish);
+            AtomicInteger reservationCloses = new AtomicInteger();
+            AtomicReference<Exception> computeFailure = new AtomicReference<>();
+            CountDownLatch computeDone = new CountDownLatch(1);
+            try {
+                try (var computeListener = new ComputeListener(() -> {}, ActionListener.wrap(ignored -> computeDone.countDown(), e -> {
+                    computeFailure.set(e);
+                    computeDone.countDown();
+                }), ignored -> {})) {
+                    computeService.dataNodeComputeHandler()
+                        .startExternalComputeOnDataNodes(
+                            "sess-cancel",
+                            parentTask,
+                            EsqlFlags.DEFAULTS,
+                            EsqlTestUtils.TEST_CFG,
+                            externalSinkPlan(),
+                            new ExternalDistributionPlan(Map.of(worker.getLocalNode().getId(), List.of(testExternalSplit())), true),
+                            TransportVersion.current(),
+                            exchangeSource,
+                            () -> {},
+                            computeListener,
+                            new DynamicSplitSourceRef("sess-cancel", coordinator.getLocalNode().getId(), 1),
+                            reservationCloses::incrementAndGet
+                        );
+                }
+                assertTrue("openExchange must arrive on worker", openSeen.await(10, TimeUnit.SECONDS));
+                assertEquals("reservation must stay held while openExchange is parked", 0, reservationCloses.get());
+
+                PlainActionFuture<Void> cancelDone = new PlainActionFuture<>();
+                coordinator.getTaskManager().cancelTaskAndDescendants(parentTask, "test cancel", false, cancelDone);
+                cancelDone.actionGet(10, TimeUnit.SECONDS);
+                assertEquals("task cancellation must release reservation before parked open responds", 1, reservationCloses.get());
+            } finally {
+                localExchangeSource.finish();
+                Runnable open = releaseOpen.getAndSet(null);
+                if (open != null) {
+                    open.run();
+                }
+                coordinator.getTaskManager().unregister(parentTask);
+            }
+            assertTrue("dispatch compute listener must settle once open completes", computeDone.await(10, TimeUnit.SECONDS));
+            assertThat(computeFailure.get(), notNullValue());
+            assertEquals("reservation must release exactly once", 1, reservationCloses.get());
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * An asynchronous {@link Error} thrown on the pre-send {@code onOpened} callback thread releases
+     * the retained first-page reservation before the {@link Error} propagates.
+     */
+    public void testStartExternalComputeReleasesReservationOnAsyncPreSendError() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord", threadPool);
+        MockTransportService worker = startExternalTransport("worker", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+
+            // Mock ExecutorService only to intercept execute() and capture async Error before TestThreadPool's uncaught handler trips.
+            ExecutorService delegateSearch = threadPool.executor(ThreadPool.Names.SEARCH);
+            AtomicReference<Throwable> asyncError = new AtomicReference<>();
+            CountDownLatch asyncErrorSeen = new CountDownLatch(1);
+            ExecutorService capturingSearchExecutor = mock(ExecutorService.class);
+            doAnswer(inv -> {
+                Runnable command = inv.getArgument(0);
+                delegateSearch.execute(() -> {
+                    try {
+                        command.run();
+                    } catch (Throwable t) {
+                        asyncError.set(t);
+                        asyncErrorSeen.countDown();
+                    }
+                });
+                return null;
+            }).when(capturingSearchExecutor).execute(any(Runnable.class));
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                capturingSearchExecutor,
+                blockFactory
+            );
+
+            coordinator.addSendBehavior(worker, (connection, requestId, action, request, options) -> {
+                if (action.equals(ComputeService.DATA_ACTION_NAME)) {
+                    throw new AssertionError("simulated async pre-send error");
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+
+            CancellableTask parentTask = registerParentTask(coordinator);
+            ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, delegateSearch);
+            AtomicInteger reservationCloses = new AtomicInteger();
+            CountDownLatch computeDone = new CountDownLatch(1);
+            try {
+                try (
+                    var computeListener = new ComputeListener(
+                        () -> {},
+                        ActionListener.wrap(ignored -> computeDone.countDown(), e -> computeDone.countDown()),
+                        ignored -> {}
+                    )
+                ) {
+                    computeService.dataNodeComputeHandler()
+                        .startExternalComputeOnDataNodes(
+                            "sess-err",
+                            parentTask,
+                            EsqlFlags.DEFAULTS,
+                            EsqlTestUtils.TEST_CFG,
+                            externalSinkPlan(),
+                            new ExternalDistributionPlan(Map.of(worker.getLocalNode().getId(), List.of(testExternalSplit())), true),
+                            TransportVersion.current(),
+                            exchangeSource,
+                            () -> {},
+                            computeListener,
+                            new DynamicSplitSourceRef("sess-err", coordinator.getLocalNode().getId(), 1),
+                            reservationCloses::incrementAndGet
+                        );
+                }
+                assertTrue("async pre-send Error must propagate out of onOpened", asyncErrorSeen.await(10, TimeUnit.SECONDS));
+                assertThat(asyncError.get(), instanceOf(AssertionError.class));
+                assertEquals("async pre-send Error must release reservation before rethrowing", 1, reservationCloses.get());
+                assertTrue("dispatch compute listener must settle after async pre-send Error", computeDone.await(10, TimeUnit.SECONDS));
+            } finally {
+                coordinator.getTaskManager().unregister(parentTask);
+            }
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
+            terminate(threadPool);
+        }
+    }
+
+    private static MockTransportService startExternalTransport(String name, ThreadPool threadPool) {
+        Settings settings = Settings.builder().put("node.name", name).build();
+        List<NamedWriteableRegistry.Entry> writeables = new ArrayList<>();
+        writeables.addAll(new SearchModule(Settings.EMPTY, List.of()).getNamedWriteables());
+        writeables.addAll(new EsqlPlugin().getNamedWriteables());
+        MockTransportService transport = MockTransportService.createNewService(
+            settings,
+            MockTransportService.newMockTransport(settings, TransportVersion.current(), threadPool, new NamedWriteableRegistry(writeables)),
+            VersionInformation.CURRENT,
+            threadPool,
+            null,
+            Set.of()
+        );
+        transport.getTaskManager().setTaskCancellationService(new TaskCancellationService(transport));
+        transport.start();
+        transport.acceptIncomingRequests();
+        return transport;
+    }
+
+    private static ClusterService createExternalClusterService(ThreadPool threadPool, DiscoveryNode local, DiscoveryNode worker) {
+        Set<Setting<?>> registered = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
+        registered.add(EsqlPlugin.GROK_WATCHDOG_MAX_EXECUTION_TIME);
+        registered.add(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT);
+        ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, registered);
+        ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool, local, clusterSettings);
+        DiscoveryNodes nodes = DiscoveryNodes.builder().add(local).add(worker).localNodeId(local.getId()).build();
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes));
+        return clusterService;
+    }
+
+    private static ComputeService createExternalComputeService(
+        MockTransportService transportService,
+        ClusterService clusterService,
+        ExchangeService exchangeService,
+        ThreadPool threadPool,
+        ExecutorService searchExecutor,
+        BlockFactory blockFactory
+    ) {
+        // ThreadPool is mocked only to return the test's custom SEARCH executor so async Errors can be observed cleanly;
+        // SearchService is mocked only to supply a real QueryScheduler for DataNodeComputeHandler.remoteSinkPart.
+        ThreadPool wrappedPool = mock(ThreadPool.class);
+        when(wrappedPool.executor(anyString())).thenAnswer(inv -> {
+            String name = inv.getArgument(0);
+            return ThreadPool.Names.SEARCH.equals(name) ? searchExecutor : threadPool.executor(name);
+        });
+        when(wrappedPool.getThreadContext()).thenReturn(threadPool.getThreadContext());
+
+        SearchService searchService = mock(SearchService.class);
+        when(searchService.queryScheduler()).thenReturn(new QueryScheduler(System::nanoTime));
+
+        TransportActionServices actionServices = new TransportActionServices(
+            null,
+            transportService,
+            searchService,
+            exchangeService,
+            clusterService,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            mock(PlannerSettings.Holder.class),
+            null,
+            null,
+            null
+        );
+        return new ComputeService(
+            actionServices,
+            null,
+            null,
+            wrappedPool,
+            new ComputeExecutor(EsExecutors.DIRECT_EXECUTOR_SERVICE, threadPool.getThreadContext()),
+            BigArrays.NON_RECYCLING_INSTANCE,
+            blockFactory,
+            null,
+            null,
+            null,
+            new ExternalWorkerReadiness(clusterService, null, threadPool, false),
+            null,
+            null,
+            new ReplicaSelectionStats(new ResponseCollectorService(clusterService), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+        );
+    }
+
+    private static ExchangeSinkExec externalSinkPlan() {
+        ExternalSourceExec source = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/*.parquet",
+            "parquet",
+            List.of(),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        return new ExchangeSinkExec(Source.EMPTY, List.of(), false, source);
+    }
+
+    private static ExternalSplit testExternalSplit() {
+        return new FileSplit("parquet", StoragePath.of("s3://bucket/part-0.parquet"), 0, 1024, "parquet", Map.of(), Map.of());
+    }
+
+    private static CancellableTask registerParentTask(MockTransportService coordinator) {
+        return (CancellableTask) coordinator.getTaskManager().register("transport", "indices:data/read/esql", new TaskAwareRequest() {
+            @Override
+            public void setParentTask(TaskId taskId) {}
+
+            @Override
+            public void setRequestId(long requestId) {}
+
+            @Override
+            public TaskId getParentTask() {
+                return TaskId.EMPTY_TASK_ID;
+            }
+
+            @Override
+            public Task createTask(long id, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
+                return new CancellableTask(id, type, action, "test query", parentTaskId, headers);
+            }
+        });
     }
 }

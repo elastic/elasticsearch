@@ -971,10 +971,14 @@ public class ExternalDistributionTests extends ESTestCase {
         // Cleanup closes broker and removes it from registry even when removeExchangeSource throws.
         AtomicInteger trackedCloses = new AtomicInteger();
         AtomicReference<Releasable> trackedCpu = new AtomicReference<>(trackedCloses::incrementAndGet);
+        AtomicInteger teardownPage1Closes = new AtomicInteger();
+        AtomicReference<Releasable> teardownPage1Ref = new AtomicReference<>(teardownPage1Closes::incrementAndGet);
         expectThrows(RuntimeException.class, () -> ComputeService.cleanupExternalDistribution("sess-1", () -> {
             throw new RuntimeException("boom");
-        }, trackedCpu, registry, existingRef.get()));
+        }, trackedCpu, registry, existingRef.get(), teardownPage1Ref));
         assertEquals(1, trackedCloses.get());
+        assertEquals(1, teardownPage1Closes.get());
+        assertNull(teardownPage1Ref.get());
         assertEquals(1, fanOutCloses.get());
         assertFalse(registry.remove("sess-1", existingRef.get()));
     }

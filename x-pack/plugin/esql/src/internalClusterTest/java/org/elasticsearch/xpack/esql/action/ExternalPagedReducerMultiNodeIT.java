@@ -773,6 +773,7 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(PAGE_SIZE);
+        CountingStorageProvider.holdOnResume();
 
         CountDownLatch anyOpenSeen = new CountDownLatch(1);
         List<Runnable> deferredOpens = new ArrayList<>();
@@ -799,14 +800,35 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, request);
         try {
             assertTrue("worker open must arrive", anyOpenSeen.await(30, TimeUnit.SECONDS));
+            long heldBeforeCancel = requestBreakerUsed(coordinator);
             assertThat(
                 "coordinator request breaker must hold page-1 reservation before initial handoff",
-                requestBreakerUsed(coordinator),
+                heldBeforeCancel,
                 greaterThan(0L)
             );
 
             cancelQuery(coordinator, "page1_breaker_cancel");
-            expectThrows(Exception.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+            // Release of the retained first-page reservation must happen promptly on cancel, before parked opens respond.
+            assertBusy(
+                () -> assertThat(
+                    "first-page reservation must release on cancel before parked openExchange responds",
+                    requestBreakerUsed(coordinator),
+                    lessThan(heldBeforeCancel)
+                )
+            );
+
+            synchronized (deferredOpens) {
+                for (Runnable open : deferredOpens) {
+                    open.run();
+                }
+                deferredOpens.clear();
+            }
+            Exception failure = expectThrows(Exception.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+            assertThat(
+                "cancelled query must fail with TaskCancelledException, not timeout",
+                ExceptionsHelper.unwrap(failure, TaskCancelledException.class),
+                notNullValue()
+            );
         } finally {
             synchronized (deferredOpens) {
                 for (Runnable open : deferredOpens) {
@@ -814,7 +836,10 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 }
                 deferredOpens.clear();
             }
-            settleCancelled(future, anyOpenSeen);
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            settleCancelled(future, anyOpenSeen, CountingStorageProvider.resumeRelease());
         }
 
         for (String node : internalCluster().getNodeNames()) {

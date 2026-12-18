@@ -465,10 +465,20 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         @Nullable Releasable initialSplitsReservation
     ) {
         final var keepAlive = new ExchangeSourceLinkKeepAlive(exchangeSource);
-        final RefCountingRunnable initialSplitsHold = initialSplitsReservation == null
+        final Releasable releaseReservationOnce = initialSplitsReservation == null
             ? null
-            : new RefCountingRunnable(() -> Releasables.closeExpectNoException(initialSplitsReservation));
+            : Releasables.releaseOnce(() -> Releasables.closeExpectNoException(initialSplitsReservation));
+        final RefCountingRunnable initialSplitsHold = releaseReservationOnce == null
+            ? null
+            : new RefCountingRunnable(releaseReservationOnce::close);
         try {
+            if (releaseReservationOnce != null) {
+                // Release promptly on task cancellation or exchange teardown even if a parked openExchange has not responded.
+                parentTask.addListener(() -> Releasables.closeExpectNoException(releaseReservationOnce));
+                exchangeSource.addCompletionListener(
+                    ActionListener.running(() -> Releasables.closeExpectNoException(releaseReservationOnce))
+                );
+            }
             ExternalDispatchResolution beforeReassign = resolveExternalAssignments(
                 distributionPlan.nodeAssignments(),
                 nodeId -> clusterService.state().nodes().get(nodeId),
@@ -570,9 +580,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     walkDone.onFailure(e);
                 } catch (Throwable t) {
                     try {
-                        Releasables.closeWhileHandlingException(walkInitialSplitsHold);
+                        walkDone.onFailure(new RuntimeException(t));
                     } finally {
-                        keepAlive.done();
+                        Releasables.closeWhileHandlingException(walkInitialSplitsHold);
                     }
                     throw t;
                 }
@@ -1300,6 +1310,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 advance(0, initialCause);
             } catch (Exception e) {
                 fail(e);
+            } catch (Throwable t) {
+                failThrowable(t);
+                throw t;
             }
         }
 
@@ -1369,14 +1382,23 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 onSinkSuccess(attempt);
                 slot.onResponse(null);
             }, e -> {
-                if (abandonAttempt(attempt, e)) {
-                    slot.onResponse(null);
-                } else {
-                    try {
-                        fail(e);
-                    } finally {
-                        slot.onFailure(e);
+                try {
+                    if (abandonAttempt(attempt, e)) {
+                        slot.onResponse(null);
+                    } else {
+                        try {
+                            fail(e);
+                        } finally {
+                            slot.onFailure(e);
+                        }
                     }
+                } catch (Throwable t) {
+                    try {
+                        failThrowable(t);
+                    } finally {
+                        slot.onFailure(t instanceof Exception ex ? ex : new RuntimeException(t));
+                    }
+                    throw t;
                 }
             });
         }
@@ -1401,6 +1423,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             } catch (Exception hopFailure) {
                 hopFailure.addSuppressed(e);
                 fail(hopFailure);
+            } catch (Throwable t) {
+                failThrowable(t);
+                throw t;
             }
             return true;
         }
@@ -1502,6 +1527,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             finishSuccess(DriverCompletionInfo.EMPTY);
         }
 
+        private void failThrowable(Throwable t) {
+            try {
+                Releasables.closeWhileHandlingException(initialSplitsHold);
+            } finally {
+                fail(t instanceof Exception e ? e : new RuntimeException(t));
+            }
+        }
+
         private void fail(Exception e) {
             synchronized (this) {
                 if (ended.compareAndSet(false, true) == false) {
@@ -1584,8 +1617,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          */
         private void awaitWorker(int attempt, @Nullable Exception cause) {
             final Runnable recheck = computeService.awaitExternalWorker(() -> {
-                synchronized (this) {
-                    return route.hasNext(dispatch.refusers()) || extendRoute() > 0 || dispatch.exchangeSource().isFinished();
+                try {
+                    synchronized (this) {
+                        return route.hasNext(dispatch.refusers()) || extendRoute() > 0 || dispatch.exchangeSource().isFinished();
+                    }
+                } catch (Throwable t) {
+                    failThrowable(t);
+                    throw t;
                 }
             },
                 dispatch.parentTask(),
@@ -1595,8 +1633,18 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         advance(attempt, cause);
                     } catch (Exception e) {
                         fail(e);
+                    } catch (Throwable t) {
+                        failThrowable(t);
+                        throw t;
                     }
-                }, e -> fail(externalWaitFailure(e, cause, splits.size(), workerReadyTimeout.get())))
+                }, e -> {
+                    try {
+                        fail(externalWaitFailure(e, cause, splits.size(), workerReadyTimeout.get()));
+                    } catch (Throwable t) {
+                        failThrowable(t);
+                        throw t;
+                    }
+                })
             );
             dispatch.exchangeSource().addCompletionListener(ActionListener.running(recheck));
         }
@@ -1616,19 +1664,39 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             // This attempt's sink slot, acquired while the walk ref keeps the inner ComputeListener open, and completed exactly
             // once: by the remote sink, or here when nothing was sent and no sink was added.
             final ActionListener<Void> sink = ActionListener.notifyOnce(computeListener.acquireAvoid());
-            final ActionListener<Void> opened = ActionListener.wrap(unused -> onOpened(attempt, worker, childSessionId, sink), e -> {
-                if (DataNodeRequestSender.classifyNodeFailure(e) == DataNodeRequestSender.NodeFailure.REFUSED) {
-                    // before the hop, so that the route skips it
-                    dispatch.refusers().add(worker.node().getEphemeralId());
-                }
-                if (abandonAttempt(attempt, e)) {
-                    sink.onResponse(null);
-                    return;
-                }
+            final ActionListener<Void> opened = ActionListener.wrap(unused -> {
                 try {
-                    fail(e);
-                } finally {
-                    sink.onResponse(null);
+                    onOpened(attempt, worker, childSessionId, sink);
+                } catch (Throwable t) {
+                    try {
+                        failThrowable(t);
+                    } finally {
+                        sink.onResponse(null);
+                    }
+                    throw t;
+                }
+            }, e -> {
+                try {
+                    if (DataNodeRequestSender.classifyNodeFailure(e) == DataNodeRequestSender.NodeFailure.REFUSED) {
+                        // before the hop, so that the route skips it
+                        dispatch.refusers().add(worker.node().getEphemeralId());
+                    }
+                    if (abandonAttempt(attempt, e)) {
+                        sink.onResponse(null);
+                        return;
+                    }
+                    try {
+                        fail(e);
+                    } finally {
+                        sink.onResponse(null);
+                    }
+                } catch (Throwable t) {
+                    try {
+                        failThrowable(t);
+                    } finally {
+                        sink.onResponse(null);
+                    }
+                    throw t;
                 }
             });
             try {
@@ -1649,6 +1717,13 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
             } catch (Exception e) {
                 opened.onFailure(e);
+            } catch (Throwable t) {
+                try {
+                    failThrowable(t);
+                } finally {
+                    sink.onResponse(null);
+                }
+                throw t;
             }
         }
 
@@ -1658,66 +1733,104 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             String childSessionId,
             ActionListener<Void> sink
         ) {
-            final var queryPragmas = dispatch.configuration().pragmas();
-            final TaskId queryId = computeService.queryId(dispatch.parentTask());
-            final QueryScheduler.QueryPart sinkPart;
-            final RemoteSink remoteSink;
-            final AtomicBoolean sent;
-            final DataNodeRequest request;
+            QueryScheduler.QueryPart sinkPartToCloseOnError = null;
+            RemoteSink remoteSinkToCloseOnError = null;
+            boolean remoteSinkAdded = false;
             try {
-                request = externalRequest(
-                    childSessionId,
-                    queryId,
-                    dispatch.configuration(),
-                    dispatch.dataNodePlan(),
-                    splits,
-                    dispatch.requiredClusterStateVersion(),
-                    dispatch.dynamicSplitSourceRef()
-                );
-                sinkPart = computeService.remoteSinkPart(queryId, groupTask);
+                final var queryPragmas = dispatch.configuration().pragmas();
+                final TaskId queryId = computeService.queryId(dispatch.parentTask());
+                final QueryScheduler.QueryPart sinkPart;
+                final RemoteSink remoteSink;
+                final AtomicBoolean sent;
+                final DataNodeRequest request;
                 try {
+                    request = externalRequest(
+                        childSessionId,
+                        queryId,
+                        dispatch.configuration(),
+                        dispatch.dataNodePlan(),
+                        splits,
+                        dispatch.requiredClusterStateVersion(),
+                        dispatch.dynamicSplitSourceRef()
+                    );
+                    sinkPart = computeService.remoteSinkPart(queryId, groupTask);
+                    sinkPartToCloseOnError = sinkPart;
                     remoteSink = computeService.newRemoteSink(groupTask, childSessionId, worker.connection(), sinkPart);
+                    remoteSinkToCloseOnError = remoteSink;
+                    synchronized (this) {
+                        sent = requestSent;
+                    }
                 } catch (Exception e) {
-                    sinkPart.close();
-                    throw e;
+                    sinkPartToCloseOnError = null;
+                    remoteSinkToCloseOnError = null;
+                    // Nothing else finishes the sink just opened, so the cleanup goes before the walk is failed.
+                    exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
+                    try {
+                        fail(e);
+                    } finally {
+                        sink.onResponse(null);
+                    }
+                    return;
                 }
-                synchronized (this) {
-                    sent = requestSent;
-                }
-            } catch (Exception e) {
-                // Nothing else finishes the sink just opened, so the cleanup goes before the walk is failed.
-                exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
+                ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
                 try {
-                    fail(e);
+                    sendDataNodeRequest(
+                        transportService,
+                        worker.connection(),
+                        request,
+                        groupTask,
+                        computeService.planRequestOptions(),
+                        sent,
+                        new ActionListenerResponseHandler<>(
+                            ComputeService.finishRemoteSinkIfNotSent(remoteSink, attemptListener(attempt)),
+                            in -> new DataNodeComputeResponse(in, threadContext),
+                            searchExecutor
+                        )
+                    );
                 } finally {
-                    sink.onResponse(null);
+                    Releasables.closeExpectNoException(initialSplitsHold);
                 }
-                return;
+                QueryScheduler.QueryPart ownedSinkPart = sinkPart;
+                sinkPartToCloseOnError = null;
+                remoteSinkToCloseOnError = null;
+                // failFast would abort the shared exchange before a further hop can attach a replacement sink
+                dispatch.exchangeSource()
+                    .addRemoteSink(
+                        remoteSink,
+                        false,
+                        this::pageFetched,
+                        queryPragmas.concurrentExchangeClients(),
+                        ActionListener.releaseAfter(sinkListener(attempt, sink), ownedSinkPart)
+                    );
+                remoteSinkAdded = true;
+            } catch (Throwable t) {
+                try {
+                    if (remoteSinkAdded == false) {
+                        try {
+                            if (remoteSinkToCloseOnError != null) {
+                                remoteSinkToCloseOnError.close(ActionListener.noop());
+                            } else {
+                                exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
+                            }
+                        } finally {
+                            try {
+                                Releasables.closeWhileHandlingException(sinkPartToCloseOnError);
+                            } finally {
+                                try {
+                                    failThrowable(t);
+                                } finally {
+                                    sink.onResponse(null);
+                                }
+                            }
+                        }
+                    } else {
+                        failThrowable(t);
+                    }
+                } finally {
+                    Releasables.closeWhileHandlingException(initialSplitsHold);
+                }
+                throw t;
             }
-            ThreadContext threadContext = transportService.getThreadPool().getThreadContext();
-            sendDataNodeRequest(
-                transportService,
-                worker.connection(),
-                request,
-                groupTask,
-                computeService.planRequestOptions(),
-                sent,
-                new ActionListenerResponseHandler<>(
-                    ComputeService.finishRemoteSinkIfNotSent(remoteSink, attemptListener(attempt)),
-                    in -> new DataNodeComputeResponse(in, threadContext),
-                    searchExecutor
-                )
-            );
-            Releasables.closeExpectNoException(initialSplitsHold);
-            // failFast would abort the shared exchange before a further hop can attach a replacement sink
-            dispatch.exchangeSource()
-                .addRemoteSink(
-                    remoteSink,
-                    false,
-                    this::pageFetched,
-                    queryPragmas.concurrentExchangeClients(),
-                    ActionListener.releaseAfter(sinkListener(attempt, sink), sinkPart)
-                );
         }
     }
 

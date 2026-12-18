@@ -528,6 +528,10 @@ public class ComputeService {
         return externalSplitBrokerRegistry;
     }
 
+    DataNodeComputeHandler dataNodeComputeHandler() {
+        return dataNodeComputeHandler;
+    }
+
     /** The minimum transport version of the nodes that may read the splits planned here. */
     private TransportVersion minTransportVersion() {
         return clusterService.state().getMinTransportVersion();
@@ -2592,6 +2596,7 @@ public class ComputeService {
         final AtomicReference<ExternalSplitBroker> splitBrokerRef = new AtomicReference<>();
         final AtomicReference<Releasable> firstPageReservationRef = new AtomicReference<>();
         boolean handedToListener = false;
+        boolean handedToDispatch = false;
         try {
             final DynamicSplitSourceRef splitSourceRef;
             final ExchangeSinkExec dispatchDataNodePlan;
@@ -2612,7 +2617,10 @@ public class ComputeService {
                     splitBrokerRef
                 );
                 splitSourceRef = brokerSetup.splitSourceRef();
-                firstPageReservationRef.set(brokerSetup.firstPageReservation());
+                Releasable rawFirstPage = brokerSetup.firstPageReservation();
+                if (rawFirstPage != null) {
+                    firstPageReservationRef.set(Releasables.releaseOnce(rawFirstPage));
+                }
                 dispatchDataNodePlan = (ExchangeSinkExec) withoutPagedListing(dataNodePlan);
             } else {
                 splitSourceRef = null;
@@ -2625,7 +2633,8 @@ public class ComputeService {
                     () -> exchangeService.removeExchangeSourceHandler(sessionId),
                     trackedCpu,
                     externalSplitBrokerRegistry,
-                    splitBrokerRef.get()
+                    splitBrokerRef.get(),
+                    firstPageReservationRef
                 )
             );
             exchangeService.addExchangeSourceHandler(sessionId, exchangeSource);
@@ -2667,7 +2676,8 @@ public class ComputeService {
                 );
                 trackedCpu.set(execInfo.trackPhaseCpu(computeListener::executionCpuNanosSoFar));
                 // Hand ownership of firstPageReservation to dispatch once startExternalComputeOnDataNodes is entered.
-                Releasable firstPageReservation = firstPageReservationRef.getAndSet(null);
+                Releasable firstPageReservation = firstPageReservationRef.get();
+                handedToDispatch = true;
                 // Dispatch to each data node with its assigned splits
                 dataNodeComputeHandler.startExternalComputeOnDataNodes(
                     sessionId,
@@ -2686,7 +2696,9 @@ public class ComputeService {
             }
         } finally {
             try {
-                Releasables.close(firstPageReservationRef.getAndSet(null));
+                if (handedToDispatch == false) {
+                    Releasables.close(firstPageReservationRef.getAndSet(null));
+                }
             } finally {
                 if (handedToListener == false) {
                     closeSplitBrokerSafely(sessionId, externalSplitBrokerRegistry, splitBrokerRef.get());
@@ -2756,7 +2768,8 @@ public class ComputeService {
         Runnable removeExchangeSource,
         AtomicReference<Releasable> trackedCpu,
         ExternalSplitBrokerRegistry registry,
-        @Nullable ExternalSplitBroker broker
+        @Nullable ExternalSplitBroker broker,
+        @Nullable AtomicReference<Releasable> firstPageReservationRef
     ) {
         try {
             removeExchangeSource.run();
@@ -2764,7 +2777,13 @@ public class ComputeService {
             try {
                 Releasables.close(trackedCpu.get());
             } finally {
-                closeSplitBrokerSafely(sessionId, registry, broker);
+                try {
+                    if (firstPageReservationRef != null) {
+                        Releasables.closeExpectNoException(firstPageReservationRef.getAndSet(null));
+                    }
+                } finally {
+                    closeSplitBrokerSafely(sessionId, registry, broker);
+                }
             }
         }
     }

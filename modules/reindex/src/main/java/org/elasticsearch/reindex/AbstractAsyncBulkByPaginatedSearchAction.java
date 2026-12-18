@@ -165,6 +165,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
 
     @Nullable
     private final BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics;
+    @Nullable
+    private final BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics;
     private final BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind;
     private final boolean remoteBulkByPaginatedSearch;
 
@@ -195,6 +197,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         @Nullable ScriptService scriptService,
         @Nullable ReindexSslConfig sslConfig,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind,
         boolean remoteBulkByPaginatedSearch,
         TimeValue maxTaskShutdownGracePeriod,
@@ -218,6 +221,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             sslConfig,
             null,
             bulkByPaginatedSearchSearchContextMetrics,
+            bulkByPaginatedSearchBulkMetrics,
             bulkByPaginatedSearchTaskKind,
             remoteBulkByPaginatedSearch,
             maxTaskShutdownGracePeriod,
@@ -243,6 +247,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         @Nullable ReindexSslConfig sslConfig,
         @Nullable Version remoteVersion,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         BulkByPaginatedSearchSearchContextMetrics.TaskKind bulkByPaginatedSearchTaskKind,
         boolean remoteBulkByPaginatedSearch,
         TimeValue maxTaskShutdownGracePeriod,
@@ -266,6 +271,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         this.mainRequest = mainRequest;
         this.searchContextKeepaliveDeadline = new SearchContextKeepaliveDeadline(threadPool::absoluteTimeInMillis);
         this.bulkByPaginatedSearchSearchContextMetrics = bulkByPaginatedSearchSearchContextMetrics;
+        this.bulkByPaginatedSearchBulkMetrics = bulkByPaginatedSearchBulkMetrics;
         this.bulkByPaginatedSearchTaskKind = bulkByPaginatedSearchTaskKind;
         this.remoteBulkByPaginatedSearch = remoteBulkByPaginatedSearch;
         this.relocationCooldownNanos = computeRelocationCooldownNanos(maxTaskShutdownGracePeriod);
@@ -745,8 +751,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      */
     private void countAndRecordBulkSent(PaginatedSearchConsumableHitsResponse asyncResponse, BulkRequest request, boolean pageHasMoreHits) {
         asyncResponse.countBulkSent();
-        if (bulkByPaginatedSearchSearchContextMetrics != null) {
-            bulkByPaginatedSearchSearchContextMetrics.recordBulkSize(
+        if (bulkByPaginatedSearchBulkMetrics != null) {
+            bulkByPaginatedSearchBulkMetrics.recordBulkSize(
                 bulkByPaginatedSearchTaskKind,
                 remoteBulkByPaginatedSearch,
                 request.estimatedSizeInBytes()
@@ -762,8 +768,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
      */
     private void recordBulksPerPage(PaginatedSearchConsumableHitsResponse asyncResponse) {
         final int bulksSent = asyncResponse.bulksSent();
-        if (bulkByPaginatedSearchSearchContextMetrics != null && bulksSent > 0) {
-            bulkByPaginatedSearchSearchContextMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);
+        if (bulkByPaginatedSearchBulkMetrics != null && bulksSent > 0) {
+            bulkByPaginatedSearchBulkMetrics.recordBulksPerPage(bulkByPaginatedSearchTaskKind, bulksSent);
         }
     }
 

@@ -148,16 +148,25 @@ public class HoistProjectsTests extends AbstractLogicalPlanOptimizerTests {
     public void testInnerHashJoinOverProjectIsHoisted() {
         Attribute key = getFieldAttribute("key", DataType.KEYWORD);
         Attribute extra = getFieldAttribute("extra", DataType.KEYWORD);
+        Attribute rightKey = getFieldAttribute("key", DataType.KEYWORD);
         Attribute info = getFieldAttribute("info", DataType.KEYWORD);
         EsRelation leftRelation = new EsRelation(EMPTY, "data", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of(key, extra));
-        EsRelation rightRelation = new EsRelation(EMPTY, "lookup", IndexMode.STANDARD, Map.of(), Map.of(), Map.of(), List.of(key, info));
+        EsRelation rightRelation = new EsRelation(
+            EMPTY,
+            "lookup",
+            IndexMode.STANDARD,
+            Map.of(),
+            Map.of(),
+            Map.of(),
+            List.of(rightKey, info)
+        );
         Project leftProject = new Project(EMPTY, leftRelation, List.of(key));
         HashJoin hashJoin = new HashJoin(
             EMPTY,
             leftProject,
             rightRelation,
             List.of(key),
-            List.of(key),
+            List.of(rightKey),
             List.of(info),
             HashJoin.Kind.ESQL_INNER_JOIN
         );

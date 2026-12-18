@@ -89,17 +89,16 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, List.of(List.of("uk"), List.of("us")));
     }
 
-    public void testSearchOnLeftFieldOrSubqueryColumnAfterKeepAndSort() {
+    public void testSearchOnLeftFieldOrSubqueryColumnAfterRename() {
         createDataWithExtra();
         assertRowsForEachJoin("""
             FROM data_with_extra
-            | %s JOIN (FROM lookup) ON key
-            | KEEP key, country, info
-            | SORT key DESC
-            | WHERE NOT MATCH(country, "States") OR info == "America"
-            | KEEP key
-            | SORT key
-            """, List.of(List.of("uk"), List.of("us")));
+            | RENAME key AS k, country AS nation
+            | %s JOIN (FROM lookup | RENAME key AS k) ON k
+            | WHERE NOT MATCH(nation, "States") OR info == "None"
+            | KEEP k
+            | SORT k
+            """, List.of(List.of("uk")));
     }
 
     public void testSearchOnLeftFieldInAggregateFilterWithUnusedColumn() {

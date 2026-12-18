@@ -410,7 +410,7 @@ public class ListExpanderTests extends ListReadTestCase {
 
     /** A column whose pages hold more entries than it says it has: the page after its last one by the count is not data. */
     public void testPagesThatGoOnAfterTheEntriesOfTheColumnFail() {
-        String tooMany = "Failed to read the levels of [items.x] in file ["
+        String tooMany = "Failed to read Parquet column [items.x] in file ["
             + FILE
             + "]: the pages hold more than the [2] entries of the column";
         for (boolean v2 : new boolean[] { false, true }) {
@@ -489,7 +489,7 @@ public class ListExpanderTests extends ListReadTestCase {
         PageReader x = pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1));
         PageReader y = pages(page(reps(0, 1, 0), defs(VALUE, VALUE + 1, VALUE), 1));
         Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(Map.of("x", x, "y", y), 2, 64));
-        assertThat(e.getMessage(), containsString("Failed to read the levels of [items.y] in file [" + FILE + "]: definition levels"));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.y] in file [" + FILE + "]: definition levels"));
         assertThat(e.getMessage(), containsString("definition levels: level [5] is outside [0, 4]"));
     }
 
@@ -1207,13 +1207,13 @@ public class ListExpanderTests extends ListReadTestCase {
             PageReader good = pages(page(reps(0), defs(4), 1));
             Map<String, PageReader> pages = Map.of(bad, pages(unreadable), bad.equals("x") ? "y" : "x", good);
             Exception e = expectThrows(Exception.class, () -> expandFake(pages, 1, 64));
-            assertThat(e.getMessage(), containsString("Failed to read the levels of [items." + bad + "] in file [" + FILE + "]"));
+            assertThat(e.getMessage(), containsString("Failed to read Parquet column [items." + bad + "] in file [" + FILE + "]"));
         }
         // A count reads no child, so the failure names the list.
         MessageType schema = MessageTypeParser.parseMessageType(items("optional int64 x;"));
         ExpansionPlan count = ExpansionPlan.resolve(schema, request(), FILE).plan();
         Exception e = expectThrows(Exception.class, () -> expand(count, x -> pages(unreadable), 1, 0, 64, blockFactory));
-        assertThat(e.getMessage(), containsString("Failed to read the levels of [items] in file [" + FILE + "]"));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items] in file [" + FILE + "]"));
     }
 
     /** A page that says it has two values and holds the bytes of one: the failure still names the child and the file. */

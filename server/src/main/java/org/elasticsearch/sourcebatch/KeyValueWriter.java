@@ -143,6 +143,16 @@ public final class KeyValueWriter implements ObjectFieldSink {
         writeFixedArrayField(field.name(), SourceValueType.DOUBLE, rawBits, count);
     }
 
+    @Override
+    public void startObject(ObjectField field) {
+        beginObjectField(field.name());
+    }
+
+    @Override
+    public void endObject() {
+        endObjectField();
+    }
+
     private void writeFixedArrayField(String name, byte type, long[] values, int count) {
         byte[] packed = SourceBatchEncodeHelper.packFixedArray(type, values, new Object[count], count);
         writeArrayField(name, new SourceBatchEncodeHelper.PackedArray(SourceValueType.FIXED_ARRAY, packed, null));

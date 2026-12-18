@@ -76,6 +76,33 @@ public class DateParseTests extends AbstractConfigurationFunctionTestCase {
             ).withConfiguration(TEST_SOURCE, configurationForLocale(Locale.US));
         }));
 
+        // Without a "locale" option the locale of the request is used, as in DATE_FORMAT
+        Locale spanish = Locale.forLanguageTag("es-ES");
+        cases.add(new TestCaseSupplier("Locale from the configuration", List.of(DataType.KEYWORD, DataType.KEYWORD), () -> {
+            return new TestCaseSupplier.TestCase(
+                List.of(
+                    new TestCaseSupplier.TypedData(new BytesRef("yyyy-MMM-dd"), DataType.KEYWORD, "first"),
+                    new TestCaseSupplier.TypedData(new BytesRef("2023-ene-05"), DataType.KEYWORD, "second")
+                ),
+                "DateParseEvaluator[val=Attribute[channel=1], formatter=Attribute[channel=0], zoneId=Z, locale=es_ES]",
+                DataType.DATETIME,
+                matchesDateMillis("2023-01-05T00:00:00.000Z")
+            ).withConfiguration(TEST_SOURCE, configurationForTimezoneAndLocale(ZoneOffset.UTC, spanish));
+        }));
+        cases.add(
+            new TestCaseSupplier("Constant pattern, locale from the configuration", List.of(DataType.KEYWORD, DataType.KEYWORD), () -> {
+                return new TestCaseSupplier.TestCase(
+                    List.of(
+                        new TestCaseSupplier.TypedData(new BytesRef("yyyy-MMM-dd"), DataType.KEYWORD, "first").forceLiteral(),
+                        new TestCaseSupplier.TypedData(new BytesRef("2023-ene-05"), DataType.KEYWORD, "second")
+                    ),
+                    "DateParseConstantEvaluator[val=Attribute[channel=0], formatter=format[yyyy-MMM-dd] locale[es_ES], zoneId=Z, locale=es_ES]",
+                    DataType.DATETIME,
+                    matchesDateMillis("2023-01-05T00:00:00.000Z")
+                ).withConfiguration(TEST_SOURCE, configurationForTimezoneAndLocale(ZoneOffset.UTC, spanish));
+            })
+        );
+
         for (DataType dateType : DataType.stringTypes()) {
             cases.add(
                 new TestCaseSupplier(
@@ -84,10 +111,10 @@ public class DateParseTests extends AbstractConfigurationFunctionTestCase {
                     () -> new TestCaseSupplier.TestCase(
                         List.of(new TestCaseSupplier.TypedData(new BytesRef("2023-05-05T00:00:00.000Z"), dateType, "second")),
                         "DateParseConstantEvaluator[val=Attribute[channel=0], "
-                            + "formatter=format[strict_date_optional_time] locale[], zoneId=Z, locale=]",
+                            + "formatter=format[strict_date_optional_time] locale[en_US], zoneId=Z, locale=en_US]",
                         DataType.DATETIME,
                         equalTo(1683244800000L)
-                    ).withConfiguration(TEST_SOURCE, configurationForTimezone(ZoneOffset.UTC))
+                    ).withConfiguration(TEST_SOURCE, configurationForTimezoneAndLocale(ZoneOffset.UTC, Locale.US))
                 )
             );
 
@@ -101,10 +128,10 @@ public class DateParseTests extends AbstractConfigurationFunctionTestCase {
                                 new TestCaseSupplier.TypedData(new BytesRef("yyyy-MM-dd"), formatType, "first"),
                                 new TestCaseSupplier.TypedData(new BytesRef("2023-05-05"), dateType, "second")
                             ),
-                            "DateParseEvaluator[val=Attribute[channel=1], formatter=Attribute[channel=0], zoneId=Z, locale=]",
+                            "DateParseEvaluator[val=Attribute[channel=1], formatter=Attribute[channel=0], zoneId=Z, locale=en_US]",
                             DataType.DATETIME,
                             equalTo(1683244800000L)
-                        ).withConfiguration(TEST_SOURCE, configurationForTimezone(ZoneOffset.UTC))
+                        ).withConfiguration(TEST_SOURCE, configurationForTimezoneAndLocale(ZoneOffset.UTC, Locale.US))
                     )
                 );
             }

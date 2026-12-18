@@ -5505,6 +5505,13 @@ public class EsqlCapabilities {
          */
         NO_FIELDS_ON_DATA_NODE,
 
+        /**
+         * The {@code <no-fields>} placeholder column is dropped from the result when the query produces other columns,
+         * e.g. {@code FROM <index without fields> | EVAL k = 1}.
+         * See https://github.com/elastic/elasticsearch/pull/162662.
+         */
+        DROP_NO_FIELDS_WITH_OTHER_COLUMNS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

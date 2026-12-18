@@ -106,7 +106,9 @@ class JvmOption {
         final List<String> command = Stream.of(
             Stream.of(java),
             userDefinedJvmOptions.stream(),
-            Stream.of("-XX:+PrintFlagsFinal", "-version")
+            // The flags are read from standard output. If the user options send JVM output to stderr (-XX:+DisplayVMOutputToStderr),
+            // PrintFlagsFinal would write them there instead and none would be found, so make sure this always wins.
+            Stream.of("-XX:-DisplayVMOutputToStderr", "-XX:+PrintFlagsFinal", "-version")
         ).flatMap(Function.identity()).toList();
         final ProcessBuilder builder = new ProcessBuilder().command(command);
         setWorkingDir(builder);

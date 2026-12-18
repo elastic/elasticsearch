@@ -83,7 +83,10 @@ public class TDigestFieldMapperTests extends MapperTestCase {
         assertThat(doc.rootDoc().getField("field"), notNullValue());
     }
 
-    /** What {@link TDigestEscfSchema} writes is a digest for this mapper, wherever it was written to, with or without its optional fields. */
+    /**
+     * What {@link TDigestEscfSchema} writes is a digest for this mapper, wherever it was written to, with or without its optional
+     * fields.
+     */
     public void testParseWhatTheEscfSchemaWrites() throws Exception {
         DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
         // The arrays are longer than the digest

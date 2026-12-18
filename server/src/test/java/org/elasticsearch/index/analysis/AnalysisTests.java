@@ -10,6 +10,7 @@
 package org.elasticsearch.index.analysis;
 
 import org.apache.lucene.analysis.CharArraySet;
+import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.TestEnvironment;
@@ -19,12 +20,14 @@ import java.io.BufferedWriter;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.Reader;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.MalformedInputException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -99,6 +102,110 @@ public class AnalysisTests extends ESTestCase {
             ex.getCause().toString(),
             ex.getCause() instanceof MalformedInputException || ex.getCause() instanceof CharacterCodingException
         );
+    }
+
+    public void testWordListRejectsPkcs8Block() throws IOException {
+        assertWordListRejectsPemBlock("-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    }
+
+    public void testWordListRejectsPkcs1Block() throws IOException {
+        assertWordListRejectsPemBlock("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----");
+    }
+
+    public void testWordListRejectsSec1Block() throws IOException {
+        assertWordListRejectsPemBlock("-----BEGIN EC PRIVATE KEY-----", "-----END EC PRIVATE KEY-----");
+    }
+
+    public void testWordListRejectsEncryptedPkcs8Block() throws IOException {
+        assertWordListRejectsPemBlock("-----BEGIN ENCRYPTED PRIVATE KEY-----", "-----END ENCRYPTED PRIVATE KEY-----");
+    }
+
+    /**
+     * A PEM file that was exported from a keystore has attribute lines ahead of the PEM boundary.
+     */
+    public void testWordListRejectsBlockThatFollowsOtherText() throws IOException {
+        assertWordListRejectsPemBlock(
+            "Bag Attributes",
+            "    friendlyName: testnode",
+            "Key Attributes: <No Attributes>",
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----"
+        );
+    }
+
+    public void testReaderRejectsPkcs1Block() throws IOException {
+        assertReaderRejectsPemBlock("-----BEGIN RSA PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----");
+    }
+
+    public void testReaderRejectsBlockThatFollowsOtherText() throws IOException {
+        assertReaderRejectsPemBlock("Bag Attributes", "-----BEGIN PRIVATE KEY-----", "-----END PRIVATE KEY-----");
+    }
+
+    /**
+     * A certificate block, and prose that merely names a disallowed block, are both valid content.
+     */
+    public void testWordListAcceptsCertificateBlock() throws IOException {
+        Path tempDir = createTempDir();
+        Path dict = tempDir.resolve("foo.dict");
+        Settings nodeSettings = Settings.builder().put("foo.bar_path", dict).put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        List<String> lines = List.of("-----BEGIN CERTIFICATE-----", "private key", "-----END CERTIFICATE-----");
+        Files.write(dict, lines, StandardCharsets.UTF_8);
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        assertEquals(lines, Analysis.getWordList(env, nodeSettings, "foo.bar"));
+    }
+
+    public void testReaderReturnsWholeFileWithCertificateBlock() throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path synonyms = env.configDir().resolve("synonyms.txt");
+        Files.createDirectories(synonyms.getParent());
+        String content = "foo, bar\n-----BEGIN CERTIFICATE-----\nbaz => qux\n";
+        Files.writeString(synonyms, content, StandardCharsets.UTF_8);
+        try (Reader reader = Analysis.getReaderFromFile(env, "synonyms.txt", "synonyms")) {
+            assertEquals(content, Streams.copyToString(reader));
+        }
+    }
+
+    private static final String PEM_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    /**
+     * Writes a file made of the given lines, with a line of PEM body before the last one, and asserts that reading it as a word
+     * list fails without revealing any of it.
+     */
+    private void assertWordListRejectsPemBlock(String... lines) throws IOException {
+        Path tempDir = createTempDir();
+        Path pem = tempDir.resolve("node.pem");
+        Settings nodeSettings = Settings.builder().put("foo.bar_path", pem).put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        writePemFile(pem, lines);
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getWordList(env, nodeSettings, "foo.bar")
+        );
+        assertEquals("Refusing to read file foo.bar_path: " + pem + " because it is not a valid analysis resource", ex.getMessage());
+        assertNull(ex.getCause());
+    }
+
+    private void assertReaderRejectsPemBlock(String... lines) throws IOException {
+        Path tempDir = createTempDir();
+        Settings nodeSettings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), tempDir).build();
+        Environment env = TestEnvironment.newEnvironment(nodeSettings);
+        Path pem = env.configDir().resolve("node.pem");
+        Files.createDirectories(pem.getParent());
+        writePemFile(pem, lines);
+        IllegalArgumentException ex = expectThrows(
+            IllegalArgumentException.class,
+            () -> Analysis.getReaderFromFile(env, "node.pem", "synonyms")
+        );
+        assertEquals("Refusing to read file synonyms_path: " + pem + " because it is not a valid analysis resource", ex.getMessage());
+        assertNull(ex.getCause());
+    }
+
+    private static void writePemFile(Path file, String... lines) throws IOException {
+        List<String> content = new ArrayList<>(Arrays.asList(lines));
+        content.add(content.size() - 1, PEM_BODY);
+        Files.write(file, content, StandardCharsets.UTF_8);
     }
 
     public void testParseWordList() throws IOException {

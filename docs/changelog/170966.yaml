@@ -1,0 +1,5 @@
+area: Reindex
+issues: []
+pr: 170966
+summary: Add metrics for reindex bulk splitting
+type: enhancement

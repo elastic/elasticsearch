@@ -1,1 +1,0 @@
-FROM dns | WHERE NESTED_ANY(answers, STARTS_WITH(answers.name, "alpha") AND ENDS_WITH(answers.type, "NAME")) | KEEP question

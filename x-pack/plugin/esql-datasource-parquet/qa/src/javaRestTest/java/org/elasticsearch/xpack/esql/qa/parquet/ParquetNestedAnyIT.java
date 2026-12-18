@@ -226,10 +226,7 @@ public class ParquetNestedAnyIT extends AbstractFromDatasetSubqueryRestTestCase 
             """));
 
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(
-            e.getMessage(),
-            containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source")
-        );
+        assertThat(e.getMessage(), containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source"));
     }
 
     /** Outside a {@code WHERE} nothing can evaluate the predicate either, and analysis says so. */

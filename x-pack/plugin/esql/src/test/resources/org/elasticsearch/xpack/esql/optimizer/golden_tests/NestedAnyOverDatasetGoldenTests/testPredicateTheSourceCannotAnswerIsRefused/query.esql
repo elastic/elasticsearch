@@ -1,1 +1,0 @@
-FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) | KEEP question

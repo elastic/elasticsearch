@@ -1750,6 +1750,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 startup,
                 null,
                 liveListingService,
+                null,
                 null
             );
 
@@ -1788,6 +1789,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 startup,
                 io,
                 liveListingService,
+                null,
                 null
             );
             SplitDiscoveryContext ctx = reducingPagedContext(pattern);
@@ -1862,6 +1864,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 startup,
                 slotBuildIo,
                 liveListingService,
+                null,
                 null
             );
             SplitDiscoveryContext ctx = reducingPagedContext(pattern);
@@ -1928,6 +1931,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 startup,
                 io,
                 liveListingService,
+                null,
                 null
             );
             SplitDiscoveryContext ctx = reducingPagedContext(pattern);
@@ -3159,7 +3163,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
         @Nullable FormatReaderRegistry formats,
         long splitBytes
     ) {
-        return new FileSplitProvider(splitBytes, new DecompressionCodecRegistry(), reg, formats, Settings.EMPTY, null, ls, null);
+        return new FileSplitProvider(splitBytes, new DecompressionCodecRegistry(), reg, formats, Settings.EMPTY, null, ls, null, null);
     }
 
     private static SplitDiscoveryResult discoverAsync(FileSplitProvider p, SplitDiscoveryContext ctx, ExecutorService io) throws Exception {
@@ -4827,6 +4831,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 cappedSettings,
                 null,
                 ls,
+                null,
                 null
             );
             SplitDiscoveryContext ctx = reducingPagedContext(PATTERN).withLive(() -> false, PlanningMemory.NONE);
@@ -4997,6 +5002,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 CACHE_SETTINGS,
                 null,
                 ls,
+                null,
                 null
             );
             ListingCacheKey key = defaultPrefixKey();
@@ -6405,6 +6411,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                 reg,
                 csvFormats(),
                 Settings.builder().put(ExternalSourceSettings.MAX_CONCURRENT_REQUESTS.getKey(), 2).build(),
+                null,
                 null,
                 null,
                 null
@@ -8621,6 +8628,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             settings,
             null,
             ls,
+            null,
             null
         );
     }

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -23,6 +24,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.operator.ThreadCpuTimer;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedFunction;
@@ -500,6 +502,8 @@ public class FileSplitProvider implements SplitProvider {
      * the listing that produces these.
      */
     private final AtomicReference<List<String>> discoveryWarnings = new AtomicReference<>(List.of());
+    @Nullable
+    private final BlockFactory blockFactory;
 
     public FileSplitProvider() {
         this(DEFAULT_TARGET_SPLIT_SIZE, null, null, null, Settings.EMPTY, null);
@@ -569,7 +573,7 @@ public class FileSplitProvider implements SplitProvider {
         Settings settings,
         @Nullable Executor executor
     ) {
-        this(targetSplitSizeBytes, codecRegistry, storageRegistry, formatRegistry, settings, executor, null, null);
+        this(targetSplitSizeBytes, codecRegistry, storageRegistry, formatRegistry, settings, executor, null, null, null);
     }
 
     public FileSplitProvider(
@@ -580,7 +584,8 @@ public class FileSplitProvider implements SplitProvider {
         Settings settings,
         @Nullable Executor executor,
         @Nullable DatasetListingService listingService,
-        @Nullable NodeWarningThrottle warnings
+        @Nullable NodeWarningThrottle warnings,
+        @Nullable BlockFactory blockFactory
     ) {
         this.targetSplitSizeBytes = targetSplitSizeBytes;
         this.codecRegistry = codecRegistry;
@@ -590,6 +595,7 @@ public class FileSplitProvider implements SplitProvider {
         this.executor = executor;
         this.listingService = listingService != null ? listingService : new DatasetListingService(this.settings, null, null, null, null);
         this.warnings = warnings != null ? warnings : new NodeWarningThrottle();
+        this.blockFactory = blockFactory;
     }
 
     /**
@@ -3834,6 +3840,23 @@ public class FileSplitProvider implements SplitProvider {
         discoverSplitsAsyncOnce(eager, requestedExecutor, false, relistAwareListener(eager, requestedExecutor, listener));
     }
 
+    /**
+     * Background-warming entry point over a pre-resolved range-aware subset that routes every cold footer GET
+     * through {@code warmingGate} for concurrency capping, pre-dispatch request/byte reservation, and error propagation.
+     */
+    void discoverSplitsForWarmAsync(
+        SplitDiscoveryContext handedContext,
+        Executor requestedExecutor,
+        WarmingGate warmingGate,
+        ActionListener<SplitDiscoveryResult> listener
+    ) {
+        if (handedContext.fileList() == null || handedContext.fileList().isResolved() == false) {
+            listener.onResponse(SplitDiscoveryResult.EMPTY);
+            return;
+        }
+        planSplitsAsync(handedContext.withPagedListing(false), requestedExecutor, warmingGate, listener.map(Attempt::result));
+    }
+
     private ActionListener<SplitDiscoveryResult> relistAwareListener(
         SplitDiscoveryContext eager,
         Executor requestedExecutor,
@@ -4338,6 +4361,15 @@ public class FileSplitProvider implements SplitProvider {
 
     /** Phase-1 filtering and the Phase-2 fan-out, over a context whose file set is the query's own. */
     private void planSplitsAsync(SplitDiscoveryContext context, Executor requestedExecutor, ActionListener<Attempt> listener) {
+        planSplitsAsync(context, requestedExecutor, null, listener);
+    }
+
+    private void planSplitsAsync(
+        SplitDiscoveryContext context,
+        Executor requestedExecutor,
+        @Nullable WarmingGate warmingGate,
+        ActionListener<Attempt> listener
+    ) {
         final FileList fileList = context.fileList();
 
         Map<String, Object> config = context.config();
@@ -4356,6 +4388,7 @@ public class FileSplitProvider implements SplitProvider {
 
         StorageProvider sharedProvider = null;
         boolean asyncStarted = false;
+        ActionListener<Attempt> onceListener = ActionListener.notifyOnce(listener);
         try {
             sharedProvider = hoistSharedProvider(fileList, config);
             throwIfCancelled(context);
@@ -4363,7 +4396,7 @@ public class FileSplitProvider implements SplitProvider {
             if (batch.size() == 0) {
                 boolean exhaustivelyPruned = fileList.fileCount() > 0 && batch.certifiedSkips() == fileList.fileCount();
                 // No rows were planned, so a demand above zero was not covered; see the sync path's same exit.
-                listener.onResponse(
+                onceListener.onResponse(
                     new Attempt(
                         resultOver(context, List.of(), exhaustivelyPruned, 0L, discoveryWarnings.get(), 0),
                         fileList.isTruncated(),
@@ -4381,21 +4414,31 @@ public class FileSplitProvider implements SplitProvider {
             splitDiscoveryProbes.set(0);
             demandTruncatedFiles.clear();
             Executor fanOut = recordingDiscoveryCpu(withStorageRetryCancellation(discoveryFanOutExecutor(requestedExecutor), isCancelled));
-            ActionListener<Attempt> completion = ActionListener.runAfter(listener, () -> StorageProviderCache.closeLease(hoistedProvider));
+            ActionListener<Attempt> completion = ActionListener.notifyOnce(
+                ActionListener.runAfter(onceListener, () -> StorageProviderCache.closeLease(hoistedProvider))
+            );
             gatherSkippingCachedFooters(
                 batch,
                 hoistedProvider,
                 strideBytes,
                 isCancelled,
                 fanOut,
+                warmingGate,
                 ActionListener.<List<PlanResult>>wrap(planResults -> {
                     List<PlanResult> planned = new ArrayList<>(planResults);
                     int remainingCuts;
                     try {
                         remainingCuts = remainingDemandCuts(context, planned);
                         remainingCuts = walkDeferredQuoted(planned, remainingCuts, isCancelled);
-                    } catch (Exception e) {
-                        completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits"));
+                    } catch (Throwable t) {
+                        completion.onFailure(
+                            t instanceof Exception e
+                                ? ExternalFailures.surface(e, "Failed to discover splits")
+                                : new ElasticsearchException("Failed to discover splits", t)
+                        );
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
                         return;
                     }
                     probeDeferredBoundariesAsync(
@@ -4425,16 +4468,26 @@ public class FileSplitProvider implements SplitProvider {
                                         coversTheDemand(context, planned)
                                     )
                                 );
-                            } catch (Exception e) {
-                                completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits"));
+                            } catch (Throwable t) {
+                                completion.onFailure(
+                                    t instanceof Exception e
+                                        ? ExternalFailures.surface(e, "Failed to discover splits")
+                                        : new ElasticsearchException("Failed to discover splits", t)
+                                );
+                                if (t instanceof Error err) {
+                                    throw err;
+                                }
                             }
                         }, e -> completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits")))
                     );
                 }, e -> completion.onFailure(ExternalFailures.surface(e, "Failed to discover splits")))
             );
             asyncStarted = true;
-        } catch (Exception e) {
-            listener.onFailure(e);
+        } catch (Throwable t) {
+            onceListener.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         } finally {
             if (asyncStarted == false) {
                 StorageProviderCache.closeLease(sharedProvider);
@@ -5045,14 +5098,16 @@ public class FileSplitProvider implements SplitProvider {
                 releasable.close();
                 return;
             }
-            ActionListener<R> itemListener = ActionListener.runAfter(
-                ActionListener.wrap(r -> results.set(i, r), e -> failure.compareAndSet(null, e)),
-                releasable::close
+            ActionListener<R> itemListener = ActionListener.notifyOnce(
+                ActionListener.runAfter(ActionListener.wrap(r -> results.set(i, r), e -> failure.compareAndSet(null, e)), releasable::close)
             );
             try {
                 fn.accept(items.get(i), itemListener);
-            } catch (Exception e) {
-                itemListener.onFailure(e);
+            } catch (Throwable t) {
+                itemListener.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+                if (t instanceof Error err) {
+                    throw err;
+                }
             }
         }, Math.max(1, maxConcurrency), () -> {
             Exception e = failure.get();
@@ -5101,8 +5156,10 @@ public class FileSplitProvider implements SplitProvider {
         long strideBytes,
         BooleanSupplier isCancelled,
         Executor fanOut,
+        @Nullable WarmingGate warmingGate,
         ActionListener<List<PlanResult>> listener
     ) {
+        ActionListener<List<PlanResult>> onceListener = ActionListener.notifyOnce(listener);
         try {
             int n = batch.size();
             PlanResult[] slots = new PlanResult[n];
@@ -5139,11 +5196,14 @@ public class FileSplitProvider implements SplitProvider {
             int misses = missCount[0];
             if (misses == 0) {
                 fillWholeFileTail(batch, slots, waveLimit, n);
-                listener.onResponse(List.of(slots));
+                onceListener.onResponse(List.of(slots));
                 return;
             }
             int[] missed = Arrays.copyOf(missSlots, misses);
             int gatherConcurrency = planningDiscoveryConcurrency(batch, missed, hoistedProvider);
+            if (warmingGate != null) {
+                gatherConcurrency = warmingGate.maxFooterConcurrency(gatherConcurrency);
+            }
             planningGatherConcurrency = gatherConcurrency;
             gatherAsync(slotList(misses), (Integer ordinal, ActionListener<PlanResult> itemListener) -> {
                 if (isCancelled.getAsBoolean()) {
@@ -5195,21 +5255,28 @@ public class FileSplitProvider implements SplitProvider {
                             isCancelled,
                             fanOut,
                             batch.context().rowLimit(),
+                            warmingGate,
                             released
                         )
                     );
-                } catch (Exception e) {
-                    released.onFailure(e);
+                } catch (Throwable t) {
+                    released.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+                    if (t instanceof Error err) {
+                        throw err;
+                    }
                 }
             }, gatherConcurrency, fanOut, ActionListener.wrap(missResults -> {
                 for (int j = 0; j < missResults.size(); j++) {
                     slots[missed[j]] = missResults.get(j);
                 }
                 fillWholeFileTail(batch, slots, waveLimit, n);
-                listener.onResponse(List.of(slots));
-            }, listener::onFailure));
-        } catch (Exception e) {
-            listener.onFailure(e);
+                onceListener.onResponse(List.of(slots));
+            }, onceListener::onFailure));
+        } catch (Throwable t) {
+            onceListener.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
     }
 
@@ -6173,6 +6240,7 @@ public class FileSplitProvider implements SplitProvider {
         BooleanSupplier isCancelled,
         Executor fanOut,
         int rowLimit,
+        @Nullable WarmingGate warmingGate,
         ActionListener<PlanResult> listener
     ) {
         try {
@@ -6221,7 +6289,7 @@ public class FileSplitProvider implements SplitProvider {
                 return;
             }
             final FormatReader readerForText = configuredReader;
-            tryRangeAwareSplitsAsync(task, hoistedProvider, fanOut, ActionListener.wrap(rangeSplits -> {
+            tryRangeAwareSplitsAsync(task, hoistedProvider, fanOut, warmingGate, ActionListener.wrap(rangeSplits -> {
                 runRecordingDiscoveryCpu(() -> {
                     try {
                         if (rangeSplits != null) {
@@ -6234,13 +6302,19 @@ public class FileSplitProvider implements SplitProvider {
                                 () -> planTextOrWholeFile(task, hoistedProvider, strideBytes, isCancelled, readerForText, rowLimit)
                             )
                         );
-                    } catch (Exception e) {
-                        listener.onFailure(e);
+                    } catch (Throwable t) {
+                        listener.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
                     }
                 });
             }, listener::onFailure));
-        } catch (Exception e) {
-            listener.onFailure(e);
+        } catch (Throwable t) {
+            listener.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
     }
 
@@ -6761,10 +6835,12 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         FormatReader base;
+        FormatReader configured;
         FormatReader reader;
         try {
             base = FormatNameResolver.resolveReader(config, filePath.objectName(), formatRegistry);
-            reader = base.withConfig(config);
+            configured = base.withConfig(config);
+            reader = blockFactory != null && configured != null ? configured.withBlockFactory(blockFactory) : configured;
         } catch (Exception e) {
             return false;
         }
@@ -6837,6 +6913,9 @@ public class FileSplitProvider implements SplitProvider {
             }
         } finally {
             FormatReaders.closeDistinctFrom(reader, base);
+            if (configured != reader) {
+                FormatReaders.closeDistinctFrom(configured, base);
+            }
         }
     }
 
@@ -6905,25 +6984,45 @@ public class FileSplitProvider implements SplitProvider {
         FileTask task,
         @Nullable StorageProvider hoistedProvider,
         Executor fanOut,
+        @Nullable WarmingGate warmingGate,
         ActionListener<List<ExternalSplit>> listener
     ) {
         if (formatRegistry == null || storageRegistry == null || task.format() == null) {
             listener.onResponse(null);
             return;
         }
-        FormatReader base;
-        FormatReader reader;
+        boolean propagateIoFailure = warmingGate != null;
+        FormatReader base = null;
+        FormatReader configured = null;
+        FormatReader reader = null;
         try {
             base = FormatNameResolver.resolveReader(task.config(), task.filePath().objectName(), formatRegistry);
-            reader = base.withConfig(task.config());
-        } catch (Exception e) {
-            listener.onResponse(null);
+            configured = base.withConfig(task.config());
+            reader = blockFactory != null && configured != null ? configured.withBlockFactory(blockFactory) : configured;
+        } catch (Throwable t) {
+            FormatReaders.closeDistinctFrom(reader, base);
+            if (configured != reader) {
+                FormatReaders.closeDistinctFrom(configured, base);
+            }
+            if (t instanceof Exception) {
+                listener.onResponse(null);
+                return;
+            }
+            listener.onFailure(new ElasticsearchException("Failed to discover splits", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
             return;
         }
-        ActionListener<List<ExternalSplit>> closing = ActionListener.runAfter(
-            listener,
-            () -> FormatReaders.closeDistinctFrom(reader, base)
-        );
+        final FormatReader closeBase = base;
+        final FormatReader closeConfigured = configured;
+        final FormatReader closeReader = reader;
+        ActionListener<List<ExternalSplit>> closing = ActionListener.runAfter(listener, () -> {
+            FormatReaders.closeDistinctFrom(closeReader, closeBase);
+            if (closeConfigured != closeReader) {
+                FormatReaders.closeDistinctFrom(closeConfigured, closeBase);
+            }
+        });
         if (reader instanceof RangeAwareFormatReader == false) {
             closing.onResponse(null);
             return;
@@ -6955,7 +7054,10 @@ public class FileSplitProvider implements SplitProvider {
         }
         try {
             StorageProvider provider = resolveProvider(task.filePath(), task.config(), hoistedProvider);
-            StorageObject object = newObject(provider, task.filePath(), task.fileLength(), 0L, fileVersion(task.config()));
+            StorageObject object = BudgetedStorageProvider.wrapObject(
+                newObject(provider, task.filePath(), task.fileLength(), 0L, fileVersion(task.config())),
+                warmingGate
+            );
             rangeReader.discoverSplitRangesAsync(object, fanOut, ActionListener.wrap(ranges -> {
                 runRecordingDiscoveryCpu(() -> {
                     if (ranges == null || ranges.isEmpty()) {
@@ -6978,17 +7080,21 @@ public class FileSplitProvider implements SplitProvider {
                             ranges,
                             splits,
                             task.foldedSourceMetadata(),
-                            implicitNullsFor(reader),
+                            implicitNullsFor(closeReader),
                             task.unknownNativeTypes(),
-                            DeclaredTypeCoercions.coercionSupport(reader)
+                            DeclaredTypeCoercions.coercionSupport(closeReader)
                         );
                         closing.onResponse(splits);
-                    } catch (Exception e) {
-                        closing.onFailure(e);
+                    } catch (Throwable t) {
+                        closing.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+                        if (t instanceof Error err) {
+                            throw err;
+                        }
                     }
                 });
             }, e -> {
-                if (ExceptionsHelper.unwrap(e, IllegalArgumentException.class) == null
+                if (propagateIoFailure == false
+                    && ExceptionsHelper.unwrap(e, IllegalArgumentException.class) == null
                     && ExceptionsHelper.unwrap(e, IOException.class) != null) {
                     LOGGER.warn("Failed to discover split ranges for [{}], falling back to single split", task.filePath(), e);
                     closing.onResponse(null);
@@ -6996,8 +7102,11 @@ public class FileSplitProvider implements SplitProvider {
                     closing.onFailure(e);
                 }
             }));
-        } catch (Exception e) {
-            closing.onFailure(e);
+        } catch (Throwable t) {
+            closing.onFailure(t instanceof Exception e ? e : new ElasticsearchException("Failed to discover splits", t));
+            if (t instanceof Error err) {
+                throw err;
+            }
         }
     }
 

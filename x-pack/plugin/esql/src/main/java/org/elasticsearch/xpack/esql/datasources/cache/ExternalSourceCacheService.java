@@ -279,7 +279,11 @@ public class ExternalSourceCacheService implements Closeable {
             listingStore,
             k -> listingPartitionOf(datasetId(k)),
             ExternalSourceCacheService::inheritFollowerContext,
-            key -> {},
+            (key, admitted) -> {
+                if (admitted) {
+                    CacheInsertionObserver.recordListingInserted();
+                }
+            },
             () -> enabled,
             v -> v instanceof CompleteListingEntry complete && isListingExpired(complete) == false,
             this::isCacheEntryExpired
@@ -306,18 +310,25 @@ public class ExternalSourceCacheService implements Closeable {
 
     private static <T> ActionListener<T> inheritFollowerContext(ActionListener<T> listener) {
         ExternalPlanningIo callerIo = ExternalPlanningIo.current();
+        CacheInsertionObserver callerObserver = CacheInsertionObserver.current();
         ActionListener<T> wrapped = BudgetedStorageProvider.inheritGate(PlanningCpuTracker.inheritMeteredCpu(listener));
         return new ActionListener<>() {
             @Override
             public void onResponse(T response) {
-                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
                     wrapped.onResponse(response);
                 }
             }
 
             @Override
             public void onFailure(Exception e) {
-                try (Releasable ignoredIo = ExternalPlanningIo.activate(callerIo)) {
+                try (
+                    Releasable ignoredIo = ExternalPlanningIo.activate(callerIo);
+                    Releasable ignoredObserver = CacheInsertionObserver.activate(callerObserver)
+                ) {
                     wrapped.onFailure(e);
                 }
             }
@@ -461,7 +472,15 @@ public class ExternalSourceCacheService implements Closeable {
      * ceiling; correct-or-miss (re-scan) is required instead.
      */
     private void putSchemaIfWithinCeiling(SchemaCacheKey key, SchemaCacheEntry entry) {
-        schemaStore.putIfWithinCeiling(key, entry);
+        Cache.PutResult result = schemaStore.putIfWithinCeilingWithResult(key, entry);
+        if (result.wasAbsent() && result.retained()) {
+            CacheInsertionObserver.recordSchemaInserted();
+        }
+    }
+
+    /** Test-only: registers a callback fired right after a follower attaches to an in-flight listing load. */
+    public void setOnListingWaiterSubscribedForTests(@Nullable Consumer<ListingCacheKey> hook) {
+        listingInFlightCache.setOnAsyncWaiterSubscribedForTests(hook);
     }
 
     /**
@@ -724,6 +743,18 @@ public class ExternalSourceCacheService implements Closeable {
         return listingStore.cache().getIfCompleted(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false
             ? entry.fileList()
             : null;
+    }
+
+    /**
+     * Returns {@code key}'s completed, unexpired listing while recording a cache hit and refreshing LRU when present,
+     * or {@code null} on miss without recording a spurious miss.
+     */
+    @Nullable
+    public FileList getCompletedListingRecordingHit(ListingCacheKey key) {
+        if (enabled == false || getListingIfPresent(key) == null) {
+            return null;
+        }
+        return listingStore.get(key) instanceof CompleteListingEntry entry && isListingExpired(entry) == false ? entry.fileList() : null;
     }
 
     private boolean isListingExpired(CompleteListingEntry entry) {

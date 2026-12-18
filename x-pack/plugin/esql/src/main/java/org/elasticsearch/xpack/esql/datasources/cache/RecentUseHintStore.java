@@ -280,6 +280,28 @@ public final class RecentUseHintStore implements Releasable {
         }
     }
 
+    /** Returns {@code true} if the given declared dataset is currently tracked in the MRU store. */
+    public boolean containsDataset(String dataset) {
+        if (dataset == null || dataset.isBlank()) {
+            return false;
+        }
+        HintKey key = new HintKey(Kind.DATASET, dataset, null, Map.of());
+        synchronized (lock) {
+            return entries.containsKey(key);
+        }
+    }
+
+    /** Returns {@code true} if the given sanitized ad-hoc URI is currently tracked in the MRU store. */
+    public boolean containsUri(@Nullable String dataSource, String rawUri, @Nullable Map<String, Object> config) {
+        HintEntry candidate = uriEntry(dataSource, rawUri, config, 0L, 1L, null);
+        if (candidate == null) {
+            return false;
+        }
+        synchronized (lock) {
+            return entries.containsKey(candidate.key());
+        }
+    }
+
     public boolean isPersistenceEnabled() {
         return hintFile != null;
     }

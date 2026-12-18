@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.session;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
@@ -116,11 +117,13 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
+import org.elasticsearch.xpack.esql.datasources.DatasetWarmingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalStatsRequirementExtractor;
 import org.elasticsearch.xpack.esql.datasources.FoldDateFunctionFiltersForListing;
+import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.PartitionFilterHintExtractor;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.SchemaDiscoveryPathExtractor;
@@ -364,6 +367,8 @@ public class EsqlSession {
      */
     private volatile ExplainContext explainContext;
     private final ProjectMetadata projectMetadata;
+    @Nullable
+    private final DatasetWarmingService datasetWarmingService;
 
     /**
      * Hive-partition shadow-column warning bodies from the most recent {@link ExternalSourceResolver#resolve}.
@@ -485,7 +490,8 @@ public class EsqlSession {
         IndicesExpressionGrouper indicesExpressionGrouper,
         ProjectMetadata projectMetadata,
         PlannerSettings plannerSettings,
-        TransportActionServices services
+        TransportActionServices services,
+        @Nullable DatasetWarmingService datasetWarmingService
     ) {
         this.sessionId = sessionId;
         this.localClusterMinimumVersion = localClusterMinimumVersion;
@@ -525,6 +531,7 @@ public class EsqlSession {
         this.intoDestinationAuthorizer = IntoDestinationAuthorizer.create(services.client(), threadPool.executor(ThreadPool.Names.SEARCH));
         this.projectMetadata = projectMetadata;
         this.ipLocationService = services.ipLocationService();
+        this.datasetWarmingService = datasetWarmingService;
     }
 
     public String sessionId() {
@@ -1624,6 +1631,24 @@ public class EsqlSession {
         executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
     }
 
+    private static void recordWarmingHints(LogicalPlan plan, DatasetWarmingService datasetWarmingService) {
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
+            String formatHint;
+            try {
+                formatHint = FormatNameResolver.explicitFormatName(relation.config());
+            } catch (IllegalArgumentException ignored) {
+                formatHint = null;
+            }
+            String datasetName = relation.datasetName();
+            if (datasetName != null) {
+                datasetWarmingService.onQueryUseDataset(datasetName, formatHint);
+            } else if (relation.tablePath() instanceof Literal literal && literal.value() != null) {
+                String rawUri = literal.value() instanceof BytesRef bytes ? BytesRefs.toString(bytes) : literal.value().toString();
+                datasetWarmingService.onQueryUseUri(null, rawUri, relation.config(), formatHint);
+            }
+        });
+    }
+
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
         boolean anchorPinnedFirstFileWins = ExternalSourceResolver.isAnchorPinnedFirstFileWins(
             relation.sourcePath(),
@@ -2350,6 +2375,9 @@ public class EsqlSession {
                 recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
                     recordDatasetNames(rewritten, projectMetadata, executionInfo);
+                    if (datasetWarmingService != null && configuration.explainOnly() == false) {
+                        recordWarmingHints(rewritten, datasetWarmingService);
+                    }
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.

@@ -56,6 +56,11 @@ public final class BudgetedStorageProvider extends DelegatingStorageProvider {
         };
     }
 
+    @Nullable
+    static FileSplitProvider.WarmingGate currentGate() {
+        return CURRENT_GATE.get();
+    }
+
     public static <T> ActionListener<T> inheritGate(ActionListener<T> listener) {
         FileSplitProvider.WarmingGate callerGate = CURRENT_GATE.get();
         return new ActionListener<>() {

@@ -170,6 +170,18 @@ public class OrcFormatReader implements RangeAwareFormatReader, NoConfigFormatRe
         return footerBytes;
     }
 
+    @Override
+    public double maxCacheFillRatio() {
+        return Math.max(
+            fillRatio(footerBytes.weightBytes(), footerBytes.maxWeightBytes()),
+            fillRatio(parsedFooters.weightBytes(), parsedFooters.maxWeightBytes())
+        );
+    }
+
+    private static double fillRatio(long weightBytes, long maxWeightBytes) {
+        return maxWeightBytes > 0L ? (double) weightBytes / maxWeightBytes : 0.0;
+    }
+
     private final BlockFactory blockFactory;
     private final SearchArgument pushedFilter;
     private final OrcPushedExpressions pushedExpressions;

@@ -490,6 +490,11 @@ public class StorageProviderRegistry implements Closeable {
         return out;
     }
 
+    /** Test-only: total number of active pooled provider leases held on this registry. */
+    public int leasedProviderCountForTests() {
+        return configuredProviderCache.leasedCountForTests();
+    }
+
     ConcurrencyLimiter limiterForScheme(String scheme) {
         return limiters.computeIfAbsent(
             scheme,

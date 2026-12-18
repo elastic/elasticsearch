@@ -39,15 +39,12 @@ public class IndexingStats implements Writeable, ToXContentFragment {
         private static final TransportVersion INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS = TransportVersion.fromName(
             "indexing_stats_index_failed_due_to_too_many_docs"
         );
-<<<<<<< HEAD
         private static final TransportVersion INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM = TransportVersion.fromName(
             "indexing_stats_index_failed_due_to_immense_term"
         );
-=======
         // The in-place doc-values update stat ships with the updatable doc-values feature, so it rides that feature's transport version
         // rather than adding its own: a node that sends in-place updates also reports this stat.
         private static final TransportVersion DOC_VALUES_UPDATE = TransportVersion.fromName("doc_values_update");
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
 
         private long indexCount;
         private long indexTimeInMillis;
@@ -118,13 +115,11 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             if (in.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS)) {
                 indexFailedDueToTooManyDocsCount = in.readVLong();
             }
-<<<<<<< HEAD
             if (in.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM)) {
                 indexFailedDueToImmenseTermCount = in.readVLong();
-=======
+            }
             if (in.getTransportVersion().supports(DOC_VALUES_UPDATE)) {
                 inPlaceDocValuesUpdateCount = in.readVLong();
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
             }
         }
 
@@ -135,6 +130,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             long indexFailedCount,
             long indexFailedDueToVersionConflictCount,
             long indexFailedDueToTooManyDocsCount,
+            long indexFailedDueToImmenseTermCount,
             long deleteCount,
             long deleteTimeInMillis,
             long deleteCurrent,
@@ -154,6 +150,7 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             this.indexFailedCount = indexFailedCount;
             this.indexFailedDueToVersionConflictCount = indexFailedDueToVersionConflictCount;
             this.indexFailedDueToTooManyDocsCount = indexFailedDueToTooManyDocsCount;
+            this.indexFailedDueToImmenseTermCount = indexFailedDueToImmenseTermCount;
             this.deleteCount = deleteCount;
             this.deleteTimeInMillis = deleteTimeInMillis;
             this.deleteCurrent = deleteCurrent;
@@ -198,18 +195,12 @@ public class IndexingStats implements Writeable, ToXContentFragment {
                 indexFailedCount,
                 indexFailedDueToVersionConflictCount,
                 indexFailedDueToTooManyDocsCount,
-<<<<<<< HEAD
                 0,
-=======
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
                 deleteCount,
                 deleteTimeInMillis,
                 deleteCurrent,
                 noopUpdateCount,
-<<<<<<< HEAD
-=======
                 0L,
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
                 isThrottled,
                 throttleTimeInMillis,
                 totalIndexingTimeSinceShardStartedInNanos,
@@ -218,51 +209,6 @@ public class IndexingStats implements Writeable, ToXContentFragment {
                 recentIndexingLoad,
                 peakIndexingLoad
             );
-<<<<<<< HEAD
-        }
-
-        public Stats(
-            long indexCount,
-            long indexTimeInMillis,
-            long indexCurrent,
-            long indexFailedCount,
-            long indexFailedDueToVersionConflictCount,
-            long indexFailedDueToTooManyDocsCount,
-            long indexFailedDueToImmenseTermCount,
-            long deleteCount,
-            long deleteTimeInMillis,
-            long deleteCurrent,
-            long noopUpdateCount,
-            boolean isThrottled,
-            long throttleTimeInMillis,
-            long totalIndexingTimeSinceShardStartedInNanos,
-            long totalIndexingExecutionTimeSinceShardStartedInNanos,
-            long totalActiveTimeInNanos,
-            double recentIndexingLoad,
-            double peakIndexingLoad
-        ) {
-            this.indexCount = indexCount;
-            this.indexTimeInMillis = indexTimeInMillis;
-            this.indexCurrent = indexCurrent;
-            this.indexFailedCount = indexFailedCount;
-            this.indexFailedDueToVersionConflictCount = indexFailedDueToVersionConflictCount;
-            this.indexFailedDueToTooManyDocsCount = indexFailedDueToTooManyDocsCount;
-            this.indexFailedDueToImmenseTermCount = indexFailedDueToImmenseTermCount;
-            this.deleteCount = deleteCount;
-            this.deleteTimeInMillis = deleteTimeInMillis;
-            this.deleteCurrent = deleteCurrent;
-            this.noopUpdateCount = noopUpdateCount;
-            this.isThrottled = isThrottled;
-            this.throttleTimeInMillis = throttleTimeInMillis;
-            // We store the raw unweighted write load values in order to avoid losing precision when we combine the shard stats
-            this.totalIndexingTimeSinceShardStartedInNanos = totalIndexingTimeSinceShardStartedInNanos;
-            this.totalIndexingExecutionTimeSinceShardStartedInNanos = totalIndexingExecutionTimeSinceShardStartedInNanos;
-            this.totalActiveTimeInNanos = totalActiveTimeInNanos;
-            // We store the weighted write load as a double because the calculation is inherently floating point
-            this.recentIndexingLoad = recentIndexingLoad;
-            this.peakIndexingLoad = peakIndexingLoad;
-=======
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
         }
 
         public void add(Stats stats) {
@@ -472,11 +418,9 @@ public class IndexingStats implements Writeable, ToXContentFragment {
             if (out.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_TOO_MANY_DOCS)) {
                 out.writeVLong(indexFailedDueToTooManyDocsCount);
             }
-<<<<<<< HEAD
             if (out.getTransportVersion().supports(INDEXING_STATS_INDEX_FAILED_DUE_TO_IMMENSE_TERM)) {
                 out.writeVLong(indexFailedDueToImmenseTermCount);
             }
-=======
             if (out.getTransportVersion().supports(DOC_VALUES_UPDATE)) {
                 out.writeVLong(inPlaceDocValuesUpdateCount);
             }
@@ -491,7 +435,6 @@ public class IndexingStats implements Writeable, ToXContentFragment {
          */
         static boolean includeInPlaceDocValuesUpdateStat(boolean featureEnabled, long inPlaceDocValuesUpdateCount) {
             return featureEnabled || inPlaceDocValuesUpdateCount > 0;
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
         }
 
         @Override

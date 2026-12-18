@@ -10,11 +10,8 @@
 package org.elasticsearch.index.mapper;
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
-<<<<<<< HEAD
 import org.apache.lucene.document.SortedNumericDocValuesField;
-=======
 import org.apache.lucene.index.DocValuesType;
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.metadata.IndexMetadata;

@@ -314,46 +314,12 @@ public final class PruningMergePolicy extends OneMergeWrappingMergePolicy {
             NumericDocValues numeric = super.getNumeric(field);
             if (shouldPruneNumericDocValues(field.name)) {
                 assert numeric != null : field.name + " must have numeric doc values but was null";
-<<<<<<< HEAD
-                final DocIdSetIterator intersection;
-                if (recoverySourceToKeep == null) {
-                    // we can't return null here Lucene's DocIdMerger expects an instance
-                    intersection = DocIdSetIterator.empty();
-                } else {
-                    intersection = ConjunctionUtils.intersectIterators(
-                        Arrays.asList(numeric, new BitSetIterator(recoverySourceToKeep, recoverySourceToKeep.length()))
-                    );
-                }
-                return new FilterNumericDocValues(numeric) {
-                    @Override
-                    public int nextDoc() throws IOException {
-                        return intersection.nextDoc();
-                    }
-
-                    @Override
-                    public int docID() {
-                        return intersection.docID();
-                    }
-
-                    @Override
-                    public int advance(int target) {
-                        throw new UnsupportedOperationException();
-                    }
-
-                    @Override
-                    public boolean advanceExact(int target) {
-                        throw new UnsupportedOperationException();
-                    }
-                };
-
-=======
                 return pruneNumeric(numeric, recoverySourceToKeep);
             }
             // Pre-image companions are optional (a field all of whose captures were empty has no value column), so a missing column here
             // is left as null rather than asserted.
             if (DocValuesUpdatePreImage.isPreImageField(field.name)) {
                 return numeric == null ? null : pruneNumeric(numeric, recoverySourceToKeep);
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
             }
             return numeric;
         }
@@ -404,6 +370,11 @@ public final class PruningMergePolicy extends OneMergeWrappingMergePolicy {
                 @Override
                 public int nextDoc() throws IOException {
                     return kept.nextDoc();
+                }
+
+                @Override
+                public int docID() {
+                    return kept.docID();
                 }
 
                 @Override

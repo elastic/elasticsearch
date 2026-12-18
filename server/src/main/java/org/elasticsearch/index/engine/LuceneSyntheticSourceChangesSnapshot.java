@@ -16,13 +16,7 @@ import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-<<<<<<< HEAD
-=======
-import org.apache.lucene.search.FieldDoc;
-import org.apache.lucene.search.ScoreDoc;
-import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
@@ -62,13 +56,9 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private int skippedOperations;
     private long lastSeenSeqNo;
 
-<<<<<<< HEAD
-    private record SearchRecord(int index, int docID, boolean isTombstone, long seqNo, long primaryTerm, long version, long size) {
-        SearchRecord withIndex(int newIndex) {
-            return new SearchRecord(newIndex, docID, isTombstone, seqNo, primaryTerm, version, size);
-=======
     private record SearchRecord(
-        FieldDoc doc,
+        int index,
+        int docID,
         boolean isTombstone,
         boolean isDocValuesUpdate,
         BytesRef docValuesUpdatePayload,
@@ -77,13 +67,18 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         long version,
         long size
     ) {
-        int index() {
-            return doc.shardIndex;
-        }
-
-        int docID() {
-            return doc.doc;
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
+        SearchRecord withIndex(int newIndex) {
+            return new SearchRecord(
+                newIndex,
+                docID,
+                isTombstone,
+                isDocValuesUpdate,
+                docValuesUpdatePayload,
+                seqNo,
+                primaryTerm,
+                version,
+                size
+            );
         }
 
         boolean hasRecoverySourceSize() {
@@ -194,25 +189,18 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             int segmentDocID = docID - docBase;
             var primaryTerm = combinedDocValues.docPrimaryTerm(segmentDocID);
             assert primaryTerm > 0 : "nested child document must be excluded";
-<<<<<<< HEAD
-            documentRecords[position] = new SearchRecord(
-                position,
-                docID,
-                combinedDocValues.isTombstone(segmentDocID),
-                batch.seqNo(position),
-=======
             boolean isDocValuesUpdate = combinedDocValues.isDocValuesUpdate(segmentDocID);
             // The delta payload is deep-copied here for every doc in the page, before loadNextBatch applies the byte budget, so peak
             // memory during recovery/CCR is bounded by the page size (search batch size) rather than maxMemorySizeInBytes. This is an
             // accepted limitation: the page size is itself bounded, so the payloads retained between batches stay bounded too.
             var docValuesUpdatePayload = isDocValuesUpdate ? combinedDocValues.docValuesUpdatePayload(segmentDocID) : null;
-            documentRecords[index] = new SearchRecord(
-                (FieldDoc) scoreDoc,
+            documentRecords[position] = new SearchRecord(
+                position,
+                docID,
                 combinedDocValues.isTombstone(segmentDocID),
                 isDocValuesUpdate,
                 docValuesUpdatePayload,
-                combinedDocValues.docSeqNo(segmentDocID),
->>>>>>> 53847fa48b61 (Add updatable doc-values fields (#157749))
+                batch.seqNo(position),
                 primaryTerm,
                 combinedDocValues.docVersion(segmentDocID),
                 // A doc-values-update history document has no recovery source (size -1), but it does retain a serialized delta payload.

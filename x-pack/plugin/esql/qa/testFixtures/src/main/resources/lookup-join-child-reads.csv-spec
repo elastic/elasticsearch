@@ -1,0 +1,228 @@
+// The children of a map-like field (flattened) of the lookup index of a LOOKUP JOIN. Where the query reads only children of the
+// map after the join, the lookup index reads them and the join returns no map. The results are those of reading the children from
+// the map that the join returns.
+//
+// [flattened_children_lookup] maps [attributes] as flattened:
+//   f1 has two hosts, a zone and the key [labels.team]
+//   f2 matches two rows, one without a host
+//   u1 has no [attributes] at all
+// The main indices have the ids f1 and f2 ([flattened_paths_mapped]) and u1 ([flattened_paths_unmapped]). Only their [id] is
+// kept, so that the only [attributes] is the one of the lookup index.
+
+childrenOfTheMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| EVAL host = attributes.host, zone = attributes.zone, team = attributes.labels.team, none = attributes.none
+| KEEP id, note, host, zone, team, none
+| SORT id, note
+;
+
+id:keyword | note:keyword | host:keyword | zone:keyword | team:keyword | none:keyword
+f1         | n1           | [a, b]       | z1           | red          | null
+f2         | n2           | null         | z2           | null         | null
+f2         | n3           | c            | z3           | null         | null
+u1         | n4           | null         | null         | null         | null
+;
+
+// The aggregation makes the data node run the join
+childOfTheMapOfALookupIndexInStats
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| STATS c = COUNT(*), hosts = MV_SORT(VALUES(attributes.host)) BY zone = attributes.zone
+| SORT zone
+;
+
+c:long | hosts:keyword | zone:keyword
+1      | [a, b]        | z1
+1      | null          | z2
+1      | c             | z3
+1      | null          | null
+;
+
+// A child with several values makes the comparison null, with a warning
+childOfTheMapOfALookupIndexInWhere
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| WHERE attributes.zone == "z2" OR attributes.host == "c"
+| KEEP id, note
+| SORT note
+;
+warning:Line 4:36: evaluation of [attributes.host == \"c\"] failed, treating result as null. Only first 20 failures recorded.
+warning:Line 4:36: java.lang.IllegalArgumentException: single-value function encountered multi-value
+
+id:keyword | note:keyword
+f2         | n2
+f2         | n3
+;
+
+// A row that the lookup index does not match, or matches without the child, has no child
+missingChildOfTheMapOfALookupIndexInWhere
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| WHERE attributes.host IS NULL
+| STATS notes = MV_SORT(VALUES(note))
+;
+
+notes:keyword
+[n2, n4]
+;
+
+childOfTheMapOfALookupIndexInSort
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| SORT attributes.zone DESC NULLS LAST
+| LIMIT 2
+| KEEP id, note
+;
+
+id:keyword | note:keyword
+f2         | n3
+f2         | n2
+;
+
+// The data node returns the map with its top rows, and the coordinator reads the child from it
+childOfTheMapOfALookupIndexAfterTopN
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| SORT note DESC
+| LIMIT 3
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP note, host, zone
+;
+
+note:keyword | host:keyword | zone:keyword
+n4           | null         | null
+n3           | c            | z3
+n2           | null         | z2
+;
+
+// The query returns the map too, so the child is read from the map that the join returns
+childAndTheMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| EVAL host = attributes.host
+| KEEP note, host, attributes
+| SORT note
+;
+
+note:keyword | host:keyword | attributes:flattened
+n1           | [a, b]       | "{""host"":[""a"",""b""],""labels.team"":""red"",""zone"":""z1""}"
+n2           | null         | "{""zone"":""z2""}"
+n3           | c            | "{""host"":""c"",""zone"":""z3""}"
+;
+
+childOfTheRenamedMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| RENAME attributes AS a
+| EVAL host = a.host, team = a.labels.team
+| KEEP note, host, team
+| SORT note
+;
+
+note:keyword | host:keyword | team:keyword
+n1           | [a, b]       | red
+n2           | null         | null
+n3           | c            | null
+;
+
+// The copy is a column of its own, which the query returns
+childOfACopyOfTheMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| EVAL a = attributes
+| EVAL host = a.host, zone = attributes.zone
+| KEEP note, host, zone, a
+| SORT note
+| LIMIT 1
+;
+
+note:keyword | host:keyword | zone:keyword | a:flattened
+n1           | [a, b]       | z1           | "{""host"":[""a"",""b""],""labels.team"":""red"",""zone"":""z1""}"
+;
+
+// Each join brings in a map called [attributes], and a name is read from the one that is in scope
+childrenOfTheMapsOfTwoLookupIndices
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| KEEP id
+| LOOKUP JOIN flattened_children_lookup ON id
+| EVAL zone = attributes.zone, host = attributes.host
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL other_zone = attributes.zone, other_host = attributes.host
+| KEEP id, note, zone, host, other_zone, other_host
+| SORT note
+;
+
+id:keyword | note:keyword | zone:keyword | host:keyword | other_zone:keyword | other_host:keyword
+f1         | n1           | z1           | [a, b]       | L                  | L
+f2         | n2           | z2           | null         | null               | null
+f2         | n3           | z3           | c            | null               | null
+;
+
+childOfTheMapOfALookupIndexInFunctions
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: join_lookup_v12
+
+ROW id = ["f1", "f2"]
+| MV_EXPAND id
+| LOOKUP JOIN flattened_children_lookup ON id
+| EVAL hosts = MV_COUNT(attributes.host), upper = TO_UPPER(attributes.zone), first_host = MV_FIRST(attributes.host)
+| KEEP note, hosts, upper, first_host
+| SORT note
+;
+
+note:keyword | hosts:integer | upper:keyword | first_host:keyword
+n1           | 2             | Z1            | a
+n2           | null          | Z2            | null
+n3           | 1             | Z3            | c
+;

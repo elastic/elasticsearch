@@ -275,6 +275,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         private QueryBuilder requestFilter;
         private Map<String, String> views = Map.of();
         private boolean singleConcreteIndex;
+        private boolean flattenedKeys;
         private EsqlFlags flags = EsqlFlags.withFetchPhase(EsqlFlags.FetchPhaseMode.DISABLED);
 
         private TestBuilder(
@@ -438,6 +439,14 @@ public abstract class GoldenTestCase extends ESTestCase {
 
         public TestBuilder views(Map<String, String> views) {
             this.views = views;
+            return this;
+        }
+
+        /**
+         * Makes a name under a {@code flattened} column that no column has a child of that column, see {@code ChildReads}.
+         */
+        public TestBuilder flattenedKeys() {
+            this.flattenedKeys = true;
             return this;
         }
 
@@ -651,6 +660,7 @@ public abstract class GoldenTestCase extends ESTestCase {
                 requestFilter,
                 views,
                 singleConcreteIndex,
+                flattenedKeys,
                 flags
             );
         }
@@ -801,6 +811,7 @@ public abstract class GoldenTestCase extends ESTestCase {
         QueryBuilder requestFilter,
         Map<String, String> views,
         boolean singleConcreteIndex,
+        boolean flattenedKeys,
         EsqlFlags flags
     ) {
 
@@ -861,6 +872,7 @@ public abstract class GoldenTestCase extends ESTestCase {
             TestAnalyzer testAnalyzer = analyzer().addLanguagesLookup()
                 .addTestLookup()
                 .addMultiColumnJoinableLookup()
+                .addLookupIndex("flattened_paths_lookup", "mapping-flattened_paths_lookup.json")
                 .addAnalysisTestsEnrichResolution()
                 .addAnalysisTestsInferenceResolution()
                 .minimumTransportVersion(transportVersion)
@@ -875,9 +887,12 @@ public abstract class GoldenTestCase extends ESTestCase {
                     singleConcreteIndex ? singleIndex(resolution) : resolution
                 )
             );
+            if (flattenedKeys) {
+                testAnalyzer.configuration(EsqlTestUtils.TEST_CFG.withFlattenedKeys(true));
+            }
             Analyzer analyzer = testAnalyzer.buildAnalyzer();
             List<Tuple<Stage, TestResult>> result = new ArrayList<>();
-            var configuration = EsqlTestUtils.configuration(QueryPragmas.EMPTY, esqlQuery, statement);
+            var configuration = EsqlTestUtils.configuration(QueryPragmas.EMPTY, esqlQuery, statement).withFlattenedKeys(flattenedKeys);
             var analyzed = analyzer.analyze(parsedPlan);
             if (requestFilter != null) {
                 // Mirror EsqlSession: the request filter is installed on the analyzed plan, before optimization.

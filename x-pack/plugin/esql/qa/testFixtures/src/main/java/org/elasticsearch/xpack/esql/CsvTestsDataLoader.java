@@ -213,6 +213,9 @@ public class CsvTestsDataLoader {
         new TestDataset("flattened_paths_lookup", "mapping-flattened_paths_lookup.json", "flattened_paths_lookup.csv").withSetting(
             "lookup-settings.json"
         ),
+        new TestDataset("flattened_children_lookup", "mapping-flattened_children_lookup.json", "flattened_children_lookup.csv").withSetting(
+            "lookup-settings.json"
+        ),
         new TestDataset("flattened_odd_keys", "mapping-flattened_odd_keys.json", "flattened_odd_keys.csv"),
         new TestDataset("unmapped_compound_outputs", "mapping-unmapped_compound_outputs.json", "unmapped_compound_outputs.csv"),
         new TestDataset("unmapped_compound_inputs", "mapping-unmapped_compound_inputs.json", "unmapped_compound_inputs.csv"),

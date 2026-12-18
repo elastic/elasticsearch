@@ -1,0 +1,5 @@
+id:keyword,attributes,note:keyword
+f1,{"host":["a"\,"b"]\,"zone":"z1"\,"labels":{"team":"red"}},n1
+f2,{"zone":"z2"},n2
+f2,{"host":"c"\,"zone":"z3"},n3
+u1,,n4

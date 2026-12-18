@@ -1,0 +1,13 @@
+ProjectExec[[id{f}#0, zone{r}#1]]
+\_EvalExec[[$$attributes.zone$temp_name$0{r$}#2 AS zone#1]]
+  \_LimitExec[1000[INTEGER],null]
+    \_LookupJoinExec[[id{f}#0],[id{f}#3],[$$attributes.zone$temp_name$0{r$}#2],null]
+      |_LimitExec[1000[INTEGER],null]
+      | \_AggregateExec[[id{f}#0],[id{f}#0],FINAL,[id{f}#0],null]
+      |   \_ExchangeExec[[id{f}#0],true]
+      |     \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Aggregate[[id{f}#0],[id{f}#0]]
+\_EsRelation[flattened_paths_keyword][attributes.host{f}#4, id{f}#0, notes{f}#5, notes.text{f}#6]<>]]
+      \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Eval[[CHILDREAD(attributes{f}#7,zone) AS $$attributes.zone$temp_name$0#2]]
+\_EsRelation[flattened_paths_lookup][LOOKUP][attributes{f}#7, id{f}#3]<>]]

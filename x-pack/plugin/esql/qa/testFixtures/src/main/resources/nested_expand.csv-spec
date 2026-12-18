@@ -16,6 +16,19 @@ id:keyword | items.sku:keyword | items.qty:long
 3          | c                 | 5
 ;
 
+expandNoRows
+required_capability: nested_expand
+required_capability: nested_expand_of_no_rows
+
+FROM nested_orders
+| LIMIT 0
+| NESTED_EXPAND items
+| KEEP id, items.sku
+;
+
+id:keyword | items.sku:keyword
+;
+
 filterOnChild
 required_capability: nested_expand
 

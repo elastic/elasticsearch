@@ -106,6 +106,7 @@ import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.codec.DocValuesBatchPrefetcher;
+import org.elasticsearch.index.codec.columnar.ColumnarPredicateCacheSettings;
 import org.elasticsearch.index.engine.ThreadPoolMergeExecutorService;
 import org.elasticsearch.index.engine.ThreadPoolMergeScheduler;
 import org.elasticsearch.index.search.stats.SearchStatsSettings;
@@ -749,11 +750,17 @@ public final class ClusterSettings extends AbstractScopedSettings {
     );
 
     /**
-     * The escape hatch for the not-yet-released analyzer sharing feature is registered only while its feature flag is on, so it is
-     * not exposed publicly before the feature ships.
+     * The escape hatch for the not-yet-released analyzer sharing feature, and the settings of the not-yet-released columnar
+     * predicate cache, are registered only while their feature flags are on, so they are not exposed publicly before the
+     * features ship.
      */
-    public static final Set<Setting<?>> BUILT_IN_CLUSTER_SETTINGS = AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()
-        ? Stream.concat(RELEASED_CLUSTER_SETTINGS.stream(), Stream.of(AnalysisRegistry.SHARED_ANALYZERS_ENABLED_SETTING))
-            .collect(Collectors.toUnmodifiableSet())
-        : RELEASED_CLUSTER_SETTINGS;
+    public static final Set<Setting<?>> BUILT_IN_CLUSTER_SETTINGS = Stream.of(
+        RELEASED_CLUSTER_SETTINGS.stream(),
+        AnalysisRegistry.SHARED_ANALYZERS_FEATURE_FLAG.isEnabled()
+            ? Stream.<Setting<?>>of(AnalysisRegistry.SHARED_ANALYZERS_ENABLED_SETTING)
+            : Stream.<Setting<?>>empty(),
+        ColumnarPredicateCacheSettings.FEATURE_FLAG.isEnabled()
+            ? ColumnarPredicateCacheSettings.settings().stream()
+            : Stream.<Setting<?>>empty()
+    ).flatMap(settings -> settings).collect(Collectors.toUnmodifiableSet());
 }

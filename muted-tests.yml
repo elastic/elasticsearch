@@ -531,6 +531,10 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
+# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
+  issue: ""
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest

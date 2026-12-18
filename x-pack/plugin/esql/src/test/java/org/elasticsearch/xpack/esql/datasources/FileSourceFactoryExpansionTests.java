@@ -291,6 +291,32 @@ public class FileSourceFactoryExpansionTests extends ESTestCase {
         }
     }
 
+    /**
+     * Discovery cuts a split's column mapping against the dataset's columns before the expansion, with {@code items} in its
+     * place. The scan that expands has other columns: {@code items} is gone and its element fields are appended. A filter on
+     * a parent column is still adapted to the file through that mapping. Here the file lacks {@code name}, which the dataset's
+     * other files have, so the mapping is {@code [0, -1, 1]}.
+     */
+    public void testASplitMappingCutBeforeTheExpansionStillAdaptsTheFilter() throws IOException {
+        FieldAttribute name = field("name", DataType.KEYWORD);
+        ColumnMapping beforeExpansion = new ColumnMapping(new int[] { 0, -1, 1 }, null);
+        Expression idIsOne = new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1L, DataType.LONG));
+        record Case(List<Attribute> output, DatasetField expanded, List<List<Object>> rows) {}
+        for (Case c : List.of(
+            new Case(List.of(id, name), ITEMS_NONE, List.of(row(1L, null), row(1L, null))),
+            new Case(List.of(id, name, qty), ITEMS_QTY, List.of(row(1L, null, 10L), row(1L, null, 20L)))
+        )) {
+            Recording recording = new Recording();
+            SourceOperatorContext context = context(c.output()).expandedColumns(List.of(c.expanded()))
+                .pushedFilter(keepIdOne())
+                .pushedExpressions(List.of(idIsOne))
+                .sliceQueue(new ExternalSliceQueue(List.of(split(beforeExpansion, splitReadSchema()))))
+                .build();
+            String what = "output " + c.output().stream().map(Attribute::name).toList();
+            assertEquals(what, c.rows(), drive(factory(recording, false), context));
+        }
+    }
+
     /** The rows a scan with {@code output} reads from {@link #ROWS}, expanding {@code items}. */
     private static List<List<Object>> expectedRows(List<Attribute> output) {
         List<List<Object>> rows = new ArrayList<>();

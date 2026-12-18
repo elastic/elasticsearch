@@ -1762,16 +1762,20 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * pushed expressions reference those columns.
      *
      * @param operatorReader the per-operator minted reader to use as the base for any new forks
+     * @param perFileCols    the columns the reader is asked for in this file, from {@link #perFileQueryProjection}
      */
-    private FormatReader readerForFile(FileSplit fileSplit, FormatReader operatorReader) {
+    private FormatReader readerForFile(FileSplit fileSplit, FormatReader operatorReader, List<String> perFileCols) {
         // Stamp how THIS file is read, from the split's own coordinator-minted schema. Deliberately not from the
         // schema handed to the reader below: that one is physicalized and narrowed to the per-file projection, so a
         // value derived from it would not match the coordinator's.
         // Filter adaptation uses the query-width mapping. An empty queryDataSchema (COUNT(*),
         // metadata-only) skips adaptSchema and must not hand mapFilters a unified-width mapping.
-        FormatReader reader = readerForMapping(queryDataSchema.isEmpty() ? null : fileSplit.columnMapping()).withReadConfig(
-            readConfigFingerprinter.apply(fileSplit.readSchema())
-        );
+        // The split's mapping was cut against the dataset's columns, which differ from this scan's when it expands a list,
+        // so it is aligned to the scan by name first, as adaptSchema does.
+        ColumnMapping mapping = queryDataSchema.isEmpty() || fileSplit.columnMapping() == null
+            ? null
+            : ColumnMapping.alignToQuery(queryDataSchema, fileSplit.readSchema(), perFileCols);
+        FormatReader reader = readerForMapping(mapping).withReadConfig(readConfigFingerprinter.apply(fileSplit.readSchema()));
         return wrapForObject(reader, fileSplit.path().objectName());
     }
 
@@ -3162,7 +3166,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         boolean adapterOwnsRowCount = false;
         FormatReader fileReader = null;
         try {
-            fileReader = bindProducerFactory(readerForFile(fileSplit, state.operatorReader), state.producerBlockFactory);
+            fileReader = bindProducerFactory(readerForFile(fileSplit, state.operatorReader, perFileCols), state.producerBlockFactory);
             boolean isRangeSplit = "true".equals(fileSplit.config().get(FileSplitProvider.RANGE_SPLIT_KEY));
             if (isRangeSplit && fileReader instanceof RangeAwareFormatReader rangeReader) {
                 StorageObject fullObj = FileSplitProvider.newObjectForFile(storageProvider, fileSplit);

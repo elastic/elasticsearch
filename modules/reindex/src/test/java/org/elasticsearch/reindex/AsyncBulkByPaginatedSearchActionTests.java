@@ -3554,33 +3554,17 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
     }
 
-    /** A thread pool whose scheduled commands run on the calling thread, so the next prepare step nests inside the previous send. */
+    /**
+     * A thread pool whose scheduled commands run on the calling thread, so the next prepare step nests inside the previous send.
+     * The returned ScheduledCancellable is a mock because production code only reads it when rethrottling a delayed bulk
+     * request, which this pool never reaches.
+     */
     private ThreadPool inlineSchedulingThreadPool() {
         return new TestThreadPool(getTestName()) {
             @Override
             public ScheduledCancellable schedule(Runnable command, TimeValue delay, Executor executor) {
                 command.run();
-                return new ScheduledCancellable() {
-                    @Override
-                    public long getDelay(TimeUnit unit) {
-                        return 0;
-                    }
-
-                    @Override
-                    public int compareTo(Delayed o) {
-                        return 0;
-                    }
-
-                    @Override
-                    public boolean cancel() {
-                        return false;
-                    }
-
-                    @Override
-                    public boolean isCancelled() {
-                        return false;
-                    }
-                };
+                return mock(ScheduledCancellable.class);
             }
         };
     }

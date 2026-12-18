@@ -3207,9 +3207,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
     /**
      * Assert a 429 for the whole first of three bulks, or for one item of it, is retried with its hits, reserved bytes and the page
-     * charge still held, and every doc is written.
+     * charge still held, and every doc is written. It also asserts the page records three bulks, with the size of each distinct bulk once
+     * and the retry not counted.
      */
     public void test429OnTheFirstBulkIsRetriedWhileHoldingEverything() {
+        recordMetrics();
         final boolean wholeRequest = randomBoolean();
         if (wholeRequest) {
             client.bulkFailure = attempt -> attempt == 1 ? new EsRejectedExecutionException() : null;
@@ -3233,9 +3235,22 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(status.getCreated(), equalTo(9L));
         assertEverythingFreed(page, breaker);
         assertThat(bulkEntryCounts(), equalTo(wholeRequest ? List.of(3, 3, 3, 3) : List.of(3, 1, 3, 3)));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
+        // Index 1 is the retry of the first bulk in both cases, so the three distinct bulks are 0, 2 and 3.
+        assertThat(
+            recordedBulkSizes(),
+            equalTo(
+                List.of(
+                    client.bulks.get(0).estimatedSizeInBytes(),
+                    client.bulks.get(2).estimatedSizeInBytes(),
+                    client.bulks.get(3).estimatedSizeInBytes()
+                )
+            )
+        );
     }
 
     public void testAllNoopLastBulkReleasesHitsAndChargeOnce() {
+        recordMetrics();
         setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
         final var breaker = new TrackingCircuitBreaker();
         final var page = reservedPage(9, DOC_SOURCE_BYTES);
@@ -3245,6 +3260,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         final var status = safeGet(listener).getStatus();
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
         assertThat(status.getCreated(), equalTo(6L));
+        assertThat(recordedBulksPerPage(), equalTo(List.of(2L)));
         assertEverythingFreed(page, breaker);
     }
 
@@ -3296,59 +3312,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         assertThat(page.nextPageDelay().get().nanos(), lessThanOrEqualTo(expectedNanos + toleranceNanos));
         assertThat(page.nextPageDelay().get().nanos(), greaterThan(expectedNanos - toleranceNanos));
         assertThat(delaysScheduled.get(), equalTo(0));
-    }
-
-    /**
-     * Assert a page split three ways records three bulks per page once, and the size of each distinct bulk once, when the first bulk is
-     * rejected and retried.
-     */
-    public void testSplitPageRecordsBulksPerPageOnceAndEachBulkSizeOnceDespiteARetry() {
-        recordMetrics();
-        final int docsPerBulk = between(2, 5);
-        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
-        client.bulksToReject = 1;
-        final var page = page(between(2 * docsPerBulk + 1, 3 * docsPerBulk), DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
-
-        safeGet(listener);
-        // The bulk at index 1 is the retry of the rejected item of the first bulk
-        assertThat(client.bulks, hasSize(4));
-        assertThat(
-            recordedBulkSizes(),
-            equalTo(
-                List.of(
-                    client.bulks.get(0).estimatedSizeInBytes(),
-                    client.bulks.get(2).estimatedSizeInBytes(),
-                    client.bulks.get(3).estimatedSizeInBytes()
-                )
-            )
-        );
-        assertThat(recordedBulksPerPage(), equalTo(List.of(3L)));
-    }
-
-    /**
-     * Assert a page that sends two bulks and then ends on a chunk of noops records two bulks per page.
-     */
-    public void testPageEndingOnAllNoopChunkRecordsTheBulksSent() {
-        recordMetrics();
-        final int docsPerBulk = between(2, 5);
-        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
-        final var page = page(3 * docsPerBulk, DOC_SOURCE_BYTES);
-
-        runPage(
-            new PageAction(
-                NoopCircuitBreaker.INSTANCE,
-                hit -> true,
-                (request, hit) -> page.ids().indexOf(hit.getId()) >= 2 * docsPerBulk ? null : request,
-                false
-            ),
-            page
-        );
-
-        safeGet(listener);
-        assertThat(bulkEntryCounts(), equalTo(List.of(docsPerBulk, docsPerBulk)));
-        assertThat(recordedBulksPerPage(), equalTo(List.of(2L)));
     }
 
     /**

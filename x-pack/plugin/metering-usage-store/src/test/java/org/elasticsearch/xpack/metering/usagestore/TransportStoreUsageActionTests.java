@@ -7,11 +7,14 @@
 
 package org.elasticsearch.xpack.metering.usagestore;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.MockUtils;
 
 import java.time.Instant;
@@ -41,6 +44,8 @@ public class TransportStoreUsageActionTests extends ESTestCase {
         CapturingStore store = new CapturingStore();
         assertThat(execute(store, records), sameInstance(ActionResponse.Empty.INSTANCE));
         assertThat(store.written, equalTo(records));
+        // without a violation, the batch is passed on as is, not copied
+        assertThat(TransportStoreUsageAction.indexableRecords(records), sameInstance(records));
     }
 
     /** A violation is a bug of the caller: with assertions enabled it throws, and nothing reaches the store. */
@@ -49,13 +54,9 @@ public class TransportStoreUsageActionTests extends ESTestCase {
             UsageRecord.Violation.EMPTY_ID,
             new UsageRecord("workflows", "", Instant.now(), 1),
             UsageRecord.Violation.ID_TOO_LONG,
-            new UsageRecord("workflows", "a".repeat(503), Instant.now(), 1),
+            new UsageRecord("workflows", "a".repeat(513), Instant.now(), 1),
             UsageRecord.Violation.TYPE_TOO_LONG,
-            new UsageRecord("a".repeat(32767), "id-1", Instant.now(), 1),
-            UsageRecord.Violation.INVALID_ID,
-            new UsageRecord("workflows", "id-€", Instant.now(), 1),
-            UsageRecord.Violation.INVALID_TYPE,
-            new UsageRecord("workflows-€", "id-1", Instant.now(), 1)
+            new UsageRecord("a".repeat(32767), "id-1", Instant.now(), 1)
         );
         assertThat(violations.keySet(), equalTo(Set.of(UsageRecord.Violation.values())));
         violations.forEach((violation, invalid) -> {
@@ -65,6 +66,40 @@ public class TransportStoreUsageActionTests extends ESTestCase {
             assertThat(e.getMessage(), containsString(violation.description()));
             assertThat(store.written, nullValue());
         });
+    }
+
+    /** Without assertions, records with a violation are dropped, logged in one WARN per batch. */
+    public void testAViolationIsDroppedWithOneWarnPerBatch() {
+        UsageRecord valid = new UsageRecord("workflows", "valid", Instant.now(), 1);
+        UsageRecord validAfterAViolation = new UsageRecord("workflows", "valid-2", Instant.now(), 1);
+        List<UsageRecord> records = List.of(
+            valid,
+            new UsageRecord("workflows", "", Instant.now(), 1),
+            new UsageRecord("workflows", "a".repeat(513), Instant.now(), 1),
+            validAfterAViolation,
+            new UsageRecord("a".repeat(32767), "id-1", Instant.now(), 1)
+        );
+        String droppedPerType = "{" + "a".repeat(50) + "...={TYPE_TOO_LONG=1}, workflows={EMPTY_ID=1, ID_TOO_LONG=1}}";
+        String expected = "dropped [3] of [5] usage records that cannot be indexed, counted per type and reason: " + droppedPerType;
+        try (MockLog mockLog = MockLog.capture(TransportStoreUsageAction.class)) {
+            mockLog.addExpectation(new MockLog.LoggingExpectation() {
+                private final List<String> warnings = new ArrayList<>();
+
+                @Override
+                public void match(LogEvent event) {
+                    if (event.getLevel() == Level.WARN) {
+                        warnings.add(event.getMessage().getFormattedMessage());
+                    }
+                }
+
+                @Override
+                public void assertMatched() {
+                    assertThat(warnings, equalTo(List.of(expected)));
+                }
+            });
+            assertThat(TransportStoreUsageAction.indexableRecords(records), equalTo(List.of(valid, validAfterAViolation)));
+            mockLog.assertAllExpectationsMatched();
+        }
     }
 
     public void testAFailureOfTheStoreFailsTheBatch() {

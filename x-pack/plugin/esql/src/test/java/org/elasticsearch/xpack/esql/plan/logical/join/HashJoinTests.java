@@ -55,8 +55,7 @@ public class HashJoinTests extends ESTestCase {
         assertThat(hashJoin.rightFields(), equalTo(List.of(rightKey)));
         assertThat(hashJoin.addedFields(), equalTo(List.of(value)));
         assertThat(hashJoin.unique(), is(true));
-        // INNER equi-join output: the copied build column(s) plus the (probe) join key, as the physical HashJoinExec produces.
-        assertThat(hashJoin.output(), equalTo(List.of(value, leftKey)));
+        assertThat(hashJoin.output(), equalTo(List.of(leftKey, value)));
     }
 
     public void testLeftJoinType() {
@@ -225,7 +224,7 @@ public class HashJoinTests extends ESTestCase {
             List.of(rightVal),
             HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
         );
-        assertThat(hashJoin.output(), equalTo(List.of(leftVal, rightVal, leftKey)));
+        assertThat(hashJoin.output(), equalTo(List.of(leftKeyNullable, leftVal, rightVal)));
 
         HashJoinExec hashJoinExec = new HashJoinExec(
             Source.EMPTY,
@@ -236,7 +235,7 @@ public class HashJoinTests extends ESTestCase {
             List.of(rightVal),
             true
         );
-        assertThat(hashJoinExec.output(), equalTo(List.of(leftVal, rightVal, leftKey)));
+        assertThat(hashJoinExec.output(), equalTo(hashJoin.output()));
     }
 
     private static HashJoin hashJoin(FieldAttribute leftKey, FieldAttribute rightKey, FieldAttribute addedValue, HashJoin.Kind kind) {

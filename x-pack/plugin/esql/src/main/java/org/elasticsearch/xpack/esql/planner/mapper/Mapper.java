@@ -45,6 +45,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinConfig;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
@@ -61,6 +62,7 @@ import org.elasticsearch.xpack.esql.plan.physical.LookupJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.MergeExec;
 import org.elasticsearch.xpack.esql.plan.physical.MetricsInfoExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.TsInfoExec;
@@ -320,7 +322,7 @@ public class Mapper {
             PhysicalPlan right = mapInner(bp.right());
             // if the right is data we can use a hash join directly
             if (right instanceof LocalSourceExec localData) {
-                return new HashJoinExec(
+                var hashJoin = new HashJoinExec(
                     join.source(),
                     left,
                     localData,
@@ -329,6 +331,8 @@ public class Mapper {
                     join.rightOutputFields(),
                     false
                 );
+                // INLINE STATS puts its grouping keys after the aggregates. On data nodes ProjectAwayColumns sets the fragment order.
+                return join instanceof InlineJoin ? new ProjectExec(join.source(), hashJoin, join.output()) : hashJoin;
             }
             if (right instanceof FragmentExec fragment) {
                 boolean isIndexModeLookup = isIndexModeLookup(fragment);

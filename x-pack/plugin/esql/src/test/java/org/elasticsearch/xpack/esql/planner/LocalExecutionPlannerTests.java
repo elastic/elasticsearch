@@ -210,7 +210,6 @@ import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
-import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitByExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
@@ -220,7 +219,6 @@ import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
-import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
@@ -2346,18 +2344,17 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     public void testHashJoinManyToOneGathersAndDropsMisses() throws IOException {
         // group_left: many probe rows per build row; the miss (99) is dropped by the inner-join filter.
-        // Final page order matches HashJoin.output(): added build columns, then left join keys.
         List<Page> results = runHashJoin(
             hashJoinExec(false, new long[] { 10, 20, 10, 99, 30 }, new long[] { 10, 20, 30 }, new long[] { 100, 200, 300 })
         );
-        assertHashJoinOutput(results, List.of(100L, 200L, 100L, 300L), List.of(10L, 20L, 10L, 30L));
+        assertHashJoinOutput(results, List.of(10L, 20L, 10L, 30L), List.of(100L, 200L, 100L, 300L));
     }
 
     public void testHashJoinOneToOneUniqueProbe() throws IOException {
         List<Page> results = runHashJoin(
             hashJoinExec(true, new long[] { 10, 20, 30 }, new long[] { 10, 20, 30 }, new long[] { 100, 200, 300 })
         );
-        assertHashJoinOutput(results, List.of(100L, 200L, 300L), List.of(10L, 20L, 30L));
+        assertHashJoinOutput(results, List.of(10L, 20L, 30L), List.of(100L, 200L, 300L));
     }
 
     public void testHashJoinOneToOneProbeDuplicatesThrows() {
@@ -2384,32 +2381,30 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         List<Page> results = runHashJoin(
             hashJoinExec(false, new long[] { 10, 10, 10, 20 }, new long[] { 10, 20 }, new long[] { 100, 200 })
         );
-        assertHashJoinOutput(results, List.of(100L, 100L, 100L, 200L), List.of(10L, 10L, 10L, 20L));
+        assertHashJoinOutput(results, List.of(10L, 10L, 10L, 20L), List.of(100L, 100L, 100L, 200L));
     }
 
     public void testHashJoinMultiColumnKey() throws IOException {
         // The real join key spans (labels..., step): a match requires equality on BOTH key columns.
         // Probe (10, 2) matches only the first column of build (10, 1) -> miss, dropped.
-        // Output after Project: [v0, k0, k1] per HashJoin.output().
         PhysicalPlan hashJoin = hashJoinExec(
             false,
             List.of(new long[] { 10, 20, 10 }, new long[] { 1, 1, 2 }), // probe (k0, k1)
             List.of(new long[] { 10, 20, 30 }, new long[] { 1, 1, 1 }), // build (k0, k1)
             List.of(new long[] { 100, 200, 300 })                       // build v0
         );
-        assertHashJoinRows(runHashJoin(hashJoin), List.of(List.of(100L, 10L, 1L), List.of(200L, 20L, 1L)));
+        assertHashJoinRows(runHashJoin(hashJoin), List.of(List.of(10L, 1L, 100L), List.of(20L, 1L, 200L)));
     }
 
     public void testHashJoinCopiesMultipleBuildColumns() throws IOException {
         // group_left(l1, l2): more than one build column is gathered onto each surviving probe row.
-        // Output after Project: [v0, v1, k0] per HashJoin.output().
         PhysicalPlan hashJoin = hashJoinExec(
             false,
             List.of(new long[] { 10, 20, 10 }),                        // probe (k0)
             List.of(new long[] { 10, 20 }),                            // build (k0)
             List.of(new long[] { 100, 200 }, new long[] { 111, 222 })  // build (v0, v1)
         );
-        assertHashJoinRows(runHashJoin(hashJoin), List.of(List.of(100L, 111L, 10L), List.of(200L, 222L, 20L), List.of(100L, 111L, 10L)));
+        assertHashJoinRows(runHashJoin(hashJoin), List.of(List.of(10L, 100L, 111L), List.of(20L, 200L, 222L), List.of(10L, 100L, 111L)));
     }
 
     public void testHashJoinEmptyBuildProducesNoRows() throws IOException {
@@ -2437,13 +2432,13 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         LongBlock.Builder keyBuilder = blockFactory.newLongBlockBuilder(2);
         keyBuilder.beginPositionEntry().appendLong(10).appendLong(20).endPositionEntry(); // multivalued key
         keyBuilder.appendLong(30);
-        LocalSourceExec build = new LocalSourceExec(
+        LocalRelation build = new LocalRelation(
             Source.EMPTY,
             List.of(buildKey, buildValue),
             LocalSupplier.of(new Page(keyBuilder.build(), blockFactory.newLongArrayVector(new long[] { 100, 200 }, 2).asBlock()))
         );
         ReferenceAttribute probeKey = new ReferenceAttribute(Source.EMPTY, "k0", DataType.LONG);
-        LocalSourceExec probe = new LocalSourceExec(
+        LocalRelation probe = new LocalRelation(
             Source.EMPTY,
             List.of(probeKey),
             LocalSupplier.of(new Page(blockFactory.newLongArrayVector(new long[] { 10 }, 1).asBlock()))
@@ -2477,9 +2472,9 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         };
         ReferenceAttribute buildKey = new ReferenceAttribute(Source.EMPTY, "k0", DataType.LONG);
         ReferenceAttribute buildValue = new ReferenceAttribute(Source.EMPTY, "v0", DataType.LONG);
-        LocalSourceExec build = new LocalSourceExec(Source.EMPTY, List.of(buildKey, buildValue), counting);
+        LocalRelation build = new LocalRelation(Source.EMPTY, List.of(buildKey, buildValue), counting);
         ReferenceAttribute probeKey = new ReferenceAttribute(Source.EMPTY, "k0", DataType.LONG);
-        LocalSourceExec probe = new LocalSourceExec(
+        LocalRelation probe = new LocalRelation(
             Source.EMPTY,
             List.of(probeKey),
             LocalSupplier.of(new Page(blockFactory.newLongArrayVector(new long[] { 10, 20, 10 }, 3).asBlock()))
@@ -2491,7 +2486,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(peeks.get(), equalTo(1));
 
         List<Page> results = runPlanned(plan.driverFactories.get(0).driverSupplier().physicalOperation());
-        assertHashJoinOutput(results, List.of(100L, 200L, 100L), List.of(10L, 20L, 10L));
+        assertHashJoinOutput(results, List.of(10L, 20L, 10L), List.of(100L, 200L, 100L));
         assertThat(gets.get(), equalTo(0));
     }
 
@@ -2514,17 +2509,16 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
      */
     public void testRepeatedKeyHashJoinExpandsMatches() throws IOException {
         List<List<Long>> matched = List.of(
-            List.of(10L, 100L, 1L),
-            List.of(10L, 101L, 1L),
-            List.of(11L, 100L, 1L),
-            List.of(11L, 101L, 1L),
-            List.of(30L, 300L, 3L)
+            List.of(1L, 10L, 100L),
+            List.of(1L, 10L, 101L),
+            List.of(1L, 11L, 100L),
+            List.of(1L, 11L, 101L),
+            List.of(3L, 30L, 300L)
         );
         List<List<Long>> left = new ArrayList<>(matched);
-        left.add(2, Arrays.asList(20L, null, 2L));
+        left.add(2, Arrays.asList(2L, 20L, null));
         for (JoinType type : List.of(JoinTypes.LEFT, JoinTypes.INNER)) {
             HashJoin join = repeatedKeyHashJoin(type, longs(1, 2, 1, 3), longs(10, 20, 11, 30), longs(1, 1, 3), longs(100, 101, 300));
-            // Rows in HashJoin.output() order: the probe value, the build value, then the join key.
             assertThat(longRows(runHashJoin(mapHashJoin(join))), equalTo(type == JoinTypes.LEFT ? left : matched));
         }
     }
@@ -2543,7 +2537,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
         List<Page> pages = runHashJoin(mapHashJoin(join));
         assertThat(pages.stream().map(Page::getPositionCount).toList(), equalTo(List.of(pageSize, pageSize, matches - 2 * pageSize)));
-        assertThat(longRows(pages).stream().map(row -> row.get(1)).toList(), equalTo(LongStream.range(0, matches).boxed().toList()));
+        assertThat(longRows(pages).stream().map(row -> row.get(2)).toList(), equalTo(LongStream.range(0, matches).boxed().toList()));
     }
 
     /**
@@ -2551,7 +2545,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
      */
     public void testRepeatedKeyHashJoinWithoutBuildValuesStillExpandsMatches() throws IOException {
         HashJoin join = repeatedKeyHashJoin(JoinTypes.INNER, longs(1, 2), longs(10, 20), longs(1, 1, 2), null);
-        assertThat(longRows(runHashJoin(mapHashJoin(join))), equalTo(List.of(List.of(10L, 1L), List.of(10L, 1L), List.of(20L, 2L))));
+        assertThat(longRows(runHashJoin(mapHashJoin(join))), equalTo(List.of(List.of(1L, 10L), List.of(1L, 10L), List.of(2L, 20L))));
     }
 
     /**
@@ -2572,7 +2566,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         // The probe and build values: a multivalued key, on either side, joins nothing.
         assertThat(
-            rows.stream().map(row -> row.subList(0, 2)).toList(),
+            rows.stream().map(row -> row.subList(1, 3)).toList(),
             equalTo(List.of(Arrays.asList(10L, null), List.of(20L, 100L), List.of(30L, 300L)))
         );
         assertThat(
@@ -2598,7 +2592,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         );
         assertThat(
             longRows(runHashJoin(mapHashJoin(join))),
-            equalTo(List.of(List.of(10L, 100L, 1L), List.of(10L, 101L, 1L), Arrays.asList(15L, null, null), Arrays.asList(20L, null, 2L)))
+            equalTo(List.of(List.of(1L, 10L, 100L), List.of(1L, 10L, 101L), Arrays.asList(null, 15L, null), Arrays.asList(2L, 20L, null)))
         );
     }
 
@@ -2650,7 +2644,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             );
 
             List<List<Long>> expected = type == JoinTypes.LEFT
-                ? List.of(Arrays.asList(10L, null, 1L), Arrays.asList(20L, null, 2L))
+                ? List.of(Arrays.asList(1L, 10L, null), Arrays.asList(2L, 20L, null))
                 : List.of();
             assertThat(longRows(runHashJoin(mapHashJoin(join))), equalTo(expected));
         }
@@ -2727,11 +2721,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         }
         List<Attribute> buildOutput = new ArrayList<>(buildKeyAttrs);
         buildOutput.addAll(buildValueAttrs);
-        LocalSourceExec build = new LocalSourceExec(
-            Source.EMPTY,
-            buildOutput,
-            LocalSupplier.of(new Page(buildBlocks.toArray(new Block[0])))
-        );
+        LocalRelation build = new LocalRelation(Source.EMPTY, buildOutput, LocalSupplier.of(new Page(buildBlocks.toArray(new Block[0]))));
 
         List<Attribute> probeKeyAttrs = new ArrayList<>();
         for (int c = 0; c < probeKeyCols.size(); c++) {
@@ -2741,39 +2731,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         for (long[] col : probeKeyCols) {
             probeBlocks.add(blockFactory.newLongArrayVector(col, col.length).asBlock());
         }
-        LocalSourceExec probe = new LocalSourceExec(
-            Source.EMPTY,
-            probeKeyAttrs,
-            LocalSupplier.of(new Page(probeBlocks.toArray(new Block[0])))
-        );
+        LocalRelation probe = new LocalRelation(Source.EMPTY, probeKeyAttrs, LocalSupplier.of(new Page(probeBlocks.toArray(new Block[0]))));
 
         return hashJoinPhysical(unique, probe, build, probeKeyAttrs, buildKeyAttrs, buildValueAttrs);
     }
 
     private static PhysicalPlan hashJoinPhysical(
         boolean unique,
-        LocalSourceExec probe,
-        LocalSourceExec build,
+        LocalRelation probe,
+        LocalRelation build,
         List<Attribute> probeKeyAttrs,
         List<Attribute> buildKeyAttrs,
         List<Attribute> buildValueAttrs
     ) {
-        ReferenceAttribute ordinal = Mapper.newJoinMarker(Source.EMPTY);
-        List<Attribute> addedFields = new ArrayList<>(buildValueAttrs);
-        addedFields.add(ordinal);
-        PhysicalPlan join = new HashJoinExec(Source.EMPTY, probe, build, probeKeyAttrs, buildKeyAttrs, addedFields, false);
-        join = new FilterExec(Source.EMPTY, join, new IsNotNull(Source.EMPTY, ordinal));
-        if (unique) {
-            join = new DistinctByExec(Source.EMPTY, join, ordinal, true);
-        }
-        List<Attribute> leftOutputWithoutKeys = probe.output().stream().filter(attr -> probeKeyAttrs.contains(attr) == false).toList();
-        List<Attribute> rightWithAppendedKeys = new ArrayList<>(build.output());
-        rightWithAppendedKeys.removeAll(buildKeyAttrs);
-        rightWithAppendedKeys.addAll(probeKeyAttrs);
-        List<Attribute> output = new ArrayList<>(
-            org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes(rightWithAppendedKeys, leftOutputWithoutKeys)
-        );
-        return new ProjectExec(Source.EMPTY, join, output);
+        HashJoin.Kind kind = unique ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE;
+        return mapHashJoin(new HashJoin(Source.EMPTY, probe, build, probeKeyAttrs, buildKeyAttrs, buildValueAttrs, kind));
     }
 
     private LocalExecutionPlanner.LocalExecutionPlan planHashJoin(PhysicalPlan hashJoin) throws IOException {
@@ -2816,13 +2788,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         return runPlanned(planHashJoin(hashJoin).driverFactories.get(0).driverSupplier().physicalOperation());
     }
 
-    /** Asserts single-key HashJoin pages in HashJoin.output() order: build value, then left key. */
-    private void assertHashJoinOutput(List<Page> results, List<Long> expectedValues, List<Long> expectedKeys) {
+    private void assertHashJoinOutput(List<Page> results, List<Long> expectedKeys, List<Long> expectedValues) {
         List<Long> values = new ArrayList<>();
         List<Long> keys = new ArrayList<>();
         for (Page page : results) {
-            LongBlock valueBlock = page.getBlock(0);
-            LongBlock keyBlock = page.getBlock(1);
+            LongBlock keyBlock = page.getBlock(0);
+            LongBlock valueBlock = page.getBlock(1);
             for (int p = 0; p < page.getPositionCount(); p++) {
                 values.add(valueBlock.getLong(valueBlock.getFirstValueIndex(p)));
                 keys.add(keyBlock.getLong(keyBlock.getFirstValueIndex(p)));
@@ -2834,7 +2805,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     /**
      * Asserts the full output rows of a Mapper-shaped HashJoin plan whose output is entirely {@code LONG}
-     * columns, in HashJoin.output() order (added build columns, then left join keys).
+     * columns, in HashJoin.output() order (left join keys, then added build columns).
      */
     private void assertHashJoinRows(List<Page> results, List<List<Long>> expectedRows) {
         assertThat(longRows(results), equalTo(expectedRows));

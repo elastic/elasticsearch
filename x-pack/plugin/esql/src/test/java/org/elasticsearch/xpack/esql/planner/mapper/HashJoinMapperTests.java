@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
@@ -61,7 +62,7 @@ public class HashJoinMapperTests extends ESTestCase {
         assertThat(ordinal.name(), startsWith(JOIN_MARKER_PREFIX));
 
         HashJoinExec join = as(filter.child(), HashJoinExec.class);
-        assertThat(join.addedFields(), hasItem(sameInstance(ordinal)));
+        assertThat(join.addedFields().getFirst(), sameInstance(ordinal));
         // The ordinal is emitted by the join itself for the downstream filter...
         assertThat(join.output(), hasItem(sameInstance(ordinal)));
         // ...but is not a build column: the planner binds it to the RowInTableLookup positions channel.
@@ -95,6 +96,18 @@ public class HashJoinMapperTests extends ESTestCase {
         // Left-outer: HashJoinExec directly under Project - no IsNotNull(marker) filter.
         HashJoinExec join = as(project.child(), HashJoinExec.class);
         assertThat(join.addedFields().stream().anyMatch(a -> a.name().startsWith(JOIN_MARKER_PREFIX)), equalTo(true));
+    }
+
+    public void testInlineStatsProjectsGroupingKeysLastOnlyOnCoordinator() {
+        HashJoin template = hashJoin(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN);
+        InlineJoin inline = new InlineJoin(Source.EMPTY, template.left(), template.right(), template.config());
+        Attribute key = template.leftFields().getFirst();
+        Attribute value = template.addedFields().getFirst();
+
+        ProjectExec project = as(new Mapper().map(new Versioned<>(inline, TransportVersion.current())), ProjectExec.class);
+        assertThat(project.output(), equalTo(List.of(value, key)));
+        assertThat(as(project.child(), HashJoinExec.class).output(), equalTo(List.of(key, value)));
+        assertThat(as(LocalMapper.INSTANCE.map(inline), HashJoinExec.class).output(), equalTo(List.of(key, value)));
     }
 
     public void testInnerJoinFiltersOnMarker() {

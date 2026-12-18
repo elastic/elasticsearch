@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -33,7 +32,6 @@ import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
@@ -104,17 +102,12 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
     /**
      * Joins the left side with the subquery, keeping the output of {@code join}. Numeric keys of different types are cast to the
      * same type on both sides, since the hash table only matches keys stored the same way.
-     * <p>
-     * The join keeps the left side's key and, for any other name, the subquery's column, as {@code LOOKUP JOIN} does. The hash
-     * join instead keeps its left key over a subquery column of the same name. A left key only has the name of a subquery column
-     * once the optimizer replaces it with the column it is an alias of, and then it moves to a column of its own.
      */
     private static Project toHashJoin(SubqueryJoin join, ExecuteLocation location) {
         Source source = join.source();
         List<Attribute> leftFields = join.config().leftFields();
         List<Attribute> rightFields = join.config().rightFields();
-        Set<String> subqueryColumns = new HashSet<>(Expressions.names(join.rightOutputFields()));
-        List<Alias> leftColumns = new ArrayList<>();
+        List<Alias> leftCasts = new ArrayList<>();
         List<Alias> rightCasts = new ArrayList<>();
         List<Attribute> leftKeys = new ArrayList<>(leftFields.size());
         List<Attribute> rightKeys = new ArrayList<>(rightFields.size());
@@ -122,11 +115,11 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
             Attribute left = leftFields.get(i);
             Attribute right = rightFields.get(i);
             DataType hashType = hashType(left.dataType(), right.dataType());
-            leftKeys.add(keyColumn(source, left, i, hashType, subqueryColumns.contains(left.name()), leftColumns));
-            rightKeys.add(keyColumn(source, right, i, hashType, false, rightCasts));
+            leftKeys.add(castKey(source, left, i, hashType, leftCasts));
+            rightKeys.add(castKey(source, right, i, hashType, rightCasts));
         }
 
-        LogicalPlan left = leftColumns.isEmpty() ? join.left() : new Eval(source, join.left(), leftColumns);
+        LogicalPlan left = leftCasts.isEmpty() ? join.left() : new Eval(source, join.left(), leftCasts);
         LogicalPlan subquery = join.right();
         if (rightCasts.isEmpty() == false) {
             // Drop the subquery's own keys, as LOOKUP JOIN does: only its other columns replace left columns of the same name.
@@ -180,35 +173,21 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
     }
 
     /**
-     * Returns {@code key}, or a column of its own holding it, cast to {@code hashType} if its values aren't stored as that type,
-     * whose definition is added to {@code columns}. The column's name includes the key's {@code position}, so two keys over the
-     * same field don't get the same name.
+     * Include the key's position in the cast column's name since two keys over the same field may need different casts.
      */
-    private static Attribute keyColumn(
-        Source source,
-        Attribute key,
-        int position,
-        DataType hashType,
-        boolean ownColumn,
-        List<Alias> columns
-    ) {
-        boolean cast = hashType != null && key.dataType().widenSmallNumeric() != hashType;
-        if (cast == false && ownColumn == false) {
+    private static Attribute castKey(Source source, Attribute key, int position, DataType hashType, List<Alias> casts) {
+        if (hashType == null || key.dataType().widenSmallNumeric() == hashType) {
             return key;
         }
-        Expression value = cast ? castKey(source, key, hashType) : key;
-        String name = Attribute.rawTemporaryName(key.name(), "join_key", Integer.toString(position));
-        Alias alias = new Alias(source, name, value, null, true);
-        columns.add(alias);
-        return alias.toAttribute();
-    }
-
-    private static Expression castKey(Source source, Attribute key, DataType hashType) {
-        return switch (hashType) {
+        Expression value = switch (hashType) {
             case LONG -> new ToLong(source, key);
             case DOUBLE -> new ToDouble(source, key);
             default -> throw new IllegalStateException("can't cast JOIN subquery key [" + key.name() + "] to [" + hashType + "]");
         };
+        String name = Attribute.rawTemporaryName(key.name(), "join_key", Integer.toString(position));
+        Alias alias = new Alias(source, name, value, null, true);
+        casts.add(alias);
+        return alias.toAttribute();
     }
 
     /**

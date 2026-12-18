@@ -235,7 +235,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static boolean queryColumnReplaces(List<Attribute> output, String name) {
         for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false || NestedReference.nestedPath(column) != null) {
+            if (column.synthetic() || column.name().equals(name) == false || NestedColumnBoundary.isMappedParent(column)) {
                 continue;
             }
             if (column instanceof FieldAttribute field
@@ -356,7 +356,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /** Whether a column of the query, not a private schema entry or the column of the collection itself, has this name. */
     private static boolean replacedByColumn(List<Attribute> output, String name) {
         return output.stream()
-            .anyMatch(column -> column.synthetic() == false && column.name().equals(name) && NestedReference.nestedPath(column) == null);
+            .anyMatch(
+                column -> column.synthetic() == false && column.name().equals(name) && NestedColumnBoundary.isMappedParent(column) == false
+            );
     }
 
     private static Attribute nestedField(UnresolvedAttribute attribute, List<Attribute> output, Set<String> assigned, String named) {

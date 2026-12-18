@@ -10,12 +10,17 @@ package org.elasticsearch.xpack.esql.analysis.rules;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -39,6 +44,10 @@ import java.util.Set;
  * <p>
  * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
  * leaves the plan without them, as it is written to other nodes.
+ * <p>
+ * This is transitional: once the column holds the nested objects of its row as its value, it is read and returned like any other
+ * column, and only the stripping of the children is left. Until then, an index's nested parent differs from a dataset's list or map
+ * column, which has the unsupported type and stays in the result as an unsupported column.
  */
 public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
@@ -50,7 +59,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         if (plan.resolved() == false) {
             return plan;
         }
-        if (NestedReference.readsACollection(plan) == false) {
+        if (readsACollection(plan) == false) {
             return plan;
         }
         Map<NameId, String> paths = new HashMap<>();
@@ -63,6 +72,34 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
             return rows == into.child() ? into : into.replaceChild(rows);
         });
         return withoutCarriedChildren(withoutCollections(written, collections));
+    }
+
+    /** Whether {@code plan} reads an index that maps a nested parent, the only place a collection column starts. */
+    public static boolean readsACollection(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(NestedColumnBoundary::isMappedParent)
+        );
+    }
+
+    /**
+     * Whether the expression is the column of a nested collection: a column of the nested type, which the mapped parent, a copy of
+     * it and a column of a merge of such columns are, or the mapped parent where a node does not know the nested type yet, see
+     * {@link #isMappedParent}.
+     */
+    public static boolean isCollectionColumn(Expression expression) {
+        return expression instanceof Attribute attribute && (attribute.dataType() == DataType.NESTED || isMappedParent(attribute));
+    }
+
+    /**
+     * Whether the expression is the column of the parent of a nested object as the index maps it, and not a copy of it. Where a node
+     * does not know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which
+     * is the same column for the commands that read the collection.
+     */
+    public static boolean isMappedParent(Expression expression) {
+        if (expression instanceof UnsupportedAttribute unsupported) {
+            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType());
+        }
+        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
     }
 
     /**
@@ -111,11 +148,11 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         Set<NameId> ids = new HashSet<>();
         plan.forEachUp(p -> {
             for (Attribute column : p.output()) {
-                if (NestedReference.isCollectionColumn(column)) {
+                if (isCollectionColumn(column)) {
                     ids.add(column.id());
-                    String path = NestedReference.collectionPath(column);
-                    if (path != null) {
-                        paths.put(column.id(), path);
+                    NestedAttribute<?> nested = NestedAttribute.of(column);
+                    if (nested != null) {
+                        paths.put(column.id(), nested.fieldPath());
                     }
                 }
             }

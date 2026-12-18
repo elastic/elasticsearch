@@ -15,7 +15,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedReference;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -131,7 +131,7 @@ public class Describe extends UnaryPlan implements TelemetryAware {
     public LocalRelation describe(Map<NameId, ColumnDescription> descriptions) {
         List<Attribute> columns = child().output()
             .stream()
-            .filter(a -> a.synthetic() == false && NestedReference.isCollectionColumn(a) == false)
+            .filter(a -> a.synthetic() == false && NestedColumnBoundary.isCollectionColumn(a) == false)
             .toList();
         ElementType[] elementTypes = new ElementType[COLUMNS.size()];
         Block.Builder[] builders = new Block.Builder[COLUMNS.size()];

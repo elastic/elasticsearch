@@ -34,7 +34,6 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzer
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedReference;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -1042,7 +1041,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
                 && plan.anyMatch(NestedPredicate::usedBy) == false
-                && NestedReference.readsACollection(plan) == false) {
+                && NestedColumnBoundary.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2062,7 +2061,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
             }
             if (childrenOutput.stream()
-                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedReference.nestedPath(a) == null)) {
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedColumnBoundary.isMappedParent(a) == false)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {

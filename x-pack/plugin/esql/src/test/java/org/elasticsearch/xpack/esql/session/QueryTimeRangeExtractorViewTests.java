@@ -110,6 +110,20 @@ public class QueryTimeRangeExtractorViewTests extends ESTestCase {
         assertRanges("FROM middle_view | WHERE level == \"error\"", Map.of("logs", new TimeRange(T1, null)));
     }
 
+    /** Whether an end is exclusive is read from the filter that sets it, in the view or in the query over it. */
+    public void testExclusiveEndsAcrossViews() {
+        addView("after_t1", "FROM logs | WHERE @timestamp > \"2024-05-01T00:00:00Z\" | EVAL a = 1");
+        assertRanges("FROM after_t1", Map.of("logs", TimeRange.from(T1, true)));
+        assertRanges("FROM after_t1 | WHERE @timestamp < \"2024-05-02T00:00:00Z\"", Map.of("logs", new TimeRange(T1, T2, true, true)));
+        assertRanges("FROM after_t1 | WHERE " + TO_T2, Map.of("logs", new TimeRange(T1, T2, true, false)));
+        // The same end in the view and in the query: leaving it out once leaves it out.
+        assertRanges("FROM after_t1 | WHERE " + FROM_T1, Map.of("logs", TimeRange.from(T1, true)));
+        addView("from_t1", "FROM logs | WHERE " + FROM_T1);
+        assertRanges("FROM from_t1 | WHERE @timestamp > \"2024-05-01T00:00:00Z\"", Map.of("logs", TimeRange.from(T1, true)));
+        // A pattern that is read through both views is read from the wider one.
+        assertRanges("FROM after_t1, from_t1", Map.of("logs", new TimeRange(T1, null)));
+    }
+
     public void testViewNextToIndex() {
         addView("recent_logs", "FROM logs | WHERE " + FROM_T1);
         assertRanges(

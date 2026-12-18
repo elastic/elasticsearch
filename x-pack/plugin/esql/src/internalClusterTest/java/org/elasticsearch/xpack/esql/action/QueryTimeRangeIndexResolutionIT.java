@@ -137,6 +137,83 @@ public class QueryTimeRangeIndexResolutionIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * The first document of the new index is right on the upper end of the time range. A range that leaves its end out leaves
+     * the new index out, and {@code code} is the keyword of the old index. A range that keeps its end keeps both indices.
+     */
+    public void testExclusiveUpperEndPrunesIndexThatStartsOnIt() {
+        assertThat(typeOfCode("FROM events-* | WHERE @timestamp < \"2024-05-01T00:00:00Z\""), equalTo("keyword"));
+        assertThat(typeOfCode("FROM events-* | WHERE @timestamp <= \"2024-05-01T00:00:00Z\""), equalTo("unsupported"));
+        // Some nanoseconds into the millisecond that the new index starts on is after its first document
+        assertThat(typeOfCode("FROM events-* | WHERE @timestamp < \"2024-05-01T00:00:00.000000001Z\""), equalTo("unsupported"));
+        try (
+            EsqlQueryResponse response = run(
+                syncEsqlQueryRequest("FROM events-* | WHERE @timestamp < \"2024-05-01T00:00:00Z\" | STATS c = COUNT(*)")
+            )
+        ) {
+            assertThat(getValuesList(response), contains(List.of((long) DOCS)));
+        }
+    }
+
+    /**
+     * The last document of the old index is right on the lower end of the time range. The old index is kept even for a range
+     * that leaves its end out: it is resolved as if it kept it, see {@code QueryTimeRangeExtractor.TimeRange#toQuery}.
+     */
+    public void testExclusiveLowerEndKeepsIndexThatEndsOnIt() {
+        assertThat(typeOfCode("FROM events-* | WHERE @timestamp > \"2020-01-01T00:00:00.009Z\""), equalTo("unsupported"));
+        assertThat(typeOfCode("FROM events-* | WHERE @timestamp > \"2020-01-01T00:00:00.010Z\""), equalTo("long"));
+    }
+
+    /**
+     * With {@code date_nanos}, a millisecond holds dates on either side of a constant within it. The rows of an index must not
+     * be lost to its resolution: neither those right after an exclusive lower end, nor those right before an exclusive upper end.
+     * Each index holds a single document, so that it is left out as soon as the filter of its resolution misses that document.
+     */
+    public void testExclusiveEndsWithDateNanos() {
+        Settings.Builder settings = Settings.builder().put("index.number_of_shards", 1).put("index.number_of_replicas", 0);
+        for (String index : new String[] { "nanos-after-midnight", "nanos-before-one", "nanos-at-one" }) {
+            assertAcked(
+                client().admin()
+                    .indices()
+                    .prepareCreate(index)
+                    .setSettings(settings)
+                    .setMapping("@timestamp", "type=date_nanos", "code", index.equals("nanos-at-one") ? "type=long" : "type=keyword")
+            );
+        }
+        BulkRequestBuilder bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        bulk.add(client().prepareIndex("nanos-after-midnight").setSource("@timestamp", "2024-05-01T00:00:00.000000001Z", "code", "a"));
+        bulk.add(client().prepareIndex("nanos-before-one").setSource("@timestamp", "2024-05-01T00:59:59.999999999Z", "code", "b"));
+        bulk.add(client().prepareIndex("nanos-at-one").setSource("@timestamp", "2024-05-01T01:00:00.000000000Z", "code", 1));
+        BulkResponse response = bulk.get();
+        assertFalse(response.buildFailureMessage(), response.hasFailures());
+
+        // The first index is within the millisecond of the lower end, after it
+        assertCount("FROM nanos-* | WHERE @timestamp > \"2024-05-01T00:00:00Z\"", 3);
+        assertCount("FROM nanos-* | WHERE @timestamp > \"2024-05-01T00:00:00.000Z\"::datetime", 3);
+        assertCount("FROM nanos-* | WHERE @timestamp > \"2024-05-01T00:00:00.000000001Z\"", 2);
+        // The last index is right on the upper end, and is left out when the range leaves the end out
+        assertCount("FROM nanos-* | WHERE @timestamp < \"2024-05-01T01:00:00Z\"", 2);
+        assertThat(typeOfCode("FROM nanos-* | WHERE @timestamp < \"2024-05-01T01:00:00Z\""), equalTo("keyword"));
+        assertCount("FROM nanos-* | WHERE @timestamp <= \"2024-05-01T01:00:00Z\"", 3);
+        assertThat(typeOfCode("FROM nanos-* | WHERE @timestamp <= \"2024-05-01T01:00:00Z\""), equalTo("unsupported"));
+        // The second index is within the millisecond before the upper end
+        assertCount("FROM nanos-* | WHERE @timestamp < \"2024-05-01T00:59:59.999999999Z\"", 1);
+        assertCount("FROM nanos-* | WHERE @timestamp > \"2024-05-01T00:00:00Z\" AND @timestamp < \"2024-05-01T01:00:00Z\"", 2);
+    }
+
+    private void assertCount(String query, long expected) {
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query + " | STATS c = COUNT(*)"))) {
+            assertThat(query, getValuesList(response), contains(List.of(expected)));
+        }
+    }
+
+    /** The type that {@code code} resolves to, which tells the indices that the query was resolved with. */
+    private String typeOfCode(String query) {
+        try (EsqlQueryResponse response = run(syncEsqlQueryRequest(query + " | KEEP code | LIMIT 1"))) {
+            return response.columns().get(0).outputType();
+        }
+    }
+
     /** The two filters are combined: the request filter keeps both indices, the time range of the query only the new one. */
     public void testTimeRangeNarrowsRequestFilterOnTime() {
         QueryBuilder requestFilter = QueryBuilders.rangeQuery("@timestamp").gte("2019-01-01T00:00:00Z");

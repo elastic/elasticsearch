@@ -18,6 +18,7 @@ import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -47,10 +48,13 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountDistinct;
@@ -135,10 +139,82 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     public void testNotPushedWithListingContinuationInInitialMode() {
         ExternalSourceExec ext = externalSource(statsMetadata(1000L, null, null, null)).withListingContinuation(listingContinuation());
-        var agg = aggregateExec(AggregatorMode.INITIAL, ext, countStarAlias());
+        var agg = aggregateExec(
+            AggregatorMode.INITIAL,
+            ext,
+            countStarAlias(),
+            alias("mn", new Min(Source.EMPTY, AGE)),
+            alias("mx", new Max(Source.EMPTY, AGE))
+        );
         PhysicalPlan result = applyRule(agg);
-        as(result, AggregateExec.class);
-        assertSame(agg, result);
+        AggregateExec aggResult = as(result, AggregateExec.class);
+        ExternalSourceExec stamped = as(aggResult.child(), ExternalSourceExec.class);
+        assertNotNull(
+            "INITIAL mode with listingContinuation must stamp PagedStatsFoldSpec",
+            stamped.listingContinuation().pagedStatsFoldSpec()
+        );
+        assertEquals(3, stamped.listingContinuation().pagedStatsFoldSpec().resolvedAggregates().size());
+        assertSame("re-applying PushStatsToExternalSource must be idempotent", result, applyRule(aggResult));
+    }
+
+    public void testPagedStatsFoldSpecResolvesAliasAndRefusesIneligibleShapes() {
+        ExternalSourceExec ext = externalSource(statsMetadata(1000L, "age", 50L, null)).withListingContinuation(listingContinuation());
+        Alias evalAlias = alias("a", AGE);
+        EvalExec eval = new EvalExec(Source.EMPTY, ext, List.of(evalAlias));
+        ReferenceAttribute aliasedAge = (ReferenceAttribute) evalAlias.toAttribute();
+        var aliasedAgg = aggregateExec(
+            AggregatorMode.INITIAL,
+            eval,
+            countFieldAlias(aliasedAge),
+            alias("mn", new Min(Source.EMPTY, aliasedAge)),
+            alias("mx", new Max(Source.EMPTY, aliasedAge))
+        );
+        AggregateExec stampedPlan = as(applyRule(aliasedAgg), AggregateExec.class);
+        ExternalSourceExec stampedExt = as(as(stampedPlan.child(), EvalExec.class).child(), ExternalSourceExec.class);
+        assertNotNull(stampedExt.listingContinuation().pagedStatsFoldSpec());
+        assertEquals(AGE, as(stampedExt.listingContinuation().pagedStatsFoldSpec().resolvedAggregates().get(1), Min.class).field());
+
+        // Filtered query must NOT stamp PagedStatsFoldSpec.
+        FilterExec filtered = new FilterExec(Source.EMPTY, ext, new LessThan(Source.EMPTY, AGE, Literal.integer(Source.EMPTY, 10), null));
+        AggregateExec filteredAgg = aggregateExec(AggregatorMode.INITIAL, filtered, countStarAlias());
+        assertSame(filteredAgg, applyRule(filteredAgg));
+
+        // Grouped query must NOT stamp PagedStatsFoldSpec.
+        List<Attribute> groupedAttrs = AbstractPhysicalOperationProviders.intermediateAttributes(List.of(countStarAlias()), List.of(AGE));
+        AggregateExec groupedAgg = new AggregateExec(
+            Source.EMPTY,
+            ext,
+            List.of(AGE),
+            List.of(countStarAlias()),
+            AggregatorMode.INITIAL,
+            groupedAttrs,
+            null
+        );
+        assertSame(groupedAgg, applyRule(groupedAgg));
+
+        // Unsupported aggregate (SUM) must NOT stamp PagedStatsFoldSpec.
+        Alias sumAlias = alias("sm", new Sum(Source.EMPTY, AGE));
+        AggregateExec sumAgg = aggregateExec(AggregatorMode.INITIAL, ext, countStarAlias(), sumAlias);
+        assertSame(sumAgg, applyRule(sumAgg));
+
+        // Per-aggregate WHERE filter must NOT stamp PagedStatsFoldSpec.
+        Alias filteredCount = alias(
+            "cf",
+            new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*")).withFilter(
+                new LessThan(Source.EMPTY, AGE, Literal.integer(Source.EMPTY, 0), null)
+            )
+        );
+        AggregateExec perAggFiltered = aggregateExec(AggregatorMode.INITIAL, ext, filteredCount);
+        assertSame(perAggFiltered, applyRule(perAggFiltered));
+
+        // Scan-only pushed predicate must NOT stamp PagedStatsFoldSpec.
+        ExternalSourceExec pushedExt = ext.withPushedFilter("opaque");
+        AggregateExec pushedAgg = aggregateExec(AggregatorMode.INITIAL, pushedExt, countStarAlias());
+        assertSame(pushedAgg, applyRule(pushedAgg));
+
+        // Non-RangeAwareFormatReader (text formats) must NOT stamp PagedStatsFoldSpec.
+        AggregateExec textCountAgg = aggregateExec(AggregatorMode.INITIAL, ext, countStarAlias());
+        assertSame(textCountAgg, applyRuleText(textCountAgg));
     }
 
     public void testNotPushedWithDynamicSplitSource() {
@@ -2253,7 +2329,12 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
                 return Pushability.NO;
             }
         };
-        registry.registerLazy("parquet", (settings, blockFactory) -> new StubFormatReader(parquetSupport, filterSupport), null, null);
+        registry.registerLazy(
+            "parquet",
+            (settings, blockFactory) -> new StubRangeAwareFormatReader(parquetSupport, filterSupport),
+            null,
+            null
+        );
         return registry;
     }
 
@@ -2276,6 +2357,22 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
 
     private static LocalPhysicalOptimizerContext nullRegistryContext() {
         return new LocalPhysicalOptimizerContext(null, null, null, null, null, ExternalOptimizerContext.NONE);
+    }
+
+    private static final class StubRangeAwareFormatReader extends StubFormatReader implements RangeAwareFormatReader {
+        StubRangeAwareFormatReader(AggregatePushdownSupport support, FilterPushdownSupport filterPushdownSupport) {
+            super(support, filterPushdownSupport);
+        }
+
+        @Override
+        public List<SplitRange> discoverSplitRanges(StorageObject object) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CloseableIterator<Page> readRange(StorageObject object, RangeReadContext context) {
+            throw new UnsupportedOperationException();
+        }
     }
 
     /**

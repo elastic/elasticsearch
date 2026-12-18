@@ -138,6 +138,8 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
         request.pragmas(pagedReducers(1)).acceptedPragmaRisks(true);
         request.profile(true);
         CleanupQueryFuture future = executeTrackedQuery(coordinator, request);
+        List<List<Object>> pagedRows;
+        EsqlQueryProfile profile;
         try {
             assertTrue("Page 2 LIST must be requested", CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
             assertBusy(
@@ -148,6 +150,16 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
                 )
             );
             assertFalse("query cannot complete while Page 2 LIST is parked", future.isDone());
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            try (EsqlQueryResponse response = future.awaitResponse(60, TimeUnit.SECONDS)) {
+                pagedRows = getValuesList(response);
+                assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
+                profile = response.getExecutionInfo().queryProfile();
+                Set<String> workerNodes = externalScanNodeNames(response);
+                assertThat("all 3 data nodes should participate in multi-node paged STATS", workerNodes.size(), equalTo(3));
+            }
         } catch (Throwable t) {
             settleCancelled(future, CountingStorageProvider.resumeRelease());
             throw t;
@@ -155,16 +167,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             if (CountingStorageProvider.resumeRelease() != null) {
                 CountingStorageProvider.resumeRelease().countDown();
             }
-        }
-
-        List<List<Object>> pagedRows;
-        EsqlQueryProfile profile;
-        try (EsqlQueryResponse response = future.awaitResponse(60, TimeUnit.SECONDS)) {
-            pagedRows = getValuesList(response);
-            assertThat(CountingStorageProvider.listingPages(), greaterThan(1L));
-            profile = response.getExecutionInfo().queryProfile();
-            Set<String> workerNodes = externalScanNodeNames(response);
-            assertThat("all 3 data nodes should participate in multi-node paged STATS", workerNodes.size(), equalTo(3));
         }
 
         try (EsqlQueryResponse eager = queryWithProfile(coordinator, q, eagerPragmas())) {

@@ -15,6 +15,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -58,6 +59,7 @@ import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.HighlightConfig;
 import org.elasticsearch.compute.operator.HighlightOperator;
 import org.elasticsearch.compute.operator.InsertEmptyBucketsOperator;
+import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.LimitOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator;
 import org.elasticsearch.compute.operator.LocalSourceOperator.LocalSourceFactory;
@@ -601,6 +603,7 @@ public class LocalExecutionPlanner {
             singleNodeOptimizations,
             sortBound,
             reducingExternalScan,
+            new IdentityHashMap<>(),
             new IdentityHashMap<>()
         );
 
@@ -660,7 +663,7 @@ public class LocalExecutionPlanner {
     ) {
         Holder<ExternalSourceExec> matchSource = new Holder<>();
         localPhysicalPlan.forEachDown(ExternalSourceExec.class, e -> {
-            if (e.matchInitialPage() != null) {
+            if (e.matchInitialPage() != null || (e.listingContinuation() != null && e.listingContinuation().pagedStatsFoldSpec() != null)) {
                 matchSource.set(e);
             }
         });
@@ -672,8 +675,29 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("hybrid MATCH stats page requires an exchange sink");
         }
         ExchangeSinkExec sink = (ExchangeSinkExec) localPhysicalPlan;
-        LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
-        PhysicalOperation matchOp = planLocal(local, context);
+        PhysicalOperation matchOp;
+        if (source.matchInitialPage() != null) {
+            LocalSourceExec local = new LocalSourceExec(source.source(), sink.output(), source.matchInitialPage());
+            matchOp = planLocal(local, context);
+        } else {
+            ExternalSliceQueue queue = context.pagedStatsQueues().get(source);
+            if (queue == null) {
+                throw new IllegalStateException("paged footer-stats fold requires an ExternalSliceQueue");
+            }
+            Layout.Builder layout = new Layout.Builder();
+            layout.append(sink.output());
+            matchOp = PhysicalOperation.fromSource(new SourceOperatorFactory() {
+                @Override
+                public SourceOperator get(DriverContext driverContext) {
+                    return new AsyncMatchSourceOperator(queue);
+                }
+
+                @Override
+                public String describe() {
+                    return "AsyncMatchSourceOperator";
+                }
+            }, layout.build());
+        }
         matchOp = matchOp.withSink(new ExchangeSinkOperatorFactory(exchangeSinkSupplier), matchOp.layout)
             .tagPlanNode(sink.planId().toString());
         context.addDriverFactory(
@@ -786,7 +810,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof ShowExec show) {
             return planShow(show);
         } else if (node instanceof EqlSourceExec eqlSource) {
-            return planEqlSource(eqlSource);
+            return planEqlSource(eqlSource, context);
         } else if (node instanceof ExchangeSourceExec exchangeSource) {
             return planExchangeSource(exchangeSource, exchangeSourceSupplier);
         } else if (node instanceof ExternalSourceExec externalSource) {
@@ -2838,6 +2862,9 @@ public class LocalExecutionPlanner {
                 );
             } else {
                 sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, shape.lowWater(), shape.coalesceFloor());
+                if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+                    context.pagedStatsQueues().put(externalSource, sliceQueue);
+                }
             }
         }
         int effectiveBufferSize = shape.bufferPages();
@@ -2933,7 +2960,7 @@ public class LocalExecutionPlanner {
         return PhysicalOperation.fromSource(new ShowOperator.ShowOperatorFactory(showExec.values()), layout.build());
     }
 
-    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource) {
+    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource, LocalExecutionPlannerContext context) {
         Layout.Builder layout = new Layout.Builder();
         layout.append(eqlSource.output());
         assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
@@ -2941,6 +2968,12 @@ public class LocalExecutionPlanner {
         String[] indices = EqlRequests.searchableIndices(pattern, executionInfo, crossProjectEnabled);
         Set<String> searchedClusters = EqlRequests.searchedClusters(indices, executionInfo.clusterAliases(), crossProjectEnabled);
         EqlSearchRequest request = indices.length == 0 ? null : eqlRequest(eqlSource, indices);
+        int rowSize = 0;
+        for (Attribute attribute : eqlSource.output()) {
+            if (attribute.dataType() != DataType.UNSUPPORTED) {
+                rowSize += attribute.dataType().estimatedSize();
+            }
+        }
         return PhysicalOperation.fromSource(
             new EqlSourceOperator.Factory(
                 client,
@@ -2948,6 +2981,8 @@ public class LocalExecutionPlanner {
                 searchedClusters,
                 eqlSource.mode(),
                 eqlSource.output(),
+                context.pageSize(eqlSource, Math.max(1, rowSize)),
+                context.plannerSettings().valuesLoadingJumboSize().getBytes(),
                 eqlSource.source(),
                 request != null && EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
                 exchangeSinkSupplier != null,
@@ -4218,7 +4253,8 @@ public class LocalExecutionPlanner {
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
         boolean reducingExternalScan,
-        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion
+        Map<NestedExpandExec, ReferenceAttribute> childDocsByExpansion,
+        Map<ExternalSourceExec, ExternalSliceQueue> pagedStatsQueues
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);
@@ -4270,6 +4306,77 @@ public class LocalExecutionPlanner {
             Math.max(SourceOperator.MIN_TARGET_PAGE_SIZE, wideRowPageSize)
         );
         return Math.max(byTarget, floor);
+    }
+
+    /**
+     * Emits the single INITIAL intermediate page accumulated by {@link ExternalSliceQueue} once
+     * paged listing reaches clean EOF, or finishes empty if zero splits folded. Any cancellation,
+     * listing error, or early queue close fails {@link ExternalSliceQueue#waitForStatsFold()} so no
+     * partial {@code COUNT}/{@code MIN}/{@code MAX} is ever emitted.
+     */
+    static final class AsyncMatchSourceOperator extends SourceOperator {
+        private final ExternalSliceQueue queue;
+        private SubscribableListener<Void> pendingWait;
+        private boolean finished;
+
+        AsyncMatchSourceOperator(ExternalSliceQueue queue) {
+            this.queue = queue;
+        }
+
+        @Override
+        public IsBlockedResult isBlocked() {
+            if (finished || queue.isStatsFoldDone()) {
+                return NOT_BLOCKED;
+            }
+            if (pendingWait == null || pendingWait.isDone()) {
+                pendingWait = queue.waitForStatsFold();
+                if (pendingWait.isDone()) {
+                    return NOT_BLOCKED;
+                }
+            }
+            return new IsBlockedResult(pendingWait, "waiting for paged footer stats fold");
+        }
+
+        @Override
+        public void finish() {
+            finished = true;
+        }
+
+        @Override
+        public boolean isFinished() {
+            return finished;
+        }
+
+        @Override
+        public Page getOutput() {
+            if (finished || queue.isStatsFoldDone() == false) {
+                return null;
+            }
+            finished = true;
+            try {
+                return queue.takeStatsFoldPage();
+            } catch (RuntimeException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new IllegalStateException("paged footer stats fold failed", e);
+            }
+        }
+
+        @Override
+        public void close() {
+            try {
+                if (finished == false) {
+                    queue.close();
+                }
+            } finally {
+                queue.closeStatsFoldConsumer();
+            }
+        }
+
+        @Override
+        public String toString() {
+            return "AsyncMatchSourceOperator";
+        }
     }
 
     record DriverSupplier(

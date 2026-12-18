@@ -125,6 +125,36 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         assertEquals(List.of("[NESTED_EXPAND items] cannot expand a column read through the view [items_view] yet"), refusals(throughView));
     }
 
+    /**
+     * Only a merge of one branch that is a view is a step through a view. A merge of two branches, or of one branch that
+     * is not a view, is any other command.
+     */
+    public void testOtherMergesAreOtherCommands() {
+        LogicalPlan dataset = analyze("FROM ds | NESTED_EXPAND items").collect(DatasetNestedExpand.class).getFirst().child();
+
+        LinkedHashMap<String, LogicalPlan> two = new LinkedHashMap<>();
+        two.put("items_view", dataset);
+        two.put("other_view", dataset);
+        BranchPlan twoBranches = new BranchPlan(
+            dataset.source(),
+            two,
+            Map.of("items_view", BranchIdentity.view("items_view"), "other_view", BranchIdentity.view("other_view")),
+            dataset.output()
+        );
+        assertEquals(new DatasetExpansionChain.Step.Other(), DatasetExpansionChain.step(twoBranches));
+
+        LinkedHashMap<String, LogicalPlan> one = new LinkedHashMap<>();
+        one.put("ds", dataset);
+        BranchPlan notAView = new BranchPlan(dataset.source(), one, Map.of("ds", BranchIdentity.dataset("ds")), dataset.output());
+        assertEquals(new DatasetExpansionChain.Step.Other(), DatasetExpansionChain.step(notAView));
+    }
+
+    /** A plan whose root is the expansion is checked too. Nothing above it limits the rows, so the limit below is refused. */
+    public void testPlanRootedAtTheExpansion() {
+        DatasetNestedExpand expand = analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items").collect(DatasetNestedExpand.class).getFirst();
+        assertEquals(List.of("[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(expand));
+    }
+
     private static List<String> refusals(LogicalPlan plan) {
         Failures failures = new Failures();
         DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);

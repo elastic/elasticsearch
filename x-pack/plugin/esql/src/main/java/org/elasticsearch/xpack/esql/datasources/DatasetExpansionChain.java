@@ -40,7 +40,7 @@ import org.elasticsearch.xpack.esql.plan.physical.RegexExtractExec;
 
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
@@ -63,8 +63,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * that only a partition column takes is refused on the coordinator alone.
  */
 public final class DatasetExpansionChain {
-    /** The rows needed when nothing above the expansion limits them. */
-    public static final int ALL_ROWS = Integer.MAX_VALUE;
+    /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
+    public static final long ALL_ROWS = Long.MAX_VALUE;
 
     /** What a command between the expansion and the dataset does to the rows the expansion reads. */
     public sealed interface Step {
@@ -115,7 +115,7 @@ public final class DatasetExpansionChain {
             return new Step.DropsRows();
         }
         if (plan instanceof Limit limit) {
-            return new Step.KeepsFirst(rows(limit.limit()));
+            return new Step.KeepsFirst(limitRows(limit.limit()));
         }
         if (plan instanceof ExternalRelation relation) {
             List<String> schema = relation.metadata().schema().stream().map(DatasetField::name).toList();
@@ -142,7 +142,7 @@ public final class DatasetExpansionChain {
             return new Step.DropsRows();
         }
         if (plan instanceof LimitExec limit) {
-            return new Step.KeepsFirst(rows(limit.limit()));
+            return new Step.KeepsFirst(limitRows(limit.limit()));
         }
         if (plan instanceof ExternalSourceExec scan) {
             Iterable<String> schema = scan.unifiedSchema() != null
@@ -175,7 +175,7 @@ public final class DatasetExpansionChain {
         List<Attribute> expanded,
         List<String> paths,
         P below,
-        int needed,
+        long needed,
         Function<P, Step> stepOf
     ) {
         Failure first = null;
@@ -195,11 +195,11 @@ public final class DatasetExpansionChain {
             if (step instanceof Step.Dataset) {
                 return first;
             }
-            OptionalInt neededBelow = rowsNeededBelow(step, needed);
+            OptionalLong neededBelow = rowsNeededBelow(step, needed);
             if (neededBelow.isEmpty()) {
                 return first != null ? first : cannotMoveBelow(expansion, plan, step, current);
             }
-            needed = neededBelow.getAsInt();
+            needed = neededBelow.getAsLong();
             if (step instanceof Step.PassesColumn passes) {
                 current = columnBelow(passes.projections(), current);
             }
@@ -234,17 +234,17 @@ public final class DatasetExpansionChain {
     }
 
     /** How many rows below {@code step} are enough for the query, or nothing when the expansion cannot move below it. */
-    private static OptionalInt rowsNeededBelow(Step step, int needed) {
+    private static OptionalLong rowsNeededBelow(Step step, long needed) {
         return switch (step) {
-            case Step.PassesColumn passes -> OptionalInt.of(needed);
-            case Step.EachRow eachRow -> OptionalInt.of(needed);
-            case Step.DropsRows drops -> OptionalInt.of(ALL_ROWS);
+            case Step.PassesColumn passes -> OptionalLong.of(needed);
+            case Step.EachRow eachRow -> OptionalLong.of(needed);
+            case Step.DropsRows drops -> OptionalLong.of(ALL_ROWS);
             // A smaller limit chooses which rows are expanded
-            case Step.KeepsFirst limit -> limit.rows() >= needed ? OptionalInt.of(needed) : OptionalInt.empty();
-            case Step.Dataset dataset -> OptionalInt.empty();
-            case Step.AnotherExpansion another -> OptionalInt.empty();
-            case Step.ThroughView view -> OptionalInt.empty();
-            case Step.Other other -> OptionalInt.empty();
+            case Step.KeepsFirst limit -> limit.rows() >= needed ? OptionalLong.of(needed) : OptionalLong.empty();
+            case Step.Dataset dataset -> OptionalLong.empty();
+            case Step.AnotherExpansion another -> OptionalLong.empty();
+            case Step.ThroughView view -> OptionalLong.empty();
+            case Step.Other other -> OptionalLong.empty();
         };
     }
 
@@ -272,18 +272,43 @@ public final class DatasetExpansionChain {
      * analyzer refuses {@code EVAL} for the column's type. A view kept as a merge also only passes its branch's columns on.
      */
     private static boolean usesColumn(QueryPlan<?> command, Step step, Attribute column) {
-        return step instanceof Step.PassesColumn == false
-            && step instanceof Step.ThroughView == false
-            && command.references().contains(column);
+        boolean onlyPassesColumns = switch (step) {
+            case Step.PassesColumn passes -> true;
+            case Step.ThroughView view -> true;
+            case Step.EachRow eachRow -> false;
+            case Step.DropsRows drops -> false;
+            case Step.KeepsFirst limit -> false;
+            case Step.Dataset dataset -> false;
+            case Step.AnotherExpansion another -> false;
+            case Step.Other other -> false;
+        };
+        return onlyPassesColumns == false && command.references().contains(column);
     }
 
     private static Failure cannotMoveBelow(Node<?> expansion, Node<?> command, Step step, Attribute column) {
-        if (step instanceof Step.AnotherExpansion another) {
-            return fail(expansion, "a query can expand one column of a dataset, not both [{}] and [{}]", another.column(), column.name());
-        }
-        if (step instanceof Step.ThroughView view) {
-            return fail(expansion, "[{}] cannot expand a column read through the view [{}] yet", expansion.sourceText(), view.view());
-        }
+        return switch (step) {
+            case Step.AnotherExpansion another -> fail(
+                expansion,
+                "a query can expand one column of a dataset, not both [{}] and [{}]",
+                another.column(),
+                column.name()
+            );
+            case Step.ThroughView view -> fail(
+                expansion,
+                "[{}] cannot expand a column read through the view [{}] yet",
+                expansion.sourceText(),
+                view.view()
+            );
+            case Step.PassesColumn passes -> cannotRunBefore(expansion, command);
+            case Step.EachRow eachRow -> cannotRunBefore(expansion, command);
+            case Step.DropsRows drops -> cannotRunBefore(expansion, command);
+            case Step.KeepsFirst limit -> cannotRunBefore(expansion, command);
+            case Step.Dataset dataset -> cannotRunBefore(expansion, command);
+            case Step.Other other -> cannotRunBefore(expansion, command);
+        };
+    }
+
+    private static Failure cannotRunBefore(Node<?> expansion, Node<?> command) {
         return fail(expansion, "[{}] cannot run before [{}] on a dataset", text(command), expansion.sourceText());
     }
 
@@ -358,7 +383,8 @@ public final class DatasetExpansionChain {
         return null;
     }
 
-    private static int rows(Expression limit) {
+    /** The rows a limit keeps, from its folded value. */
+    public static int limitRows(Expression limit) {
         return (int) limit.fold(FoldContext.small());
     }
 

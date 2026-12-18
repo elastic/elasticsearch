@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
@@ -27,7 +26,9 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
  * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
- * into the dataset's scan. On the coordinator, {@link #checkCanMoveIntoScan} refuses a plan where that rule could not move it.
+ * into the dataset's scan. For now the coordinator refuses every dataset expansion: {@link #checkCanMoveIntoScan} adds a
+ * failure for each one, saying why that rule could not move it when there is a reason, and that it is not supported yet
+ * otherwise.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     private final DatasetNestedAttribute column;
@@ -98,13 +99,17 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         plan.forEachDown(parent -> {
             for (LogicalPlan child : parent.children()) {
                 if (child instanceof DatasetNestedExpand expand) {
-                    check(expand, parent instanceof Limit limit ? rows(limit) : DatasetExpansionChain.ALL_ROWS, failures);
+                    check(
+                        expand,
+                        parent instanceof Limit limit ? DatasetExpansionChain.limitRows(limit.limit()) : DatasetExpansionChain.ALL_ROWS,
+                        failures
+                    );
                 }
             }
         });
     }
 
-    private static void check(DatasetNestedExpand expand, int needed, Failures failures) {
+    private static void check(DatasetNestedExpand expand, long needed, Failures failures) {
         Failure failure = whyNot(expand, needed);
         failures.add(
             failure != null ? failure : fail(expand, "NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText())
@@ -112,7 +117,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     @Nullable
-    private static Failure whyNot(DatasetNestedExpand expand, int needed) {
+    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
         // No dataset is left below, as after LIMIT 0, so there is no move to check
         if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
             return null;
@@ -126,10 +131,6 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
             needed,
             DatasetExpansionChain::step
         );
-    }
-
-    private static int rows(Limit limit) {
-        return (int) limit.limit().fold(FoldContext.small());
     }
 
     /** It is refused on the coordinator, before a plan is sent. */

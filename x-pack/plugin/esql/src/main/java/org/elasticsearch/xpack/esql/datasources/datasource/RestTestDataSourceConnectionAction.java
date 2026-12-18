@@ -95,6 +95,7 @@ public class RestTestDataSourceConnectionAction extends BaseRestHandler implemen
         );
         if (ESQL_DATA_SOURCE_TEST_CONNECTION_FEATURE_FLAG.isEnabled()) {
             caps.add(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION);
+            caps.add(EsqlDataSourcesCapabilities.DATA_SOURCE_TEST_CONNECTION_SUCCESS_OR_ERROR);
         }
         if (LOCAL_TYPE_FLAG.isEnabled()) {
             caps.add(EsqlDataSourcesCapabilities.DATA_SOURCE_LOCAL_TYPE);

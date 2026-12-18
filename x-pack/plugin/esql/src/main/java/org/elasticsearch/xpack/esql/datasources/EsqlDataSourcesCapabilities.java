@@ -37,6 +37,13 @@ public final class EsqlDataSourcesCapabilities {
     public static final String DATA_SOURCE_TEST_CONNECTION = "data_source_test_connection";
 
     /**
+     * {@code POST /_query/data_source/_test} answers {@code 200 {}} on success and a {@code 400} error on failure, instead of
+     * a {@code status} of {@code success}, {@code failure} or {@code untestable}. Gates YAML tests that assert the new
+     * answers, because the suite also runs mixed-cluster, where an older node still answers with {@code status}.
+     */
+    public static final String DATA_SOURCE_TEST_CONNECTION_SUCCESS_OR_ERROR = "data_source_test_connection_success_or_error";
+
+    /**
      * Advertises that the {@code local} data source type is registered on this node
      * (i.e. the {@code esql_external_datasources_local} feature flag is enabled).
      * Guards YAML tests that send {@code type: "local"} and expect a successful (empty) test response.

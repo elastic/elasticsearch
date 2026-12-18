@@ -174,7 +174,7 @@ teardown:
       capabilities:
         - method: POST
           path: /_query/data_source/_test
-          capabilities: [data_source_test_connection]
+          capabilities: [data_source_test_connection, data_source_test_connection_success_or_error]
       test_runner_features: capabilities
       reason: "ES|QL data source test-connection API — anonymous auth → success"
   - do:
@@ -195,7 +195,7 @@ teardown:
       capabilities:
         - method: POST
           path: /_query/data_source/_test
-          capabilities: [data_source_test_connection, external_dataset_messages]
+          capabilities: [data_source_test_connection, external_dataset_messages, data_source_test_connection_success_or_error]
       test_runner_features: [capabilities, allowed_warnings]
       reason: "region must be accepted in probe settings without causing a validation error"
   - do:
@@ -219,7 +219,7 @@ teardown:
       capabilities:
         - method: POST
           path: /_query/data_source/_test
-          capabilities: [data_source_test_connection, data_source_local_type]
+          capabilities: [data_source_test_connection, data_source_local_type, data_source_test_connection_success_or_error]
       test_runner_features: capabilities
       reason: "local type has no probe and succeeds — requires esql_external_datasources_local feature flag"
   - do:

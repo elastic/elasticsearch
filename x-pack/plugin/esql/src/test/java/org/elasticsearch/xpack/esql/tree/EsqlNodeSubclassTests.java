@@ -687,7 +687,7 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
         }
         if (argClass == NestedEsField.class) {
             return new NestedEsField(
-                new EsField(randomAlphaOfLength(5), DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
+                new EsField(randomAlphaOfLength(5), DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
                 Map.of(
                     randomAlphaOfLength(5),
                     new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)

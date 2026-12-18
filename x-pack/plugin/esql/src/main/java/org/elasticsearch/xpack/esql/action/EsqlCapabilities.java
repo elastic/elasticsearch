@@ -5496,6 +5496,12 @@ public class EsqlCapabilities {
         FIX_SCORE_FILTER_PUSHDOWN,
 
         /**
+         * CHANGE_POINT uses the input grouping column even when an output alias shadows it.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/148617">#148617</a>.
+         */
+        FIX_CHANGE_POINT_GROUPING_SHADOW,
+
+        /**
          * {@code FROM} over an index whose mapping has no fields no longer fails on the data node with
          * "optimized incorrectly due to missing references [{@code <no-fields>}]".
          * See https://github.com/elastic/elasticsearch/issues/111545.

@@ -53,7 +53,8 @@ public class GroupableTypesTests extends AnalyzerTestCase {
      * Types that cannot reach a grouping as themselves: unsupported and object fields resolve to
      * {@code UnsupportedAttribute} or to their subfields, small numeric types are widened on load, and
      * date_period, time_duration and null exist only as literals (pinned by the literal tests in
-     * {@code VerifierTests} and {@link #testNullIsGroupable}).
+     * {@code VerifierTests} and {@link #testNullIsGroupable}). The nested type is that of a collection column, which holds
+     * no value and so is never a grouping.
      */
     private static final Set<DataType> NEVER_A_GROUPING = Set.of(
         DataType.UNSUPPORTED,
@@ -65,7 +66,8 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         DataType.SCALED_FLOAT,
         DataType.NULL,
         DataType.DATE_PERIOD,
-        DataType.TIME_DURATION
+        DataType.TIME_DURATION,
+        DataType.NESTED
     );
 
     public void testStatsByTypeMatchesIsGroupable() {

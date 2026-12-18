@@ -199,4 +199,13 @@ public sealed class ReferenceAttribute extends TypedAttribute implements Analyze
     public boolean isMetric() {
         return false;
     }
+
+    /**
+     * A copy of a collection column, or a column of a merge of such columns, no longer has the field that says so, and is a collection
+     * by its nested type. The nested columns, which carry their field, ask it instead.
+     */
+    @Override
+    public boolean isCollection() {
+        return dataType() == DataType.NESTED;
+    }
 }

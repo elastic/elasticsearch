@@ -492,6 +492,7 @@ final class ListExpander implements Releasable {
                 try {
                     leaf.readOn();
                 } catch (RuntimeException e) {
+                    readFailed = true;
                     throw leaf.readFailure(e);
                 }
             }

@@ -134,7 +134,6 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -4680,7 +4679,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
         }
         if (pushedExpressions != null) {
-            for (String name : new TreeSet<>(pushedExpressions.predicateColumnNames())) {
+            for (String name : pushedExpressions.referencedColumnNames()) {
                 if (expansion.covers(name)) {
                     throw new IllegalStateException("a filter on [" + name + "] cannot be pushed to a read that expands [" + list + "]");
                 }

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.commits;
 
+import org.apache.logging.log4j.Level;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
@@ -60,6 +61,7 @@ import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.recovery.RecoveryCommitTooNewException;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -440,7 +442,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             StatelessCommitRef commit2 = commitRefs.get(1);
             testHarness.bccWrittenRef.set(blobNameFromGeneration(commit2.getGeneration()));
             // Block commit1's copy. Commit2's copy cannot start until commit1's finishes (single-slot
-            // splitTargetCopyExecutor), so commit2 also stays blocked without needing an explicit guard.
+            // splitTargetCopyRunner), so commit2 also stays blocked without needing an explicit guard.
             testHarness.copyBlockedNameRef.set(blobNameFromGeneration(commit1.getGeneration()));
 
             ShardId targetShardId = new ShardId(testHarness.shardId.getIndex(), 1);
@@ -500,10 +502,14 @@ public class StatelessCommitServiceTests extends ESTestCase {
             testHarness.commitService.onCommitCreation(commit2);
             testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit2.getGeneration());
 
-            // Wait for gen2's BCC blob to be written (gen2 local upload done while gen1's copy is blocked).
-            safeAwait(testHarness.bccWrittenLatch);
-
             try {
+                // Wait for gen2's BCC blob to be written (gen2 local upload done while gen1's copy is blocked).
+                // Gen2 cannot start until gen1's copy has been queued, and the single-slot runner holds gen2's
+                // copy behind gen1, so the first copyBlob call is gen1's.
+                safeAwait(testHarness.bccWrittenLatch);
+                safeAwait(testHarness.copyStartedLatch);
+                assertThat(testHarness.firstCopyStartedNameRef.get(), equalTo(blobNameFromGeneration(commit1.getGeneration())));
+
                 // check ordering
                 assertFalse(
                     "gen1's fully-uploaded listener fired before its own copy completed",
@@ -517,6 +523,87 @@ public class StatelessCommitServiceTests extends ESTestCase {
             PlainActionFuture<Void> commit2FullyUploaded = new PlainActionFuture<>();
             testHarness.commitService.addListenerForUploadedGeneration(testHarness.shardId, commit2.getGeneration(), commit2FullyUploaded);
             safeGet(commit2FullyUploaded);
+        }
+    }
+
+    /**
+     * The split-target copy is queued only after the commit is published, and the fully-uploaded listener
+     * therefore observes that commit in {@code latestUploadedBcc}. A copy that runs before publication can
+     * wake relocation with the previous commit.
+     */
+    public void testCopyStartsOnlyAfterUploadedBccIsPublished() throws Exception {
+        CountDownLatch consumerEntered = new CountDownLatch(1);
+        CountDownLatch allowConsumer = new CountDownLatch(1);
+        try (var testHarness = new SplitCopyObservingNode()) {
+            StatelessCommitRef commit = testHarness.generateIndexCommits(1).get(0);
+            testHarness.copyBlockedNameRef.set(blobNameFromGeneration(commit.getGeneration()));
+            ShardId targetShardId = new ShardId(testHarness.shardId.getIndex(), 1);
+            testHarness.commitService.markSplitting(testHarness.shardId, targetShardId);
+            testHarness.commitService.addConsumerForNewUploadedBcc(testHarness.shardId, ignored -> {
+                consumerEntered.countDown();
+                safeAwait(allowConsumer);
+            });
+
+            PlainActionFuture<Void> fullyUploaded = new PlainActionFuture<>();
+            testHarness.commitService.addListenerForUploadedGeneration(testHarness.shardId, commit.getGeneration(), fullyUploaded);
+            testHarness.commitService.onCommitCreation(commit);
+            testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit.getGeneration());
+
+            safeAwait(consumerEntered);
+            try {
+                assertFalse(
+                    "copy started before the uploaded BCC was published",
+                    testHarness.copyStartedLatch.await(50, TimeUnit.MILLISECONDS)
+                );
+                assertNull(testHarness.commitService.getLatestUploadedBcc(testHarness.shardId));
+            } finally {
+                allowConsumer.countDown();
+                testHarness.copyBlocker.countDown();
+            }
+
+            safeGet(fullyUploaded);
+            assertEquals(
+                commit.getGeneration(),
+                testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).lastCompoundCommit().generation()
+            );
+        }
+    }
+
+    /**
+     * The copy to a split target can only fail to be queued when the shard write pool is shut down. The upload
+     * must then log the failure and release what it holds, the copy permit in particular: closing the node
+     * waits for every copy permit, so a leaked permit would make the close at the end of this test hang.
+     */
+    public void testCopyToSplitTargetRejectedOnShutdownReleasesResources() throws Exception {
+        try (var testHarness = new SplitCopyObservingNode(); var mockLog = MockLog.capture(StatelessCommitService.class)) {
+            StatelessCommitRef commit = testHarness.generateIndexCommits(1).get(0);
+            ShardId targetShardId = new ShardId(testHarness.shardId.getIndex(), 1);
+            testHarness.commitService.markSplitting(testHarness.shardId, targetShardId);
+
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "rejected copy",
+                    StatelessCommitService.class.getCanonicalName(),
+                    Level.WARN,
+                    "* failed to enqueue copy of BCC *"
+                )
+            );
+            // Upload consumers run on the upload thread just before the commit is published. Shutting the pool
+            // down there lets the upload itself finish and makes the pool reject the copy that follows.
+            testHarness.commitService.addConsumerForNewUploadedBcc(
+                testHarness.shardId,
+                ignored -> testHarness.threadPool.executor(StatelessThreadPools.SHARD_WRITE_THREAD_POOL).shutdown()
+            );
+
+            testHarness.commitService.onCommitCreation(commit);
+            testHarness.commitService.ensureMaxGenerationToUploadForFlush(testHarness.shardId, commit.getGeneration());
+
+            mockLog.awaitAllExpectationsMatched();
+            assertNull("no copy must start once the pool rejected it", testHarness.firstCopyStartedNameRef.get());
+            assertEquals(
+                commit.getGeneration(),
+                testHarness.commitService.getLatestUploadedBcc(testHarness.shardId).lastCompoundCommit().generation()
+            );
         }
     }
 
@@ -4370,8 +4457,8 @@ public class StatelessCommitServiceTests extends ESTestCase {
      *       down once that blob is written atomically.</li>
      *   <li>{@link #copyBlockedNameRef} — set to the blob name whose copy should block on
      *       {@link #copyBlocker} until it is counted down. {@link #copyStartedLatch} counts down when
-     *       that copy enters {@code copyBlob} (i.e. after the VBCC has been published), and
-     *       {@link #copyFinishedLatch} counts down once it returns.</li>
+     *       that copy enters {@code copyBlob}, and {@link #copyFinishedLatch} counts down once it returns.
+     *       {@link #firstCopyStartedNameRef} records the blob name of the first {@code copyBlob} call.</li>
      * </ul>
      */
     private class SplitCopyObservingNode extends FakeStatelessNode {
@@ -4381,6 +4468,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
         final CountDownLatch copyBlocker = new CountDownLatch(1);
         final CountDownLatch copyStartedLatch = new CountDownLatch(1);
         final CountDownLatch copyFinishedLatch = new CountDownLatch(1);
+        final AtomicReference<String> firstCopyStartedNameRef = new AtomicReference<>();
 
         SplitCopyObservingNode() throws IOException {
             super(
@@ -4431,6 +4519,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                     long blobSize,
                     @Nullable Executor executor
                 ) throws IOException {
+                    firstCopyStartedNameRef.compareAndSet(null, blobName);
                     if (blobName.equals(copyBlockedNameRef.get())) {
                         copyStartedLatch.countDown();
                         try {
@@ -4451,5 +4540,6 @@ public class StatelessCommitServiceTests extends ESTestCase {
         protected Settings nodeSettings() {
             return Settings.builder().put(super.nodeSettings()).put(STATELESS_UPLOAD_MAX_AMOUNT_COMMITS.getKey(), 1).build();
         }
+
     }
 }

@@ -129,11 +129,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     /** A union's output holds the nested schema as reference attributes, which the predicate does not read. */
-    public void testPredicateAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("Unknown column [items.sku]")
-        );
+    public void testPredicateAfterSubqueryReadsEachBranch() {
+        List<NestedPredicate> found = new ArrayList<>();
+        nestedAnalyzer().statement("FROM ne, (FROM ne | WHERE id == \"1\") | WHERE NESTED_ANY(items.sku == \"a\")")
+            .forEachExpressionDown(NestedPredicate.class, found::add);
+        assertThat(found, hasSize(2));
         nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | WHERE NESTED_ANY(items.sku == \"a\")",
             containsString("Unknown column [items.sku]")

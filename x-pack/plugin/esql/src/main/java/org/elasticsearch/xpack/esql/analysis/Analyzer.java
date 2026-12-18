@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep
 import org.elasticsearch.xpack.esql.analysis.rules.IndexCollection;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
+import org.elasticsearch.xpack.esql.analysis.rules.ReadNestedInBranches;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
@@ -398,6 +399,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 "Finish Analysis",
                 Limiter.ONCE,
                 new BindNestedAny(),
+                new ReadNestedInBranches(),
                 // Once the casting rules of the resolution have had their chance, a condition with an "Any" parameter that still
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
@@ -2043,6 +2045,35 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 failForAMappedName(expand, column, childrenOutput);
                 return resolveExpressions(expand, childrenOutput);
             }
+            return expandIndexCollection(expand, column, collection);
+        }
+
+        /**
+         * Binds the expansion of an index's collection. Above a merge, the command is bound to the merged column and then reads each
+         * branch's own collection there, bound to that branch's column in turn, see {@link ReadNestedInBranches}.
+         */
+        private static LogicalPlan expandIndexCollection(NestedExpand expand, Attribute column, IndexCollection collection) {
+            NestedExpand bound = bindIndexExpansion(expand, column, collection);
+            if (NestedRowChecks.mergeBelow(expand.child()) == null) {
+                return bound;
+            }
+            return ReadNestedInBranches.expand(expand, bound, column, (branch, branchColumn) -> {
+                // A value of the collection's name is a type conflict of the merged column, which the merge reports
+                if (NestedColumnBoundary.isCollectionColumn(branchColumn) == false) {
+                    return branch;
+                }
+                IndexCollection inBranch = IndexCollection.of(branch, branchColumn);
+                if (inBranch == null) {
+                    throw nestedExpandError(expand.target(), "Unknown column [" + branchColumn.name() + "]");
+                }
+                return expandIndexCollection(new NestedExpand(expand.source(), branch, expand.target()), branchColumn, inBranch);
+            });
+        }
+
+        private static NestedExpand bindIndexExpansion(NestedExpand expand, Attribute column, IndexCollection collection) {
+            NamedExpression target = expand.target();
+            String name = target.name();
+            List<Attribute> childrenOutput = expand.child().output();
             String path = collection.path();
             NestedScopeField scope = collection.scope();
             if (scope != null && scope.conflict() != null) {

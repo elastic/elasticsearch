@@ -275,14 +275,14 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
     }
 
     /** A union's output holds the nested schema as reference attributes, which the expansion does not read. */
-    public void testExpansionAfterSubqueryIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
+    public void testExpansionAfterSubqueryReadsEachBranch() {
+        LogicalPlan plan = nestedAnalyzer().statement("FROM ne, (FROM ne | WHERE id == \"1\") | NESTED_EXPAND items | KEEP items.sku");
+        List<NestedExpand> expands = new ArrayList<>();
+        plan.forEachDown(NestedExpand.class, expands::add);
+        assertThat(expands, hasSize(2));
         nestedAnalyzer().error(
             "FROM ne, (FROM ne_orders) | NESTED_EXPAND items | KEEP items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
+            containsString("Unknown column [items]")
         );
     }
 

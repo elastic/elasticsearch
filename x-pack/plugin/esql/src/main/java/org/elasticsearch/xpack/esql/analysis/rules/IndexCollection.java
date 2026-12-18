@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 
@@ -40,8 +39,9 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
      * collection or does not come from an index that {@code input} reads on its own rows. The column says which collection it is: the
      * path of its field in the index. A copy keeps the parent's field, so it is found by that field, and the parent by its id.
      * <p>
-     * A column that a merge outputs is not followed into the branches, which read their own nested documents. Nor is a collection that
-     * an expansion below already turned into rows of its nested documents.
+     * A column that a merge outputs keeps the field of its first branch that has one, so it is found in that branch: a command bound
+     * to it above the merge then reads each branch's own collection there, see {@link ReadNestedInBranches}. A collection that an
+     * expansion below already turned into rows of its nested documents is not found.
      */
     @Nullable
     public static IndexCollection of(LogicalPlan input, Attribute column) {
@@ -66,7 +66,7 @@ public record IndexCollection(String path, Attribute parent, Map<String, FieldAt
             }
             return null;
         }
-        if (plan instanceof MergePlan || (plan instanceof NestedExpand expand && expand.bound() && path.equals(expand.path()))) {
+        if (plan instanceof NestedExpand expand && expand.bound() && path.equals(expand.path())) {
             return null;
         }
         for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {

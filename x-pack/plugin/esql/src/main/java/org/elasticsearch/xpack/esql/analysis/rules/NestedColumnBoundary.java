@@ -93,11 +93,14 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     /**
      * Whether the expression is the column of the parent of a nested object as the index maps it, and not a copy of it. Where a node
      * does not know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which
-     * is the same column for the commands that read the collection.
+     * is the same column for the commands that read the collection. A column that is nested in some branches of a merge and something
+     * else in others is a type conflict like any other, and no collection.
      */
     public static boolean isMappedParent(Expression expression) {
         if (expression instanceof UnsupportedAttribute unsupported) {
-            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType());
+            return unsupported.field() instanceof UnsupportedEsField field
+                && field.getOriginalTypes().isEmpty() == false
+                && field.getOriginalTypes().stream().allMatch(DataType.NESTED.esType()::equals);
         }
         return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
     }

@@ -75,7 +75,8 @@ public final class LoadAllFromLoad {
         "nested_expand.droppedCollectionColumnWhenUnmappedFieldsAreLoaded",
         "nested_expand.parentColumnIsNotInTheOutputWhenUnmappedFieldsAreLoaded",
         "nested_expand.copyOfTheParentExpandsWhenUnmappedFieldsAreLoaded",
-        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded"
+        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded",
+        "nested_expand.parentColumnReachesAnExpansionAfterAForkWhenUnmappedFieldsAreLoaded"
     );
 
     /** Why the test is not run with {@code LOAD_ALL}, or {@code null} if it is. */

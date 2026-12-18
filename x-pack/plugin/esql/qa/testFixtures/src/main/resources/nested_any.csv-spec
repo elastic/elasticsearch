@@ -1047,3 +1047,288 @@ id:keyword | a:boolean | b:boolean
 2          | false     | false
 3          | false     | false
 ;
+
+anyAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "2") (WHERE id == "3")
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, _fork
+| SORT id
+;
+
+id:keyword | _fork:keyword
+1          | fork1
+3          | fork3
+;
+
+anyAfterSubqueries
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: subquery_in_from_command
+required_capability: nested_collection_across_merges
+
+FROM (FROM nested_orders | WHERE id == "1"), (FROM nested_orders | WHERE id == "3")
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;
+
+anyInEvalAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "2")
+| EVAL hit = NESTED_ANY(items.qty > 1)
+| KEEP id, hit, _fork
+| SORT id
+;
+
+id:keyword | hit:boolean | _fork:keyword
+1          | true        | fork1
+2          | false       | fork2
+;
+
+anyWithAConjunctOnAColumnOfTheForkAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| WHERE _fork == "fork1" AND NESTED_ANY(items.qty > 1)
+| KEEP id, _fork
+;
+
+id:keyword | _fork:keyword
+1          | fork1
+;
+
+anyAfterAFilterAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "2") (WHERE id == "3")
+| WHERE id != "2"
+| WHERE NESTED_ANY(items.qty > 1)
+| KEEP id, _fork
+| SORT id
+;
+
+id:keyword | _fork:keyword
+1          | fork1
+3          | fork3
+;
+
+anyReadsTheAliasAnEarlierFieldOfTheSameEvalDefinesAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+3          | true
+;
+
+anyReadsTheChildNotAComputedColumnOfItsNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL items.qty = 100
+| WHERE NESTED_ANY(items, items.qty > 4)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+anyReadsTheChildNotACopiedColumnOfItsNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL items.qty = id
+| WHERE NESTED_ANY(items.qty > 4)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+twoPredicatesReadTheSameAliasAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items
+| WHERE NESTED_ANY(o.qty > 1)
+| WHERE NESTED_ANY(o.qty < 4)
+| KEEP id
+;
+
+id:keyword
+1
+;
+
+anyReadsTheCollectionOfExactlyItsArgumentAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| EVAL a.b = events
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL a = items
+| WHERE NESTED_ANY(a.b, a.b.start > 20)
+| KEEP id
+;
+
+id:keyword
+3
+;
+
+evalWithAnyAfterForkKeepsTheOrderOfItsColumns
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL marker = 1, hit = NESTED_ANY(items.qty > 4)
+| SORT id
+;
+
+id:keyword | _fork:keyword | marker:integer | hit:boolean
+1          | fork1         | 1              | false
+3          | fork2         | 1              | true
+;
+
+anyReadsTheAliasOfTheSameEvalNotAnEarlierAliasOfTheNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| EVAL o = events
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 4)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | false
+3          | true
+;
+
+anyAfterAFilterOnAnAliasTheSameEvalAssignsAfterFork
+skip_flattened_rewrite: rewrite_wraps_a_keyword_name_the_same_eval_assigns_a_collection
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| WHERE id == "1"
+| EVAL id = items, hit = NESTED_ANY(id, id.qty > 1)
+| KEEP hit
+;
+
+hit:boolean
+true
+;
+
+eachAnyOfOneEvalReadsTheAliasInForceAtItAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items, p = NESTED_ANY(o.qty > 1), o = events, q = NESTED_ANY(o.start > 20), both = p AND q
+| KEEP id, p, q, both
+| SORT id
+;
+
+id:keyword | p:boolean | q:boolean | both:boolean
+1          | true      | false     | false
+3          | true      | true      | true
+;
+
+dottedAliasesOfOneEvalResolveByTheLongestPrefixAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL a.b = events, a = items, hit = NESTED_ANY(a.b.start > 20)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | false
+3          | true
+;
+
+anyReadsAnAliasThatAnEvalBeforeItDefinesAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+required_capability: nested_collection_across_merges
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items
+| WHERE NESTED_ANY(o, o.qty > 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+3
+;

@@ -3688,7 +3688,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             columnInfos,
             declaredTypeColumns,
             errorPolicy,
-            resolvedExpansion.nullReasons(),
+            // A file that gives no row has no row whose list reads null, as on the read that needs no columns.
+            rowCount(blocks, pruningSurvivors) > 0 ? resolvedExpansion.nullReasons() : List.of(),
             resolvedExpansion.unconvertible(),
             warningSink
         );

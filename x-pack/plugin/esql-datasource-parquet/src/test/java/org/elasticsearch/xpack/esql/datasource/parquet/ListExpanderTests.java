@@ -332,6 +332,20 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** The same when it is the next page that cannot be read: its levels are taken when a batch asks for them. */
+    public void testNothingIsReadAfterAFailedBatch() {
+        DataPage good = v1(reps(0), defs(VALUE), 1);
+        DataPage damaged = v1(reps(0), defs(VALUE + 1), 2);
+        Map<String, PageReader> pages = Map.of("x", pages(good, damaged), "y", pages(good, damaged));
+        try (ListExpander expander = expander(plan(), leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]), 2, 100, blockFactory)) {
+            assertTrue(expander.nextBatch(64));
+            expander.read(blockFactory).close();
+            expectThrows(IllegalArgumentException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, () -> expander.nextBatch(64));
+            expectThrows(IllegalStateException.class, expander::hasMore);
+        }
+    }
+
     public void testChildrenDisagreeingOnEntryCountsFail() {
         Map<String, PageReader> pages = Map.of(
             "x",

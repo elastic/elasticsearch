@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -79,6 +80,7 @@ import java.util.function.Consumer;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DATETIME;
 import static org.elasticsearch.xpack.esql.core.type.DataType.FLATTENED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
+import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
@@ -675,9 +677,12 @@ public class IndexResolver {
                     obj = new EsField(parent, OBJECT, new HashMap<>(), false, true, EsField.TimeSeriesFieldType.NONE);
                     isAlias = true;
                     fields.put(parent, obj);
-                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent) {
-                    firstUnsupportedParent = unsupportedParent;
-                }
+                } else if (firstUnsupportedParent == null && obj instanceof UnsupportedEsField unsupportedParent
+                // fields under a nested parent the nodes cannot use yet are fields of the parent documents, such as runtime
+                // fields, and keep their own type: the fields of the nested documents are only in the private nested schema
+                    && unsupportedParent.isCollection() == false) {
+                        firstUnsupportedParent = unsupportedParent;
+                    }
                 fields = obj.getProperties();
                 name = name.substring(nextDot + 1);
             }
@@ -728,6 +733,7 @@ public class IndexResolver {
             if (rootFields.containsKey(NestedScopeField.NAMESPACE)) {
                 throw new VerificationException("field [{}] conflicts with the nested scope", NestedScopeField.NAMESPACE);
             }
+            giveCollectionsTheirChildren(rootFields, nestedNamespace.getProperties());
             rootFields.put(NestedScopeField.NAMESPACE, nestedNamespace);
         }
 
@@ -789,6 +795,7 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> namesUnderNested = new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -798,8 +805,12 @@ public class IndexResolver {
                     // ESQL builds the metadata fields if they are asked for without using the resolution.
                     continue;
                 }
-                // Nested fields are visible only through the private scope attached above, never as ordinary columns.
-                if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
+                // What is under a nested object is visible only through the private scope attached below. The nested object itself is
+                // an ordinary field, of the nested type, unless it is itself under a nested object.
+                if (nestedScope && isTopLevelNested(fc, response.get()) == false && NestedScopeField.inNestedScope(fc, response.get())) {
+                    if (isNew) {
+                        namesUnderNested.add(fc.name());
+                    }
                     continue;
                 }
                 if (isNew) {
@@ -829,6 +840,10 @@ public class IndexResolver {
                     fieldToMappedIndices.computeIfAbsent(name, k -> new HashSet<>()).add(indexName);
                 }
             }
+        }
+
+        if (nestedScope) {
+            dropNestedParentsOfNamesMappedOtherwise(fieldsCaps, namesUnderNested);
         }
 
         if (objectsAreNotLeaves) {
@@ -863,6 +878,11 @@ public class IndexResolver {
     private static boolean isTypeSupported(DataType type, FieldsInfo fieldsInfo) {
         if (type == FLATTENED && fieldsInfo.flattenedDataTypeEnabled() == false) {
             return false;
+        }
+        if (type == NESTED) {
+            // Only a query with a command that reads nested objects asks for them.
+            return fieldsInfo.nestedScope()
+                && type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot());
         }
         if (type.supportedVersion().supportedOn(fieldsInfo.minTransportVersion(), fieldsInfo.currentBuildIsSnapshot())) {
             return true;
@@ -915,7 +935,9 @@ public class IndexResolver {
                 }
             }
             for (IndexFieldCapabilities fc : rest) {
-                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType())) {
+                // A nested parent that the nodes cannot use yet is unsupported in every mapping, not a conflict between them.
+                boolean unsupportedNestedParent = type == UNSUPPORTED && isNested(first) && isNested(fc);
+                if (type != EsqlDataTypeRegistry.INSTANCE.fromEs(fc.type(), fc.metricType()) && unsupportedNestedParent == false) {
                     return conflictingTypes(name, fullName, fieldsInfo, indexDedupCache, timeSeriesFieldType, inNestedScope);
                 }
             }
@@ -1058,6 +1080,8 @@ public class IndexResolver {
             // OBJECT fields are containers for subfields, not leaf fields that get queried directly.
             // Wrapping them would break downstream code that doesn't expect OBJECT as a data type in InvalidMappedField.
             case OBJECT -> field;
+            // A nested collection column holds no value that could be loaded from _source.
+            case NESTED -> field;
             case KEYWORD -> new PotentiallyUnmappedKeywordEsField(name);
             default -> {
                 if (field instanceof TypeConflictedField) {
@@ -1136,9 +1160,100 @@ public class IndexResolver {
         return null;
     }
 
-    /** Whether the field holds the names below it: an object, a passthrough object included, or a field that holds them as keys. */
+    /**
+     * Whether the field holds the names below it: an object, a passthrough object included, a nested object, or a field that holds
+     * them as keys.
+     */
     private static boolean holdsNamesBelow(IndexFieldCapabilities fc) {
-        return isObject(fc) || holdsKeys(fc);
+        return isObject(fc) || isNested(fc) || holdsKeys(fc);
+    }
+
+    /**
+     * Drops the nested-object mappings of a name that another index maps differently, so that the name is not the parent column
+     * there. A name that an index maps as a nested object and another maps as a field outside any nested object is that field: the
+     * nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
+     * nested object, one of {@code namesUnderNested}, is a child there, which no ordinary column is, so its nested mappings go and
+     * so does the name when nothing else maps it.
+     */
+    private static void dropNestedParentsOfNamesMappedOtherwise(
+        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
+        Set<String> namesUnderNested
+    ) {
+        var entries = fieldsCaps.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
+            if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
+                continue;
+            }
+            if (namesUnderNested.contains(entry.getKey())) {
+                caps.removeIf(IndexResolver::isNested);
+                if (caps.isEmpty()) {
+                    entries.remove();
+                }
+            } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
+                caps.removeIf(IndexResolver::isNested);
+            }
+        }
+    }
+
+    /**
+     * Whether the field is a nested object that no other nested object holds, and so the parent column of a collection. A build that
+     * does not know the nested type yet has no such column.
+     * <p>
+     * Field caps names a field by its dotted path and does not say what holds it, so the nested object that holds it is found among
+     * its dotted prefixes, as {@link NestedScopeField#pathFor} finds it. That is exact: where an object has subobjects, the dots of a
+     * name are objects, and where it has none, a mapping is rejected if a field beside a nested object has a name under it.
+     */
+    private static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
+        if (isNested(fc) == false || NESTED.supportedVersion().supportedLocally() == false) {
+            return false;
+        }
+        int dot = fc.name().lastIndexOf('.');
+        return dot < 0 || NestedScopeField.pathFor(fc.name().substring(0, dot), fields) == null;
+    }
+
+    /**
+     * Gives the column of each nested collection the children that field discovery found under it, see {@link NestedEsField}, so
+     * that the column carries them wherever it is copied to. {@code scope} is the part of the private nested schema at the same level
+     * as {@code fields}.
+     */
+    private static void giveCollectionsTheirChildren(Map<String, EsField> fields, Map<String, EsField> scope) {
+        for (Map.Entry<String, EsField> entry : fields.entrySet()) {
+            EsField field = entry.getValue();
+            EsField scoped = scope.get(entry.getKey());
+            if (scoped == null) {
+                continue;
+            }
+            if (field.getDataType() == NESTED) {
+                if (scoped instanceof NestedScopeField collection && collection.kind() == NestedScopeField.Kind.COLLECTION) {
+                    entry.setValue(new NestedEsField(field, childrenOf(collection)));
+                }
+            } else if (field.getProperties().isEmpty() == false) {
+                giveCollectionsTheirChildren(field.getProperties(), scoped.getProperties());
+            }
+        }
+    }
+
+    /**
+     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, an object
+     * holds its own children, and a collection under the collection is a column of the nested type with its own children.
+     */
+    private static Map<String, EsField> childrenOf(EsField scoped) {
+        Map<String, EsField> children = new TreeMap<>();
+        for (Map.Entry<String, EsField> entry : scoped.getProperties().entrySet()) {
+            String name = entry.getKey();
+            EsField child = entry.getValue();
+            if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.VALUE) {
+                children.put(name, field.leaf());
+            } else if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.COLLECTION) {
+                EsField collection = new EsField(name, NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+                children.put(name, new NestedEsField(collection, childrenOf(child)));
+            } else {
+                children.put(name, new EsField(name, OBJECT, childrenOf(child), false, EsField.TimeSeriesFieldType.NONE));
+            }
+        }
+        return children;
     }
 
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */

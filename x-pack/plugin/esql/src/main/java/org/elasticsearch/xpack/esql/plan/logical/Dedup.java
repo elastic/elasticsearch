@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -59,7 +60,10 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
         List<Attribute> columns = new ArrayList<>();
         for (Attribute attr : child.output()) {
             boolean alwaysNull = attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull();
-            if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && alwaysNull == false) {
+            if (attr.dataType() != DataType.DOC_DATA_TYPE
+                && NestedColumnBoundary.isCollectionColumn(attr) == false
+                && attr.synthetic() == false
+                && alwaysNull == false) {
                 columns.add(attr.withLocation(new Source(source.source(), attr.name(), source.viewName())));
             }
         }

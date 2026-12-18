@@ -7,14 +7,18 @@
 
 package org.elasticsearch.xpack.stateless.memory;
 
+import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterInfo;
 import org.elasticsearch.cluster.ClusterInfoSimulator;
 import org.elasticsearch.cluster.ClusterState;
-import org.elasticsearch.cluster.ClusterStateListener;
+import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.EstimatedHeapUsageStats;
 import org.elasticsearch.cluster.NodeHeapEstimates;
 import org.elasticsearch.cluster.NodeHeapUsageCalculator;
+import org.elasticsearch.cluster.NotMasterException;
 import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
 import org.elasticsearch.cluster.ShardHeapUsageEstimates;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -41,6 +45,8 @@ import org.elasticsearch.gateway.GatewayService;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.AutoscalingMissedIndicesUpdateException;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.core.ml.inference.IngestModelMemoryProvider;
 import org.elasticsearch.xpack.stateless.MetricQuality;
 import org.elasticsearch.xpack.stateless.allocation.EstimatedHeapUsageAllocationDecider;
@@ -50,12 +56,15 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -69,7 +78,9 @@ import static org.elasticsearch.xpack.stateless.memory.ShardMappingSize.UNDEFINE
  * stateless module (primarily to support the heap-based allocation via {@link StatelessHeapUsageReader}) and is used by both
  * self-managed and serverless stateless deployments.
  */
-public class StatelessMemoryMetricsService implements ClusterStateListener {
+public class StatelessMemoryMetricsService implements ClusterStateApplier {
+
+    private static final Logger logger = LogManager.getLogger(StatelessMemoryMetricsService.class);
 
     public static final TimeValue DEFAULT_INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_VALIDITY = TimeValue.timeValueMinutes(2);
     public static final Setting<TimeValue> INDEXING_OPERATIONS_MEMORY_REQUIREMENTS_VALIDITY_SETTING = Setting.timeSetting(
@@ -136,6 +147,19 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
+    /// How long a newly elected master holds back its shard heap estimates while it waits for index nodes to report the primaries that
+    /// were started when it was elected (see [#addInitialHeapUsageShardReportsListener]). Without the wait, the first `ClusterInfo`
+    /// after a failover carries placeholder estimates for every shard until the next `cluster.info.update.interval`, and allocation acts
+    /// on them. Every other `ClusterInfo` metric waits with the heap estimates, so the maximum stays below the default
+    /// `cluster.info.update.timeout`. `0` disables the wait.
+    public static final Setting<TimeValue> INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING = Setting.timeSetting(
+        "memory_metrics.initial_heap_usage_shard_reports.timeout",
+        TimeValue.timeValueSeconds(2),
+        TimeValue.ZERO,
+        TimeValue.timeValueSeconds(10),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
 
     // We clean up a node's reported max merge when the node leaves the cluster. In order to ensure a node's reported max merges are
     // consumed in the correct sequence, we rely on keeping a sequence no of the last reported value to be able to reject out of order
@@ -171,7 +195,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     /**
      * Master-only state. Two independent things update this map:
      * <ul>
-     *     <li>{@link #clusterChanged} owns the keys: it creates an uninitialized entry when a shard is created, removes entries on
+     *     <li>{@link #applyClusterState} owns the keys: it creates an uninitialized entry when a shard is created, removes entries on
      *     index delete, and marks entries {@link MetricQuality#MINIMUM} on mapping changes or shard relocation.</li>
      *     <li>{@link #updateShardsMappingSize} owns the values: it's called by the master-side transport handler for
      *     {@link ShardMappingSize} publications that originate on index nodes in {@link ShardsMappingSizeCollector}, one network hop
@@ -195,6 +219,10 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     private final Map<String, ShardMergeMemoryEstimatePublication> maxShardMergeMemoryEstimatePerNode = new ConcurrentHashMap<>();
     protected volatile int shardLimitPerNode;
     protected volatile boolean adaptiveShardMemoryEstimationMinThresholdEnabled;
+    private volatile TimeValue initialHeapUsageShardReportsTimeout;
+    /// Set by [#applyClusterState] when this node becomes master with started primaries, cleared once they have all reported, the
+    /// wait times out, or this node stops being master.
+    private final AtomicReference<InitialHeapUsageShardReportsTracker> initialHeapUsageShardReportsTracker = new AtomicReference<>();
 
     @SuppressWarnings("this-escape")
     public StatelessMemoryMetricsService(LongSupplier relativeTimeInNanosSupplier, ClusterService clusterService) {
@@ -218,6 +246,10 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         clusterSettings.initializeAndWatch(
             ADAPTIVE_SHARD_MEMORY_ESTIMATION_MIN_THRESHOLD_ENABLED_SETTING,
             value -> adaptiveShardMemoryEstimationMinThresholdEnabled = value
+        );
+        clusterSettings.initializeAndWatch(
+            INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING,
+            value -> initialHeapUsageShardReportsTimeout = value
         );
     }
 
@@ -413,7 +445,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
     /**
      * Apply the received {@link HeapMemoryUsage}
      *
-     * NOTE: We may be concurrently applying a cluster state (see comment on {@link #clusterChanged(ClusterChangedEvent)})
+     * NOTE: We may be concurrently applying a cluster state (see comment on {@link #applyClusterState(ClusterChangedEvent)})
      * so we perform the should-retry-on-conflict check before attempting to update any of the metrics. This is so the
      * stale-ness check is conservatively performed using the last cluster state version applied before we start processing
      * the updates.
@@ -429,6 +461,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      */
     public void updateShardsMappingSize(final HeapMemoryUsage heapMemoryUsage) {
         final boolean shouldRequestRetryOnConflict = shouldRequestRetryForHeapMemoryMetrics(heapMemoryUsage);
+        final InitialHeapUsageShardReportsTracker pending = initialHeapUsageShardReportsTracker.get();
         List<ShardId> missedUpdates = new ArrayList<>();
         for (var entry : heapMemoryUsage.shardMappingSizes().entrySet()) {
             ShardId shardId = entry.getKey();
@@ -451,6 +484,8 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
             }
             if (applied == false) {
                 missedUpdates.add(shardId);
+            } else if (pending != null) {
+                pending.onShardReported(shardId);
             }
         }
         if (missedUpdates.size() > 0 && shouldRequestRetryOnConflict) {
@@ -507,12 +542,21 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
      *     <li>Clearing the map on a demoted master</li>
      * </ul>
      *
+     * This is an applier rather than a listener so that the map is populated before the new state becomes visible. Otherwise a
+     * {@link TransportPublishHeapMemoryMetrics} request handled between the two already sees this node as master, finds no entries and
+     * is rejected, and the index node only retries after {@link ShardsMappingSizeCollector#RETRY_INITIAL_DELAY_SETTING}.
+     *
      * We update the {@link #clusterStateVersion} only once the cluster state has been fully processed. This means it always reflects
      * the last cluster state version fully reflected in the state of the map (i.e. not a version that we might be currently processing).
      */
     @Override
-    public void clusterChanged(ClusterChangedEvent event) {
+    public void applyClusterState(ClusterChangedEvent event) {
         if (event.localNodeMaster() == false || event.state().blocks().hasGlobalBlock(GatewayService.STATE_NOT_RECOVERED_BLOCK)) {
+            final InitialHeapUsageShardReportsTracker pending = initialHeapUsageShardReportsTracker.getAndSet(null);
+            if (pending != null) {
+                // complete the wait now so that an in-flight ClusterInfo refresh is not held up until the timeout
+                pending.listener.onFailure(new NotMasterException("no longer master"));
+            }
             shardMemoryMetrics.clear();
             indexingOperationsHeapMemoryRequirements.clear();
             largestIndexingOperation.clear();
@@ -526,6 +570,7 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         // new master use case: no indices exist in internal map. NB deliberately not isNewMaster(): if we are re-elected in a new term
         // without applying a not-master state then the map is still valid, and rebuilding it would overwrite its exact values.
         if (event.previousState().nodes().isLocalNodeElectedMaster() == false || initialized == false) {
+            final Set<ShardId> startedPrimaries = new HashSet<>();
             for (Map.Entry<ProjectId, ProjectMetadata> projectEntry : event.state().metadata().projects().entrySet()) {
                 final ProjectId projectId = projectEntry.getKey();
                 for (IndexMetadata indexMetadata : projectEntry.getValue()) {
@@ -537,22 +582,35 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
                         if (shardRouting.assignedToNode()) {
                             shardMemoryMetrics.update(shardRouting.currentNodeId(), relativeTimeInNanos());
                         }
+                        // Only active primaries have field stats, so index nodes do not report initializing ones yet
+                        if (shardRouting.active()) {
+                            startedPrimaries.add(shardId);
+                        }
                         this.shardMemoryMetrics.put(shardId, shardMemoryMetrics);
                     }
                 }
             }
             initialized = true;
             clusterStateVersion = event.state().version();
+            // No report can have been applied yet: this state is not visible until all appliers have run, so until then any
+            // TransportPublishHeapMemoryMetrics request still waits for this node to become master
+            installInitialHeapUsageShardReportsTracker(startedPrimaries);
             return;
         }
 
         if (event.metadataChanged() || event.routingTableChanged()) {
 
             // index delete use case
+            final InitialHeapUsageShardReportsTracker pending = initialHeapUsageShardReportsTracker.get();
             for (Index deletedIndex : event.indicesDeleted()) {
                 int numberOfShards = event.previousState().metadata().indexMetadata(deletedIndex).getNumberOfShards();
                 for (int id = 0; id < numberOfShards; id++) {
-                    shardMemoryMetrics.remove(new ShardId(deletedIndex, id));
+                    final ShardId shardId = new ShardId(deletedIndex, id);
+                    shardMemoryMetrics.remove(shardId);
+                    if (pending != null) {
+                        // a deleted shard will never report
+                        pending.onShardReported(shardId);
+                    }
                 }
             }
 
@@ -621,6 +679,83 @@ public class StatelessMemoryMetricsService implements ClusterStateListener {
         }
 
         clusterStateVersion = event.state().version();
+    }
+
+    /// Installs the [InitialHeapUsageShardReportsTracker] that [#addInitialHeapUsageShardReportsListener] subscribes to, tracking
+    /// `startedPrimaries` until each has reported, and schedules its timeout. Installs nothing if there are no started primaries or the
+    /// wait is disabled.
+    private void installInitialHeapUsageShardReportsTracker(Set<ShardId> startedPrimaries) {
+        final TimeValue timeout = initialHeapUsageShardReportsTimeout;
+        final InitialHeapUsageShardReportsTracker pending = startedPrimaries.isEmpty() || timeout.duration() == 0
+            ? null
+            : new InitialHeapUsageShardReportsTracker(startedPrimaries, relativeTimeInNanos());
+        final InitialHeapUsageShardReportsTracker previous = initialHeapUsageShardReportsTracker.getAndSet(pending);
+        assert previous == null : "a not-master state clears the wait before the next election";
+        if (pending == null) {
+            return;
+        }
+        pending.listener.addListener(new ActionListener<>() {
+            @Override
+            public void onResponse(Void unused) {
+                logger.debug(
+                    "received heap memory reports for all [{}] started primaries [{}] after becoming master",
+                    pending.startedPrimaryCount,
+                    TimeValue.timeValueNanos(relativeTimeInNanos() - pending.startTimeNanos)
+                );
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                if (e instanceof ElasticsearchTimeoutException) {
+                    logger.info(
+                        "timed out after [{}] waiting for heap memory reports of [{}] out of [{}] started primaries after becoming master, "
+                            + "ClusterInfo uses default heap estimates for them until they report; consider raising [{}]",
+                        timeout,
+                        pending.shardIds.size(),
+                        pending.startedPrimaryCount,
+                        INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING.getKey()
+                    );
+                }
+            }
+        });
+        pending.listener.addListener(ActionListener.running(() -> initialHeapUsageShardReportsTracker.compareAndSet(pending, null)));
+        final var threadPool = clusterService.threadPool();
+        pending.listener.addTimeout(timeout, threadPool, threadPool.generic());
+    }
+
+    /// Completes `listener` once there are no initial heap usage shard reports outstanding. Usually there are none and `listener` completes
+    /// immediately, on the calling thread. Only just after this node is elected, while an [InitialHeapUsageShardReportsTracker] is
+    /// installed, does it wait for every primary that was started at election to report, so that the first `ClusterInfo` the new master
+    /// publishes carries real shard heap estimates instead of placeholders. That wait completes `listener` on `executor`
+    /// exceptionally if [#INITIAL_HEAP_USAGE_SHARD_REPORTS_TIMEOUT_SETTING] elapses or this node stops being master first.
+    public void addInitialHeapUsageShardReportsListener(ActionListener<Void> listener, Executor executor) {
+        final InitialHeapUsageShardReportsTracker pending = initialHeapUsageShardReportsTracker.get();
+        if (pending == null) {
+            listener.onResponse(null);
+        } else {
+            pending.listener.addListener(listener, executor, clusterService.threadPool().getThreadContext());
+        }
+    }
+
+    /// The started primaries a newly elected master has not yet received a heap memory report for.
+    private static final class InitialHeapUsageShardReportsTracker {
+        private final Set<ShardId> shardIds;
+        private final int startedPrimaryCount;
+        private final long startTimeNanos;
+        private final SubscribableListener<Void> listener = new SubscribableListener<>();
+
+        InitialHeapUsageShardReportsTracker(Set<ShardId> startedPrimaries, long startTimeNanos) {
+            this.shardIds = ConcurrentHashMap.newKeySet(startedPrimaries.size());
+            this.shardIds.addAll(startedPrimaries);
+            this.startedPrimaryCount = startedPrimaries.size();
+            this.startTimeNanos = startTimeNanos;
+        }
+
+        void onShardReported(ShardId shardId) {
+            if (shardIds.remove(shardId) && shardIds.isEmpty()) {
+                listener.onResponse(null);
+            }
+        }
     }
 
     /**

@@ -165,10 +165,28 @@ public class PushChildReadsToLookupJoin extends Rule<PhysicalPlan, PhysicalPlan>
      * {@code join} itself when no read was moved.
      */
     public static PhysicalPlan readChildrenAboveJoin(LookupJoinExec join) {
-        if (join.right() instanceof FragmentExec lookup && lookup.fragment() instanceof Eval reads) {
+        if (join.right() instanceof FragmentExec lookup && lookup.fragment() instanceof Eval reads && isMovedReads(reads)) {
             return readChildrenAboveJoin(join, lookup, reads);
         }
         return join;
+    }
+
+    /**
+     * Whether {@code eval} on the lookup side of a join is what {@link #apply} puts there. The lookup side of a join is otherwise
+     * the lookup index, with or without a filter.
+     */
+    private static boolean isMovedReads(Eval eval) {
+        return eval.fields().stream().allMatch(field -> field.child() instanceof ChildRead);
+    }
+
+    /**
+     * Fails for a join whose lookup side still has an expression to evaluate, which a lookup that does not plan its side of the
+     * join cannot do: it would look for a field with the name of the expression and return nulls.
+     */
+    public static void checkNothingToEvaluateOnLookupSide(LookupJoinExec join) {
+        if (join.right() instanceof FragmentExec lookup && lookup.fragment().anyMatch(plan -> plan instanceof Eval)) {
+            throw new IllegalStateException("can't plan [" + join + "]: the lookup cannot evaluate the expressions of its lookup side");
+        }
     }
 
     private static PhysicalPlan readChildrenAboveJoin(LookupJoinExec join, FragmentExec lookup, Eval reads) {

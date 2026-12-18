@@ -94,14 +94,29 @@ public class PushChildReadsToLookupJoinGoldenTests extends GoldenTestCase {
     }
 
     /**
-     * The main index has a map of the same name, which the map of the lookup index hides.
+     * The left side has a column of the same name, which the map of the lookup index hides.
      */
-    public void testChildOfMapThatHidesAMapOfTheMainIndex() {
+    public void testChildOfMapThatHidesAColumnOfTheLeftSide() {
         run("""
-            FROM flattened_paths_unmapped
+            FROM flattened_paths_keyword
+            | EVAL attributes = "left"
             | LOOKUP JOIN flattened_paths_lookup ON id
             | EVAL zone = attributes.zone
             | KEEP id, zone
+            """, DATA_NODE);
+    }
+
+    /**
+     * The condition on the lookup index alone is a filter of the lookup, below the reads of the children.
+     */
+    public void testConditionOnTheLookupIndexAlone() {
+        run("""
+            FROM flattened_paths_keyword
+            | EVAL left_id = CONCAT(id, "")
+            | KEEP left_id
+            | LOOKUP JOIN flattened_paths_lookup ON left_id == id AND id != "k1"
+            | EVAL zone = attributes.zone
+            | KEEP left_id, zone
             """, DATA_NODE);
     }
 
@@ -175,6 +190,16 @@ public class PushChildReadsToLookupJoinGoldenTests extends GoldenTestCase {
             | LOOKUP JOIN flattened_paths_lookup ON id
             | EVAL zone = attributes.zone
             | KEEP id, zone
+            """, COORDINATOR);
+    }
+
+    public void testFilterAfterJoinOnTheCoordinator() {
+        run("""
+            FROM flattened_paths_keyword
+            | STATS c = COUNT(*) BY id
+            | LOOKUP JOIN flattened_paths_lookup ON id
+            | WHERE attributes.zone == "L"
+            | KEEP id, c
             """, COORDINATOR);
     }
 

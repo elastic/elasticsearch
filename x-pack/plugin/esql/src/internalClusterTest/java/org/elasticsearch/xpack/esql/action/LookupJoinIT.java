@@ -500,6 +500,17 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
             | STATS ids = MV_SORT(VALUES(id)) BY zone = attrs.zone
             | SORT zone
             """, List.of(List.of("h1", "z1"), List.of("h2", "z2")));
+        // Each join reads the children of its own map
+        assertChildrenWithAndWithoutStreaming("""
+            FROM hosts
+            | LOOKUP JOIN host_attributes ON id
+            | EVAL zone = attrs.zone
+            | KEEP id, zone
+            | LOOKUP JOIN host_attributes ON id
+            | EVAL name = attrs.name
+            | KEEP id, zone, name
+            | SORT id
+            """, List.of(List.of("h1", "z1", List.of("a", "b")), Arrays.asList("h2", "z2", null), Arrays.asList("h3", null, null)));
     }
 
     private void assertChildrenWithAndWithoutStreaming(String query, List<List<Object>> expected) {

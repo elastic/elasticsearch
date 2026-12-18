@@ -2231,6 +2231,7 @@ public class LocalExecutionPlanner {
             if (returnsMaps != join) {
                 return plan(returnsMaps, context);
             }
+            PushChildReadsToLookupJoin.checkNothingToEvaluateOnLookupSide(join);
         }
 
         PhysicalOperation source = plan(join.left(), context);

@@ -399,7 +399,8 @@ public class LookupExecutionPlanner {
                         AbstractLookupService.extractFieldName(extractField),
                         extractField.dataType() == DataType.UNSUPPORTED,
                         MappedFieldType.FieldExtractPreference.NONE,
-                        // An expression that was pushed to the load of the field
+                        // An expression that was pushed to the load of the field. Its loader gets no warnings to add to, like the
+                        // loader of a field: the read of a child of a map-like field has none.
                         attr instanceof FieldAttribute field && field.field() instanceof FunctionEsField function
                             ? function.functionConfig()
                             : null,

@@ -4672,6 +4672,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 );
             }
         }
+        // A child is converted by the rules of an inferred column, which a declared type or date format would change.
+        Set<String> declared = new TreeSet<>(declaredTypeColumns);
+        declared.addAll(declaredDateFormats.keySet());
+        for (String name : declared) {
+            if (expansion.produces(name)) {
+                throw new IllegalStateException(
+                    "a declared type for [" + name + "] cannot be applied to a read that expands [" + list + "]"
+                );
+            }
+        }
         if (pushedExpressions != null) {
             for (String name : new TreeSet<>(pushedExpressions.predicateColumnNames())) {
                 if (expansion.covers(name)) {

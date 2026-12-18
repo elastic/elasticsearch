@@ -2187,13 +2187,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw notAListOfStructs(expand, "");
             }
             // The same field in the same place, both of which a rename keeps: one source may describe two lists with one
-            // field, and a top-level list may be named like the path of a list inside another column
-            if (expand.child()
-                .anyMatch(
-                    p -> p instanceof DatasetNestedExpand outer
-                        && outer.column().field() == column.field()
-                        && outer.column().fieldPath().equals(column.fieldPath())
-                )) {
+            // field, and a top-level list may be named like the path of a list inside another column. Only an expansion of the rows
+            // this one reads counts, and not one in an IN subquery or another join's right side
+            if (NestedRowChecks.anyAlongRows(
+                expand.child(),
+                p -> p instanceof DatasetNestedExpand outer
+                    && outer.column().field() == column.field()
+                    && outer.column().fieldPath().equals(column.fieldPath())
+            )) {
                 throw nestedExpandError(
                     expand.target(),
                     "NESTED_EXPAND cannot read [" + expand.target().name() + "]: NESTED_EXPAND already expanded it"

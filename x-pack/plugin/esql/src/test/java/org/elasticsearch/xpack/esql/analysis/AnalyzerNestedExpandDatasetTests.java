@@ -257,6 +257,15 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         }
     }
 
+    /** An expansion of the list in an {@code IN} subquery is of the subquery's rows, not of those the outer one reads. */
+    public void testAnExpansionInAnInSubqueryIsOfOtherRows() {
+        LogicalPlan plan = analyze(
+            "FROM ds | WHERE id IN (FROM ds | NESTED_EXPAND items | KEEP id) | NESTED_EXPAND items | KEEP id, items.sku"
+        );
+        assertThat(names(plan.output()), contains("id", "items.sku"));
+        assertThat(plan.collect(DatasetNestedExpand.class), hasSize(2));
+    }
+
     /** Where a node does not know the nested type, a list of structs is the unsupported column it is on such a node. */
     public void testAListOfStructsIsUnsupportedWhereANodeDoesNotKnowTheNestedType() {
         LogicalPlan plan = analyze("FROM ds", NestedPredicate.VERSION);

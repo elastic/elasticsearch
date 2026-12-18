@@ -678,17 +678,6 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         next.onResponse(new NdjsonPageBodyPart(page, columns, nullColumns, zoneId));
     }
 
-    private void markStoreFailed(Exception e) {
-        if (writer != null) {
-            long tookMillis = stats.tookMillis();
-            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                writer.markCanceled(tookMillis);
-            } else {
-                writer.markFailed(tookMillis, e);
-            }
-        }
-    }
-
     @Override
     public void onError(@Nullable StreamFooter footer, Throwable throwable) {
         Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
@@ -696,12 +685,19 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
             preStartFooter = footer;
             return;
         }
-        markStoreFailed(e);
+        if (footer == null) {
+            footer = fallbackFailureFooter(e);
+        }
+        long tookMillis = footer.tookMillis();
+        if (writer != null) {
+            if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
+                writer.markCanceled(tookMillis);
+            } else {
+                writer.markFailed(tookMillis, e);
+            }
+        }
         if (terminalEmitted.compareAndSet(false, true)) {
             decideTermination(terminationOf(e));
-            if (footer == null) {
-                footer = fallbackFailureFooter(e);
-            }
             ChunkedRestResponseBodyPart footerPart = new NdjsonFooterBodyPart(footer, false);
             if (responseSent == false) {
                 responseSent = true;

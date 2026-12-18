@@ -1704,7 +1704,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
                 // mocked because a real shard would need a full recovery in flight to accept a cancellation request
                 final var indexShard = mockSearchShard(fakeNode);
-                fakeNode.warmingService.shardsAwaitingRecoveryWarming.put(indexShard, new SubscribableListener<>());
+                fakeNode.warmingService.shardsAwaitingRecoveryWarming.put(indexShard, outcome -> {});
 
                 final var warmFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
                 capturedTasks.remove().onResponse(() -> {});
@@ -1937,6 +1937,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 Map.of(), // don't do any warming besides the regular shard recovery kind: FakeStatelessNode has no BCC blob data
                 () -> {},
+                SubscribableListener.newSucceeded(Map.of()),
                 future
             );
 
@@ -2077,7 +2078,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             when(indexShard.store()).thenReturn(node.searchStore);
             when(indexShard.shardId()).thenReturn(node.shardId);
             if (recoveryAwaitingWarming) {
-                node.warmingService.shardsAwaitingRecoveryWarming.put(indexShard, new SubscribableListener<>());
+                node.warmingService.shardsAwaitingRecoveryWarming.put(indexShard, outcome -> {});
             }
 
             final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
@@ -2288,6 +2289,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 mock(WarmingRatioProvider.class),
                 null,
                 () -> {},
+                SubscribableListener.newSucceeded(Map.of()),
                 refillCacheCompletionListener
             );
             safeGet(refillCacheCompletionListener);

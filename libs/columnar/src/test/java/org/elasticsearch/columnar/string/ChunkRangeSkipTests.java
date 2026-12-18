@@ -273,6 +273,24 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testATermOrAnyOfQueryIsNeverRuledOutByTheBounds() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
+        final BytesRef outside = new BytesRef(format(99) + 0);
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                assertTrue(reader.excludes(0, PlainSkipQuery.range(outside, true, outside, true)));
+                for (PlainSkipQuery query : List.of(PlainSkipQuery.term(outside), PlainSkipQuery.anyOf(List.of(outside)))) {
+                    assertFalse(reader.mayExclude(query));
+                    for (int entry = 0; entry < reader.entryCount(); entry++) {
+                        assertFalse(reader.excludes(entry, query));
+                    }
+                }
+            }
+        }
+    }
+
     public void testADamagedEntryIsReportedAsCorrupt() throws IOException {
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
         try (Directory directory = newDirectory()) {

@@ -14,10 +14,12 @@ import org.apache.parquet.column.ParquetProperties.WriterVersion;
 import org.apache.parquet.column.page.DataPage;
 import org.apache.parquet.column.page.DataPageV1;
 import org.apache.parquet.column.page.DataPageV2;
+import org.apache.parquet.column.page.DictionaryPage;
 import org.apache.parquet.column.page.PageReader;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.NanoTime;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
@@ -28,17 +30,16 @@ import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasource.parquet.ChildPageReader.DefinitionLevels;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletionException;
 import java.util.function.IntFunction;
 
 import static org.hamcrest.Matchers.containsString;
@@ -47,18 +48,6 @@ import static org.hamcrest.Matchers.lessThan;
 
 /** One child of a list, read by itself: a value per list entry, and which entries start a row or hold no element. */
 public class ChildPageReaderTests extends ListReadTestCase {
-
-    /** For a test that does not look at which entries have no element. */
-    private static final DefinitionLevels IGNORED = new DefinitionLevels() {
-        @Override
-        public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {}
-
-        @Override
-        public void readChunk(int levels) {}
-
-        @Override
-        public void append(int word, long entries) {}
-    };
 
     /** The file of the worked example: the entries of {@code qty}, and what each of them is. */
     public void testOneEntryPerElementAndPerEmptyList() throws IOException {
@@ -204,7 +193,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
             assertTrue(page.getFirstRowIndex().isPresent());
             try (
-                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", IGNORED);
+                ChildPageReader pages = childPages(pages(page), info.descriptor(), "items.x", MissingElements.of(plan(), breaker));
                 PageColumnReader values = PageColumnReader.ofListChild(pages, info.descriptor(), info, "items.x", null, warnings::add)
             ) {
                 values.skipRows(3);
@@ -326,9 +315,16 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPageV1 page = v1(reps(0), defs(4), 1);
         int size = page.getUncompressedSize();
         DataPage bitPacked = new DataPageV1(page.getBytes(), 1, size, statistics(), repetition, definition, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(bitPacked), plan().reference().descriptor(), "items.x", IGNORED)) {
+        try (
+            ChildPageReader x = childPages(
+                pages(bitPacked),
+                plan().reference().descriptor(),
+                "items.x",
+                MissingElements.of(plan(), breaker)
+            )
+        ) {
             assertEquals(
-                "Failed to read the levels of [items.x] in ["
+                "Failed to read Parquet column [items.x] in file ["
                     + FILE
                     + "]: the "
                     + levels
@@ -345,12 +341,61 @@ public class ChildPageReaderTests extends ListReadTestCase {
         int[] defs = new int[16];
         Arrays.fill(defs, VALUE);
         for (DataPage page : List.of(v1(reps, defs, 1), v2(reps, defs, 1))) {
-            try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", IGNORED)) {
+            try (
+                ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))
+            ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: repetition levels: level [2] is outside [0, 1]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
+        }
+    }
+
+    /** A column inside a list of the element starts the row group with a row too: a first level that continues that list is refused. */
+    public void testInnerListThatStartsInsideAnElementIsRefused() {
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(items(TAGS)), request(), FILE).plan();
+        int value = plan.reference().descriptor().getMaxDefinitionLevel();
+        DataPage page = v1(reps(2, 0), 2, defs(value, value), 1);
+        try (ChildPageReader tags = childPages(pages(page), plan.reference().descriptor(), "items", MissingElements.of(plan, breaker))) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, tags::readPage);
+            assertThat(e.getMessage(), containsString("the row group starts inside a list of an element"));
+        }
+    }
+
+    /**
+     * A level that goes on in a list inside the element needs that list to have an entry, there and at the level before:
+     * after an empty list, where the list inside is itself null, and when the level before is in another page.
+     */
+    public void testInnerListThatGoesOnWithoutAnEntryIsRefused() {
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(items(TAGS)), request(), FILE).plan();
+        int value = plan.reference().descriptor().getMaxDefinitionLevel();
+        List<List<DataPage>> damaged = List.of(
+            List.of(v1(reps(0, 2), 2, defs(1, value), 1)),
+            List.of(v1(reps(0, 2), 2, defs(value, value - 3), 1)),
+            List.of(v1(reps(0), 2, defs(1), 1), v1(reps(2), 2, defs(value), 1))
+        );
+        for (List<DataPage> pages : damaged) {
+            try (
+                ChildPageReader tags = childPages(
+                    pages(pages.toArray(DataPage[]::new)),
+                    plan.reference().descriptor(),
+                    "items",
+                    MissingElements.of(plan, breaker)
+                )
+            ) {
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> {
+                    while (tags.readPage() != null) {
+                    }
+                });
+                assertThat(e.getMessage(), containsString("a list inside an element goes on where it has no entry"));
+            }
+        }
+        // Two tags of one element, an element whose tags are null, and an empty list of elements: nothing is refused.
+        DataPage valid = v1(reps(0, 2, 1, 0), 2, defs(value, value, value - 3, 1), 1);
+        try (ChildPageReader tags = childPages(pages(valid), plan.reference().descriptor(), "items", MissingElements.of(plan, breaker))) {
+            assertNotNull(tags.readPage());
+            assertEquals(3, tags.rowStarts().size());
         }
     }
 
@@ -366,10 +411,44 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
             ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in [" + FILE + "]: definition levels: level [5] is outside [0, 4]",
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: definition levels: level [5] is outside [0, 4]",
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
+        }
+    }
+
+    /** A page that says it has more entries than can be counted is refused before any of them is read. */
+    public void testPageWithMoreEntriesThanCanBeKeptIsRefused() {
+        DataPageV2 first = levelsPage(64);
+        DataPageV2 small = levelsPage(8);
+        DataPageV2 huge = DataPageV2.uncompressed(
+            small.getRowCount(),
+            small.getNullCount(),
+            Integer.MAX_VALUE - 10,
+            small.getRepetitionLevels(),
+            small.getDefinitionLevels(),
+            small.getDataEncoding(),
+            small.getData(),
+            small.getStatistics()
+        );
+        try (
+            ChildPageReader x = childPages(
+                pages(first, huge),
+                plan().reference().descriptor(),
+                "items.x",
+                MissingElements.of(plan(), breaker)
+            )
+        ) {
+            assertNotNull(x.readPage());
+            assertEquals(
+                "Failed to read Parquet column [items.x] in file ["
+                    + FILE
+                    + "]: the page has ["
+                    + (Integer.MAX_VALUE - 10)
+                    + "] entries after [64] that are not read yet",
+                expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
+            );
         }
     }
 
@@ -378,7 +457,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         DataPageV2 first = levelsPage(64);
         DataPageV2 longer = levelsPage(512);
         DataPageV2 shorter = levelsPage(8);
-        long most = longer.getRepetitionLevels().size();
+        long most = longer.getRepetitionLevels().size() + longer.getDefinitionLevels().size();
         assertThat(most, greaterThan(first.getRepetitionLevels().size()));
         assertThat(shorter.getRepetitionLevels().size(), lessThan(first.getRepetitionLevels().size()));
         long[] charged = new long[1];
@@ -393,10 +472,11 @@ public class ChildPageReaderTests extends ListReadTestCase {
         };
         ColumnDescriptor x = plan().reference().descriptor();
         PageReader pages = pages(first, longer, shorter);
-        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, IGNORED)) {
+        try (ChildPageReader reader = new ChildPageReader(pages, x, "items.x", FILE, counting, MissingElements.of(plan(), counting))) {
             assertNotNull(reader.readPage());
-            assertEquals(first.getRepetitionLevels().size(), charged[0]);
-            long base = counting.getUsed() - first.getRepetitionLevels().size();
+            long firstLevels = first.getRepetitionLevels().size() + first.getDefinitionLevels().size();
+            assertEquals(firstLevels, charged[0]);
+            long base = counting.getUsed() - firstLevels;
             assertNotNull(reader.readPage());
             assertEquals(most, charged[0]);
             assertNotNull(reader.readPage());
@@ -453,7 +533,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
                 ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", missing)
             ) {
                 assertEquals(
-                    "Failed to read the levels of [items.x] in [" + FILE + "]: " + expected,
+                    "Failed to read Parquet column [items.x] in file [" + FILE + "]: " + expected,
                     expectThrows(IllegalArgumentException.class, x::readPage).getMessage()
                 );
             }
@@ -468,9 +548,9 @@ public class ChildPageReaderTests extends ListReadTestCase {
             }
         };
         DataPage page = new DataPageV1(BytesInput.from(broken, 8), 1, 8, statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
-        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", IGNORED)) {
+        try (ChildPageReader x = childPages(pages(page), plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
             Exception e = expectThrows(Exception.class, x::readPage);
-            assertThat(e.getMessage(), containsString("Failed to read the levels of [items.x] in [" + FILE + "]"));
+            assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.x] in file [" + FILE + "]"));
         }
     }
 
@@ -478,7 +558,58 @@ public class ChildPageReaderTests extends ListReadTestCase {
         return ExpansionPlan.resolve(file.schema(), request(read), FILE).plan();
     }
 
-    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, DefinitionLevels levels) {
+    /** The dictionary page is read through this as well, by the decoder of the values. */
+    public void testDictionaryReadFailureNamesTheChildAndTheFile() {
+        PageReader broken = new PageReader() {
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                throw new ParquetDecodingException("could not decompress");
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return 1;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return null;
+            }
+        };
+        try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
+            Exception e = expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
+            assertEquals("Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress", e.getMessage());
+        }
+    }
+
+    /** A page source that fails inside a join: the failure is named once, as one thrown directly. */
+    public void testFailureInsideAJoinIsNamedOnce() {
+        PageReader broken = new PageReader() {
+            @Override
+            public DictionaryPage readDictionaryPage() {
+                throw new CompletionException(new ParquetDecodingException("could not decompress"));
+            }
+
+            @Override
+            public long getTotalValueCount() {
+                return 1;
+            }
+
+            @Override
+            public DataPage readPage() {
+                return null;
+            }
+        };
+        try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
+            ParquetReadFailures.Placed e = (ParquetReadFailures.Placed) expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
+            assertEquals(
+                "Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress",
+                ((Exception) e).getMessage()
+            );
+        }
+    }
+
+    private ChildPageReader childPages(PageReader pages, ColumnDescriptor leaf, String name, MissingElements levels) {
         return new ChildPageReader(pages, leaf, name, FILE, breaker, levels);
     }
 
@@ -489,7 +620,7 @@ public class ChildPageReaderTests extends ListReadTestCase {
         String name = "items." + child.name();
         return onRowGroup(file.data(), rowGroup -> {
             List<Object> out = new ArrayList<>();
-            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, IGNORED);
+            ChildPageReader pages = childPages(rowGroup.getPageReader(leaf), leaf, name, MissingElements.of(plan(file, child), breaker));
             try (pages; PageColumnReader values = PageColumnReader.ofListChild(pages, leaf, info, name, null, warnings::add)) {
                 for (int count = values.positionsLeftInPage(); count > 0; count = values.positionsLeftInPage()) {
                     try (Block block = values.readBatch(count, blockFactory)) {
@@ -524,7 +655,6 @@ public class ChildPageReaderTests extends ListReadTestCase {
                         out.add(String.join(" ", marks));
                     }
                     pages.drop(taken);
-                    missing.drop(taken);
                 }
                 return out;
             }

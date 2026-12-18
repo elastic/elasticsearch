@@ -42,6 +42,7 @@ import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.MappedFieldType;
 
 import java.io.IOException;
@@ -87,6 +88,8 @@ public class SinglePassGroupingCollector<T> extends SimpleCollector {
      *
      * @param groupField        The sort field used to group documents.
      * @param groupFieldType    The {@link MappedFieldType} for this sort field.
+     * @param binaryValuesReader Given a segment, returns the field's values from that segment's binary doc values as
+     *                          numbers. Can be {@code null}, and must be when the field writes no binary blob.
      * @param groupSort         The {@link Sort} used to sort the groups.
      *                          The grouping keeps only the top sorted document per grouping key.
      *                          This must be non-null, ie, if you want to groupSort by relevance
@@ -97,11 +100,18 @@ public class SinglePassGroupingCollector<T> extends SimpleCollector {
     public static SinglePassGroupingCollector<?> createNumeric(
         String groupField,
         MappedFieldType groupFieldType,
+        @Nullable CheckedFunction<LeafReaderContext, SortedNumericLongValues, IOException> binaryValuesReader,
         Sort groupSort,
         int topN,
         @Nullable FieldDoc after
     ) {
-        return new SinglePassGroupingCollector<>(new GroupingDocValuesSelector.Numeric(groupFieldType), groupField, groupSort, topN, after);
+        return new SinglePassGroupingCollector<>(
+            new GroupingDocValuesSelector.Numeric(groupFieldType, binaryValuesReader),
+            groupField,
+            groupSort,
+            topN,
+            after
+        );
     }
 
     /**

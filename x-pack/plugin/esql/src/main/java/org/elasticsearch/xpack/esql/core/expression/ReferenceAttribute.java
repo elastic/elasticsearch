@@ -199,4 +199,13 @@ public sealed class ReferenceAttribute extends TypedAttribute implements Analyze
     public boolean isMetric() {
         return false;
     }
+
+    /**
+     * A copy of a collection column, or a column of a merge of such columns, has the nested type. A dataset's list of structs still
+     * has the unsupported type and stays a value column until datasets use the nested type too.
+     */
+    @Override
+    public boolean isCollection() {
+        return dataType() == DataType.NESTED;
+    }
 }

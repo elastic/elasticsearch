@@ -59,10 +59,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** The parent of nested objects, with the fields of one object. */
     private static NestedEsField nested(Map<String, EsField> nestedFields) {
-        return new NestedEsField(
-            new EsField("items", DataType.UNSUPPORTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE),
-            nestedFields
-        );
+        return new NestedEsField(new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE), nestedFields);
     }
 
     private static EsField value(String name, DataType type) {
@@ -76,7 +73,7 @@ public class NestedAttributeTests extends ESTestCase {
     public void testHoldsTheFieldOfItsSource() {
         IndexNestedAttribute items = attribute(ITEMS);
         assertSame(ITEMS, items.field());
-        assertThat(items.dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(items.dataType(), equalTo(DataType.NESTED));
         assertThat(items.field().children().get("qty").dataType(), equalTo(DataType.LONG));
     }
 
@@ -285,36 +282,34 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     /**
-     * A nested object below another is one child, whatever type its field has, which is a nested column itself. What is below
-     * it is its own, and its properties are not children of the outer one.
+     * A nested object below another is one child, which is a nested column itself. What is below it is its own, and its
+     * properties are not children of the outer one.
      */
     public void testANestedObjectBelowAnother() {
-        for (DataType type : List.of(DataType.UNSUPPORTED, DataType.OBJECT)) {
-            NestedEsField parts = new NestedEsField(
-                new EsField("parts", type, Map.of("stray", value("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
-                Map.of("id", value("id", DataType.KEYWORD))
-            );
-            NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "parts", parts));
-            IndexNestedAttribute items = attribute(field);
-            assertThat(items.childFields().keySet(), contains("parts", "qty"));
-            assertSame(parts, items.childField("parts"));
-            assertThat(field.childType("parts"), equalTo(type));
-            assertNull(items.childField("parts.id"));
-            assertNull(items.childField("parts.stray"));
+        NestedEsField parts = new NestedEsField(
+            new EsField("parts", DataType.NESTED, Map.of("stray", value("stray", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
+            Map.of("id", value("id", DataType.KEYWORD))
+        );
+        NestedEsField field = nested(Map.of("qty", value("qty", DataType.LONG), "parts", parts));
+        IndexNestedAttribute items = attribute(field);
+        assertThat(items.childFields().keySet(), contains("parts", "qty"));
+        assertSame(parts, items.childField("parts"));
+        assertThat(field.childType("parts"), equalTo(DataType.NESTED));
+        assertNull(items.childField("parts.id"));
+        assertNull(items.childField("parts.stray"));
 
-            SortedMap<String, Attribute> children = items.children(Source.EMPTY);
-            assertThat(children.keySet(), contains("parts", "qty"));
-            Attribute child = children.get("parts");
-            assertThat(child.getClass(), equalTo(IndexNestedAttribute.class));
-            IndexNestedAttribute inner = (IndexNestedAttribute) child;
-            assertThat(inner.name(), equalTo("items.parts"));
-            assertThat(inner.fieldPath(), equalTo("items.parts"));
-            assertTrue(inner.isExpandable());
-            assertThat(inner.children(Source.EMPTY).keySet(), contains("id"));
-            // the type asked of the field is the type of the attribute, for every child
-            children.forEach((path, attribute) -> assertThat(path, field.childType(path), equalTo(attribute.dataType())));
-            assertThat(inner.children(Source.EMPTY).get("id").name(), equalTo("items.parts.id"));
-        }
+        SortedMap<String, Attribute> children = items.children(Source.EMPTY);
+        assertThat(children.keySet(), contains("parts", "qty"));
+        Attribute child = children.get("parts");
+        assertThat(child.getClass(), equalTo(IndexNestedAttribute.class));
+        IndexNestedAttribute inner = (IndexNestedAttribute) child;
+        assertThat(inner.name(), equalTo("items.parts"));
+        assertThat(inner.fieldPath(), equalTo("items.parts"));
+        assertTrue(inner.isExpandable());
+        assertThat(inner.children(Source.EMPTY).keySet(), contains("id"));
+        // the type asked of the field is the type of the attribute, for every child
+        children.forEach((path, attribute) -> assertThat(path, field.childType(path), equalTo(attribute.dataType())));
+        assertThat(inner.children(Source.EMPTY).get("id").name(), equalTo("items.parts.id"));
     }
 
     /** The nested view of a parent keeps its qualifier, nullability, id and whether it is synthetic, and is at the field's path. */
@@ -411,16 +406,41 @@ public class NestedAttributeTests extends ESTestCase {
     }
 
     /**
-     * The columns of an index come from the properties of its fields. The nested fields of the parent of nested objects are
-     * its children and not its properties, so they are no columns of the index.
+     * The columns of an index come from the properties of its fields. The parent of nested objects is a column, and its nested
+     * fields are its children and not its properties, so they are no columns of the index.
      */
     public void testTheColumnsOfAnIndexDoNotIncludeNestedFields() {
         NestedEsField items = new NestedEsField(
-            new EsField("items", DataType.OBJECT, Map.of("count", value("count", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
+            new EsField("items", DataType.NESTED, Map.of("count", value("count", DataType.LONG)), false, EsField.TimeSeriesFieldType.NONE),
             Map.of("qty", value("qty", DataType.LONG))
         );
         List<String> columns = new ArrayList<>();
         FieldAttribute.forEachMappedField(Source.EMPTY, null, Map.of("items", items), column -> columns.add(column.name()));
-        assertThat(columns, contains("items.count"));
+        assertThat(columns, contains("items", "items.count"));
+    }
+
+    /**
+     * The mapped parent, a copy of it and a column of a merge of such columns are collection columns, as is the parent where a node
+     * does not know the nested type yet. A dataset's list of structs still has the unsupported type, and is not one yet.
+     */
+    public void testIsCollection() {
+        FieldAttribute parent = new FieldAttribute(Source.EMPTY, "items", ITEMS);
+        assertTrue(parent.isCollection());
+        assertTrue(new Alias(Source.EMPTY, "i", parent).toAttribute().isCollection());
+        assertTrue(Expressions.toReferenceAttributesPreservingIds(List.of(parent), List.of(), false).getFirst().isCollection());
+        UnsupportedEsField older = new UnsupportedEsField("items", List.of("nested"));
+        assertTrue(new UnsupportedAttribute(Source.EMPTY, "items", older).isCollection());
+        UnsupportedEsField conflict = new UnsupportedEsField("items", List.of("nested", "keyword"));
+        assertFalse(new UnsupportedAttribute(Source.EMPTY, "items", conflict).isCollection());
+
+        assertFalse(new FieldAttribute(Source.EMPTY, "k", value("k", DataType.KEYWORD)).isCollection());
+        assertFalse(new ReferenceAttribute(Source.EMPTY, null, "k", DataType.KEYWORD).isCollection());
+        assertFalse(new UnresolvedAttribute(Source.EMPTY, "items").isCollection());
+        DatasetField structs = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("v", DatasetField.value("v", DataType.LONG, true)))
+        );
+        assertFalse(DatasetNestedAttribute.column(Source.EMPTY, structs).isCollection());
     }
 }

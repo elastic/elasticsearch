@@ -545,7 +545,9 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
                 }
             });
         }
-        registerDataset("partitioned", StoragePath.fileUri(root) + "/**/*.parquet", Map.of());
+        // Every file in every partition directory
+        String files = "**/*.parquet";
+        registerDataset("partitioned", StoragePath.fileUri(root) + "/" + files, Map.of());
         List<String> columns = List.of("p:INTEGER", "id:LONG", "items.qty:LONG");
         List<List<Object>> all = List.of(
             row(1, 10L, 10L),

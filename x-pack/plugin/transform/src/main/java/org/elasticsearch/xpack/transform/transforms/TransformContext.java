@@ -77,6 +77,8 @@ public class TransformContext {
     private volatile Boolean uiamAuth = null;
     private volatile Boolean lastSearchCrossProject = null;
 
+    private volatile boolean missingCredentials = false;
+
     // the checkpoint of this transform, storing the checkpoint until data indexing from source to dest is _complete_
     // Note: Each indexer run creates a new future checkpoint which becomes the current checkpoint only after the indexer run finished
     private final AtomicLong currentCheckpoint;
@@ -261,6 +263,15 @@ public class TransformContext {
     public void recordSearchMetrics(boolean uiamAuth, boolean crossProject) {
         this.uiamAuth = uiamAuth;
         this.lastSearchCrossProject = crossProject;
+    }
+
+    /** {@code true} when security is enabled and the config this task started with has no stored credentials. */
+    public boolean isMissingCredentials() {
+        return missingCredentials;
+    }
+
+    public void setMissingCredentials(boolean missingCredentials) {
+        this.missingCredentials = missingCredentials;
     }
 
     public AuthorizationState getAuthState() {

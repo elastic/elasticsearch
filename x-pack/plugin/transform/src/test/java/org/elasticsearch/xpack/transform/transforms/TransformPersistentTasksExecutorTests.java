@@ -1125,6 +1125,10 @@ public class TransformPersistentTasksExecutorTests extends ESTestCase {
         return new TransformConfig.Builder(base).setHeaders(headers).setCredentialId(credentialId).build();
     }
 
+    private static TransformContext newContext() {
+        return new TransformContext(TransformTaskState.STARTED, "", 0, mock(TransformContext.Listener.class));
+    }
+
     private TransformPersistentTasksExecutor missingCredentialsExecutor(
         boolean securityEnabled,
         boolean serverless,
@@ -1147,22 +1151,26 @@ public class TransformPersistentTasksExecutorTests extends ESTestCase {
         var auditor = mock(TransformAuditor.class);
         var counter = mock(LongCounter.class);
         var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var context = newContext();
         var executor = missingCredentialsExecutor(true, true, auditor, meter);
 
-        executor.maybeReportMissingCredentials(configWithCredentials(null, null));
+        executor.maybeReportMissingCredentials(context, configWithCredentials(null, null));
+        assertTrue(context.isMissingCredentials());
 
         verify(counter, times(1)).increment();
         // audit is deferred pending approval; only the metric is recorded
         verify(auditor, never()).warning(any(), any());
     }
 
-    public void testMissingCredentialsNonServerlessRecordsNothing() {
+    public void testMissingCredentialsNonServerlessRecordsOnlyOnTask() {
         var auditor = mock(TransformAuditor.class);
         var counter = mock(LongCounter.class);
         var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var context = newContext();
         var executor = missingCredentialsExecutor(true, false, auditor, meter);
 
-        executor.maybeReportMissingCredentials(configWithCredentials(null, null));
+        executor.maybeReportMissingCredentials(context, configWithCredentials(null, null));
+        assertTrue(context.isMissingCredentials());
 
         verify(counter, never()).increment();
         verify(auditor, never()).warning(any(), any());
@@ -1172,9 +1180,11 @@ public class TransformPersistentTasksExecutorTests extends ESTestCase {
         var auditor = mock(TransformAuditor.class);
         var counter = mock(LongCounter.class);
         var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var context = newContext();
         var executor = missingCredentialsExecutor(true, true, auditor, meter);
 
-        executor.maybeReportMissingCredentials(configWithCredentials(Map.of("x-trace-id", "abc"), null));
+        executor.maybeReportMissingCredentials(context, configWithCredentials(Map.of("x-trace-id", "abc"), null));
+        assertTrue(context.isMissingCredentials());
 
         verify(counter, times(1)).increment();
     }
@@ -1183,9 +1193,11 @@ public class TransformPersistentTasksExecutorTests extends ESTestCase {
         var auditor = mock(TransformAuditor.class);
         var counter = mock(LongCounter.class);
         var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var context = newContext();
         var executor = missingCredentialsExecutor(false, true, auditor, meter);
 
-        executor.maybeReportMissingCredentials(configWithCredentials(null, null));
+        executor.maybeReportMissingCredentials(context, configWithCredentials(null, null));
+        assertFalse(context.isMissingCredentials());
 
         verify(counter, never()).increment();
     }
@@ -1194,9 +1206,23 @@ public class TransformPersistentTasksExecutorTests extends ESTestCase {
         var auditor = mock(TransformAuditor.class);
         var counter = mock(LongCounter.class);
         var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var context = newContext();
         var executor = missingCredentialsExecutor(true, true, auditor, meter);
 
-        executor.maybeReportMissingCredentials(configWithCredentials(null, "cred-1"));
+        executor.maybeReportMissingCredentials(context, configWithCredentials(null, "cred-1"));
+        assertFalse(context.isMissingCredentials());
+
+        verify(counter, never()).increment();
+    }
+
+    public void testSecurityHeaderPresentReportsNothing() {
+        var context = newContext();
+        var counter = mock(LongCounter.class);
+        var meter = new TransformMeterRegistry(mock(LongCounter.class), counter);
+        var executor = missingCredentialsExecutor(true, true, mock(TransformAuditor.class), meter);
+
+        executor.maybeReportMissingCredentials(context, configWithCredentials(Map.of("_xpack_security_authentication", "auth"), null));
+        assertFalse(context.isMissingCredentials());
 
         verify(counter, never()).increment();
     }

@@ -27,5 +27,13 @@ public class TransformDeprecations {
 
     public static final String MAX_PAGE_SEARCH_SIZE_BREAKING_CHANGES_URL = "https://ela.st/es-deprecation-7-transform-max-page-search-size";
 
+    public static final String UPDATE_TRANSFORM_URL =
+        "https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-transform-update-transform";
+
+    public static final String ACTION_STORE_TRANSFORM_CREDENTIALS =
+        "This transform has no stored credentials and runs as the internal transform user. Starting in 10.0, transforms without "
+            + "stored credentials will fail to start. Call [/_transform/<id>/_update] as a user with the privileges the transform "
+            + "needs to store that user's credentials.";
+
     private TransformDeprecations() {}
 }

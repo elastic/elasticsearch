@@ -18,6 +18,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
@@ -59,6 +60,8 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
 
     private static final String FEATURE_COUNTS = "feature_counts";
 
+    static final String MISSING_CREDENTIALS = "missing_credentials";
+
     /**
      * Features we want to measure the usage of.
      *
@@ -72,6 +75,7 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
 
     private final Client client;
     private final ProjectResolver projectResolver;
+    private final TransformNode transformNode;
 
     @Inject
     public TransformUsageTransportAction(
@@ -80,11 +84,13 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
         ThreadPool threadPool,
         ActionFilters actionFilters,
         Client client,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        TransformServices transformServices
     ) {
         super(XPackUsageFeatureAction.TRANSFORM.name(), transportService, clusterService, threadPool, actionFilters);
         this.client = client;
         this.projectResolver = projectResolver;
+        this.transformNode = transformServices.transformNode();
     }
 
     @Override
@@ -124,7 +130,9 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
                 return;
             }
             transformsCountByState.merge(TransformTaskState.STOPPED.value(), totalTransforms - taskCount, Long::sum);
-            transformsCountByFeature.set(getFeatureCounts(transformCountSuccess.getAggregations()));
+            Map<String, Long> featureCounts = getFeatureCounts(transformCountSuccess.getAggregations());
+            featureCounts.put(MISSING_CREDENTIALS, countMissingCredentials(transformNode.getTransformTasks()));
+            transformsCountByFeature.set(featureCounts);
             TransformInfoTransportAction.getStatisticSummations(client, totalStatsListener);
         }, transformCountFailure -> {
             if (transformCountFailure instanceof ResourceNotFoundException) {
@@ -176,6 +184,17 @@ public class TransformUsageTransportAction extends XPackUsageFeatureTransportAct
      */
     private static Map<String, Long> getFeatureCounts(InternalAggregations aggs) {
         Filters filters = aggs.get(FEATURE_COUNTS);
-        return filters.getBuckets().stream().collect(toMap(Filters.Bucket::getKeyAsString, Filters.Bucket::getDocCount));
+        return filters.getBuckets()
+            .stream()
+            .collect(toMap(Filters.Bucket::getKeyAsString, Filters.Bucket::getDocCount, Long::sum, HashMap::new));
+    }
+
+    /**
+     * Counts the transforms running on this node without stored credentials. Only this node's tasks are visible here, so the
+     * count is a sample of the cluster, depending on which node serves the usage request.
+     */
+    @UpdateForV10(owner = UpdateForV10.Owner.MACHINE_LEARNING) // transforms missing credentials will fail in 10.0, remove this count
+    static long countMissingCredentials(Collection<TransformTask> tasks) {
+        return tasks.stream().filter(task -> task.getContext().isMissingCredentials()).count();
     }
 }

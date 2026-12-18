@@ -13,6 +13,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
+import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -25,6 +26,7 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -108,11 +110,16 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
      * @param plan           {@code null} when the file has no such list of structs, so that no row has elements
      * @param childrenInFile the children that the file has, at whatever type, or all when it has the list in another shape
      * @param nullReasons    why the list, or a child, reads as null although the file has it
+     * @param unconvertible  the children with a declared type that the file's type cannot be converted to, which the error
+     *                       mode of the read decides, as it does for a column outside the list
      */
-    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons) {
+    record Resolved(@Nullable ExpansionPlan plan, Set<String> childrenInFile, List<String> nullReasons, List<Unconvertible> unconvertible) {
         /** Without a list to expand, or in a file that does not have it. */
-        static final Resolved NONE = new Resolved(null, Set.of(), List.of());
+        static final Resolved NONE = new Resolved(null, Set.of(), List.of(), List.of());
     }
+
+    /** A column that the file has at a type that cannot be read as the one that is wanted. */
+    record Unconvertible(String name, DataType inFile, DataType wanted, boolean declared) {}
 
     /** Every column to read. */
     Set<ColumnDescriptor> leaves() {
@@ -142,6 +149,21 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
      * @throws IllegalArgumentException when the file has two columns with the path of one to read, or the element has no columns
      */
     static Resolved resolve(MessageType fileSchema, ExpansionRequest request, String fileLocation) {
+        return resolve(fileSchema, request, fileLocation, Set.of(), Map.of());
+    }
+
+    /**
+     * @param declaredTypes the names of the columns whose type the dataset declares, which may be converted in more ways
+     * @param dateFormats   the date format the dataset declares for a column, by its name
+     */
+    static Resolved resolve(
+        MessageType fileSchema,
+        ExpansionRequest request,
+        String fileLocation,
+        Set<String> declaredTypes,
+        Map<String, String> dateFormats
+    ) {
+        List<Unconvertible> unconvertible = new ArrayList<>();
         List<Step> steps = new ArrayList<>();
         List<Field> fields = new ArrayList<>(request.allChildren().size());
         Set<String> childrenInFile = new HashSet<>();
@@ -193,13 +215,17 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
                 ColumnInfo info = null;
                 if (childPath != null) {
                     childrenInFile.add(child.name());
+                    String pattern = dateFormats.get(child.name());
                     info = resolveField(
                         fileSchema,
                         append(elementPath, childPath),
                         listDepth,
                         elementDepth + childPath.length,
                         child,
-                        nullReasons
+                        declaredTypes.contains(child.name()),
+                        pattern == null ? null : DateFormatter.forPattern(pattern),
+                        nullReasons,
+                        unconvertible
                     );
                 }
                 fields.add(new Field(child.name(), steps.size(), info));
@@ -212,7 +238,9 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             describedDepth = elementDepth;
         }
         if (steps.isEmpty()) {
-            return nullReasons.isEmpty() ? Resolved.NONE : new Resolved(null, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
+            return nullReasons.isEmpty()
+                ? Resolved.NONE
+                : new Resolved(null, Set.copyOf(childrenInFile), List.copyOf(nullReasons), List.of());
         }
         int innermost = steps.size() - 1;
         String[] elementPath = scopePath;
@@ -225,7 +253,7 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
             .orElseGet(() -> countLeaf(fileColumns, elementPath, steps.getLast().column(), fileLocation));
         ExpansionPlan plan = new ExpansionPlan(request.column(), List.copyOf(steps), List.copyOf(fields), reference, List.copyOf(shared));
         checkUnambiguous(fileColumns, plan, fileLocation);
-        return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
+        return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons), List.copyOf(unconvertible));
     }
 
     /**
@@ -370,7 +398,10 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         int listDepth,
         int depth,
         DatasetField requested,
-        List<String> nullReasons
+        boolean declared,
+        @Nullable DateFormatter dateFormatter,
+        List<String> nullReasons,
+        List<Unconvertible> unconvertible
     ) {
         DataType wanted = requested.dataType();
         if (wanted == DataType.UNSUPPORTED || wanted == DataType.NULL) {
@@ -379,11 +410,15 @@ record ExpansionPlan(String column, List<Step> steps, List<Field> fields, Column
         Type type = fileSchema.getType(path);
         boolean value = type.isPrimitive() && fileSchema.getMaxRepetitionLevel(path) == listDepth && depth <= DatasetField.MAX_DEPTH;
         DataType fileType = value ? ParquetFormatReader.convertParquetTypeToEsql(type) : DataType.UNSUPPORTED;
-        if (ParquetFormatReader.plannerTypeCompatibleWithFileDerivedType(wanted, fileType) == false) {
-            nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));
+        if (ParquetFormatReader.readableAs(wanted, fileType, declared) == false) {
+            if (declared) {
+                unconvertible.add(new Unconvertible(requested.name(), fileType, wanted, true));
+            } else {
+                nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(requested.name(), fileType, wanted));
+            }
             return null;
         }
-        return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, null);
+        return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, dateFormatter);
     }
 
     /**

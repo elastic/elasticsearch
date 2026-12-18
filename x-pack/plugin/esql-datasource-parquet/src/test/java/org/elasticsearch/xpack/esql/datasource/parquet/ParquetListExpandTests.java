@@ -427,19 +427,30 @@ public class ParquetListExpandTests extends ESTestCase {
         }
     }
 
-    /** A dropped element is one error among the rows, and a limit is met by rows that were not dropped. */
+    /**
+     * A row of the file that loses an element is one error among the rows of the file, however many elements it loses and
+     * however many batches they are in, and a limit is met by rows that were not dropped.
+     */
     public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
-        List<List<Elem>> rows = Collections.nCopies(10, List.of(new Elem(-1L, "bad"), new Elem(2L, "good")));
+        Elem bad = new Elem(-1L, "bad");
+        Elem good = new Elem(2L, "good");
+        // Every other row loses three of its four elements, which a batch of three does not hold together. The ratio is
+        // checked after each batch, so a row that loses none comes first.
+        List<List<Elem>> rows = IntStream.range(0, 10)
+            .mapToObj(i -> i % 2 == 1 ? List.of(bad, good, bad, bad) : List.of(good, good))
+            .toList();
         byte[] file = write("standard", rows, 2, 10, i -> "c");
         FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
         List<String> columns = List.of("items.s", "items.x");
-        for (ErrorPolicy enough : List.of(new ErrorPolicy(10, false), new ErrorPolicy(Long.MAX_VALUE, 0.5, false))) {
-            assertEquals(10, read(reader, storage(file), contextBuilder(columns, 3).errorPolicy(enough).build()).size());
-        }
-        for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.49, false))) {
-            FormatReadContext context = contextBuilder(columns, 3).errorPolicy(tooFew).build();
-            Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), context));
-            assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+        for (int batchSize : new int[] { 3, 1000 }) {
+            for (ErrorPolicy enough : List.of(new ErrorPolicy(5, false), new ErrorPolicy(Long.MAX_VALUE, 0.5, false))) {
+                assertEquals(15, read(reader, storage(file), contextBuilder(columns, batchSize).errorPolicy(enough).build()).size());
+            }
+            for (ErrorPolicy tooFew : List.of(new ErrorPolicy(4, false), new ErrorPolicy(Long.MAX_VALUE, 0.49, false))) {
+                FormatReadContext context = contextBuilder(columns, batchSize).errorPolicy(tooFew).build();
+                Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), context));
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
+            }
         }
         FormatReadContext limited = contextBuilder(columns, 100).errorPolicy(ErrorPolicy.LENIENT).rowLimit(7).build();
         List<String> seven = read(reader, storage(file), limited);
@@ -634,8 +645,8 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(expected(rows, List.of("id", "items.x"), i -> i % 5 != 2 && (i < 60 || i >= 70)), actual);
     }
 
-    /** Errors and rows are both counted after expanding: one bad row of ten, each with ten elements, is 10 in 100. */
-    public void testErrorBudgetCountsOutputRows() throws IOException {
+    /** Errors and rows are both rows of the file, as without an expansion: one bad row of ten is 1 in 10, whatever it holds. */
+    public void testErrorBudgetCountsRowsOfTheFile() throws IOException {
         List<List<Elem>> rows = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             rows.add(IntStream.range(0, 10).mapToObj(e -> new Elem((long) e, "s")).toList());
@@ -643,15 +654,15 @@ public class ParquetListExpandTests extends ESTestCase {
         byte[] file = write("standard", rows, 20_000, 50, i -> i == 9 ? "bad" : "1");
         // With 3, the bad row goes over four batches.
         for (int batchSize : new int[] { 3, 1000 }) {
-            assertErrorBudgetCountsOutputRows(file, batchSize);
+            assertErrorBudgetCountsRowsOfTheFile(file, batchSize);
         }
     }
 
-    private void assertErrorBudgetCountsOutputRows(byte[] file, int batchSize) throws IOException {
-        for (ErrorPolicy enough : List.of(new ErrorPolicy(10, false), new ErrorPolicy(Long.MAX_VALUE, 0.1, false))) {
+    private void assertErrorBudgetCountsRowsOfTheFile(byte[] file, int batchSize) throws IOException {
+        for (ErrorPolicy enough : List.of(new ErrorPolicy(1, false), new ErrorPolicy(Long.MAX_VALUE, 0.1, false))) {
             assertEquals(90, readWithDeclaredCode(file, batchSize, enough).size());
         }
-        for (ErrorPolicy tooFew : List.of(new ErrorPolicy(9, false), new ErrorPolicy(Long.MAX_VALUE, 0.09, false))) {
+        for (ErrorPolicy tooFew : List.of(new ErrorPolicy(0, false), new ErrorPolicy(Long.MAX_VALUE, 0.09, false))) {
             Exception e = expectThrows(Exception.class, () -> readWithDeclaredCode(file, batchSize, tooFew));
             assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows in ["));
         }
@@ -659,7 +670,7 @@ public class ParquetListExpandTests extends ESTestCase {
 
     /**
      * One batch that drops rows for a filter and rows for a value that cannot be converted, and elements for theirs. A row
-     * counts as an error where it does in a read without the expansion, and then once for each entry it has. That read
+     * counts as an error where it does in a read without the expansion, and once, and so does a row that loses an element. That read
      * converts {@code code} for every row of a batch, so a row whose {@code code} cannot be converted is an error there
      * whether or not the filter rejects it, and whether or not the filter reads {@code code}.
      */
@@ -692,14 +703,14 @@ public class ParquetListExpandTests extends ESTestCase {
         );
         FormatReader expanding = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
         List<String> columns = List.of("id", "items.x", "code");
-        // With 3, a row goes over four batches, and so do the errors of a row that is dropped for one.
+        // With 3, a row goes over four batches, and is one error all the same: the three rows and the one that loses an element.
         for (int batchSize : new int[] { 3, 1000 }) {
-            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onId, policy));
-            assertErrorsExactly(31, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onIdAndCode, policy));
+            assertErrorsExactly(4, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onId, policy));
+            assertErrorsExactly(4, 39, policy -> readWithDeclaredCode(expanding, columns, file, batchSize, onIdAndCode, policy));
         }
     }
 
-    /** A dropped row is one error when its list is null or empty, and one for each entry otherwise, a null element included. */
+    /** A dropped row is one error whatever its list holds: nothing, no element, or a null element and another. */
     public void testErrorsOfDroppedRowsWithoutElements() throws IOException {
         Elem elem = new Elem(1L, "s");
         List<List<Elem>> rows = Arrays.asList(
@@ -712,9 +723,9 @@ public class ParquetListExpandTests extends ESTestCase {
         );
         byte[] file = write("standard", rows, 20_000, 50, i -> i >= 1 && i <= 3 ? "bad" : "1");
         List<String> columns = List.of("id", "items.x", "code");
-        // With 1, the row of two entries is charged over two batches.
+        // With 1, the row of two entries goes over two batches.
         for (int batchSize : new int[] { 1, 1000 }) {
-            assertErrorsExactly(4, 6, policy -> readWithDeclaredCode(reader(X, S), columns, file, batchSize, List.of(idIn(0, 6)), policy));
+            assertErrorsExactly(3, 6, policy -> readWithDeclaredCode(reader(X, S), columns, file, batchSize, List.of(idIn(0, 6)), policy));
         }
     }
 
@@ -778,31 +789,28 @@ public class ParquetListExpandTests extends ESTestCase {
         return drain(filtered.readRange(storage(file), ctx));
     }
 
-    /** The same when the whole file is dropped, because its {@code id} cannot be read as declared. */
-    public void testErrorBudgetOfADroppedFileCountsOutputRows() throws IOException {
+    /** The same when the whole file is dropped, because its {@code id} cannot be read as declared: its ten rows. */
+    public void testErrorBudgetOfADroppedFileCountsItsRows() throws IOException {
         List<List<Elem>> rows = Collections.nCopies(10, Collections.nCopies(10, new Elem(1L, "s")));
         byte[] file = write("standard", rows, 20_000, 4, i -> "c");
         ParquetFormatReader reader = (ParquetFormatReader) reader(X).withDeclaredTypeColumns(Set.of("id"));
         List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true), DatasetField.value("items.x", DataType.LONG, true));
         for (List<String> columns : List.of(List.of("id", "items.x"), List.of("id"))) {
-            for (int maxErrors : new int[] { 99, 100 }) {
+            for (int maxErrors : new int[] { 9, 10 }) {
                 ErrorPolicy policy = new ErrorPolicy(maxErrors, false);
                 RangeReadContext ctx = new RangeReadContext(columns, 7, 0, file.length, query, policy, warnings::add);
-                if (maxErrors == 100) {
+                if (maxErrors == 10) {
                     assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
                 } else {
                     Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
-                    assertThat(ExceptionsHelper.stackTrace(e), containsString("[100]"));
+                    assertThat(ExceptionsHelper.stackTrace(e), containsString("[10]"));
                 }
             }
         }
     }
 
-    /**
-     * Where the element holds only lists, the footer counts their values, which is at least one for each element: a budget
-     * below the 100 elements is exceeded.
-     */
-    public void testDroppedFileWhoseElementsHoldOnlyListsExceedsTheBudget() throws IOException {
+    /** Where the element holds only lists, which no column counts the elements of, the file is still its ten rows. */
+    public void testDroppedFileWhoseElementsHoldOnlyListsCountsItsRows() throws IOException {
         String schema = "message m { optional int32 id; optional group items (LIST) { repeated group list { optional group element { "
             + "optional group tags (LIST) { repeated group list { optional binary element (STRING); } } } } } }";
         byte[] file = writeSchema(schema, 10, 10, (g, i) -> {
@@ -816,9 +824,11 @@ public class ParquetListExpandTests extends ESTestCase {
         });
         ParquetFormatReader reader = (ParquetFormatReader) reader().withDeclaredTypeColumns(Set.of("id"));
         List<DatasetField> query = List.of(DatasetField.value("id", DataType.IP, true));
-        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(99, false), warnings::add);
+        RangeReadContext ctx = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(9, false), warnings::add);
         Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
-        assertThat(ExceptionsHelper.stackTrace(e), containsString("dropped rows"));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("[10] dropped rows"));
+        RangeReadContext enough = new RangeReadContext(List.of("id"), 7, 0, file.length, query, new ErrorPolicy(10, false), warnings::add);
+        assertEquals(List.of(), drain(reader.readRange(storage(file), enough)));
     }
 
     /** A row group that a condition rules out is never read, so its rows are no errors. */
@@ -840,14 +850,14 @@ public class ParquetListExpandTests extends ESTestCase {
             DatasetField.value("flag", DataType.IP, true),
             DatasetField.value("items.x", DataType.LONG, true)
         );
-        for (int maxErrors : new int[] { 39, 40 }) {
+        for (int maxErrors : new int[] { 3, 4 }) {
             ErrorPolicy policy = new ErrorPolicy(maxErrors, false);
             RangeReadContext ctx = new RangeReadContext(List.of("id", "flag", "items.x"), 7, 0, file.length, query, policy, warnings::add);
-            if (maxErrors == 40) {
+            if (maxErrors == 4) {
                 assertEquals(List.of(), drain(reader.readRange(storage(file), ctx)));
             } else {
                 Exception e = expectThrows(Exception.class, () -> drain(reader.readRange(storage(file), ctx)));
-                assertThat(ExceptionsHelper.stackTrace(e), containsString("[40] dropped rows"));
+                assertThat(ExceptionsHelper.stackTrace(e), containsString("[4] dropped rows"));
             }
         }
     }
@@ -1309,27 +1319,73 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(ExpansionRequest.class.getName(), e.getStackTrace()[0].getClassName());
     }
 
-    /** A declared type or date format decides how a top-level column is converted. A child is not converted by one yet. */
-    public void testDeclaredChildIsRefused() throws IOException {
-        byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
-        List<FormatReader> declared = List.of(
-            reader(X).withDeclaredTypeColumns(Set.of("id", "items.x")),
-            reader(X).withDeclaredDateFormats(Map.of("items.x", "yyyy-MM-dd"))
+    /** A declared date format parses a string child as it does a string column, and a bad value follows the error mode. */
+    public void testDeclaredDateFormatOfAChild() throws IOException {
+        List<List<Elem>> rows = List.of(
+            List.of(new Elem(1L, "2026-01-02"), new Elem(2L, "2026-01-03")),
+            List.of(new Elem(3L, "not a date"), new Elem(4L, "2026-01-03")),
+            List.of(new Elem(5L, "2026-01-02"))
         );
-        for (FormatReader reader : declared) {
-            IllegalStateException e = expectThrows(
-                IllegalStateException.class,
-                () -> reader.read(storage(file), context(List.of("id", "items.x"), 4))
+        byte[] file = write("standard", rows, 2, 10, i -> "c");
+        FormatReader reader = reader(X, DatasetField.value("s", DataType.DATETIME, true)).withDeclaredTypeColumns(Set.of("items.s"))
+            .withDeclaredDateFormats(Map.of("items.s", "yyyy-MM-dd"));
+        long second = Instant.parse("2026-01-02T00:00:00Z").toEpochMilli();
+        long third = Instant.parse("2026-01-03T00:00:00Z").toEpochMilli();
+        List<String> columns = List.of("items.x", "items.s");
+        for (int batchSize : new int[] { 1, 1000 }) {
+            assertEquals(
+                List.of("1," + second, "2," + third, "3,null", "4," + third, "5," + second),
+                read(reader, storage(file), contextBuilder(columns, batchSize).errorPolicy(ErrorPolicy.PERMISSIVE).build())
             );
-            assertEquals("a declared type for [items.x] cannot be applied to a read that expands [items]", e.getMessage());
+            assertEquals(
+                List.of("1," + second, "2," + third, "4," + third, "5," + second),
+                read(reader, storage(file), contextBuilder(columns, batchSize).errorPolicy(ErrorPolicy.LENIENT).build())
+            );
+            FormatReadContext strict = contextBuilder(columns, batchSize).errorPolicy(ErrorPolicy.STRICT).build();
+            Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
+            assertThat(ExceptionsHelper.stackTrace(e), containsString("not a date"));
         }
-        // One for a field of the element that is not read changes nothing.
-        FormatReader unread = reader(X).withDeclaredTypeColumns(Set.of("items.s")).withDeclaredDateFormats(Map.of("items.s", "yyyy-MM-dd"));
-        try (CloseableIterator<Page> pages = unread.read(storage(file), context(List.of("id", "items.x"), 4))) {
-            while (pages.hasNext()) {
-                pages.next().releaseBlocks();
-            }
-        }
+        // The value of a child that is not read is not parsed.
+        assertEquals(List.of("1", "2", "3", "4", "5"), read(reader, storage(file), context(List.of("items.x"), 4)));
+    }
+
+    /** A declared type lets a child be narrowed, which an inferred one is not. */
+    public void testDeclaredTypeOfAChildNarrows() throws IOException {
+        List<List<Elem>> rows = List.of(List.of(new Elem(1L, "a"), new Elem(1L << 40, "b")), List.of(new Elem(3L, "c")));
+        byte[] file = write("standard", rows, 2, 10, i -> "c");
+        DatasetField narrow = DatasetField.value("x", DataType.INTEGER, true);
+        FormatReadContext permissive = contextBuilder(List.of("items.x"), 4).errorPolicy(ErrorPolicy.PERMISSIVE).build();
+        assertEquals(List.of("null", "null", "null"), read(reader(narrow), storage(file), permissive));
+        FormatReader declared = reader(narrow).withDeclaredTypeColumns(Set.of("items.x"));
+        assertEquals(List.of("1", "null", "3"), read(declared, storage(file), permissive));
+        FormatReadContext skipping = contextBuilder(List.of("items.x"), 4).errorPolicy(new ErrorPolicy(1, false)).build();
+        assertEquals(List.of("1", "3"), read(declared, storage(file), skipping));
+        // A whole number declared a date is milliseconds, read as they are, and null where nothing declares it.
+        DatasetField date = DatasetField.value("x", DataType.DATETIME, true);
+        assertEquals(List.of("null", "null", "null"), read(reader(date), storage(file), permissive));
+        FormatReader declaredDate = reader(date).withDeclaredTypeColumns(Set.of("items.x"));
+        assertEquals(List.of("1", Long.toString(1L << 40), "3"), read(declaredDate, storage(file), permissive));
+    }
+
+    /** A declared type that the file's type cannot be converted to at all follows the error mode, as for a column. */
+    public void testDeclaredTypeOfAChildThatCannotBeConverted() throws IOException {
+        List<List<Elem>> rows = Collections.nCopies(10, List.of(new Elem(1L, "a"), new Elem(2L, "b")));
+        byte[] file = write("standard", rows, 2, 10, i -> "c");
+        FormatReader reader = reader(DatasetField.value("x", DataType.BOOLEAN, true), S).withDeclaredTypeColumns(Set.of("items.x"));
+        List<String> columns = List.of("items.x", "items.s");
+        FormatReadContext strict = contextBuilder(columns, 4).errorPolicy(ErrorPolicy.STRICT).build();
+        Exception e = expectThrows(Exception.class, () -> read(reader, storage(file), strict));
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("[items.x]"));
+        FormatReadContext permissive = contextBuilder(columns, 4).errorPolicy(ErrorPolicy.PERMISSIVE).build();
+        assertEquals(20, read(reader, storage(file), permissive).size());
+        assertThat(warnings, hasItem(containsString("items.x")));
+        // The file is dropped, and is its ten rows in the budget.
+        assertEquals(List.of(), read(reader, storage(file), contextBuilder(columns, 4).errorPolicy(new ErrorPolicy(10, false)).build()));
+        FormatReadContext tooFew = contextBuilder(columns, 4).errorPolicy(new ErrorPolicy(9, false)).build();
+        Exception dropped = expectThrows(Exception.class, () -> read(reader, storage(file), tooFew));
+        assertThat(ExceptionsHelper.stackTrace(dropped), containsString("[10] dropped rows"));
+        // Not read, it decides nothing.
+        assertEquals(20, read(reader, storage(file), contextBuilder(List.of("items.s"), 4).errorPolicy(ErrorPolicy.STRICT).build()).size());
     }
 
     public void testRefusals() throws IOException {

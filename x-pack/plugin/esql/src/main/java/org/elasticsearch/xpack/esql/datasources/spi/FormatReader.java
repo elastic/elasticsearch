@@ -278,7 +278,8 @@ public interface FormatReader extends Closeable {
      * Rows that carry no element:
      * <ul>
      *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
-     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.
+     *   For another shape the reader may warn that the column reads null.</li>
      * </ul>
      * <p>
      * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as
@@ -289,6 +290,8 @@ public interface FormatReader extends Closeable {
      * <p>
      * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
      * follows the error mode for its element's row. A bad value in another column is handled as without an expansion.
+     * The error budget counts rows of the file, with or without an expansion: a row that is dropped or loses an element
+     * is one error.
      * Damage in the part of the list that is read fails the read in every error mode. A pushed filter reads the other
      * columns only.
      * <p>

@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Strings;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Field;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -28,7 +29,6 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
-import java.util.function.IntPredicate;
 
 /**
  * Reads the children of an expanded list in one row group: one output row per entry of the list. An entry is an element, null
@@ -49,13 +49,18 @@ final class ListExpander implements Releasable {
      * @param children      one block per field of the plan, each with one position per output row
      * @param rows          for each output row, its position among the rows that were kept, or 0 when the batch continues a row
      * @param lastRowGoesOn whether the last kept row may go on in the next batch, so that its other columns are needed again
-     * @param removedEntries how many entries were in rows that were not kept
-     * @param failedElements how many elements of the kept rows were dropped for a value that could not be converted
+     * @param rowsLosingElements how many kept rows had an element dropped for a value that could not be converted
+     * @param lastRowLosesElements whether the last kept row is one of those
      * @param rowsCharge    what {@code rows} is charged to the breaker, released with the batch
      */
-    record Expanded(Block[] children, int[] rows, boolean lastRowGoesOn, int removedEntries, int failedElements, Releasable rowsCharge)
-        implements
-            Releasable {
+    record Expanded(
+        Block[] children,
+        int[] rows,
+        boolean lastRowGoesOn,
+        int rowsLosingElements,
+        boolean lastRowLosesElements,
+        Releasable rowsCharge
+    ) implements Releasable {
         @Override
         public void close() {
             Releasables.close(Releasables.wrap(children), rowsCharge);
@@ -343,6 +348,17 @@ final class ListExpander implements Releasable {
         }
     }
 
+    /**
+     * Whether a child is read at the file's type and converted afterwards: every conversion that can fail on a value. A
+     * column outside the list parses a string as a date while it decodes; a child must not, or it would parse values of
+     * entries that are not kept and of a file whose children do not agree.
+     */
+    private static boolean convertsAfterRead(ColumnInfo info) {
+        DataType inFile = info.fileEsqlType();
+        boolean parsesDates = inFile != null && DataType.isString(inFile) && info.esqlType() == DataType.DATETIME;
+        return parsesDates || ParquetColumnDecoding.needsBlockCast(inFile, info.esqlType(), info.dateFormatter() != null);
+    }
+
     /** Fills {@link #leaves} and {@link #children}, and gives the leaf that drives the batches. */
     private Leaf readLeaves(
         Function<ColumnDescriptor, PageReader> pages,
@@ -357,7 +373,7 @@ final class ListExpander implements Releasable {
             ColumnInfo info = field.info();
             if (info != null) {
                 PageReader leafPages = pages.apply(info.descriptor());
-                boolean mayFail = ParquetColumnDecoding.needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+                boolean mayFail = convertsAfterRead(info);
                 IntConsumer failedPositions = dropsFailed ? failed::set : null;
                 Child child = mayFail
                     ? new ConvertedChild(
@@ -479,27 +495,6 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * How many entries of the batch are in the rows that {@code rows} takes, by their position among the {@link #rows} of the
-     * batch. A batch that continues a row has only entries of that row, which is position 0.
-     */
-    int entriesOfRows(IntPredicate rows) {
-        if (continuesRow) {
-            return rows.test(0) ? entries : 0;
-        }
-        EntryBits starts = reference.pages.rowStarts();
-        int count = 0;
-        int end = 0;
-        for (int row = 0; end < entries; row++) {
-            int start = end;
-            end = starts.nextSet(start + 1, entries);
-            if (rows.test(row)) {
-                count += end - start;
-            }
-        }
-        return count;
-    }
-
-    /**
      * Reads the children of the batch.
      *
      * @param keptRows  ascending positions, among the {@link #rows} of the batch, of the ones to keep. Not read when all or
@@ -534,6 +529,16 @@ final class ListExpander implements Releasable {
             if (continuesRow == false) {
                 lastRowKept = keepsAll || (keptCount > 0 && keptRows[keptCount - 1] == rows - 1);
             }
+            // Counted before the failed elements are taken out, while each still has its row.
+            int rowsLosingElements = 0;
+            int lastLosingRow = -1;
+            for (int entry = failed.nextSetBit(0); entry >= 0; entry = failed.nextSetBit(entry + 1)) {
+                if (rowOf[entry] != lastLosingRow) {
+                    rowsLosingElements++;
+                    lastLosingRow = rowOf[entry];
+                }
+            }
+            boolean lastRowLosesElements = rowsLosingElements > 0 && lastLosingRow == rowOf[kept.count() - 1];
             int length = dropFailedElements(blocks, kept.count(), rowOf, blockFactory);
             for (int slot = 0; slot < blocks.length; slot++) {
                 if (blocks[slot] == null) {
@@ -550,8 +555,8 @@ final class ListExpander implements Releasable {
                 blocks,
                 outputRows,
                 rowMayContinue && lastRowKept,
-                entries - kept.count(),
-                failed.cardinality(),
+                rowsLosingElements,
+                lastRowLosesElements,
                 rowsCharge
             );
             success = true;

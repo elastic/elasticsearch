@@ -93,6 +93,9 @@ public class ElasticsearchMappingsTests extends ESTestCase {
         overridden.add(Result.TYPE.getPreferredName());
         overridden.add(DataCounts.TYPE.getPreferredName());
         overridden.add(CategoryDefinition.TYPE.getPreferredName());
+        // The field collector below ignores nesting, so it also yields the leaf "ingested" of event.ingested. That leaf is
+        // reserved only as event.ingested (see ReservedFieldNames.isValidFieldName); a top-level "ingested" does not clash.
+        overridden.add(Result.INGESTED.getPreferredName());
         overridden.add(ModelSizeStats.RESULT_TYPE_FIELD.getPreferredName());
         overridden.add(ModelSnapshot.TYPE.getPreferredName());
         overridden.add(Quantiles.TYPE.getPreferredName());

@@ -189,7 +189,12 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             return Queries.NO_DOCS_INSTANCE;
         }
         if (ivfQueryConfigResolver.isAutoCalibrate()) {
-            return getAutoRescoreQuery(indexSearcher, topK, mergeK);
+            Query rescoreQuery = getAutoRescoreQuery(indexSearcher, topK, mergeK);
+            if (rescoreQuery != null) {
+                // The rescore query is never profiled, so count its exact comparisons here.
+                vectorOpsCount += topK.scoreDocs.length;
+            }
+            return rescoreQuery;
         }
         return new KnnScoreDocQuery(topK.scoreDocs, reader);
     }

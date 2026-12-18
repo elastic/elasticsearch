@@ -64,7 +64,7 @@ public class AzureOpenAiCompletionRequestTests extends ESTestCase {
         var requestMap = entityAsMap(httpPost.getEntity().getContent());
         assertThat(getContentOfMessageInRequestMap(requestMap), is(input));
         assertThat(requestMap.get("user"), is(user));
-        assertThat(requestMap.get("n"), is(1));
+        assertFalse(requestMap.containsKey("n"));
     }
 
     public void testCreateRequest_WithEntraIdDefined() throws IOException {
@@ -89,7 +89,7 @@ public class AzureOpenAiCompletionRequestTests extends ESTestCase {
         var requestMap = entityAsMap(httpPost.getEntity().getContent());
         assertThat(getContentOfMessageInRequestMap(requestMap), is(input));
         assertThat(requestMap.get("user"), is(user));
-        assertThat(requestMap.get("n"), is(1));
+        assertFalse(requestMap.containsKey("n"));
     }
 
     protected AzureOpenAiCompletionRequest createRequest(

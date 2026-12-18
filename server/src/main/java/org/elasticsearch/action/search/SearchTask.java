@@ -74,7 +74,7 @@ public class SearchTask extends CancellableTask {
     }
 
     /**
-     * The metrics the shards of this search reported so far, which a search that fails has no response to carry.
+     * The metrics the shards reported so far, for a search that fails without a response.
      */
     public final DirectoryMetrics directoryMetricsSoFar() {
         return directoryMetricsSoFar.get();
@@ -87,6 +87,16 @@ public class SearchTask extends CancellableTask {
     /**
      * Is this async search?
      */
+    /**
+     * Whether the caller cancelled the search, rather than the search itself after a shard failure when partial results are not
+     * allowed.
+     */
+    public boolean isCancelledByCaller() {
+        String reason = getReasonCancelled();
+        return isCancelled()
+            && (reason == null || reason.contains(AbstractSearchAsyncAction.INTERNAL_PARTIAL_RESULTS_CANCEL_REASON) == false);
+    }
+
     public boolean isAsync() {
         return false;
     }

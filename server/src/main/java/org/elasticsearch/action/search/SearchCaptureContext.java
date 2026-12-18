@@ -144,6 +144,11 @@ public class SearchCaptureContext extends QueryCaptureContext {
     }
 
     @Override
+    public boolean isCancelled() {
+        return getTask() instanceof SearchTask searchTask ? searchTask.isCancelledByCaller() : super.isCancelled();
+    }
+
+    @Override
     public String[] getIndices() {
         return getIndexNames();
     }

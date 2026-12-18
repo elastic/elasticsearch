@@ -34,6 +34,7 @@ import org.elasticsearch.search.vectors.KnnSearchBuilder;
 import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -80,6 +81,23 @@ public class SearchCaptureContextTests extends AbstractSearchTestCase {
 
     public void testFailedSearchWithoutSearchTaskReportsNoLoad() {
         assertNull(captureContext(new SearchSourceBuilder()).getSearchLoad());
+    }
+
+    public void testCancelledByCaller() {
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        assertFalse(cancelledContext(task).isCancelled());
+        TaskCancelHelper.cancel(task, "channel closed");
+        assertTrue(cancelledContext(task).isCancelled());
+    }
+
+    public void testCancelledAfterShardFailure() {
+        SearchTask task = new SearchTask(1, "test", TransportSearchAction.NAME, () -> "", TaskId.EMPTY_TASK_ID, Map.of());
+        TaskCancelHelper.cancel(task, "Fatal failure during search: " + AbstractSearchAsyncAction.INTERNAL_PARTIAL_RESULTS_CANCEL_REASON);
+        assertFalse(cancelledContext(task).isCancelled());
+    }
+
+    private static SearchCaptureContext cancelledContext(SearchTask task) {
+        return new SearchCaptureContext(task, new NamedWriteableRegistry(List.of()), new SearchRequest(), 1L, new RuntimeException("test"));
     }
 
     /** Asserts the logged query holds the base64 form of the vector and not the numeric array form. */

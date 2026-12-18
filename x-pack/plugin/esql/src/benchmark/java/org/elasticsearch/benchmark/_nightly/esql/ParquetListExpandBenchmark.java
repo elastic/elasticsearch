@@ -194,21 +194,20 @@ public class ParquetListExpandBenchmark {
         String cell = "ParquetListExpandBenchmark[" + String.join("/", layout, Integer.toString(elements), child, pageSize, query) + "]";
         try {
             bench.setup();
-            int actual = bench.read(new ReadMetrics());
-            if (actual != expected) {
-                throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
-            }
+            // The first read has no footer cached, so the content is checked on it.
             // A child that the reader cannot resolve reads as null, with the right number of rows.
             // And the repeated column, which a row count does not show: where every row is read, each output row has the name of its
             // file row. With a filter or a limit the names are not read.
             boolean readsNames = query.equals("all");
             int row = 0;
+            int actual = 0;
             BytesRef scratch = new BytesRef();
             try (CloseableIterator<Page> pages = bench.pages()) {
                 while (pages.hasNext()) {
                     Page page = pages.next();
                     try {
                         int rows = page.getPositionCount();
+                        actual += rows;
                         if (rows > 0 && page.getBlock(2).mayHaveNulls()) {
                             throw new AssertionError(cell + " read a null child");
                         }
@@ -224,6 +223,14 @@ public class ParquetListExpandBenchmark {
                         page.releaseBlocks();
                     }
                 }
+            }
+            if (actual != expected) {
+                throw new AssertionError(cell + " read " + actual + " rows, expected " + expected);
+            }
+            // And a read that finds the footer cached, which is what the benchmark measures.
+            int warm = bench.read(new ReadMetrics());
+            if (warm != expected) {
+                throw new AssertionError(cell + " read " + warm + " rows, expected " + expected);
             }
         } catch (IOException e) {
             throw new AssertionError(cell + " failed", e);

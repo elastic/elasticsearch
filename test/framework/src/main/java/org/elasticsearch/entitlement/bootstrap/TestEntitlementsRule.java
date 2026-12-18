@@ -28,7 +28,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 
 import static org.elasticsearch.env.Environment.PATH_DATA_SETTING;
 import static org.elasticsearch.env.Environment.PATH_HOME_SETTING;
@@ -97,7 +96,11 @@ public class TestEntitlementsRule implements TestRule {
 
     /**
      * Temporarily adds node paths based entitlements based on a node's {@code settings} and {@code configPath}
-     * until the returned handle is closed.
+     * until the returned handle is closed. Closing the handle more than once has no further effect.
+     * <p>
+     * Every registered path is resolved again whenever entitlements are recomputed, so handles should be closed once
+     * the node's paths are no longer accessed. Otherwise, the cost of each recomputation grows with every node started
+     * during the test suite.
      * @see PathLookup
      */
     public Closeable addEntitledNodePaths(Settings settings, Path configPath) {
@@ -109,9 +112,15 @@ public class TestEntitlementsRule implements TestRule {
         while (unwrappedConfigPath instanceof FilterPath fPath) {
             unwrappedConfigPath = fPath.getDelegate();
         }
-        EntitledNodePaths entitledNodePaths = new EntitledNodePaths(settings, unwrappedConfigPath, this::removeEntitledNodePaths);
+        EntitledNodePaths entitledNodePaths = new EntitledNodePaths(settings, unwrappedConfigPath);
         addEntitledNodePaths(entitledNodePaths);
-        return entitledNodePaths;
+        AtomicBoolean removed = new AtomicBoolean();
+        return () -> {
+            // paths can be registered more than once (e.g. a config dir shared by nodes), so only ever remove our own entries once
+            if (removed.compareAndSet(false, true)) {
+                removeEntitledNodePaths(entitledNodePaths);
+            }
+        };
     }
 
     /**
@@ -124,7 +133,7 @@ public class TestEntitlementsRule implements TestRule {
         }
     }
 
-    private record EntitledNodePaths(Settings settings, Path configPath, Consumer<EntitledNodePaths> onClose) implements Closeable {
+    private record EntitledNodePaths(Settings settings, Path configPath) {
         private Path homeDir() {
             return absolutePath(PATH_HOME_SETTING.get(settings));
         }
@@ -152,14 +161,6 @@ public class TestEntitlementsRule implements TestRule {
         @SuppressForbidden(reason = "must be resolved using the default file system, rather then the mocked test file system")
         private static Path absolutePath(String path) {
             return Paths.get(path).toAbsolutePath().normalize();
-        }
-
-        @Override
-        public void close() {
-            // wipePendingDataDirectories in tests requires entitlement delegation to work as this uses server's FileSystemUtils.
-            // until ES-10920 is solved, node grants cannot be removed until the test suite completes unless explicitly removing all node
-            // grants using revokeNodeGrants where feasible.
-            // onClose.accept(this);
         }
 
         @Override

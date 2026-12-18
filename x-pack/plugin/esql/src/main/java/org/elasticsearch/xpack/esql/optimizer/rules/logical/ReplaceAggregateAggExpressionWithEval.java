@@ -79,10 +79,13 @@ public class ReplaceAggregateAggExpressionWithEval extends OptimizerRules.Optimi
                 aliasesBuilder.put(a.toAttribute(), a.child());
             }
         };
-        AttributeSet childAttributes = aggregate.child().outputSet();
+        // Not only the child's output: a plan below it may have consumed the attribute, as MV_EXPAND does with the column it expands.
+        AttributeSet.Builder inputAttributesBuilder = AttributeSet.builder();
+        aggregate.child().forEachDown(p -> inputAttributesBuilder.addAll(p.outputSet()));
+        AttributeSet inputAttributes = inputAttributesBuilder.build();
         aggregate.forEachExpression(Alias.class, a -> {
             // An output alias that reuses an input attribute's id says nothing about the input values the aggregate functions read.
-            if (childAttributes.contains(a.toAttribute()) == false) {
+            if (inputAttributes.contains(a.toAttribute()) == false) {
                 collectAlias.accept(a);
             }
         });

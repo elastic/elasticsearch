@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
@@ -821,5 +822,83 @@ public class DeduplicateAggsTests extends AbstractLogicalPlanOptimizerTests {
         var rerankScore = as(agg.child(), Rerank.class).scoreAttribute().id();
         assertThat(Expressions.attribute(aliased(aggs.get(0), Max.class).field()).id(), not(rerankScore));
         assertThat(Expressions.attribute(aliased(aggs.get(1), Max.class).field()).id(), is(rerankScore));
+    }
+
+    /**
+     * {@code j} duplicates {@code y}, so {@code MV_EXPAND j} expands {@code y} itself, after copying it. The copy is renamed back
+     * to {@code y} above the expansion, and the second {@code STATS} outputs that rename under the id {@code y} has below it.
+     */
+    public void testStatsOverMvExpandOfDuplicatedAggregate() {
+        var plan = plan("""
+            row a = 1
+            | stats y = count(*), j = count(*)
+            | mv_expand j
+            | stats x = min(y) + 1 by y
+            """);
+
+        var project = as(plan, Project.class);
+        assertThat(Expressions.names(project.projections()), contains("x", "y"));
+        var eval = as(project.child(), Eval.class);
+        var limit = as(eval.child(), Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(aggs, hasSize(2));
+        var y = as(aggs.get(1), Alias.class);
+        assertThat(y.name(), is("y"));
+        assertThat(aliased(aggs.get(0), Min.class).field(), is(y.child()));
+        var mvExpand = as(agg.child(), MvExpand.class);
+        assertThat(mvExpand.target(), is(y.toAttribute()));
+        var copy = as(mvExpand.child(), Eval.class);
+        assertThat(Expressions.attribute(y.child()), is(copy.fields().getFirst().toAttribute()));
+        as(copy.child(), Aggregate.class);
+    }
+
+    public void testDuplicateAggsOverMvExpandOfDuplicatedAggregate() {
+        var plan = plan("""
+            from test
+            | stats y = count(*), j = count(*) by languages
+            | mv_expand j
+            | stats a = min(y), b = min(y), c = max(y) + min(y) by y
+            """);
+
+        var project = as(plan, Project.class);
+        var projections = project.projections();
+        assertThat(Expressions.names(projections), contains("a", "b", "c", "y"));
+        assertThat(Expressions.name(aliased(projections.get(1), ReferenceAttribute.class)), is("a"));
+        var eval = as(project.child(), Eval.class);
+        var limit = as(eval.child(), Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(aggs, hasSize(3));
+        assertThat(Expressions.name(aggs.get(0)), is("a"));
+        var min = aliased(aggs.get(0), Min.class);
+        var max = aliased(aggs.get(1), Max.class);
+        assertThat(max.field(), is(min.field()));
+        var add = aliased(eval.fields().getFirst(), Add.class);
+        assertThat(add.left(), is(aggs.get(1).toAttribute()));
+        assertThat(add.right(), is(aggs.get(0).toAttribute()));
+        as(agg.child(), MvExpand.class);
+    }
+
+    /**
+     * {@code d2} holds one expanded value per row while {@code emp_no} keeps all its values, so {@code MIN(d2)} and
+     * {@code MIN(emp_no)} are different aggregations.
+     */
+    public void testStatsOverMvExpandOfCopiedColumn() {
+        var plan = plan("""
+            from test
+            | eval d2 = emp_no
+            | mv_expand d2
+            | stats a = min(emp_no), b = min(d2) by emp_no
+            """);
+
+        var limit = as(plan, Limit.class);
+        var agg = as(limit.child(), Aggregate.class);
+        var aggs = agg.aggregates();
+        assertThat(Expressions.names(aggs), contains("a", "b", "emp_no"));
+        var mvExpand = as(agg.child(), MvExpand.class);
+        assertThat(aliased(aggs.get(1), Min.class).field(), is(mvExpand.expanded()));
+        var copy = as(mvExpand.child(), Eval.class);
+        assertThat(aliased(aggs.get(0), Min.class).field(), is(copy.fields().getFirst().toAttribute()));
     }
 }

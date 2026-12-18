@@ -5505,6 +5505,12 @@ public class EsqlCapabilities {
          */
         NO_FIELDS_ON_DATA_NODE,
 
+        /**
+         * {@code STATS} over an {@code MV_EXPAND} that copied a column no longer fails with "Potential cycle detected".
+         * See https://github.com/elastic/elasticsearch/issues/170921.
+         */
+        FIX_STATS_AFTER_MV_EXPAND_POTENTIAL_CYCLE,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

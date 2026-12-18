@@ -98,7 +98,10 @@ public class ParquetExpansionContractTests extends ExpansionContractTestCase {
         }
     }
 
-    /** The {@code id} of each row a {@code skip_row} read of {@code id} and {@code items.qty} returns. Its warnings go to {@code warnings}. */
+    /**
+     * The {@code id} of each row a {@code skip_row} read of {@code id} and {@code items.qty} returns. Its warnings go to
+     * {@code warnings}.
+     */
     private List<Long> readIdsSkippingRows(StorageObject file, DatasetField column, int rowLimit, List<String> warnings)
         throws IOException {
         List<String> projection = List.of("id", "items.qty");

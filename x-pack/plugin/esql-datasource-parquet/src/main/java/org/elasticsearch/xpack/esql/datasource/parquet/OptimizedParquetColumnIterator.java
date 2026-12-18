@@ -159,6 +159,17 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     @Nullable
     private final Consumer<String> warningSink;
+    private boolean multiValueWarningEmitted;
+    @Nullable
+    private final Consumer<String> pushedPredicateWarningSink;
+
+    private void emitPushedPredicateWarning(String msg) {
+        if (multiValueWarningEmitted == false && warningSink != null) {
+            multiValueWarningEmitted = true;
+            warningSink.accept(msg);
+        }
+    }
+
     /** The read's error policy; strict ({@code fail_fast}) makes {@link #coercionWarnings()} return {@code null}. */
     private final ErrorPolicy errorPolicy;
     /**
@@ -176,9 +187,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final StorageObject storageObject;
     private final ParquetStorageObjectAdapter adapter;
     private final Set<String> projectedColumnPaths;
-    private final Set<String> listColumnPaths;
+    private final Set<ColumnPath> projectedColumnIndexPaths;
+    private final Set<ColumnPath> listColumnIndexPaths;
     private final Set<String> predicateColumnPaths;
     private final Set<String> projectionOnlyColumnPaths;
+    private final Set<ColumnPath> projectionOnlyColumnIndexPaths;
     private final CircuitBreaker breaker;
     private final RowRanges[] allRowRanges;
     /**
@@ -226,6 +239,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final DynamicThreshold dynamicThreshold;
     private final ColumnDescriptor sortColumnDescriptor;
     private final String sortColumnPath;
+    @Nullable
+    private final ColumnPath sortColumnIndexPath;
     private final PrimitiveType sortColumnPrimitiveType;
     /**
      * How the sort column's raw statistics relate to the DECODED values the threshold bound is published in, or
@@ -570,6 +585,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     ) {
         this.errorPolicy = errorPolicy;
         this.warningSink = warningSink;
+        this.pushedPredicateWarningSink = warningSink != null ? this::emitPushedPredicateWarning : null;
         this.listCorruptionHandler = new ParquetColumnDecoding.ListCorruptionHandler(
             errorPolicy,
             fileLocation,
@@ -604,6 +620,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // under first_file_wins, so the iterator emits nulls instead of decoding it), its on-disk
         // statistics do not reflect the emitted values and must not drive threshold pruning.
         this.sortColumnPath = sortInfo == null ? null : resolvedSortPath;
+        this.sortColumnIndexPath = sortInfo == null ? null : ColumnPath.get(sortColumnDescriptor.getPath());
         this.sortColumnPrimitiveType = sortInfo == null ? null : sortColumnDescriptor.getPrimitiveType();
         DataType sortType = sortInfo == null ? null : sortInfo.esqlType();
         this.sortColumnIsTemporal = sortType == DataType.DATETIME || sortType == DataType.DATE_NANOS;
@@ -661,7 +678,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             && dynamicThreshold == null;
 
         this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
-        this.listColumnPaths = buildListColumnPaths(columnInfos);
+        this.projectedColumnIndexPaths = buildProjectedColumnIndexPaths(columnInfos);
+        this.listColumnIndexPaths = buildListColumnIndexPaths(columnInfos);
         this.emitter = expansionPlan == null
             ? RowEmitter.AS_READ
             : new RowExpansion(
@@ -673,8 +691,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 coercionWarnings(),
                 warningSink
             );
-        // Not listColumnPaths: a child's pages follow row ranges only for a limit's prefix, which checks every projected column.
+        // Not listColumnIndexPaths: a child's pages follow row ranges only for a limit's prefix, which checks every projected column.
         projectedColumnPaths.addAll(emitter.leafPaths());
+        if (expansionPlan != null) {
+            for (ColumnDescriptor leaf : expansionPlan.leaves()) {
+                projectedColumnIndexPaths.add(ColumnPath.get(leaf.getPath()));
+            }
+        }
         // For full-file reads the prefix sum can be derived from the reader's blocks directly.
         // For range-restricted reads the caller must supply file-global offsets — those are the
         // identities the deferred-extraction path expects to look up against the full footer.
@@ -683,6 +706,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             : null;
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
+        this.projectionOnlyColumnIndexPaths = buildColumnIndexPaths(columnInfos, isPredicateColumn, false);
         this.useTwoPhase = emitter.needsEveryPage() == false
             && shouldUseTwoPhase(
                 lateMaterialization,
@@ -1487,7 +1511,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (unfilteredLimit == false) {
             return null;
         }
-        if (hasAllOffsetIndexes(ordinal, projectedColumnPaths) == false) {
+        if (hasAllOffsetIndexes(ordinal, projectedColumnIndexPaths) == false) {
             return null;
         }
         long rgRows = block.getRowCount();
@@ -1510,11 +1534,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return emitter.needsEveryPage() && unfilteredLimit == false;
     }
 
-    private boolean hasAllOffsetIndexes(int ordinal, Set<String> columnPaths) {
+    private boolean hasAllOffsetIndexes(int ordinal, Set<ColumnPath> columnPaths) {
         if (preloadedMetadata == null || columnPaths == null || columnPaths.isEmpty()) {
             return false;
         }
-        for (String path : columnPaths) {
+        for (ColumnPath path : columnPaths) {
             if (preloadedMetadata.getOffsetIndex(ordinal, path) == null) {
                 return false;
             }
@@ -1528,7 +1552,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * column, fall back to full chunks and let the downstream RECHECK filter select rows.
      */
     private boolean canSynchronizeListRows(int ordinal) {
-        return listColumnPaths.isEmpty() || hasAllOffsetIndexes(ordinal, listColumnPaths);
+        return listColumnIndexPaths.isEmpty() || hasAllOffsetIndexes(ordinal, listColumnIndexPaths);
     }
 
     private boolean rowGroupDominatedByThreshold(BlockMetaData block) {
@@ -1557,7 +1581,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private RowRanges thresholdRowRanges(int rowGroupOrdinal, BlockMetaData block) {
-        if (dynamicThreshold == null || sortColumnPath == null || sortColumnPrimitiveType == null) {
+        if (dynamicThreshold == null || sortColumnIndexPath == null || sortColumnPrimitiveType == null) {
             return null;
         }
         // BYTES_REF thresholding is intentionally row-group level only for now: the page-index path
@@ -1568,8 +1592,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         if (dynamicThreshold.elementType() == ElementType.BYTES_REF) {
             return null;
         }
-        ColumnIndex columnIndex = preloadedMetadata.getColumnIndex(rowGroupOrdinal, sortColumnPath);
-        OffsetIndex offsetIndex = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, sortColumnPath);
+        ColumnIndex columnIndex = preloadedMetadata.getColumnIndex(rowGroupOrdinal, sortColumnIndexPath);
+        OffsetIndex offsetIndex = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, sortColumnIndexPath);
         if (columnIndex == null || offsetIndex == null) {
             return null;
         }
@@ -1873,11 +1897,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return paths;
     }
 
-    private static Set<String> buildListColumnPaths(ColumnInfo[] columnInfos) {
-        Set<String> paths = new HashSet<>();
+    private static Set<ColumnPath> buildProjectedColumnIndexPaths(ColumnInfo[] columnInfos) {
+        Set<ColumnPath> paths = new HashSet<>();
+        for (ColumnInfo info : columnInfos) {
+            if (info != null && info.isRowPosition() == false) {
+                paths.add(ColumnPath.get(info.descriptor().getPath()));
+            }
+        }
+        return paths;
+    }
+
+    private static Set<ColumnPath> buildListColumnIndexPaths(ColumnInfo[] columnInfos) {
+        Set<ColumnPath> paths = new HashSet<>();
         for (ColumnInfo info : columnInfos) {
             if (info != null && info.isRowPosition() == false && info.maxRepLevel() > 0) {
-                paths.add(String.join(".", info.descriptor().getPath()));
+                paths.add(ColumnPath.get(info.descriptor().getPath()));
             }
         }
         return paths;
@@ -1894,6 +1928,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && isPredicateColumn[i] == wantPredicate) {
                 paths.add(String.join(".", columnInfos[i].descriptor().getPath()));
+            }
+        }
+        return paths;
+    }
+
+    private static Set<ColumnPath> buildColumnIndexPaths(ColumnInfo[] columnInfos, boolean[] isPredicateColumn, boolean wantPredicate) {
+        Set<ColumnPath> paths = new HashSet<>();
+        for (int i = 0; i < columnInfos.length; i++) {
+            if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && isPredicateColumn[i] == wantPredicate) {
+                paths.add(ColumnPath.get(columnInfos[i].descriptor().getPath()));
             }
         }
         return paths;
@@ -2683,6 +2727,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return twoPhaseRowGroupsWithPageSkipping;
     }
 
+    boolean usesTwoPhaseForTesting() {
+        return useTwoPhase;
+    }
+
+    boolean usesStagedPredicateEvalForTesting() {
+        return stagedPredicateEval;
+    }
+
     private void logIteratorDiagnostics() {
         if (rowsEliminatedByLateMaterialization > 0) {
             logger.debug("Late materialization eliminated [{}] rows in [{}]", rowsEliminatedByLateMaterialization, fileLocation);
@@ -3004,11 +3056,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean canClipExcludeAnyProjectionPage(WordMask globalSurvivors, int cut, int rowsConsumed, long rowGroupRowCount) {
-        if (preloadedMetadata == null || projectionOnlyColumnPaths.isEmpty()) {
+        if (preloadedMetadata == null || projectionOnlyColumnIndexPaths.isEmpty()) {
             return false;
         }
         boolean excludesAny = false;
-        for (String path : projectionOnlyColumnPaths) {
+        for (ColumnPath path : projectionOnlyColumnIndexPaths) {
             OffsetIndex oi = preloadedMetadata.getOffsetIndex(rowGroupOrdinal, path);
             if (oi == null) {
                 continue;
@@ -3143,7 +3195,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 predicateBlockMap.put(attributes.get(col).name(), predicateBlocks[col]);
             }
             WordMask mask = excludeFailedRows(
-                pushedExpressions.evaluateFilter(predicateBlockMap, rowsToRead, survivorMask, dictionaryBitmapsForCurrentRowGroup()),
+                pushedExpressions.evaluateFilter(
+                    predicateBlockMap,
+                    rowsToRead,
+                    survivorMask,
+                    dictionaryBitmapsForCurrentRowGroup(),
+                    pushedPredicateWarningSink
+                ),
                 rowsToRead
             );
             int survivorCount;
@@ -3256,7 +3314,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 stageBlockMap,
                 survivorCount,
                 survivorMask,
-                dictCache
+                dictCache,
+                pushedPredicateWarningSink
             );
             if (stageMask != null) {
                 int nextCount = stageMask.popCount();
@@ -3924,7 +3983,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
-                RowRanges readerRanges = allProjectionPagesPresent(String.join(".", desc.getPath()), survivorRowRanges)
+                RowRanges readerRanges = allProjectionPagesPresent(ColumnPath.get(desc.getPath()), survivorRowRanges)
                     ? null
                     : survivorRowRanges;
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], readerRanges, coercionWarnings(), warningSink);
@@ -3933,7 +3992,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // Sink intentionally not armed: see Javadoc above.
     }
 
-    private boolean allProjectionPagesPresent(String path, @Nullable RowRanges survivorRowRanges) {
+    private boolean allProjectionPagesPresent(ColumnPath path, @Nullable RowRanges survivorRowRanges) {
         if (survivorRowRanges == null || survivorRowRanges.isAll() || preloadedMetadata == null) {
             return true;
         }
@@ -5074,7 +5133,13 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
                 // Phase 2: evaluate filter
                 WordMask mask = excludeFailedRows(
-                    pushedExpressions.evaluateFilter(predicateBlockMap, rowsToRead, survivorMask, dictionaryBitmapsForCurrentRowGroup()),
+                    pushedExpressions.evaluateFilter(
+                        predicateBlockMap,
+                        rowsToRead,
+                        survivorMask,
+                        dictionaryBitmapsForCurrentRowGroup(),
+                        pushedPredicateWarningSink
+                    ),
                     rowsToRead
                 );
 

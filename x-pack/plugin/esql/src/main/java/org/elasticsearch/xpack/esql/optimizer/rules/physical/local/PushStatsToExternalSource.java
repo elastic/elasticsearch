@@ -86,15 +86,15 @@ import java.util.Set;
  * unresolved here; {@link PartitionAggregateFold} runs first and takes the shapes it can answer.
  * <p>
  * Substitution from metadata statistics is skipped when scan-only predicates remain after
- * {@link PushFiltersToSource}. The gate is {@code filterCondition == null} (no remaining
- * {@code FilterExec} to classify — typical of a pure {@link FilterPushdownSupport.Pushability#YES}
- * push), any pushed expression that is not explicitly
- * {@link FilterPushdownSupport.Pushability#RECHECK} (YES conjuncts are dropped from the remainder;
- * {@link FilterPushdownSupport.Pushability#NO} / an un-overridden SPI default gives no coverage
- * guarantee), or any pushed expression absent from {@code rewrite(filterCondition)}. When every
- * pushed expression is RECHECK, covered by the rewritten remainder, and a {@code FilterExec}
- * remains, this rule classifies that filter against split stats — including matching-type
- * comparisons and converted mixed date/numeric leaves (pushed rewritten, remainder original).
+ * {@link PushFiltersToSource}. The gate is opaque {@code pushedFilter} without
+ * {@code pushedExpressions}, any pushed expression that is {@link FilterPushdownSupport.Pushability#NO},
+ * or any {@link FilterPushdownSupport.Pushability#RECHECK} pushed expression absent from
+ * {@code rewrite(filterCondition)} (or when {@code filterCondition == null} with any
+ * {@code RECHECK} push). {@link FilterPushdownSupport.Pushability#YES} pushed expressions are
+ * dropped from {@code FilterExec} by {@link PushFiltersToSource}; when they are absent from
+ * {@code rewrite(filterCondition)}, this rule combines them with {@code filterCondition} via
+ * {@code AND} so {@link SplitFilterClassifier} classifies the full effective filter against split
+ * stats.
  * <p>
  * Note: MIN/MAX pushdown uses values from file metadata. Temporal columns (DATE/TIMESTAMP/INT96)
  * are decoded to ESQL's epoch-millisecond representation at stat-publication time by the format
@@ -114,7 +114,7 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
 
     @Override
     protected PhysicalPlan rule(AggregateExec aggregateExec, LocalPhysicalOptimizerContext ctx) {
-        ExternalSourceAggregatePushdown.ExternalSourceInfo info = ExternalSourceAggregatePushdown.extractExternalSource(
+        ExternalSourceAggregatePushdown.ExternalSourceInfo info = ExternalSourceAggregatePushdown.extractExternalSourceForStats(
             aggregateExec.child()
         );
         if (info == null) {
@@ -174,10 +174,24 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // Row counts describe whole splits before scan-time predicates. Bail unless every pushed
-        // expression is RECHECK and a FilterExec remains to classify; otherwise fold would ignore
-        // scan-only conjuncts.
-        if (hasScanOnlyPushedPredicates(externalExec, filterCondition, formatReader)) {
+        Expression resolvedFilter = filterCondition;
+        if (resolvedFilter != null && aliasReplacedBy.isEmpty() == false) {
+            resolvedFilter = resolvedFilter.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
+        }
+
+        // Computed aliases have no footer statistics, even when they share a name with a source column.
+        // After resolving identity aliases, require every reference in FilterExec to belong to the source
+        // by attribute id. (Extra YES conjuncts from pushedExpressions already belong to the source and
+        // may have been pruned from externalExec.outputSet() when FilterExec was dropped.)
+        if (resolvedFilter != null && externalExec.outputSet().containsAll(resolvedFilter.references()) == false) {
+            return aggregateExec;
+        }
+
+        // Row counts describe whole splits before scan-time predicates. Bail unless every RECHECK
+        // pushed expression is covered by FilterExec (and no NO/opaque predicates exist). Extra YES
+        // conjuncts dropped from FilterExec are combined with FilterExec for classification.
+        List<Expression> extraYesPushed = resolveExtraYesPushedPredicates(externalExec, resolvedFilter, formatReader);
+        if (extraYesPushed == null) {
             logger.info(
                 () -> Strings.format(
                     "PushStatsToExternalSource: skipping stats substitution (source has scan-only pushed predicates)"
@@ -190,15 +204,14 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        Expression filterForClassification = filterCondition;
-        if (filterCondition != null && aliasReplacedBy.isEmpty() == false) {
-            filterForClassification = filterCondition.transformDown(ReferenceAttribute.class, r -> aliasReplacedBy.resolve(r, r));
-        }
-
-        // Computed aliases have no footer statistics, even when they share a name with a source column.
-        // After resolving identity aliases, require every reference to belong to the source by attribute id.
-        if (filterForClassification != null && externalExec.outputSet().containsAll(filterForClassification.references()) == false) {
-            return aggregateExec;
+        Expression filterForClassification = resolvedFilter;
+        if (extraYesPushed.isEmpty() == false) {
+            List<Expression> parts = new ArrayList<>(1 + extraYesPushed.size());
+            if (resolvedFilter != null) {
+                parts.add(resolvedFilter);
+            }
+            parts.addAll(extraYesPushed);
+            filterForClassification = Predicates.combineAnd(parts);
         }
 
         // A footer statistic never describes an engine-materialised column (MetadataAttribute or
@@ -368,7 +381,8 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             || mode != AggregatorMode.INITIAL
             || filterCondition != null
             || aggregateExec.groupings().isEmpty() == false
-            || hasScanOnlyPushedPredicates(externalExec, null, formatReader)) {
+            || externalExec.pushedExpressions().isEmpty() == false
+            || externalExec.pushedFilter() != null) {
             return aggregateExec;
         }
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
@@ -439,55 +453,65 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
     }
 
     /**
-     * {@code true} when footer stats must not answer the aggregate because the reader still applies
-     * predicates that {@code filterCondition} does not cover.
+     * Resolves {@link FilterPushdownSupport.Pushability#YES} pushed expressions that were dropped
+     * from {@code FilterExec} and must be combined with {@code filterCondition} for split-stats
+     * classification, or returns {@code null} when footer stats must not answer the aggregate
+     * because the reader still applies scan-only predicates that cannot be classified safely.
      * <ul>
-     *   <li>No push → {@code false}.</li>
-     *   <li>Push with {@code filterCondition == null} (no remaining {@code FilterExec}) → {@code true}.</li>
-     *   <li>Opaque {@code pushedFilter} without {@code pushedExpressions} → {@code true}.</li>
-     *   <li>Any pushed expression is not {@link FilterPushdownSupport.Pushability#RECHECK} →
-     *       {@code true}. Require RECHECK explicitly: YES is dropped from the remainder;
-     *       {@link FilterPushdownSupport.Pushability#NO} or an un-overridden {@code canPush} default
-     *       gives no guarantee that {@code FilterExec} still holds the conjunct.</li>
-     *   <li>Any pushed expression is absent from {@code rewrite(filterCondition)} (after
-     *       {@link Predicates#splitAnd}) → {@code true}. Parquet/ORC keep RECHECK remainders as
-     *       originals while pushing rewritten forms; rewriting the remainder must recover each
-     *       pushed conjunct. Opaque {@code pushedFilter} is not inspected when expressions are
-     *       present — it is assumed to be the translation of that list.</li>
-     *   <li>Every pushed expression is RECHECK, covered by the rewritten remainder, and
-     *       {@code FilterExec} remains → {@code false}.</li>
+     *   <li>No push → empty list.</li>
+     *   <li>Opaque {@code pushedFilter} without {@code pushedExpressions} → {@code null}.</li>
+     *   <li>Any pushed expression with {@link FilterPushdownSupport.Pushability#NO} →
+     *       {@code null}.</li>
+     *   <li>Any {@link FilterPushdownSupport.Pushability#RECHECK} pushed expression absent from
+     *       {@code rewrite(filterCondition)} (including when {@code filterCondition == null}) →
+     *       {@code null}.</li>
+     *   <li>{@link FilterPushdownSupport.Pushability#YES} pushed expressions not already covered
+     *       by {@code rewrite(filterCondition)} (e.g. {@code castConjuncts} stay in
+     *       {@code FilterExec}) → returned to be AND-ed into the classification filter.</li>
      * </ul>
      */
-    static boolean hasScanOnlyPushedPredicates(ExternalSourceExec externalExec, Expression filterCondition, FormatReader formatReader) {
+    static List<Expression> resolveExtraYesPushedPredicates(
+        ExternalSourceExec externalExec,
+        Expression filterCondition,
+        FormatReader formatReader
+    ) {
         boolean hasPushedExpressions = externalExec.pushedExpressions().isEmpty() == false;
         boolean hasPushedFilter = externalExec.pushedFilter() != null;
         if (hasPushedExpressions == false && hasPushedFilter == false) {
-            return false;
-        }
-        if (filterCondition == null) {
-            return true;
+            return List.of();
         }
         if (hasPushedExpressions == false) {
-            // Opaque pushedFilter alone: cannot prove RECHECK coverage.
-            return true;
+            // Opaque pushedFilter alone: cannot prove coverage.
+            return null;
         }
-        FilterPushdownSupport support = formatReader.filterPushdownSupport();
+        FilterPushdownSupport baseSupport = formatReader.filterPushdownSupport();
+        FilterPushdownSupport support = baseSupport != null
+            ? baseSupport.withMultivaluedColumns(externalExec.multivaluedColumnNames())
+            : null;
         if (support == null) {
-            return true;
+            return null;
         }
         // Rewrite once: mixed originals in FilterExec become the column-typed forms stored in pushedExpressions.
-        List<Expression> coveredByFilter = Predicates.splitAnd(PushdownLiteralConversion.rewrite(filterCondition));
+        List<Expression> coveredByFilter = filterCondition == null
+            ? List.of()
+            : Predicates.splitAnd(PushdownLiteralConversion.rewrite(filterCondition));
+        List<Expression> extraYes = new ArrayList<>();
         for (Expression pushed : externalExec.pushedExpressions()) {
-            // Require RECHECK explicitly. NO or an un-overridden default canPush gives no guarantee
-            // that FilterExec still holds the conjunct.
-            if (support.canPush(pushed) != FilterPushdownSupport.Pushability.RECHECK) {
-                return true;
-            }
-            if (coveredByFilter.contains(pushed) == false) {
-                return true;
+            FilterPushdownSupport.Pushability pushability = support.canPush(pushed);
+            if (pushability == FilterPushdownSupport.Pushability.RECHECK) {
+                if (coveredByFilter.contains(pushed) == false) {
+                    return null;
+                }
+            } else if (pushability == FilterPushdownSupport.Pushability.YES) {
+                if (coveredByFilter.contains(pushed) == false) {
+                    extraYes.add(pushed);
+                }
+            } else {
+                // NO or an un-overridden default canPush gives no coverage guarantee.
+                return null;
             }
         }
-        return false;
+        return extraYes;
     }
 
     private static boolean referencesVirtualColumn(Expression expr) {

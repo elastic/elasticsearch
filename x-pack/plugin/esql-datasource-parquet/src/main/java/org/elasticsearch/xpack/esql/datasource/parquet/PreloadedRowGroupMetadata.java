@@ -12,6 +12,7 @@ import org.apache.parquet.format.converter.ParquetMetadataConverter;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.FileMetaData;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
@@ -1226,10 +1227,26 @@ final class PreloadedRowGroupMetadata implements Releasable {
     }
 
     ColumnIndex getColumnIndex(int rowGroupOrdinal, String columnPath) {
+        ColumnIndex exact = columnIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return columnIndexes.get(key(rowGroupOrdinal, ColumnPath.fromDotString(columnPath)));
+    }
+
+    ColumnIndex getColumnIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return columnIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
     OffsetIndex getOffsetIndex(int rowGroupOrdinal, String columnPath) {
+        OffsetIndex exact = offsetIndexes.get(key(rowGroupOrdinal, ColumnPath.get(columnPath)));
+        if (exact != null || columnPath.indexOf('.') < 0 || schema.containsField(columnPath)) {
+            return exact;
+        }
+        return offsetIndexes.get(key(rowGroupOrdinal, ColumnPath.fromDotString(columnPath)));
+    }
+
+    OffsetIndex getOffsetIndex(int rowGroupOrdinal, ColumnPath columnPath) {
         return offsetIndexes.get(key(rowGroupOrdinal, columnPath));
     }
 
@@ -1257,12 +1274,21 @@ final class PreloadedRowGroupMetadata implements Releasable {
         return Collections.unmodifiableNavigableMap(preWarmedChunks);
     }
 
-    private static String key(int rowGroupOrdinal, String columnPath) {
-        return rowGroupOrdinal + ":" + columnPath;
+    static String key(int rowGroupOrdinal, ColumnPath path) {
+        String[] segments = path.toArray();
+        if (segments.length == 1) {
+            return rowGroupOrdinal + ":" + segments[0];
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(rowGroupOrdinal).append('\0');
+        for (String segment : segments) {
+            sb.append(segment.length()).append(':').append(segment);
+        }
+        return sb.toString();
     }
 
     static String key(int rowGroupOrdinal, ColumnChunkMetaData column) {
-        return key(rowGroupOrdinal, column.getPath().toDotString());
+        return key(rowGroupOrdinal, column.getPath());
     }
 
     private static CoalescedRangeReader.CoalescedRangeResult awaitCoalescedRead(

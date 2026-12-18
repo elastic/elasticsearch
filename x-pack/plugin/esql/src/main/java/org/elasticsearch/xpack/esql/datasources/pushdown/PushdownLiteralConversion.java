@@ -48,7 +48,9 @@ import java.util.List;
  * <p>
  * Out-of-range numerics become domain tautologies / contradictions that preserve null
  * semantics (e.g. {@code integer <= 3000000000} → {@code integer <= Integer.MAX_VALUE}),
- * never a truncated int. Mixed {@code mv_*} leaves are left unchanged so two-valued
+ * never a truncated int. Rewrites for scalar comparisons and null-free {@code IN} are
+ * SQL three-valued-logic exact and relied upon by {@code Pushability.YES} pushdown
+ * (dropping {@code FilterExec}). Mixed {@code mv_*} leaves are left unchanged so two-valued
  * null/empty semantics under {@code NOT} stay intact.
  */
 public final class PushdownLiteralConversion {
@@ -138,6 +140,44 @@ public final class PushdownLiteralConversion {
 
     private static Expression rewriteIn(In in, NamedExpression field) {
         DataType columnType = field.dataType();
+        // Preserve In.toEvaluator's common-type domain: when an integral column has any
+        // non-integral numeric (DOUBLE) item in the list, In promotes the column and every list
+        // member to DOUBLE and compares via Double.compare. Rewriting items individually in the
+        // column's integral domain is unsound for negative zero (-0.0 != +0.0 under Double.compare)
+        // and for LONG items with |v| >= 2^53 (e.g. 9007199254740992L matches 9007199254740993L
+        // after double promotion). Decline unsafe mixed-numeric IN rewrites before pruning.
+        if (columnType == DataType.INTEGER || columnType == DataType.LONG) {
+            boolean hasRationalItem = false;
+            for (Expression item : in.list()) {
+                if (item.foldable() == false) {
+                    return in;
+                }
+                DataType itemType = item.dataType();
+                if (itemType.isNumeric() && itemType.isWholeNumber() == false) {
+                    hasRationalItem = true;
+                }
+            }
+            if (hasRationalItem) {
+                for (Expression item : in.list()) {
+                    if (item instanceof Literal lit) {
+                        if (lit.value() instanceof Number n) {
+                            if (item.dataType().isWholeNumber() == false
+                                && Double.doubleToRawLongBits(n.doubleValue()) == Double.doubleToRawLongBits(-0.0d)) {
+                                return in;
+                            }
+                            if (columnType == DataType.LONG && item.dataType().isWholeNumber()) {
+                                long v = n.longValue();
+                                if (v <= -(1L << 53) || v >= (1L << 53)) {
+                                    return in;
+                                }
+                            }
+                        }
+                    } else {
+                        return in;
+                    }
+                }
+            }
+        }
         List<Expression> kept = new ArrayList<>();
         boolean changed = false;
         for (Expression item : in.list()) {
@@ -369,7 +409,12 @@ public final class PushdownLiteralConversion {
     @Nullable
     private static Converted convertIntegralOutOfRangeOrExact(Source source, DataType columnType, long v, long min, long max, BoundOp op) {
         if (v >= min && v <= max) {
-            Number boxed = columnType == DataType.INTEGER ? (int) v : v;
+            Number boxed;
+            if (columnType == DataType.INTEGER) {
+                boxed = (int) v;
+            } else {
+                boxed = v;
+            }
             return Converted.converted(new Literal(source, boxed, columnType), op);
         }
         return outOfRangeIntegral(op, v, min, max);
@@ -396,7 +441,12 @@ public final class PushdownLiteralConversion {
         if (d == Math.rint(d)) {
             long asLong = (long) d;
             if ((double) asLong == d) {
-                Number boxed = columnType == DataType.INTEGER ? (int) asLong : asLong;
+                Number boxed;
+                if (columnType == DataType.INTEGER) {
+                    boxed = (int) asLong;
+                } else {
+                    boxed = asLong;
+                }
                 return Converted.converted(new Literal(source, boxed, columnType), op);
             }
         }

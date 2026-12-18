@@ -342,7 +342,7 @@ final class ColumnChunkPrefetcher {
                 continue;
             }
 
-            OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, path);
+            OffsetIndex oi = metadata.getOffsetIndex(rowGroupOrdinal, col.getPath());
             if (oi == null) {
                 long totalSize = col.getTotalSize();
                 if (totalSize > 0) {

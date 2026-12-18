@@ -127,6 +127,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -1759,7 +1760,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<DatasetField> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema, parsed.exactness());
-        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
+        Set<String> multivaluedColumns = collectMultivaluedColumns(parquetSchema, schema);
+        Map<String, Object> sourceMetadata = SourceStatisticsSerializer.stampMultivaluedColumns(Map.of(), multivaluedColumns);
+        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null, sourceMetadata, null);
     }
 
     /**
@@ -3554,7 +3557,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
                 : convertParquetSchemaToAttributes(parquetSchema);
-            List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
+            List<DatasetField> projectedAttributes = buildProjectedAttributes(
+                projectedColumns,
+                attributes,
+                resolvedAttributes != null && resolvedAttributes.isEmpty() == false ? parquetSchema : null
+            );
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
@@ -4875,6 +4882,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
     }
 
+    @Nullable
+    static OptimizedParquetColumnIterator unwrapOpciForTesting(CloseableIterator<Page> iter) {
+        if (iter instanceof OptimizedParquetColumnIterator opci) {
+            return opci;
+        }
+        if (iter instanceof DeferredWarnProducer deferred) {
+            return deferred.delegate;
+        }
+        return null;
+    }
+
     /** Formatter-free overload for callers with no declared date formats (tests, extractor paths). */
     static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<DatasetField> attributes) {
         return buildColumnInfos(projectedSchema, attributes, Map.of());
@@ -4940,9 +4958,14 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
-    private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
+    private List<DatasetField> buildProjectedAttributes(
+        List<String> projectedColumns,
+        List<DatasetField> fileAttributes,
+        @Nullable MessageType parquetSchemaForFallback
+    ) {
         // Without columns an expanding read still gives rows, so it reads none rather than all.
-        if (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null)) {
+        if ((projectedColumns == null || (projectedColumns.isEmpty() && expansion == null))
+            && (pushedExpressions == null || parquetSchemaForFallback == null)) {
             return fileAttributes;
         }
         Map<String, DatasetField> attributeMap = new HashMap<>();
@@ -4953,26 +4976,47 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             attributeMap.putAll(expansion.children());
         }
         List<DatasetField> result = new ArrayList<>();
-        Set<String> included = new HashSet<>(projectedColumns);
-        for (String columnName : projectedColumns) {
-            DatasetField attr = attributeMap.get(columnName);
-            if (attr == null) {
-                // The deferred-extraction synthetic column has no presence in the file's schema;
-                // the iterator materialises it. We must give it a real {@link DataType#LONG} so
-                // {@link #buildColumnInfos} routes it to {@link ColumnInfo#rowPosition()} instead
-                // of skipping it as an absent column. The row-position column is always materialised
-                // (non-nullable); an absent file column is always null at runtime (nullable).
-                boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
-                DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
-                attr = DatasetField.value(columnName, type, isRowPosition == false);
+        Set<String> included = new HashSet<>();
+        if (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null)) {
+            for (DatasetField attr : fileAttributes) {
+                result.add(attr);
+                included.add(attr.name());
             }
-            result.add(attr);
+        } else {
+            included.addAll(projectedColumns);
+            for (String columnName : projectedColumns) {
+                DatasetField attr = attributeMap.get(columnName);
+                if (attr == null) {
+                    // The deferred-extraction synthetic column has no presence in the file's schema;
+                    // the iterator materialises it. We must give it a real {@link DataType#LONG} so
+                    // {@link #buildColumnInfos} routes it to {@link ColumnInfo#rowPosition()} instead
+                    // of skipping it as an absent column. The row-position column is always materialised
+                    // (non-nullable); an absent file column is always null at runtime (nullable).
+                    boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
+                    DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
+                    attr = DatasetField.value(columnName, type, isRowPosition == false);
+                }
+                result.add(attr);
+            }
         }
         if (pushedExpressions != null) {
-            for (String predCol : pushedExpressions.predicateColumnNames()) {
-                if (included.contains(predCol) == false && attributeMap.containsKey(predCol)) {
-                    result.add(attributeMap.get(predCol));
-                    included.add(predCol);
+            Map<String, DataType> predTypes = pushedExpressions.predicateColumnTypes();
+            for (Map.Entry<String, DataType> entry : predTypes.entrySet()) {
+                String predCol = entry.getKey();
+                if (included.contains(predCol) == false) {
+                    DatasetField attr = attributeMap.get(predCol);
+                    if (attr == null && parquetSchemaForFallback != null) {
+                        // Resolve directly against parquetSchemaForFallback with literal-top-level-wins
+                        // precedence (matching buildProjectedSchema / resolveFieldType) rather than walking
+                        // the whole footer last-wins, and preserve the predicate's planned DataType so a
+                        // widened predicate (e.g. LONG x >= 2147483648L over physical INT32 x) is decoded
+                        // at the predicate's type instead of narrowing back to INT32.
+                        attr = resolveLeafFallbackField(parquetSchemaForFallback, predCol, entry.getValue());
+                    }
+                    if (attr != null) {
+                        result.add(attr);
+                        included.add(predCol);
+                    }
                 }
             }
         }
@@ -5146,7 +5190,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Literal top-level match wins over dotted-path traversal. Returns {@code null}
      * when the name has no match.
      */
+    @Nullable
     private static Type resolveFieldType(MessageType fullSchema, String name) {
+        ResolvedLeafField resolved = resolveLeafField(fullSchema, name);
+        if (resolved != null) {
+            return resolved.field();
+        }
         if (fullSchema.containsField(name)) {
             return fullSchema.getType(name);
         }
@@ -5157,22 +5206,126 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             String topLevel = name.substring(0, dotIdx);
             if (fullSchema.containsField(topLevel)) {
                 Type field = fullSchema.getType(topLevel);
+                boolean matched = true;
                 for (int i = prefixLen; i < segments.length; i++) {
-                    if (field.isPrimitive()) {
-                        return null;
+                    if (isStruct(field) == false) {
+                        matched = false;
+                        break;
                     }
                     GroupType group = field.asGroupType();
                     if (group.containsField(segments[i]) == false) {
-                        return null;
+                        matched = false;
+                        break;
                     }
                     field = group.getType(segments[i]);
                 }
-                return field;
+                if (matched) {
+                    return field;
+                }
             }
             dotIdx = name.indexOf('.', dotIdx + 1);
             prefixLen++;
         }
         return null;
+    }
+
+    private record ResolvedLeafField(Type field, DataType fileDerivedType, boolean nullable, boolean multivalued) {}
+
+    /**
+     * Resolves a dotted or top-level leaf column using the same literal-top-level-wins precedence
+     * as {@link #buildProjectedSchema}, returning {@code null} for absent, non-leaf, or
+     * {@link DataType#UNSUPPORTED} fields.
+     */
+    @Nullable
+    private static ResolvedLeafField resolveLeafField(MessageType fullSchema, String name) {
+        if (fullSchema.containsField(name)) {
+            Type field = fullSchema.getType(name);
+            return leafFieldFromType(field, 1, field.isRepetition(Type.Repetition.REQUIRED) == false, single(field) == false);
+        }
+        String[] segments = name.split("\\.");
+        int dotIdx = name.indexOf('.');
+        int prefixLen = 1;
+        while (dotIdx >= 0) {
+            String topLevel = name.substring(0, dotIdx);
+            if (fullSchema.containsField(topLevel)) {
+                Type field = fullSchema.getType(topLevel);
+                boolean pathAllRequired = field.isRepetition(Type.Repetition.REQUIRED);
+                boolean repeated = single(field) == false;
+                int depth = 1;
+                boolean matched = true;
+                for (int i = prefixLen; i < segments.length; i++) {
+                    if (depth > DatasetField.MAX_DEPTH || isStruct(field) == false) {
+                        matched = false;
+                        break;
+                    }
+                    GroupType group = field.asGroupType();
+                    if (group.containsField(segments[i]) == false) {
+                        matched = false;
+                        break;
+                    }
+                    field = group.getType(segments[i]);
+                    depth++;
+                    pathAllRequired = pathAllRequired && field.isRepetition(Type.Repetition.REQUIRED);
+                    repeated = repeated || single(field) == false;
+                }
+                if (matched) {
+                    return leafFieldFromType(field, depth, pathAllRequired == false, repeated);
+                }
+            }
+            dotIdx = name.indexOf('.', dotIdx + 1);
+            prefixLen++;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static ResolvedLeafField leafFieldFromType(Type field, int depth, boolean nullable, boolean repeated) {
+        if (depth > DatasetField.MAX_DEPTH) {
+            return null;
+        }
+        if (field.isPrimitive()) {
+            DataType fileDerivedType = convertParquetTypeToEsql(field);
+            if (fileDerivedType == DataType.UNSUPPORTED || fileDerivedType == DataType.NULL) {
+                return null;
+            }
+            return new ResolvedLeafField(field, fileDerivedType, nullable, repeated);
+        }
+        GroupType group = field.asGroupType();
+        Type element = listElement(group);
+        if (element != null && element.isPrimitive()) {
+            DataType fileDerivedType = convertGroupTypeToEsql(group);
+            if (fileDerivedType == DataType.UNSUPPORTED || fileDerivedType == DataType.NULL) {
+                return null;
+            }
+            return new ResolvedLeafField(field, fileDerivedType, nullable, true);
+        }
+        return null;
+    }
+
+    @Nullable
+    private static DatasetField resolveLeafFallbackField(MessageType fullSchema, String name, @Nullable DataType preferredType) {
+        ResolvedLeafField resolved = resolveLeafField(fullSchema, name);
+        if (resolved == null) {
+            return null;
+        }
+        DataType effectiveType = (preferredType != null && preferredType != DataType.NULL && preferredType != DataType.UNSUPPORTED)
+            ? preferredType
+            : resolved.fileDerivedType();
+        return DatasetField.value(name, effectiveType, resolved.nullable());
+    }
+
+    private static Set<String> collectMultivaluedColumns(MessageType parquetSchema, List<DatasetField> schema) {
+        Set<String> multivalued = new LinkedHashSet<>();
+        for (DatasetField field : schema) {
+            if (field.dataType() == DataType.UNSUPPORTED || field.dataType() == DataType.NULL) {
+                continue;
+            }
+            ResolvedLeafField resolved = resolveLeafField(parquetSchema, field.name());
+            if (resolved != null && resolved.multivalued()) {
+                multivalued.add(field.name());
+            }
+        }
+        return multivalued;
     }
 
     private static boolean groupContainsPath(GroupType group, List<String> path, int idx) {

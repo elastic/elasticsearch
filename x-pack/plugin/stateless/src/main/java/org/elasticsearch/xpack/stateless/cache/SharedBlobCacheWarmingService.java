@@ -385,8 +385,8 @@ public class SharedBlobCacheWarmingService {
     /**
      * Upper bound on the SIGTERM grace period from shutdown metadata used when computing the shutdown deadline for relocation-source
      * warming timeouts. The effective grace is {@code min(metadata grace, this cap)} so long cluster grace periods do not dominate the
-     * calculation. Defaults to {@link #EXTENDED_SHUTDOWN_PERIOD_CAP} when {@link #OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING} is
-     * enabled, otherwise {@link #REGULAR_SHUTDOWN_PERIOD_CAP}.
+     * calculation. Defaults to {@link #EXTENDED_SHUTDOWN_PERIOD_CAP} when {@link #OFFLINE_WARMING_EXTEND_SHUTDOWN_PERIOD_ENABLED_SETTING}
+     * is enabled, otherwise {@link #REGULAR_SHUTDOWN_PERIOD_CAP}.
      */
     public static final Setting<TimeValue> SEARCH_RECOVERY_WARMING_GRACE_PERIOD_CAP_SETTING = Setting.timeSetting(
         SEARCH_OFFLINE_WARMING_SETTING_PREFIX_NAME + ".recovery_warming_grace_period_cap",

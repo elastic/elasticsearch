@@ -570,11 +570,6 @@ tests:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest
   method: testHeldRequestCacheHitsDoNotKillTheDataNode
   issue: https://github.com/elastic/elasticsearch/issues/170726
-- class: org.elasticsearch.xpack.stateless.cache.SearchShardRecoveryWarmingTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testEarlyEngineOpenNoWaitCleansUpPendingEntry
-  issue: https://github.com/elastic/elasticsearch/issues/170970
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test

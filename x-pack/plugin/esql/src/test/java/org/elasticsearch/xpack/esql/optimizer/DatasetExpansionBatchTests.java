@@ -30,6 +30,7 @@ import java.util.List;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 /**
  * The rule that moves a dataset's expansion into the scan runs alone in its batch, after the pushdowns. Every rule before it
@@ -74,9 +75,9 @@ public class DatasetExpansionBatchTests extends ESTestCase {
             )
         );
 
-        for (RuleExecutor.Batch<PhysicalPlan> batch : batches) {
+        for (RuleExecutor.Batch<PhysicalPlan> batch : batches.subList(0, names.indexOf("Expand in the dataset scan"))) {
             for (Rule<?, PhysicalPlan> rule : batch.rules()) {
-                assertEquals(batch.name(), batch == expansion, rule instanceof PushNestedExpandToExternalSource);
+                assertThat("the move runs in no earlier batch", rule, not(instanceOf(PushNestedExpandToExternalSource.class)));
             }
         }
     }

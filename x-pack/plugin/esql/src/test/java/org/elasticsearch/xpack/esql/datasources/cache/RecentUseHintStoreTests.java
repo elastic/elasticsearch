@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources.cache;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.test.ESTestCase;
@@ -799,6 +800,286 @@ public class RecentUseHintStoreTests extends ESTestCase {
             assertFalse(memOnly.recordUri("s3_ds", "s3://bucket/a.parquet", Map.of("secret_key", "bad"), "parquet"));
             assertEquals(1, memOnly.entries().size());
             assertEquals("mem_ds", memOnly.entries().get(0).dataset());
+        }
+    }
+
+    public void testTransientFlushFailurePreservesDirtyAndRecoversOnClose() throws IOException {
+        AtomicLong clock = new AtomicLong(1_000L);
+
+        // 1. Block hintFile with a directory -> flushAsync fails -> remove blocker -> close() must still flush.
+        Path hintFile = createTempDir().resolve(RecentUseHintStore.DIR_NAME).resolve(RecentUseHintStore.FILE_NAME);
+        Files.createDirectories(hintFile);
+        RecentUseHintStore store = new RecentUseHintStore(hintFile, SECRET_SETTINGS, clock::get, TimeValue.timeValueSeconds(30), null);
+        assertTrue(store.recordDataset("ds_transient", "parquet"));
+        store.flushAsync();
+        assertTrue("blocking directory must still exist after failed write", Files.isDirectory(hintFile));
+
+        IOUtils.rm(hintFile);
+        store.close();
+
+        try (
+            RecentUseHintStore reloaded = new RecentUseHintStore(
+                hintFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, reloaded.entries().size());
+            assertEquals("ds_transient", reloaded.entries().get(0).dataset());
+            assertEquals(1L, reloaded.entries().get(0).hitCount());
+        }
+
+        // 2. Scheduled flush failure preserves dirty=true and schedules a debounced retry.
+        Path retryFile = createTempDir().resolve(RecentUseHintStore.DIR_NAME).resolve(RecentUseHintStore.FILE_NAME);
+        Files.createDirectories(retryFile);
+        List<Runnable> scheduled = new ArrayList<>();
+        RecentUseHintStore retryStore = new RecentUseHintStore(
+            retryFile,
+            SECRET_SETTINGS,
+            clock::get,
+            TimeValue.timeValueSeconds(30),
+            (task, delay) -> {
+                scheduled.add(task);
+                return () -> {};
+            }
+        );
+        assertTrue(retryStore.recordDataset("ds_retry", "orc"));
+        assertEquals(1, scheduled.size());
+        scheduled.get(0).run();
+        assertEquals("failed flush must keep dirty=true and schedule one retry", 2, scheduled.size());
+        IOUtils.rm(retryFile);
+        scheduled.get(1).run();
+        assertTrue("scheduled retry must persist file before close()", Files.isRegularFile(retryFile));
+        assertThat(Files.readString(retryFile, StandardCharsets.UTF_8), containsString("\"ds_retry\""));
+        try (
+            RecentUseHintStore reloadedBeforeClose = new RecentUseHintStore(
+                retryFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, reloadedBeforeClose.entries().size());
+            assertEquals("ds_retry", reloadedBeforeClose.entries().get(0).dataset());
+        }
+        retryStore.close();
+
+        try (
+            RecentUseHintStore reloaded = new RecentUseHintStore(
+                retryFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, reloaded.entries().size());
+            assertEquals("ds_retry", reloaded.entries().get(0).dataset());
+        }
+
+        // 3. POSIX read-only directory failure -> restore permissions -> close() persists without new writes.
+        if (createTempDir().getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Path roDir = createTempDir().resolve("ro-recover");
+            Files.createDirectories(roDir);
+            Path roFile = roDir.resolve(RecentUseHintStore.FILE_NAME);
+            Files.setPosixFilePermissions(roDir, PosixFilePermissions.fromString("r-xr-xr-x"));
+            try {
+                if (Files.isWritable(roDir) == false) {
+                    RecentUseHintStore roStore = new RecentUseHintStore(
+                        roFile,
+                        SECRET_SETTINGS,
+                        clock::get,
+                        TimeValue.timeValueSeconds(30),
+                        null
+                    );
+                    assertTrue(roStore.recordDataset("ds_posix_recover", "parquet"));
+                    roStore.flushAsync();
+                    assertFalse(Files.exists(roFile));
+
+                    Files.setPosixFilePermissions(roDir, PosixFilePermissions.fromString("rwx------"));
+                    roStore.close();
+
+                    try (
+                        RecentUseHintStore reloaded = new RecentUseHintStore(
+                            roFile,
+                            SECRET_SETTINGS,
+                            clock::get,
+                            TimeValue.timeValueSeconds(30),
+                            null
+                        )
+                    ) {
+                        assertEquals(1, reloaded.entries().size());
+                        assertEquals("ds_posix_recover", reloaded.entries().get(0).dataset());
+                    }
+                }
+            } finally {
+                Files.setPosixFilePermissions(roDir, PosixFilePermissions.fromString("rwx------"));
+            }
+        }
+    }
+
+    public void testGlobCharactersAllowedInAdHocUriPathsWhileSecretsRejected() throws IOException {
+        Path hintFile = createTempDir().resolve(RecentUseHintStore.DIR_NAME).resolve(RecentUseHintStore.FILE_NAME);
+        AtomicLong clock = new AtomicLong(1_000L);
+
+        List<String> validGlobs = List.of(
+            "s3://bucket/logs/*.{parquet,csv}",
+            "s3://bucket/2024-0[1-3]/*",
+            "s3://bucket/logs/*.{parquet,csv},s3://bucket/2024-0[1-3]/*.parquet",
+            "https://[::1]:9000/logs/*.{parquet,csv}",
+            "file:///tmp/logs/2024-0[1-3]/*.{parquet,csv}"
+        );
+
+        try (
+            RecentUseHintStore store = new RecentUseHintStore(hintFile, SECRET_SETTINGS, clock::get, TimeValue.timeValueSeconds(30), null)
+        ) {
+            for (String uri : validGlobs) {
+                clock.incrementAndGet();
+                assertTrue("valid glob URI must be accepted: " + uri, store.recordUri(null, uri, Map.of(), null));
+            }
+
+            // Reject query, fragment, userinfo, control chars, authority globs, and secret WITH options on glob URIs.
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv}?sig=SECRET", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/2024-0[1-3]/*#FRAG", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv}%3Fsig=SECRET", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/2024-0[1-3]/*%23FRAG", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://user:PASS@bucket/logs/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://user%40corp:PASS@bucket/2024-0[1-3]/*", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bad{bucket}/logs/*.parquet", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bad[bucket]/logs/*.parquet", Map.of(), null));
+            assertFalse(store.recordUri(null, "\ns3://bucket/logs/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv}\n", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv}\r,s3://bucket/2024-0[1-3]/*.parquet", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv},\ts3://bucket/2024-0[1-3]/*.parquet", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/a\nb/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/a\u0000b/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/a b/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "s3://bucket/logs/*.{parquet,csv}\u007f", Map.of(), null));
+            assertFalse(store.recordUri(null, "logs/*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri(null, "/logs/2024-0[1-3]/*.parquet", Map.of(), null));
+            assertFalse(store.recordUri(null, "*.{parquet,csv}", Map.of(), null));
+            assertFalse(store.recordUri("s3_ds", "s3://bucket/logs/*.{parquet,csv}", Map.of("secret_key", "INLINE_SECRET"), "parquet"));
+        }
+
+        try (
+            RecentUseHintStore reloaded = new RecentUseHintStore(
+                hintFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            List<String> reloadedUris = reloaded.entries().stream().map(RecentUseHintStore.HintEntry::uri).toList();
+            assertEquals(validGlobs.size(), reloadedUris.size());
+            assertTrue(reloadedUris.containsAll(validGlobs));
+        }
+    }
+
+    public void testIntegralNumericOptionsNormalizeToLongAcrossRestart() throws IOException {
+        Path hintFile = createTempDir().resolve(RecentUseHintStore.DIR_NAME).resolve(RecentUseHintStore.FILE_NAME);
+        AtomicLong clock = new AtomicLong(1_000L);
+
+        try (
+            RecentUseHintStore store = new RecentUseHintStore(hintFile, SECRET_SETTINGS, clock::get, TimeValue.timeValueSeconds(30), null)
+        ) {
+            assertTrue(
+                store.recordUri(
+                    "s3_ds",
+                    "s3://bucket/logs/*.parquet",
+                    Map.of(
+                        "max_rows",
+                        100L,
+                        "small_byte",
+                        (byte) 7,
+                        "small_short",
+                        (short) 42,
+                        "small_int",
+                        99,
+                        "ratio",
+                        0.5d,
+                        "flag",
+                        true
+                    ),
+                    "parquet"
+                )
+            );
+            assertEquals(100L, store.entries().get(0).config().get("max_rows"));
+            assertEquals(7L, store.entries().get(0).config().get("small_byte"));
+            assertEquals(42L, store.entries().get(0).config().get("small_short"));
+            assertEquals(99L, store.entries().get(0).config().get("small_int"));
+        }
+
+        // After restart, JSON parses small numbers as Integer; normalization to Long must match live Long options.
+        try (
+            RecentUseHintStore reloaded = new RecentUseHintStore(
+                hintFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, reloaded.entries().size());
+            assertEquals(1L, reloaded.entries().get(0).hitCount());
+            assertEquals(100L, reloaded.entries().get(0).config().get("max_rows"));
+            assertEquals(7L, reloaded.entries().get(0).config().get("small_byte"));
+            assertEquals(42L, reloaded.entries().get(0).config().get("small_short"));
+            assertEquals(99L, reloaded.entries().get(0).config().get("small_int"));
+
+            clock.set(2_000L);
+            assertTrue(
+                reloaded.recordUri(
+                    "s3_ds",
+                    "s3://bucket/logs/*.parquet",
+                    Map.of("max_rows", 100L, "small_byte", 7L, "small_short", 42L, "small_int", 99L, "ratio", 0.5d, "flag", true),
+                    "parquet"
+                )
+            );
+            assertEquals(1, reloaded.entries().size());
+            assertEquals(2L, reloaded.entries().get(0).hitCount());
+
+            clock.set(3_000L);
+            assertTrue(
+                reloaded.recordUri(
+                    "s3_ds",
+                    "s3://bucket/logs/*.parquet",
+                    Map.of(
+                        "max_rows",
+                        100,
+                        "small_byte",
+                        (byte) 7,
+                        "small_short",
+                        (short) 42,
+                        "small_int",
+                        99,
+                        "ratio",
+                        0.5d,
+                        "flag",
+                        true
+                    ),
+                    "parquet"
+                )
+            );
+            assertEquals(1, reloaded.entries().size());
+            assertEquals(3L, reloaded.entries().get(0).hitCount());
+        }
+
+        try (
+            RecentUseHintStore afterSecondRestart = new RecentUseHintStore(
+                hintFile,
+                SECRET_SETTINGS,
+                clock::get,
+                TimeValue.timeValueSeconds(30),
+                null
+            )
+        ) {
+            assertEquals(1, afterSecondRestart.entries().size());
+            assertEquals(3L, afterSecondRestart.entries().get(0).hitCount());
+            assertEquals(3_000L, afterSecondRestart.entries().get(0).lastUsedEpochMs());
         }
     }
 }

@@ -161,10 +161,21 @@ public final class RecentUseHintStore implements Releasable {
     ) {
         public HintEntry {
             Objects.requireNonNull(kind, "kind");
-            config = config == null || config.isEmpty() ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(config));
+            config = normalizeConfig(config);
             if (hitCount < 1) {
                 throw new IllegalArgumentException("hitCount must be >= 1");
             }
+        }
+
+        private static Map<String, Object> normalizeConfig(@Nullable Map<String, Object> raw) {
+            if (raw == null || raw.isEmpty()) {
+                return Map.of();
+            }
+            TreeMap<String, Object> copy = new TreeMap<>();
+            for (Map.Entry<String, Object> e : raw.entrySet()) {
+                copy.put(e.getKey(), normalizeNumericOption(e.getValue()));
+            }
+            return Collections.unmodifiableMap(copy);
         }
 
         HintKey key() {
@@ -460,7 +471,11 @@ public final class RecentUseHintStore implements Releasable {
                     dirty = false;
                     snapshot = snapshotMruLocked();
                 }
-                writeAtomically(snapshot);
+                if (writeAtomically(snapshot) == false) {
+                    synchronized (lock) {
+                        dirty = true;
+                    }
+                }
             }
         } finally {
             synchronized (lock) {
@@ -496,11 +511,15 @@ public final class RecentUseHintStore implements Releasable {
                 dirty = false;
                 snapshot = snapshotMruLocked();
             }
-            writeAtomically(snapshot);
+            if (writeAtomically(snapshot) == false) {
+                synchronized (lock) {
+                    dirty = true;
+                }
+            }
         }
     }
 
-    private void writeAtomically(List<HintEntry> snapshot) {
+    private boolean writeAtomically(List<HintEntry> snapshot) {
         beforeWriteHook.run();
         Path dir = hintFile.getParent();
         Path tmp = hintFile.resolveSibling(TEMP_FILE_NAME);
@@ -516,6 +535,7 @@ public final class RecentUseHintStore implements Releasable {
                 Files.move(tmp, hintFile, StandardCopyOption.REPLACE_EXISTING);
             }
             warnedWrite = false;
+            return true;
         } catch (IOException | RuntimeException e) {
             if (warnedWrite == false) {
                 warnedWrite = true;
@@ -523,6 +543,7 @@ public final class RecentUseHintStore implements Releasable {
             } else {
                 logger.debug("failed to persist recent dataset hints to [{}]", hintFile, e);
             }
+            return false;
         } finally {
             try {
                 Files.deleteIfExists(tmp);
@@ -792,6 +813,12 @@ public final class RecentUseHintStore implements Releasable {
         if (rawUri == null) {
             return null;
         }
+        for (int i = 0; i < rawUri.length(); i++) {
+            char c = rawUri.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return null;
+            }
+        }
         String trimmed = rawUri.trim();
         if (trimmed.isEmpty()) {
             return null;
@@ -833,9 +860,11 @@ public final class RecentUseHintStore implements Releasable {
         if (lowerAuthoritySegment.contains("@") || lowerAuthoritySegment.contains("%40")) {
             return null;
         }
+        String rawPath = pathStart >= 0 ? trimmed.substring(pathStart) : "";
+        String uriForParse = pathStart >= 0 ? trimmed.substring(0, pathStart) + escapeGlobCharsInPath(rawPath) : trimmed;
         final URI parsed;
         try {
-            parsed = URI.create(trimmed);
+            parsed = URI.create(uriForParse);
         } catch (IllegalArgumentException e) {
             return null;
         }
@@ -863,12 +892,40 @@ public final class RecentUseHintStore implements Releasable {
         } else if ("file".equalsIgnoreCase(scheme) == false) {
             return null;
         }
-        String path = parsed.getRawPath() == null ? "" : parsed.getRawPath();
-        String lowerRest = path.toLowerCase(Locale.ROOT);
+        String lowerRest = rawPath.toLowerCase(Locale.ROOT);
         if (lowerRest.contains("%3f") || lowerRest.contains("%23")) {
             return null;
         }
-        return scheme.toLowerCase(Locale.ROOT) + "://" + (authority == null ? "" : authority) + path;
+        return scheme.toLowerCase(Locale.ROOT) + "://" + (authority == null ? "" : authority) + rawPath;
+    }
+
+    /**
+     * Percent-encodes safe glob characters ({@code { } [ ]}) in the path portion only so
+     * {@link URI#create(String)} validates the scheme, authority, and remaining path syntax
+     * without rejecting valid glob patterns like {@code *.{parquet,csv}} or {@code 2024-0[1-3]}.
+     */
+    private static String escapeGlobCharsInPath(String rawPath) {
+        StringBuilder sb = null;
+        for (int i = 0; i < rawPath.length(); i++) {
+            char c = rawPath.charAt(i);
+            String replacement = switch (c) {
+                case '{' -> "%7B";
+                case '}' -> "%7D";
+                case '[' -> "%5B";
+                case ']' -> "%5D";
+                default -> null;
+            };
+            if (replacement != null) {
+                if (sb == null) {
+                    sb = new StringBuilder(rawPath.length() + 8);
+                    sb.append(rawPath, 0, i);
+                }
+                sb.append(replacement);
+            } else if (sb != null) {
+                sb.append(c);
+            }
+        }
+        return sb == null ? rawPath : sb.toString();
     }
 
     private static Set<String> normalizeSecretNames(@Nullable Set<String> raw) {
@@ -928,8 +985,16 @@ public final class RecentUseHintStore implements Releasable {
             } else if (val != null && (val instanceof Boolean) == false && (val instanceof Number) == false) {
                 return null;
             }
-            safe.put(key, val);
+            safe.put(key, normalizeNumericOption(val));
         }
         return Collections.unmodifiableMap(safe);
+    }
+
+    @Nullable
+    private static Object normalizeNumericOption(@Nullable Object val) {
+        if (val instanceof Byte || val instanceof Short || val instanceof Integer || val instanceof Long) {
+            return ((Number) val).longValue();
+        }
+        return val;
     }
 }

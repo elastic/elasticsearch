@@ -2375,10 +2375,10 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         assertNotEquals(ColumnarFormat.NAME, standardFormat.getName());
     }
 
-    public void testColumnarModeThatKeepsNullSlotsKeepsCurrentDocValuesFormat() throws IOException {
+    public void testColumnarIndexBeforeWildcardPayloadKeepsCurrentDocValuesFormat() throws IOException {
         Settings columnarSettings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         MapperService mapperService = createMapperService(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD),
             columnarSettings,
             fieldMapping(b -> b.field("type", "wildcard"))
         );

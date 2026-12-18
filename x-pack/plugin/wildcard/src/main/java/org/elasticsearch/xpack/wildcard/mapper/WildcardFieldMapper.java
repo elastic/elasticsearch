@@ -76,7 +76,6 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.analysis.AnalyzerScope;
 import org.elasticsearch.index.analysis.LowercaseNormalizer;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
-import org.elasticsearch.index.codec.columnar.ColumnarDocValuesFormatSelector;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.plain.StringBinaryIndexFieldData;
@@ -269,6 +268,13 @@ public class WildcardFieldMapper extends FieldMapper {
         final boolean storeIgnoredFieldsInBinaryDocValues;
         final boolean columnarPayloadBinaryDocValues;
 
+        private static boolean usesColumnarPayload(IndexSettings indexSettings) {
+            boolean columnarPayload = indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD);
+            assert columnarPayload == false || ColumnarNullPolicy.dropsNulls(indexSettings) : "a columnar payload holds no null slots";
+            return columnarPayload;
+        }
+
         public Builder(final String name, IndexVersion indexVersionCreated) {
             this(
                 name,
@@ -290,10 +296,8 @@ public class WildcardFieldMapper extends FieldMapper {
                     .getIndexVersionCreated()
                     .onOrAfter(IndexVersions.STORE_IGNORED_WILDCARD_FIELDS_IN_BINARY_DOC_VALUES)
                     && mappingParserContext.getIndexSettings().useTimeSeriesDocValuesFormat(),
-                // The codec stores the column, so the column is written in the payload it reads. An index that keeps null slots
-                // (see ColumnarNullPolicy) keeps its current format.
-                ColumnarDocValuesFormatSelector.useColumnarCodec(mappingParserContext.getIndexSettings())
-                    && ColumnarNullPolicy.dropsNulls(mappingParserContext.getIndexSettings())
+                // The codec stores the column, so the column is written in the payload it reads. Older indices keep their format.
+                usesColumnarPayload(mappingParserContext.getIndexSettings())
             );
         }
 

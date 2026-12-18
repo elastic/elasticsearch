@@ -2008,14 +2008,6 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             return ViewQuerySettings.forView(viewName, context.viewSettings()).unmappedFields();
         }
 
-        /**
-         * Whether this rule still resolves a name in {@code plan} itself, which it does when it has not been at {@code plan} since
-         * the input of {@code plan} resolved.
-         */
-        public static boolean resolves(LogicalPlan plan, AnalyzerContext context) {
-            return new ResolveRefs().rule(plan, context).equals(plan) == false;
-        }
-
         @Override
         protected LogicalPlan rule(LogicalPlan plan, AnalyzerContext context) {
             if (plan.childrenResolved() == false) {

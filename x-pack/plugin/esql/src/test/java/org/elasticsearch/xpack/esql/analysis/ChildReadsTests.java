@@ -17,6 +17,9 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
@@ -58,6 +61,8 @@ import static org.hamcrest.Matchers.not;
  * column comes first, see {@link #testAKeyColumnOfTheIndexComesFirst}.
  */
 public class ChildReadsTests extends ESTestCase {
+
+    private static final List<String> MODES = List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ");
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
     @Override
@@ -196,18 +201,30 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * Nor do they take a child of a map that has another name than in the index. The name is no column and no child there, so
-     * {@code unmapped_fields} decides.
+     * Nor do they take a child of a map that has another name than in the index. The name is a child there, not an unmapped
+     * field, so it is an unknown column in every mode of {@code unmapped_fields}.
      */
     public void testCommandsThatTakeColumnsDoNotTakeAChildOfARenamedMap() {
         for (String command : List.of("KEEP a.host", "DROP a.host", "RENAME a.host AS h", "MV_EXPAND a.host")) {
-            String query = "FROM flat | RENAME attrs AS a | " + command;
-            flat().error(query, containsString("Unknown column [a.host]"));
-            for (String mode : List.of("nullify", "load")) {
-                LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
-                assertThat(mode + ": " + command, reads(plan), empty());
-                assertThat(mode + ": " + command, relationFields(plan, "flat"), hasItem("a.host"));
+            for (String set : MODES) {
+                flat().statementError(set + "FROM flat | RENAME attrs AS a | " + command, containsString("Unknown column [a.host]"));
             }
+        }
+    }
+
+    /**
+     * A renaming sees the renamings before it, also for whether a name is a child: [a] is the map where [a.host] is renamed, so
+     * the name is a child. Before [a] is the map, the name is under no map and {@code unmapped_fields} decides.
+     */
+    public void testRenamingsSeeTheRenamingsBeforeThem() {
+        for (String set : MODES) {
+            flat().statementError(set + "FROM flat | RENAME attrs AS a, a.host AS h", containsString("Unknown column [a.host]"));
+        }
+        flat().error("FROM flat | RENAME a.host AS h, attrs AS a", containsString("Unknown column [a.host]"));
+        for (String mode : List.of("nullify", "load")) {
+            LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME a.host AS h, attrs AS a");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, relationFields(plan, "flat"), hasItem("a.host"));
         }
     }
 
@@ -366,19 +383,68 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * A name in the place of a column is no child, so {@code unmapped_fields} decides, as for any other name that no column has.
+     * A name under a map is a child of it in every place, also where a command takes a column and no child: it is an unknown
+     * column there and never an unmapped field.
      */
-    public void testANameInThePlaceOfAColumnIsUnmapped() {
-        for (String mode : List.of("nullify", "load")) {
-            LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; FROM flat | KEEP attrs.host");
-            assertThat(mode, reads(plan), empty());
-            assertThat(mode, Expressions.names(plan.output()), contains("attrs.host"));
+    public void testAChildInThePlaceOfAColumnIsNotUnmapped() {
+        for (String set : MODES) {
+            flat().statementError(set + "FROM flat | KEEP attrs.host", containsString("Unknown column [attrs.host]"));
         }
     }
 
     /**
-     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side is no column
-     * and no child, so {@code unmapped_fields} decides.
+     * An unmapped name in the same command, or in a command before it, does not make a child an unmapped field as well.
+     */
+    public void testAChildNextToAnUnmappedName() {
+        for (String mode : List.of("nullify", "load")) {
+            for (String query : List.of(
+                "FROM flat | EVAL x = nope, a = attrs, h = a.host",
+                "FROM flat | EVAL x = nope | EVAL a = attrs, h = a.host",
+                "FROM flat | EVAL h = CONCAT(attrs.host, nope)",
+                "FROM flat | WHERE attrs.host == nope",
+                "FROM flat | SORT nope, attrs.host",
+                "FROM flat | STATS v = VALUES(attrs.host) BY g = nope",
+                "FROM flat | STATS c = COUNT(*) BY attrs.host, nope",
+                "FROM flat | STATS c = COUNT(*) WHERE attrs.host == \"x\" BY nope",
+                "FROM flat | INLINE STATS v = VALUES(attrs.host) BY g = nope",
+                "FROM flat | RENAME attrs AS a, nope AS n | EVAL h = a.host",
+                "FROM flat | MV_EXPAND nope | EVAL h = attrs.host",
+                "FROM flat | FORK (WHERE nope IS NULL) (WHERE true) | EVAL h = attrs.host",
+                "FROM plain | EVAL x = nope | LOOKUP JOIN lk ON id | EVAL h = attrs.host",
+                "FROM plain | LOOKUP JOIN lk ON id | STATS v = VALUES(attrs.host) BY g = nope"
+            )) {
+                LogicalPlan plan = flat().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+                assertThat(mode + ": " + query, reads(plan), hasSize(1));
+                for (EsRelation relation : plan.collect(EsRelation.class)) {
+                    assertThat(mode + ": " + query, Expressions.names(relation.output()), not(hasItem(containsString("host"))));
+                }
+            }
+        }
+    }
+
+    /**
+     * What a name is under a name that is not resolved yet is not known, so it may be a child until then.
+     */
+    public void testANameUnderANameThatIsNotResolvedYetMayBeAChild() {
+        UnresolvedAttribute name = new UnresolvedAttribute(Source.EMPTY, "a.host");
+        Attribute map = new ReferenceAttribute(Source.EMPTY, "a", DataType.FLATTENED);
+        Attribute keyword = new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD);
+        assertThat(ChildReads.mayBeChild(name, List.of(map)), equalTo(true));
+        assertThat(ChildReads.mayBeChild(name, List.of(keyword)), equalTo(false));
+        assertThat(ChildReads.mayBeChild(name, List.of()), equalTo(false));
+        assertThat(ChildReads.mayBeChild(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(true));
+        assertThat(ChildReads.mayBeChild(name, List.of(map, new UnresolvedAttribute(Source.EMPTY, "a.host"))), equalTo(true));
+        // A column of that name comes first
+        assertThat(
+            ChildReads.mayBeChild(name, List.of(map, new ReferenceAttribute(Source.EMPTY, "a.host", DataType.KEYWORD))),
+            equalTo(false)
+        );
+        assertThat(ChildReads.mapColumn(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(null));
+    }
+
+    /**
+     * A join does not take a child in its {@code ON}. A name there that is the child of a map of either side is an unknown column
+     * in every mode of {@code unmapped_fields}.
      */
     public void testAJoinDoesNotTakeAChild() {
         for (String query : List.of(
@@ -389,15 +455,8 @@ public class ChildReadsTests extends ESTestCase {
             "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
             "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
         )) {
-            flat().error(query, containsString("Unknown column [attrs.host]"));
-        }
-        for (String mode : List.of("nullify", "load")) {
-            for (String on : List.of("attrs.host", "attrs.host == lname")) {
-                String lookup = on.equals("attrs.host") ? "lk_host" : "lk_name";
-                LogicalPlan plan = flat().statement(
-                    "SET unmapped_fields=\"" + mode + "\"; FROM flat | LOOKUP JOIN " + lookup + " ON " + on
-                );
-                assertThat(mode + ": " + on, reads(plan), empty());
+            for (String set : MODES) {
+                flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
             }
         }
     }

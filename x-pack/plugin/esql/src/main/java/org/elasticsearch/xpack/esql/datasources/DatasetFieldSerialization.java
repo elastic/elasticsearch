@@ -32,32 +32,33 @@ public final class DatasetFieldSerialization {
     private DatasetFieldSerialization() {}
 
     public static void writeTo(StreamOutput out, DatasetField field) throws IOException {
+        out.writeByte(tag(field.kind()));
+        out.writeString(field.name());
+        out.writeBoolean(field.nullable());
         switch (field.kind()) {
-            case VALUE -> {
-                out.writeByte(VALUE);
-                writeNameAndNullability(out, field);
-                field.dataType().writeTo(out);
-            }
+            case VALUE -> field.dataType().writeTo(out);
             case STRUCT -> {
-                out.writeByte(STRUCT);
-                writeNameAndNullability(out, field);
                 out.writeVInt(field.children().size());
                 for (DatasetField child : field.children().values()) {
                     writeTo(out, child);
                 }
             }
-            case LIST -> {
-                out.writeByte(LIST);
-                writeNameAndNullability(out, field);
-                writeTo(out, field.element());
-            }
+            case LIST -> writeTo(out, field.element());
             case MAP -> {
-                out.writeByte(MAP);
-                writeNameAndNullability(out, field);
                 writeTo(out, field.key());
                 writeTo(out, field.value());
             }
         }
+    }
+
+    /** A switch expression, so that a new kind does not compile until it has a tag and is written. */
+    private static byte tag(DatasetField.Kind kind) {
+        return switch (kind) {
+            case VALUE -> VALUE;
+            case STRUCT -> STRUCT;
+            case LIST -> LIST;
+            case MAP -> MAP;
+        };
     }
 
     /** Reads a field written by {@link #writeTo}. A field nested more than {@link DatasetField#MAX_DEPTH} levels is refused. */
@@ -87,10 +88,5 @@ public final class DatasetFieldSerialization {
             case MAP -> DatasetField.map(name, nullable, readFrom(in, depth + 1), readFrom(in, depth + 1));
             default -> throw new IOException("unknown dataset field kind [" + kind + "]");
         };
-    }
-
-    private static void writeNameAndNullability(StreamOutput out, DatasetField field) throws IOException {
-        out.writeString(field.name());
-        out.writeBoolean(field.nullable());
     }
 }

@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.action;
 
 import org.apache.parquet.example.data.Group;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.plugins.Plugin;
@@ -19,12 +20,14 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -32,6 +35,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
@@ -77,33 +81,7 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
     /** Row {@code r} of a file has {@code r % 3} elements; element {@code k} of row {@code id} has {@code qty = id * 10 + k}. */
     public void testOneRowPerElementAcrossFiles() throws Exception {
         Path dir = createTempDir().resolve("across");
-        Files.createDirectories(dir);
-        int files = 6;
-        int rowsPerFile = 10;
-        List<List<Object>> expected = new ArrayList<>();
-        for (int f = 0; f < files; f++) {
-            int base = f * rowsPerFile;
-            writeParquet(
-                dir.resolve("part-" + f + ".parquet"),
-                "message m { required int64 id; " + ITEMS + " }",
-                rowsPerFile,
-                1024,
-                (g, r) -> {
-                    long id = base + r;
-                    g.add("id", id);
-                    addItems(g, id, r % 3);
-                }
-            );
-            for (int r = 0; r < rowsPerFile; r++) {
-                long id = base + r;
-                if (r % 3 == 0) {
-                    expected.add(row(id, null));
-                }
-                for (int k = 0; k < r % 3; k++) {
-                    expected.add(row(id, id * 10 + k));
-                }
-            }
-        }
+        List<List<Object>> expected = writeAcrossFiles(dir);
         String dataset = registerDataset("across", glob(dir), Map.of());
         assertRows("FROM " + dataset + " | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty | LIMIT 1000", expected);
         // The scan, which expands the list, ran on both data nodes, so at least one of them got the plan over the wire
@@ -118,6 +96,82 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
             "FROM " + dataset + " | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | STATS c = COUNT(*)",
             List.of(List.of(expected.stream().filter(r -> r.get(1) != null).count()))
         );
+    }
+
+    /**
+     * {@code FORK}, a subquery and {@code LOOKUP JOIN} over the expansion, with the files read on both data nodes, which get
+     * the expansion in their plans from the coordinator.
+     */
+    public void testOtherCommandsAcrossFiles() throws Exception {
+        Path dir = createTempDir().resolve("other_commands");
+        List<List<Object>> expected = writeAcrossFiles(dir);
+        String dataset = registerDataset("other_commands", glob(dir), Map.of());
+
+        List<List<Object>> forked = new ArrayList<>(expected.stream().map(r -> row(r.get(0), r.get(1), "fork1")).toList());
+        forked.add(row(0L, null, "fork2"));
+        forked.add(row(1L, null, "fork2"));
+        assertRowsReadOnBothNodes(
+            "FROM "
+                + dataset
+                + " | FORK (NESTED_EXPAND items | KEEP id, items.qty) (WHERE id < 2 | KEEP id)"
+                + " | SORT _fork, id, items.qty | KEEP id, items.qty, _fork | LIMIT 1000",
+            forked
+        );
+        assertRowsReadOnBothNodes(
+            "FROM (FROM " + dataset + " | NESTED_EXPAND items | KEEP id, items.qty) | SORT id, items.qty | LIMIT 1000",
+            expected
+        );
+
+        assertAcked(
+            indicesAdmin().prepareCreate("lk")
+                .setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping("id", "type=long", "note", "type=keyword")
+        );
+        prepareIndex("lk").setSource("id", 1L, "note", "one").get();
+        prepareIndex("lk").setSource("id", 13L, "note", "thirteen").get();
+        refresh("lk");
+        Map<Long, String> notes = Map.of(1L, "one", 13L, "thirteen");
+        assertRowsReadOnBothNodes(
+            "FROM "
+                + dataset
+                + " | NESTED_EXPAND items | LOOKUP JOIN lk ON id | SORT id, items.qty | KEEP id, items.qty, note"
+                + " | LIMIT 1000",
+            expected.stream().map(r -> row(r.get(0), r.get(1), notes.get((Long) r.get(0)))).toList()
+        );
+    }
+
+    /** A declared mapping reads the parent column {@code name}, a string in the files, as a number on both data nodes. */
+    public void testDeclaredMappingAcrossFiles() throws Exception {
+        Path dir = createTempDir().resolve("declared");
+        Files.createDirectories(dir);
+        List<List<Object>> expected = new ArrayList<>();
+        for (int f = 0; f < 6; f++) {
+            int base = f * 10;
+            writeParquet(
+                dir.resolve("part-" + f + ".parquet"),
+                "message m { required int64 id; optional binary name (UTF8); " + ITEMS + " }",
+                10,
+                1024,
+                (g, r) -> {
+                    long id = base + r;
+                    g.add("id", id);
+                    g.add("name", String.valueOf(id * 2));
+                    addItems(g, id, 1);
+                }
+            );
+            for (int r = 0; r < 10; r++) {
+                long id = base + r;
+                expected.add(row(id, id * 2, id * 10));
+            }
+        }
+        LinkedHashMap<String, DatasetFieldMapping> declared = new LinkedHashMap<>();
+        declared.put("name", new DatasetFieldMapping("long", null));
+        String dataset = registerNonStrictDataset("declared", glob(dir), declared, Map.of());
+        assertColumns(
+            "FROM " + dataset + " | NESTED_EXPAND items | KEEP id, name, items.qty",
+            List.of("id:LONG", "name:LONG", "items.qty:LONG")
+        );
+        assertRowsReadOnBothNodes("FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, name, items.qty | LIMIT 1000", expected);
     }
 
     /**
@@ -202,9 +256,21 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
             });
         }
         String dataset = registerDataset("empty_first", glob(dir), Map.of());
+        List<List<Object>> all = new ArrayList<>();
+        for (long id = 0; id < 20; id++) {
+            all.add(row(id, null));
+        }
+        for (long id : new long[] { 100, 101, 102, 103, 104, 200, 201, 202, 203, 204 }) {
+            all.add(row(id, id * 10));
+        }
         for (int limit : new int[] { 5, 20, 25, 30, 40 }) {
             List<List<Object>> rows = rows("FROM " + dataset + " | NESTED_EXPAND items | LIMIT " + limit + " | KEEP id, items.qty");
-            assertThat("limit " + limit, rows, hasSize(Math.min(limit, 30)));
+            assertThat("limit " + limit, rows, hasSize(Math.min(limit, all.size())));
+            // Each row at most once, so a limit of all the rows or more returns each of them
+            List<List<Object>> left = new ArrayList<>(all);
+            for (List<Object> row : rows) {
+                assertTrue("limit " + limit + ": " + row + " is not one of the rows left", left.remove(row));
+            }
         }
         List<List<Object>> withQty = rows(
             "FROM " + dataset + " | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | LIMIT 5 | KEEP items.qty"
@@ -322,6 +388,51 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
         String query = "FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, items.sku, items.qty";
         assertColumns(query, List.of("id:LONG", "items.sku:KEYWORD", "items.qty:LONG"));
         assertRows(query, List.of(row(0L, "s0", 0L), row(1L, "s0", 10L), row(10L, "s0", 100L), row(11L, "s0", 110L)));
+    }
+
+    /**
+     * Writes six files of ten rows to {@code dir}: row {@code r} of a file has {@code r % 3} elements, and element {@code k}
+     * of row {@code id} has {@code qty = id * 10 + k}. Returns {@code id} and {@code items.qty} of every element row, sorted.
+     */
+    private static List<List<Object>> writeAcrossFiles(Path dir) throws IOException {
+        Files.createDirectories(dir);
+        int files = 6;
+        int rowsPerFile = 10;
+        List<List<Object>> expected = new ArrayList<>();
+        for (int f = 0; f < files; f++) {
+            int base = f * rowsPerFile;
+            writeParquet(
+                dir.resolve("part-" + f + ".parquet"),
+                "message m { required int64 id; " + ITEMS + " }",
+                rowsPerFile,
+                1024,
+                (g, r) -> {
+                    long id = base + r;
+                    g.add("id", id);
+                    addItems(g, id, r % 3);
+                }
+            );
+            for (int r = 0; r < rowsPerFile; r++) {
+                long id = base + r;
+                if (r % 3 == 0) {
+                    expected.add(row(id, null));
+                }
+                for (int k = 0; k < r % 3; k++) {
+                    expected.add(row(id, id * 10 + k));
+                }
+            }
+        }
+        return expected;
+    }
+
+    /** Asserts the rows of {@code query}, and from its profile that both data nodes read the dataset's files. */
+    private void assertRowsReadOnBothNodes(String query, List<List<Object>> expected) {
+        EsqlQueryRequest request = request(query);
+        request.profile(true);
+        try (var response = run(request, TIMEOUT)) {
+            assertThat(query, getValuesList(response), equalTo(expected));
+            assertThat(query + ": the scan must run on both data nodes", externalScanNodeNames(response).size(), greaterThanOrEqualTo(2));
+        }
     }
 
     private static String itemsWithQty(String type) {

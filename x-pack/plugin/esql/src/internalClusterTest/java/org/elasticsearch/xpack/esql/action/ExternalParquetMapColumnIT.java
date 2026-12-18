@@ -39,6 +39,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -49,9 +51,11 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * End-to-end regression for the Parquet MAP footer-stats crash. A Parquet {@code MAP<K,V>} has two
@@ -201,18 +205,15 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         }
     }
 
-    /** A limit counts element rows. Without a sort any of them will do. */
+    /**
+     * A limit counts element rows. Without a sort any of them will do, but each at most once, so a limit of all the rows or
+     * more returns each of them.
+     */
     public void testNestedExpandThenLimit() throws Exception {
         registerItems();
         List<List<Object>> all = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
         for (int limit : new int[] { 1, 2, 5, 6, 100 }) {
-            try (var response = run(syncEsqlQueryRequest("FROM items | NESTED_EXPAND items | LIMIT " + limit + " | KEEP id, items.qty"))) {
-                List<List<Object>> rows = getValuesList(response);
-                assertThat("limit " + limit, rows, hasSize(Math.min(limit, all.size())));
-                for (List<Object> row : rows) {
-                    assertThat("limit " + limit, all, hasItem(row));
-                }
-            }
+            assertSomeOf("FROM items | NESTED_EXPAND items | LIMIT " + limit + " | KEEP id, items.qty", Math.min(limit, all.size()), all);
         }
     }
 
@@ -406,7 +407,12 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         assertSomeOf(mvExpand + " | LIMIT 3 | KEEP id, items.qty, t", 3, mvExpanded);
 
         List<List<Object>> idAndQty = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
-        assertSomeOf("FROM items | NESTED_EXPAND items | SAMPLE 0.5 | KEEP id, items.qty", -1, idAndQty);
+        // Each run keeps each of the six rows with a chance of a half, so ten runs without a row are a failure, not chance
+        int sampled = 0;
+        for (int run = 0; run < 10 && sampled == 0; run++) {
+            sampled = assertSomeOf("FROM items | NESTED_EXPAND items | SAMPLE 0.5 | KEEP id, items.qty", -1, idAndQty);
+        }
+        assertThat("SAMPLE 0.5 returned no rows in ten runs", sampled, greaterThan(0));
 
         // Too few rows for a change point, so each row is kept with none
         assertColumnsAndRows(
@@ -513,6 +519,119 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         assertColumnsAndRows(
             "FROM items | RENAME id AS j | NESTED_EXPAND items | SORT j, items.qty | KEEP j, items.qty",
             List.of("j:LONG", "items.qty:LONG"),
+            idAndQty
+        );
+    }
+
+    /** {@code DISSECT}, {@code GROK} and {@code URI_PARTS} after the expansion parse an element column on each element row. */
+    public void testParsingCommandsAfterTheExpansion() throws Exception {
+        registerItems();
+        List<String> columns = List.of("id:LONG", "items.qty:LONG", "a:KEYWORD");
+        List<List<Object>> skus = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3), r.get(2))).toList();
+        for (String parse : List.of("DISSECT items.sku \"%{a}\"", "GROK items.sku \"%{WORD:a}\"")) {
+            assertColumnsAndRows(
+                "FROM items | NESTED_EXPAND items | " + parse + " | SORT id, items.qty | KEEP id, items.qty, a",
+                columns,
+                skus
+            );
+        }
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | EVAL u = CONCAT(\"http://h/\", items.sku) | URI_PARTS p = u | SORT id, items.qty"
+                + " | KEEP id, items.qty, p.path",
+            List.of("id:LONG", "items.qty:LONG", "p.path:KEYWORD"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3), r.get(2) == null ? null : "/" + r.get(2))).toList()
+        );
+    }
+
+    /** {@code DISSECT}, {@code GROK} and {@code URI_PARTS} before the expansion parse a parent column, which each element row keeps. */
+    public void testParsingCommandsBeforeTheExpansion() throws Exception {
+        registerItems();
+        List<String> columns = List.of("id:LONG", "a:KEYWORD", "items.qty:LONG");
+        List<List<Object>> names = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(1), r.get(3))).toList();
+        for (String parse : List.of("DISSECT name \"%{a}\"", "GROK name \"%{WORD:a}\"")) {
+            assertColumnsAndRows(
+                "FROM items | " + parse + " | NESTED_EXPAND items | SORT id, items.qty | KEEP id, a, items.qty",
+                columns,
+                names
+            );
+        }
+        assertColumnsAndRows(
+            "FROM items | EVAL u = CONCAT(\"http://h/\", name) | URI_PARTS p = u | NESTED_EXPAND items | SORT id, items.qty"
+                + " | KEEP id, p.path, items.qty",
+            List.of("id:LONG", "p.path:KEYWORD", "items.qty:LONG"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), "/" + r.get(1), r.get(3))).toList()
+        );
+    }
+
+    /**
+     * {@code MIN} and {@code MAX} after the expansion are of element rows, not of the file's statistics, which have no
+     * element column. A group by an element column has a group for each of its values.
+     */
+    public void testStatsAfterTheExpansion() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS mn = MIN(items.qty), mx = MAX(items.qty), top = MAX(id), low = MIN(id)",
+            List.of("mn:LONG", "mx:LONG", "top:LONG", "low:LONG"),
+            List.of(row(1L, 3L, 4L, 1L))
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS c = COUNT(*), q = MAX(items.qty) BY items.sku | SORT items.sku",
+            List.of("c:LONG", "q:LONG", "items.sku:KEYWORD"),
+            List.of(row(1L, 1L, "x"), row(1L, 2L, "y"), row(1L, 3L, "z"), row(3L, null, null))
+        );
+    }
+
+    /** {@code LIMIT 1 BY id} after the expansion keeps one element row of each parent row. */
+    public void testLimitByAfterTheExpansion() throws Exception {
+        registerItems();
+        List<List<Object>> idAndQty = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+        try (var response = run(syncEsqlQueryRequest("FROM items | NESTED_EXPAND items | LIMIT 1 BY id | SORT id | KEEP id, items.qty"))) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.stream().map(r -> r.get(0)).toList(), equalTo(List.of(1L, 2L, 3L, 4L)));
+            for (List<Object> r : rows) {
+                assertThat(idAndQty, hasItem(r));
+            }
+        }
+    }
+
+    /**
+     * File metadata columns with the expansion: each element row has its file's name, and the record reference of its parent
+     * row, so the elements of one row share it and are told from those of another.
+     */
+    public void testFileMetadataWithTheExpansion() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items METADATA _file.name | NESTED_EXPAND items | SORT id, items.qty | KEEP id, _file.name, items.qty",
+            List.of("id:LONG", "_file.name:KEYWORD", "items.qty:LONG"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), "items.parquet", r.get(3))).toList()
+        );
+        Map<Object, Object> parentRefs = new HashMap<>();
+        try (var response = run(syncEsqlQueryRequest("FROM items METADATA _file.record_ref | SORT id | KEEP id, _file.record_ref"))) {
+            for (List<Object> r : getValuesList(response)) {
+                assertThat(r.get(1), notNullValue());
+                parentRefs.put(r.get(0), r.get(1));
+            }
+        }
+        assertThat(new HashSet<>(parentRefs.values()), hasSize(4));
+        assertColumnsAndRows(
+            "FROM items METADATA _file.record_ref | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty, _file.record_ref",
+            List.of("id:LONG", "items.qty:LONG", "_file.record_ref:LONG"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3), parentRefs.get(r.get(0)))).toList()
+        );
+    }
+
+    /** An element column can be renamed and dropped after the expansion like any other column. */
+    public void testRenameAndDropOfAnElementColumnAfterTheExpansion() throws Exception {
+        registerItems();
+        List<List<Object>> idAndQty = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | RENAME items.qty AS q | SORT id, q | KEEP id, q",
+            List.of("id:LONG", "q:LONG"),
+            idAndQty
+        );
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | DROP name, items.sku, items.tags, events | SORT id, items.qty",
+            List.of("id:LONG", "items.qty:LONG"),
             idAndQty
         );
     }
@@ -624,8 +743,11 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         }
         """;
 
-    /** Asserts the query returns {@code size} rows, or at most all of them for {@code -1}, each one of {@code all}. */
-    private void assertSomeOf(String query, int size, List<List<Object>> all) {
+    /**
+     * Asserts the query returns {@code size} rows, or at most all of them for {@code -1}, each one of {@code all} and none
+     * more often than {@code all} has it. Returns the number of rows.
+     */
+    private int assertSomeOf(String query, int size, List<List<Object>> all) {
         try (var response = run(syncEsqlQueryRequest(query))) {
             List<List<Object>> rows = getValuesList(response);
             if (size >= 0) {
@@ -633,9 +755,11 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
             } else {
                 assertThat(query, rows.size(), lessThanOrEqualTo(all.size()));
             }
+            List<List<Object>> left = new ArrayList<>(all);
             for (List<Object> r : rows) {
-                assertThat(query, all, hasItem(r));
+                assertTrue(query + ": " + r + " is not one of the rows left of " + all, left.remove(r));
             }
+            return rows.size();
         }
     }
 

@@ -167,6 +167,10 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         if (scan.rowsAreElements()) {
             return null;
         }
+        // A scan that expands reads no column late
+        if (scan.deferredExtraction()) {
+            return null;
+        }
         Map<String, String> renames = scan.declaredReadSpec().renames();
         DatasetField field = expand.column().field();
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));
@@ -176,7 +180,8 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         }
         // The reader applies pushed filters to file rows, so they cannot read the column to expand or its element fields
         for (Expression pushed : scan.pushedExpressions()) {
-            if (pushed.references().contains(column) || ExpandedColumns.referencesBelow(List.of(inFile), pushed, renames)) {
+            if (pushed.references().contains(column)
+                || pushed.references().stream().anyMatch(a -> ExpandedColumns.isExpandedOrBelow(List.of(inFile), a.name(), renames))) {
                 return null;
             }
         }

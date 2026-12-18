@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -1305,7 +1306,7 @@ public class ExternalSourceAggregatePushdownTests extends ESTestCase {
             statsMetadata(1000L, null, null),
             null
         );
-        ExternalSourceExec expanding = scan.withExpandedColumns(List.of(DatasetExpansionFixtures.ITEMS));
+        ExternalSourceExec expanding = scan.withExpandedColumns(List.of(ExpandedColumnsFixtures.itemsWithQty(DataType.LONG)));
         FilterExec filtered = new FilterExec(Source.EMPTY, scan, greaterThanOf(qty, of(1L)));
         FilterExec filteredExpanding = new FilterExec(Source.EMPTY, expanding, greaterThanOf(qty, of(1L)));
 

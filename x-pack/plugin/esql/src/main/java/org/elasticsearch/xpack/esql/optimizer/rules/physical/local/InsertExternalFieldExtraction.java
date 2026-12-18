@@ -49,7 +49,6 @@ import java.util.Set;
  * Bail-out conditions (rule returns the plan unchanged):
  * <ul>
  *     <li>No {@link ExternalSourceExec} reachable below the TopN through a {@link UnaryExec} spine.</li>
- *     <li>The source reads one row per element of a list ({@link ExternalSourceExec#rowsAreElements}).</li>
  *     <li>{@link #resolveReader(String, ExternalOptimizerContext)} yields no reader for the source's format, or
  *         one that does not implement {@link ColumnExtractorAware}.</li>
  *     <li>The read drops rows on a coercion failure ({@code error_mode: skip_row} over declared column types):
@@ -104,10 +103,6 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
 
         ExternalSourceExec externalSource = findExternalSource(topN.child());
         if (externalSource == null) {
-            return topN;
-        }
-        // A late read finds a row by its file row, and an element row is not one
-        if (externalSource.rowsAreElements()) {
             return topN;
         }
 
@@ -262,10 +257,11 @@ public class InsertExternalFieldExtraction extends PhysicalOptimizerRules.Parame
     static ExternalSourceExec findExternalSource(PhysicalPlan start) {
         PhysicalPlan p = start;
         while (true) {
+            // A scan that expands a column cannot read a column late; its constructor refuses it
             if (p instanceof ExternalSourceExec es) {
-                return es;
+                return es.expandedColumns().isEmpty() ? es : null;
             }
-            // The scan below may still be made to expand the column, and a scan that expands a column reads no column late
+            // The scan below may still be made to expand the column
             if (p instanceof DatasetNestedExpandExec) {
                 return null;
             }

@@ -23,6 +23,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class DatasetNestedExpandExecTests extends ESTestCase {
@@ -41,7 +42,7 @@ public class DatasetNestedExpandExecTests extends ESTestCase {
     /** Filters above it see element rows, so they are no pruning hints for the files. */
     public void testIsNotRowCountPreserving() {
         PhysicalPlan expand = DatasetExpansionFixtures.expandItems(scan(List.of(DatasetExpansionFixtures.itemsColumn())));
-        assertFalse(expand instanceof RowCountPreserving);
+        assertThat(expand, not(instanceOf(RowCountPreserving.class)));
     }
 
     /**

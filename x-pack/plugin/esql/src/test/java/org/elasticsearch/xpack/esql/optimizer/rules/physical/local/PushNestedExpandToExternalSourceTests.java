@@ -21,7 +21,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -100,7 +99,7 @@ import static org.hamcrest.Matchers.startsWith;
  * optimizer, which runs the rule under test after its pushdowns.
  * <p>
  * {@link DatasetExpansionRefusalTests} has the plans the coordinator refuses with a reason. Most of them are also checked
- * here, on a node that gets them anyway: the node refuses each with the coordinator's reason, or leaves the expansion.
+ * here, on a node that gets them anyway: the node refuses each too, in most cases with the coordinator's reason.
  */
 public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -357,7 +356,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         );
-        DatasetNestedExpandExec expand = expandItems(scan);
+        DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(scan);
         PhysicalPlan before = new ProjectExec(Source.EMPTY, new LimitExec(Source.EMPTY, expand, literal(5), null), expand.output());
         PhysicalPlan plan = localOptimizer().localOptimize(before);
 
@@ -365,7 +364,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSourceExec expanding = scan(plan);
         // Every reader emits the row position last, so the element columns come before it
         assertThat(names(expanding.output()), contains("id", FileMetadataColumns.RECORD_REF, "items.qty", "_rowPosition"));
-        assertThat(expanding.expandedColumns(), equalTo(List.of(DatasetExpansionFixtures.ITEMS)));
+        assertThat(expanding.expandedColumns(), equalTo(List.of(ExpandedColumnsFixtures.itemsWithQty(DataType.LONG))));
         assertThat(plan.output(), equalTo(expand.output()));
     }
 
@@ -380,7 +379,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         );
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
         PhysicalPlan once = applyRule(plan);
         assertNotEquals(plan, once);
         assertMoved(once);
@@ -393,7 +392,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
      */
     public void testScanThatAlreadyExpandsIsLeftAlone() {
         ExternalSourceExec scan = scanExpandingTags();
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -402,7 +401,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSourceExec scan = scanExpandingTags();
         List<Attribute> kept = scan.output().stream().filter(a -> a.name().equals("tags.code") == false).toList();
         ProjectExec project = new ProjectExec(Source.EMPTY, scan, kept);
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(project), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(project), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -415,7 +414,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "parquet",
             List.of(
                 new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD),
-                nullable("tags.code", DataType.KEYWORD),
+                new ReferenceAttribute(Source.EMPTY, "tags.code", DataType.KEYWORD),
                 DatasetExpansionFixtures.itemsColumn()
             ),
             Map.of(),
@@ -442,7 +441,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSchema schema = new ExternalSchema(
             List.of(
                 DatasetField.value("id", DataType.KEYWORD, true),
-                DatasetExpansionFixtures.ITEMS,
+                ExpandedColumnsFixtures.itemsWithQty(DataType.LONG),
                 DatasetField.value("items.other", DataType.LONG, true)
             )
         );
@@ -450,7 +449,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         scans.forEach((name, unfiltered) -> {
             Attribute below = new ReferenceAttribute(Source.EMPTY, name, DataType.LONG);
             ExternalSourceExec filtered = unfiltered.withPushedFilterAndExpressions("f", List.of(new IsNotNull(Source.EMPTY, below)));
-            PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(filtered), literal(5), null);
+            PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(filtered), literal(5), null);
             assertSame(name, plan, applyRule(plan));
         });
     }
@@ -466,7 +465,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         ).withPushedFilter("f");
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, expandItems(scan), literal(5), null);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
         assertSame(plan, applyRule(plan));
     }
 
@@ -784,20 +783,6 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
                 ? AggregatePushdownSupport.Pushability.YES
                 : AggregatePushdownSupport.Pushability.NO;
         }
-    }
-
-    /**
-     * {@code NESTED_EXPAND items} above {@code child}, as {@link DatasetExpansionFixtures#expandItems} builds it, but with
-     * {@code items.qty} nullable, as the analyzer makes every element column.
-     */
-    private static DatasetNestedExpandExec expandItems(PhysicalPlan child) {
-        DatasetNestedExpandExec expand = DatasetExpansionFixtures.expandItems(child);
-        Attribute qty = nullable("items.qty", DataType.LONG);
-        return new DatasetNestedExpandExec(expand.source(), expand.child(), expand.column(), List.of(qty), expand.paths());
-    }
-
-    private static ReferenceAttribute nullable(String name, DataType type) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, Nullability.TRUE, null, false);
     }
 
     /** The scan's only column to expand. The rule moves one expansion into a scan. */

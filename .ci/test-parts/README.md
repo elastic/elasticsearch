@@ -4,7 +4,7 @@ Three suites run in parts, one whole project at a time:
 
 | Suite | Part tasks | Assignment | Jobs |
 |---|---|---|---|
-| `check` | `checkPart1..10` | `check.json` | pull request `part-N` jobs, release tests, intake, periodic |
+| `check` | `checkPart1..8` | `check.json` | pull request `part-N` jobs, release tests, intake, periodic |
 | `bwc` | `v<version>#bwcTestPart1..6` | `bwc.json` | pull request `bwc-snapshots` and `later-branch-bwc` |
 | `bc-upgrade` | `bcUpgradeTestPart1..6` | `bc-upgrade.json` | `pr-upgrade` and `bc-upgrade` |
 

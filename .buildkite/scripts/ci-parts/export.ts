@@ -24,7 +24,7 @@ interface Suite {
 
 const SUITES: Record<string, Suite> = {
   // checkPartN on n4-standard-32 agents (16 Gradle workers)
-  check: { jobName: "part-[0-9]+", parts: 10, workers: 13, selection: { testsOnly: false, foldVersions: false } },
+  check: { jobName: "part-[0-9]+", parts: 8, workers: 13, selection: { testsOnly: false, foldVersions: false } },
   // v<version>#bwcTestPartN on n4-standard-16 agents (8 Gradle workers), one job per version and part; Buildkite's
   // "<version> / Part N / bwc-snapshots" is recorded as "<version>_part_N_bwc-snapshots"
   bwc: { jobName: "[0-9.]+_part_[0-9]+_bwc-snapshots", parts: 6, workers: 7, selection: { testsOnly: true, foldVersions: true } },

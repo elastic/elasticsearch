@@ -9,13 +9,17 @@
 package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.DataInput;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.FilterDirectory;
+import org.apache.lucene.store.FilterIndexOutput;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.tests.util.RamUsageTester;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.StringHelper;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
@@ -29,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 
 public class ChunkRangeSkipTests extends ESTestCase {
@@ -319,6 +324,51 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testANegativeLengthOrOffsetIsReportedAsCorrupt() throws IOException {
+        final BytesRef term = new BytesRef("m");
+        final int[][] fields = {
+            { ChunkRangeSkip.SHARED_LENGTH_FIELD, Short.BYTES },
+            { ChunkRangeSkip.LOWER_LENGTH_FIELD, Short.BYTES },
+            { ChunkRangeSkip.UPPER_LENGTH_FIELD, Short.BYTES },
+            { ChunkRangeSkip.OFFSET_FIELD, Long.BYTES } };
+        for (int[] field : fields) {
+            assertDamageIsCorrupt(
+                0,
+                field[0],
+                field[1],
+                (byte) 0xFF,
+                reader -> reader.excludes(0, PlainSkipQuery.range(term, true, term, true))
+            );
+        }
+    }
+
+    public void testASlotOutsideTheColumnIsReportedAsCorrupt() throws IOException {
+        assertDamageIsCorrupt(1, 0, Long.BYTES, (byte) 0xFF, reader -> reader.endSlot(0));
+        assertDamageIsCorrupt(1, 0, Long.BYTES, (byte) 0x7F, reader -> reader.endSlot(0));
+    }
+
+    private void assertDamageIsCorrupt(int entry, int field, int length, byte fill, CheckedConsumer<PlainSkipKind.Reader, IOException> use)
+        throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column);
+            final byte[] file;
+            try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                file = new byte[(int) in.length()];
+                in.readBytes(file, 0, file.length);
+            }
+            final int at = (int) skipper.dataOffset() + entry * ChunkRangeSkip.ENTRY_BYTES + field;
+            Arrays.fill(file, at, at + length, fill);
+            try (IndexOutput out = directory.createOutput("damaged", IOContext.DEFAULT)) {
+                out.writeBytes(file, file.length);
+            }
+            try (IndexInput in = directory.openInput("damaged", IOContext.DEFAULT)) {
+                final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, column.values.length, in);
+                expectThrows(CorruptIndexException.class, () -> use.accept(reader));
+            }
+        }
+    }
+
     public void testAFirstEntryThatDoesNotStartAtTheFirstSlotIsReportedAsCorrupt() throws IOException {
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(chunk) + i));
         try (Directory directory = newDirectory()) {
@@ -400,6 +450,51 @@ public class ChunkRangeSkipTests extends ESTestCase {
                     }
                 }
             }
+        }
+    }
+
+    public void testAFailedTemporaryOutputLeavesNoFileBehind() throws IOException {
+        try (Directory directory = newDirectory()) {
+            final Directory failing = new FilterDirectory(directory) {
+                private int created;
+
+                @Override
+                public IndexOutput createTempOutput(String prefix, String suffix, IOContext context) throws IOException {
+                    if (++created == 2) {
+                        throw new IOException("injected");
+                    }
+                    return super.createTempOutput(prefix, suffix, context);
+                }
+            };
+            final int chunks = 40_000;
+            final ChunkRangeWriter writer = new ChunkRangeWriter(failing, IOContext.DEFAULT, "test", chunks, boundBytes);
+            expectThrows(IOException.class, () -> {
+                for (int chunk = 0; chunk < chunks; chunk++) {
+                    writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
+                }
+            });
+            writer.close();
+            assertEquals(Set.of(), Set.of(directory.listAll()));
+        }
+    }
+
+    public void testAFailedCopyToTheSkipIndexLeavesNoStagedFile() throws IOException {
+        try (Directory directory = newDirectory()) {
+            final int chunks = 40_000;
+            final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", chunks, boundBytes);
+            for (int chunk = 0; chunk < chunks; chunk++) {
+                writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
+            }
+            assertThat("the entries were staged", directory.listAll().length, greaterThan(0));
+            try (IndexOutput skipIndex = new FilterIndexOutput("failing", SKIP_FILE, directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
+                @Override
+                public void copyBytes(DataInput input, long numBytes) throws IOException {
+                    throw new IOException("injected");
+                }
+            }) {
+                expectThrows(IOException.class, () -> writer.finish(skipIndex));
+            }
+            assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
         }
     }
 

@@ -540,11 +540,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
-  tasks:
-  - :x-pack:plugin:encryption:internalClusterTest
-  method: testKeyIsGeneratedOnFreshCluster
-  issue: https://github.com/elastic/elasticsearch/issues/170499
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -570,11 +565,6 @@ tests:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest
   method: testHeldRequestCacheHitsDoNotKillTheDataNode
   issue: https://github.com/elastic/elasticsearch/issues/170726
-- class: org.elasticsearch.xpack.stateless.cache.SearchShardRecoveryWarmingTests
-  tasks:
-  - :x-pack:plugin:stateless:test
-  method: testEarlyEngineOpenNoWaitCleansUpPendingEntry
-  issue: https://github.com/elastic/elasticsearch/issues/170970
 - class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
   tasks:
   - :server:test
@@ -595,3 +585,18 @@ tests:
   - :server:test
   method: testDuel
   issue: https://github.com/elastic/elasticsearch/issues/170981
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFanOutCoordinatorCloseThrowAtEofAndFailureCompletesListenerOnce
+  issue: https://github.com/elastic/elasticsearch/issues/170992
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
+  issue: https://github.com/elastic/elasticsearch/issues/171004
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
+  issue: https://github.com/elastic/elasticsearch/issues/171045

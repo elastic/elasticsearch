@@ -155,6 +155,12 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return new DatasetField(name, kind, dataType, nullable, kept);
     }
 
+    /** A list of structs is the collection of a dataset. */
+    @Override
+    public boolean isCollection() {
+        return isListOfStructs();
+    }
+
     /** Whether this is a list whose element is a struct, which is the list a query can expand. */
     public boolean isListOfStructs() {
         DatasetField element = element();

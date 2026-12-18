@@ -21,6 +21,7 @@ import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 
@@ -206,8 +207,19 @@ public class LuceneChangesSnapshotSyntheticVectorsTests extends EngineTestCase {
     /** Reads the operation as a recovering replica or a CCR follower does. */
     private Translog.Index readOperation(long seqNo) throws IOException {
         List<Translog.Operation> operations = new ArrayList<>();
+        // the source is also read ahead of time, which is a different way to get to the same document, unless that is turned off
+        long maxPreloadedSourceBytes = randomBoolean() ? 0L : RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes();
         try (
-            Translog.Snapshot snapshot = engine.newChangesSnapshot("test", seqNo, seqNo, true, randomBoolean(), randomBoolean(), 1L << 20)
+            Translog.Snapshot snapshot = engine.newChangesSnapshot(
+                "test",
+                seqNo,
+                seqNo,
+                true,
+                randomBoolean(),
+                randomBoolean(),
+                1L << 20,
+                maxPreloadedSourceBytes
+            )
         ) {
             Translog.Operation operation;
             while ((operation = snapshot.next()) != null) {

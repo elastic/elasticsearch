@@ -992,7 +992,7 @@ public final class KeywordFieldMapper extends FieldMapper {
             if (indexType.hasTerms()) {
                 return super.termsQuery(values, context);
             } else if (usesBinaryDocValues()) {
-                return binaryQueries().terms(name(), values.stream().map(this::indexedValueForSearch).toList());
+                return chargeTermsQuery(binaryQueries().terms(name(), values.stream().map(this::indexedValueForSearch).toList()), context);
             } else {
                 Collection<BytesRef> bytesRefs = values.stream().map(this::indexedValueForSearch).toList();
                 return SortedSetDocValuesField.newSlowSetQuery(name(), bytesRefs);

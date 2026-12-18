@@ -717,6 +717,31 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     /** Puts {@code count} documents with a single integer field {@code v} into the index {@code stream-many}. */
     private void indexManyDocs(int count) throws IOException {
+        bulkIndexManyDocs(count);
+    }
+
+    /**
+     * Creates {@code stream-many} with {@code shards} shards and an explicit mapping, then puts {@code count} documents into it.
+     * Pin the shard count when a test depends on how rows split into pages: the last page of each shard is shorter than the page
+     * size, and the pages of different shards interleave.
+     */
+    private void indexManyDocs(int count, int shards) throws IOException {
+        Request createIndex = new Request("PUT", "/stream-many");
+        createIndex.setJsonEntity(Strings.format("""
+            {
+              "settings": { "index": { "number_of_shards": %d } },
+              "mappings": {
+                "properties": {
+                  "v": { "type": "integer" }
+                }
+              }
+            }
+            """, shards));
+        assertOK(client().performRequest(createIndex));
+        bulkIndexManyDocs(count);
+    }
+
+    private void bulkIndexManyDocs(int count) throws IOException {
         Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
         StringBuilder docs = new StringBuilder();
         for (int i = 0; i < count; i++) {
@@ -1302,13 +1327,8 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     public void testGetBelowTheStoredOverflowIsRejected() throws Exception {
         enableBatchIndexing();
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 100; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        // one shard, so that every page before the limit has page_size rows and the page holding the limit starts at row 20
+        indexManyDocs(100, 1);
 
         Streamed posted = stream("""
             {"query": "FROM stream-many | KEEP v | LIMIT 100", "store": "overflow", "max_rows": 25,

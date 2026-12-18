@@ -381,6 +381,28 @@ public class ListExpanderTests extends ListReadTestCase {
             expectThrows(IllegalStateException.class, () -> expander.nextBatch(64));
             expectThrows(IllegalStateException.class, expander::hasMore);
         }
+        // A failure found at the end of the row group: a child with a page after the entries it says it has.
+        Map<String, PageReader> tooLong = Map.of(
+            "x",
+            pages(v1(reps(0, 0), defs(VALUE, VALUE), 1)),
+            "y",
+            pagesSaying(2, v1(reps(0, 0), defs(VALUE, VALUE), 1), v1(reps(0), defs(VALUE), 3))
+        );
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> tooLong.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                2,
+                100,
+                blockFactory
+            )
+        ) {
+            assertTrue(expander.nextBatch(64));
+            expander.read(null, expander.rows(), blockFactory).close();
+            expectThrows(IllegalArgumentException.class, expander::hasMore);
+            expectThrows(IllegalStateException.class, expander::hasMore);
+        }
     }
 
     public void testChildrenDisagreeingOnEntryCountsFail() {
@@ -465,7 +487,7 @@ public class ListExpanderTests extends ListReadTestCase {
                         IllegalArgumentException.class,
                         () -> expand(plan(), pages::get, 1, 100, maxEntries, row -> true, blockFactory)
                     );
-                    assertEquals(tooMany, e.getMessage().substring(e.getMessage().indexOf("Failed to read the levels")));
+                    assertEquals(tooMany, e.getMessage());
                 }
             }
         }

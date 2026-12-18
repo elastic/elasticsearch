@@ -40,6 +40,20 @@ final class FlattenedMapLike implements MapLike {
     }
 
     /**
+     * A {@code flattened} field keeps every key by itself. Only a name that {@code FIELD_EXTRACT} takes as a key is one here, so
+     * that both are loaded and queried alike, see {@link FieldExtract#validateFieldExtractPath}.
+     */
+    @Override
+    public String keyInIndex(String path) {
+        try {
+            FieldExtract.validateFieldExtractPath(path);
+            return path;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /**
      * A {@code flattened} value is a JSON object with the keys of the field, where a key with dots is one key. A value that does
      * not start as an object holds no key, whatever else it is: another JSON value, nothing at all, or the start of one. The
      * value is read up to the key: JSON that cannot be parsed on the way there is a failure, and what follows the key is not

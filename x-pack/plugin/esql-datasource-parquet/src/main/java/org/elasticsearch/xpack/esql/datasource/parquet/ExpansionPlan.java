@@ -260,7 +260,7 @@ record ExpansionPlan(
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
             .orElseGet(() -> countLeaf(fileColumns, elementPath, steps.getLast().column(), fileLocation));
-        int innerList = innerListDefLevel(fileSchema, elementPath, reference.descriptor());
+        int innerList = innerListDefLevel(fileSchema, elementPath, steps.getLast().depth(), reference.descriptor());
         ExpansionPlan plan = new ExpansionPlan(
             request.column(),
             List.copyOf(steps),
@@ -442,7 +442,10 @@ record ExpansionPlan(
      * The definition level from which the first list or repeated field between the element and {@code leaf} has an entry,
      * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
      */
-    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, int listDepth, ColumnDescriptor leaf) {
+        if (leaf.getMaxRepetitionLevel() == listDepth) {
+            return 0;
+        }
         String[] path = leaf.getPath();
         for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
             String[] node = Arrays.copyOf(path, depth);
@@ -450,7 +453,7 @@ record ExpansionPlan(
                 return fileSchema.getMaxDefinitionLevel(node);
             }
         }
-        return 0;
+        throw new IllegalStateException(String.join(".", path) + " is repeated below the element with no repeated field there");
     }
 
     /**

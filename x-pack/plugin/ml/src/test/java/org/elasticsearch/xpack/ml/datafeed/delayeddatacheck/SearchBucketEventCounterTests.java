@@ -29,6 +29,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.junit.After;
 import org.junit.Before;
 
@@ -39,6 +40,8 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.common.util.concurrent.ThreadContext.ACTION_ORIGIN_TRANSIENT_NAME;
+import static org.elasticsearch.xpack.core.ClientHelper.ML_ORIGIN;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -118,9 +121,10 @@ public class SearchBucketEventCounterTests extends ESTestCase {
             BUCKET_SPAN_MS,
             TIME_FIELD,
             datafeedQuery,
-            new String[] { "index-a", "index-b" },
-            IndicesOptions.strictExpandOpen(),
-            runtimeMappings,
+            new DatafeedConfig.Builder("datafeed", "job").setIndices(List.of("index-a", "index-b"))
+                .setIndicesOptions(IndicesOptions.strictExpandOpen())
+                .setRuntimeMappings(runtimeMappings)
+                .build(),
             respondingWith(response, captured)
         );
 
@@ -168,9 +172,9 @@ public class SearchBucketEventCounterTests extends ESTestCase {
             BUCKET_SPAN_MS,
             TIME_FIELD,
             QueryBuilders.matchAllQuery(),
-            new String[] { "index" },
-            IndicesOptions.lenientExpandOpen(),
-            Map.of(),
+            new DatafeedConfig.Builder("datafeed", "job").setIndices(List.of("index"))
+                .setIndicesOptions(IndicesOptions.lenientExpandOpen())
+                .build(),
             client
         );
     }
@@ -185,6 +189,7 @@ public class SearchBucketEventCounterTests extends ESTestCase {
                 ActionListener<Response> listener
             ) {
                 if (action == TransportSearchAction.TYPE) {
+                    assertThat(threadPool().getThreadContext().getTransient(ACTION_ORIGIN_TRANSIENT_NAME), equalTo(ML_ORIGIN));
                     capturedRequest.set((SearchRequest) request);
                     listener.onResponse((Response) searchResponse);
                 } else {

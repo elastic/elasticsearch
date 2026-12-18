@@ -70,9 +70,7 @@ public class DelayedDataDetectorFactory {
                 bucketSpan,
                 job.getDataDescription().getTimeField(),
                 datafeedConfig.getParsedQuery(xContentRegistry),
-                datafeedConfig.getIndices().toArray(new String[0]),
-                datafeedConfig.getIndicesOptions(),
-                datafeedConfig.getRuntimeMappings(),
+                datafeedConfig,
                 client
             );
             return new DatafeedDelayedDataDetector(bucketSpan, window, job.getId(), client, searchCounter);

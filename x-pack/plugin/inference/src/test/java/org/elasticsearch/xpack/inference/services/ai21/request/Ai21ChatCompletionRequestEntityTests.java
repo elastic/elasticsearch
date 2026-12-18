@@ -33,7 +33,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-model",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -51,7 +50,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-model",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -65,7 +63,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -82,7 +79,6 @@ public class Ai21ChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);

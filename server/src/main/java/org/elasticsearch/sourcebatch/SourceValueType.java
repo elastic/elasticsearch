@@ -38,6 +38,11 @@ public final class SourceValueType {
     public static final byte LONG = 0x0B;
     public static final byte DOUBLE = 0x0C;
 
+    /**
+     * Reserved: never the type of a value, and never written to a batch. Stands in for "no type" and is used as sentinel where needed.
+     */
+    public static final byte NONE = (byte) 0xFF;
+
     /** Small row threshold: var section must be ≤ 65,535 bytes. */
     public static final int SMALL_ROW_MAX_VAR_SIZE = 65535;
 
@@ -100,6 +105,7 @@ public final class SourceValueType {
             case KEY_VALUE -> "KEY_VALUE";
             case LONG -> "LONG";
             case DOUBLE -> "DOUBLE";
+            case NONE -> "NONE";
             default -> "UNKNOWN(0x" + Integer.toHexString(typeByte & 0xFF) + ")";
         };
     }

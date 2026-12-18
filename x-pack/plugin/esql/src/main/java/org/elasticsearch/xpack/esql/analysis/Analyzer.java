@@ -2164,11 +2164,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }
-            // The same instance, as a rename leaves the field alone and two lists can have equal fields
+            // The same place in the dataset, as a rename keeps the field path and two lists can have equal, or the same, fields
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
-                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetNestedAttribute d && d.field() == column.field())
+                        && outer.expanded()
+                            .stream()
+                            .anyMatch(a -> a instanceof DatasetNestedAttribute d && d.fieldPath().equals(column.fieldPath()))
                 )) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }

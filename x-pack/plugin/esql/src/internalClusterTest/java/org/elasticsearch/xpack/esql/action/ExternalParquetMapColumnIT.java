@@ -233,6 +233,31 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT imp
         );
     }
 
+    /**
+     * {@code MIN}, {@code MAX} and {@code COUNT_DISTINCT} of parent columns answer as without the expansion, which the
+     * optimizer removes. Rows 2 and 3, with a null and an empty list, count.
+     */
+    public void testNestedExpandThenSetAggregateOfParentColumns() throws Exception {
+        registerItems();
+        for (String tail : List.of(
+            "STATS mn = MIN(id), mx = MAX(id), d = COUNT_DISTINCT(id)",
+            "STATS mx = MAX(id) BY name | SORT name",
+            "WHERE id > 1 | STATS mn = MIN(name), mx = MAX(name)"
+        )) {
+            try (
+                var expanded = run(syncEsqlQueryRequest("FROM items | NESTED_EXPAND items | " + tail));
+                var direct = run(syncEsqlQueryRequest("FROM items | " + tail))
+            ) {
+                assertThat(tail, getValuesList(expanded), equalTo(getValuesList(direct)));
+            }
+        }
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | STATS mn = MIN(id), mx = MAX(id), d = COUNT_DISTINCT(id)",
+            List.of("mn:LONG", "mx:LONG", "d:LONG"),
+            List.of(List.of(1L, 4L, 4L))
+        );
+    }
+
     public void testNestedExpandThenSortOnAnElementColumnWithLimit() throws Exception {
         registerItems();
         assertColumnsAndRows(

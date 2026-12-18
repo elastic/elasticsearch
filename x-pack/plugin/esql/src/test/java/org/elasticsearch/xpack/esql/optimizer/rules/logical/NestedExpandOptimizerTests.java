@@ -453,6 +453,53 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         }
     }
 
+    /**
+     * Every row of {@code ds} gives at least one row, so an aggregate that only sees the set of parent values gets the same
+     * answer without the expansion. The plan is then the one of the query without it, and the coordinator accepts it.
+     */
+    public void testDatasetExpansionUnderSetAggregateIsRemoved() {
+        for (String tail : List.of(
+            "STATS MIN(id), MAX(id)",
+            "STATS m = MAX(id) BY k = LENGTH(id)",
+            "STATS COUNT_DISTINCT(id), VALUES(id)",
+            "STATS BY id",
+            "WHERE id == \"1\" | STATS MIN(id)",
+            "EVAL k = CONCAT(id, \"x\") | STATS MIN(k)"
+        )) {
+            LogicalPlan expanded = optimize(analyzeDataset("FROM ds | NESTED_EXPAND items | " + tail));
+            assertThat(tail, expanded.collect(AbstractNestedExpand.class), empty());
+            assertThat(tail, withoutIds(expanded), equalTo(withoutIds(optimize(analyzeDataset("FROM ds | " + tail)))));
+        }
+    }
+
+    /** An index's expansion stays under the same aggregates, so plans over an index do not change. */
+    public void testIndexExpansionUnderSetAggregateStays() {
+        for (String tail : List.of("STATS MIN(id), MAX(id)", "STATS c = COUNT_DISTINCT(id) BY id")) {
+            assertThat(tail, nestedPlan("FROM ne | NESTED_EXPAND items | " + tail).collect(NestedExpand.class), hasSize(1));
+        }
+    }
+
+    /** A count, sum or average sees how often each parent row repeats, and a child column only exists after the expansion. */
+    public void testExpansionStaysWhenTheAggregateCanTell() {
+        for (String tail : List.of(
+            "STATS COUNT(*)",
+            "STATS MIN(id), COUNT(*)",
+            "STATS COUNT(id)",
+            "STATS SUM(LENGTH(id))",
+            "STATS AVG(LENGTH(id))",
+            "STATS MAX(items.qty)",
+            "STATS MAX(id) BY items.sku",
+            "STATS MIN(id) WHERE items.qty > 1",
+            "WHERE items.qty > 1 | STATS MIN(id)",
+            "EVAL q = items.qty + LENGTH(id) | STATS MAX(q)",
+            "EVAL k = CONCAT(id, items.sku) | STATS MIN(id) BY k",
+            "LIMIT 10 | STATS MIN(id)"
+        )) {
+            assertThat(tail, datasetPlan("FROM ds | NESTED_EXPAND items | " + tail).collect(DatasetNestedExpand.class), hasSize(1));
+            assertThat(tail, nestedPlanUnverified("FROM ne | NESTED_EXPAND items | " + tail).collect(NestedExpand.class), hasSize(1));
+        }
+    }
+
     public void testLocalOptimizerKeepsAnOrdinaryChild() {
         LogicalPlan local = localPlan(nestedPlan("FROM ne_types | NESTED_EXPAND items | EVAL q = items.small + 1 | WHERE q > 2 | KEEP q"));
         assertThat(fieldNames(local), hasItem("items.small"));
@@ -491,6 +538,15 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
 
     private LogicalPlan nestedPlan(String query) {
         return optimize(analyze(query));
+    }
+
+    private LogicalPlan nestedPlanUnverified(String query) {
+        return optimizeWithoutVerification(logicalOptimizerCtx, analyze(query));
+    }
+
+    /** Two analyses of a query give its attributes different ids. */
+    private static String withoutIds(LogicalPlan plan) {
+        return plan.toString().replaceAll("#\\d+", "#");
     }
 
     private LogicalPlan analyzeDataset(String query) {

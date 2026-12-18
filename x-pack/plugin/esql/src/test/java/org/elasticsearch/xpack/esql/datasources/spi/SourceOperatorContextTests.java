@@ -105,6 +105,18 @@ public class SourceOperatorContextTests extends ESTestCase {
         );
     }
 
+    /** A context's rows are elements exactly when it carries a column to expand, as for the scan it came from. */
+    public void testRowsAreElementsWhenTheContextExpands() {
+        SourceOperatorContext.Builder builder = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/file.parquet"))
+            .executor(DIRECT);
+        assertFalse(builder.build().rowsAreElements());
+        assertFalse(builder.expandedColumns(List.of()).build().rowsAreElements());
+        assertTrue(builder.expandedColumns(List.of(itemsWithQty(DataType.LONG))).build().rowsAreElements());
+        assertFalse(new SourceOperatorContext("file", StoragePath.of("s3://b/f.csv"), null, null, 1, 1, DIRECT, null).rowsAreElements());
+    }
+
     public void testBackwardCompatConstructorHasEmptyPartitionColumns() {
         SourceOperatorContext ctx = new SourceOperatorContext(
             "file",

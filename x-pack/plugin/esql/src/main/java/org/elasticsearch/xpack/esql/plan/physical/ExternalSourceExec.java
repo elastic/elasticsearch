@@ -531,15 +531,16 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // column or an element field, nor a filter without its expressions, which cannot then be checked. It answers nothing
         // from footer statistics, which count file rows, not elements, and reads no column late.
         ExpandedColumns.checkNoFilterOnExpanded(this.expandedColumns, this.pushedExpressions, this.declaredReadSpec.renames());
-        if (this.expandedColumns.isEmpty() == false && pushedFilter != null && this.pushedExpressions.isEmpty()) {
+        boolean rowsAreElements = ExpandedColumns.rowsAreElements(this.expandedColumns);
+        if (rowsAreElements && pushedFilter != null && this.pushedExpressions.isEmpty()) {
             throw new IllegalStateException(
                 "a scan that expands " + expandedColumnNames() + " cannot give the reader a filter without its expressions"
             );
         }
-        if (this.expandedColumns.isEmpty() == false && answersFromFileStatistics(matchInitialPage, listingContinuation)) {
+        if (rowsAreElements && answersFromFileStatistics(matchInitialPage, listingContinuation)) {
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot answer from file statistics");
         }
-        if (this.expandedColumns.isEmpty() == false && deferredExtraction) {
+        if (rowsAreElements && deferredExtraction) {
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot read a column late");
         }
     }
@@ -655,7 +656,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
-        if (expandedColumns.isEmpty() == false) {
+        if (rowsAreElements()) {
             // The wire format has no slot for the columns to expand. The receiving node would read one row per file row.
             throw new IllegalStateException("a scan that expands " + expandedColumnNames() + " cannot be sent to another node");
         }
@@ -1479,7 +1480,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * reads them from file statistics or reads columns by file row asks this first.
      */
     public boolean rowsAreElements() {
-        return expandedColumns.isEmpty() == false;
+        return ExpandedColumns.rowsAreElements(expandedColumns);
     }
 
     private List<String> expandedColumnNames() {

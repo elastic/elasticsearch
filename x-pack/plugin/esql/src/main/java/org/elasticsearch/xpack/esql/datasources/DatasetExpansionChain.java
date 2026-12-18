@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
+import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
@@ -53,7 +54,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * the dataset's scan. A scan that expands reads one row per element, so the commands in between would run on element rows.
  * So only commands that give the same answer on element rows are allowed.
  * <p>
- * The coordinator walks its plan with {@link #check}, in {@link DatasetNestedExpand#checkCanMoveIntoScan}.
+ * The coordinator walks its plan with {@link #check}, in {@link #checkCanMoveIntoScan}.
  */
 public final class DatasetExpansionChain {
     /** The rows needed when nothing above the expansion limits them. It is above every limit, so no limit keeps them all. */
@@ -307,6 +308,43 @@ public final class DatasetExpansionChain {
             }
             plan = plan.children().getFirst();
         }
+    }
+
+    /**
+     * Refuses every expansion of a dataset's column in {@code plan}, the optimized plan. When something in the plan keeps an
+     * expansion from moving into the dataset's scan, the failure says why. Otherwise it says that dataset expansion is not
+     * supported yet.
+     * <p>
+     * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
+     * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
+     */
+    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
+        if (plan instanceof DatasetNestedExpand expand) {
+            refuse(expand, rowsNeededAbove(null), failures);
+        }
+        plan.forEachDown(parent -> {
+            for (LogicalPlan child : parent.children()) {
+                if (child instanceof DatasetNestedExpand expand) {
+                    refuse(expand, rowsNeededAbove(step(parent)), failures);
+                }
+            }
+        });
+    }
+
+    private static void refuse(DatasetNestedExpand expand, long needed, Failures failures) {
+        Failure failure = whyNot(expand, needed);
+        failures.add(
+            failure != null ? failure : fail(expand, "NESTED_EXPAND is not supported on a dataset yet: [{}]", expand.sourceText())
+        );
+    }
+
+    @Nullable
+    private static Failure whyNot(DatasetNestedExpand expand, long needed) {
+        // No dataset is left below, as after LIMIT 0, so there is no move to check
+        if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
+            return null;
+        }
+        return check(expand, expand.column(), expand.expanded(), expand.paths(), expand.child(), needed, DatasetExpansionChain::step);
     }
 
     /** Returns the child's attribute that the projection outputs as {@code column}. Below the projection it can have another name. */

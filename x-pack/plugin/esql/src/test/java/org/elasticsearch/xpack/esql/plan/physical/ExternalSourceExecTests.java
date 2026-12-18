@@ -566,6 +566,14 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(List.of(), plain.expandedColumns());
     }
 
+    /** The scan's rows are elements exactly when it expands a column. */
+    public void testRowsAreElementsWhenTheScanExpands() {
+        ExternalSourceExec plain = plainScan();
+        assertFalse(plain.rowsAreElements());
+        assertTrue(plain.withExpandedColumns(List.of(ITEMS)).rowsAreElements());
+        assertFalse(plain.withExpandedColumns(List.of(ITEMS)).withExpandedColumns(List.of()).rowsAreElements());
+    }
+
     public void testScanWithExpandedColumnsIsNotSerialized() {
         ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> expanding.writeTo(new BytesStreamOutput()));

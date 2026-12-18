@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.ExpandedColumns;
 import org.elasticsearch.xpack.esql.datasources.ExternalLimitSplits;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
@@ -304,6 +305,15 @@ public record SourceOperatorContext(
             List.of(),
             List.of()
         );
+    }
+
+    /**
+     * True when this read gives one row per element of a list it expands, not one row per file row. The same answer as
+     * {@code ExternalSourceExec#rowsAreElements} for the scan this read came from. A read whose rows are elements defers no
+     * column and records no file statistics.
+     */
+    public boolean rowsAreElements() {
+        return ExpandedColumns.rowsAreElements(expandedColumns);
     }
 
     public static Builder builder() {

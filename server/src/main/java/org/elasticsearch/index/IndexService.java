@@ -734,7 +734,7 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
 
                         @Override
                         public void onFailure(Exception e) {
-                            logger.debug(() -> "[" + shardId + "] failed to close index shard", e);
+                            logger.warn(() -> format("[%s] failed to close index shard (reason: [%s])", shardId, reason), e);
                             onResponse(null); // otherwise ignore the exception
                         }
                     }, l -> indexShard.close(reason, flushEngine, closeExecutor, l));

@@ -40,17 +40,17 @@ public class ES92GpuHnswVectorsFormat extends KnnVectorsFormat {
     static final String LUCENE99_HNSW_VECTOR_INDEX_EXTENSION = "vex";
     static final int LUCENE99_VERSION_CURRENT = VERSION_GROUPVARINT;
 
-    public static final int DEFAULT_MAX_CONN = (2 + Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN * 2 / 3); // graph degree
-    public static final int DEFAULT_BEAM_WIDTH = Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN + Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN
-        * Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH / 256; // intermediate graph degree
+    // The GPU formats take the field's HNSW parameters, which cuVS translates to CAGRA parameters when building a graph
+    public static final int DEFAULT_MAX_CONN = Lucene99HnswVectorsFormat.DEFAULT_MAX_CONN; // HNSW m
+    public static final int DEFAULT_BEAM_WIDTH = Lucene99HnswVectorsFormat.DEFAULT_BEAM_WIDTH; // HNSW ef_construction
 
     private static final FlatVectorsFormat flatVectorsFormat = new Lucene99FlatVectorsFormat(
         FlatVectorScorerUtil.getLucene99FlatVectorsScorer()
     );
 
-    // How many nodes each node in the graph is connected to in the final graph
+    // HNSW m: cuVS derives the CAGRA graph degree from it
     private final int maxConn;
-    // Intermediate graph degree, the number of connections for each node before pruning
+    // HNSW ef_construction: cuVS derives the CAGRA intermediate graph degree and build effort from it, with m
     private final int beamWidth;
     private final Supplier<CuVSResourceManager> cuVSResourceManagerSupplier;
     private final long totalDeviceMemory;
@@ -101,30 +101,6 @@ public class ES92GpuHnswVectorsFormat extends KnnVectorsFormat {
     @Override
     public int getMaxDimensions(String fieldName) {
         return MAX_DIMS_COUNT;
-    }
-
-    /**
-     * Translates an HNSW {@code m} parameter to the CAGRA graph degree.
-     * TODO: use the cuvs API for converting HNSW CPU Params to Cagra params when available.
-     */
-    public static int cagraGraphDegree(int m) {
-        return 2 + m * 2 / 3;
-    }
-
-    /**
-     * Translates HNSW {@code m} and {@code efConstruction} parameters to the CAGRA intermediate graph degree.
-     * TODO: use the cuvs API for converting HNSW CPU Params to Cagra params when available.
-     */
-    public static int cagraIntermediateGraphDegree(int m, int efConstruction) {
-        return m + m * efConstruction / 256;
-    }
-
-    /**
-     * Translates HNSW {@code efConstruction} to the CAGRA NN-Descent max iterations,
-     * TODO: use the cuvs API for converting HNSW CPU Params to Cagra params when available.
-     */
-    public static int cagraNNDescentNumIterations(int efConstruction) {
-        return 5 + efConstruction / 16;
     }
 
     @Override

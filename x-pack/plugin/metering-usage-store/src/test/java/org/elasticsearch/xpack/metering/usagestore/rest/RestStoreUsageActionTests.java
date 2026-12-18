@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.rest;
 
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionResponse;
@@ -17,6 +17,7 @@ import org.elasticsearch.test.rest.FakeRestChannel;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.test.rest.RestActionTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -50,7 +51,12 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
               "usage": {"type": "workflows", "quantity": 3}, "source": {"id": "kibana-1", "instance_group_id": "cluster-1"}}]""");
         assertThat(channel.capturedResponse().status(), equalTo(RestStatus.CREATED));
         assertThat(channel.capturedResponse().content().length(), equalTo(0));
-        UsageRecord expected = new UsageRecord("workflows", "workflows\u001Fid-1", Instant.parse("2027-03-10T11:00:00Z"), 3);
+        StoreUsageAction.UsageRecord expected = new StoreUsageAction.UsageRecord(
+            "workflows",
+            "workflows\u001Fid-1",
+            Instant.parse("2027-03-10T11:00:00Z"),
+            3
+        );
         assertThat(written.get().records(), contains(expected));
     }
 
@@ -86,7 +92,10 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
     }
 
     public void testAValidRecordIsReturnedWithItsIdNamespaced() {
-        assertThat(validate(record("workflows", "id-1")), equalTo(new UsageRecord("workflows", "workflows\u001Fid-1", NOW, 3)));
+        assertThat(
+            validate(record("workflows", "id-1")),
+            equalTo(new StoreUsageAction.UsageRecord("workflows", "workflows\u001Fid-1", NOW, 3))
+        );
     }
 
     public void testAnyPrintableAsciiIsAccepted() {
@@ -95,7 +104,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
             chars[i] = (char) between(0x20, 0x7E);
         }
         String value = new String(chars);
-        assertThat(validate(record(value, value)), equalTo(new UsageRecord(value, value + "\u001F" + value, NOW, 3)));
+        assertThat(validate(record(value, value)), equalTo(new StoreUsageAction.UsageRecord(value, value + "\u001F" + value, NOW, 3)));
     }
 
     public void testIdIsPrefixedWithTheType() {
@@ -148,10 +157,10 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         Instant earliest = NOW.minus(Duration.ofDays(7));
         Instant latest = NOW.plus(Duration.ofDays(1));
         for (Instant accepted : List.of(earliest, latest)) {
-            assertThat(validate(new UsageRecord("workflows", "id-1", accepted, 3)), notNullValue());
+            assertThat(validate(new StoreUsageAction.UsageRecord("workflows", "id-1", accepted, 3)), notNullValue());
         }
         for (Instant rejected : List.of(earliest.minusNanos(1), latest.plusNanos(1), Instant.EPOCH)) {
-            assertInvalid(new UsageRecord("workflows", "id-1", rejected, 3), message);
+            assertInvalid(new StoreUsageAction.UsageRecord("workflows", "id-1", rejected, 3), message);
         }
     }
 
@@ -167,11 +176,11 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         assertThat(e.getMessage(), equalTo("usage record [1]: [id] id must be printable ASCII"));
     }
 
-    private static UsageRecord record(String type, String id) {
-        return new UsageRecord(type, id, NOW, 3);
+    private static StoreUsageAction.UsageRecord record(String type, String id) {
+        return new StoreUsageAction.UsageRecord(type, id, NOW, 3);
     }
 
-    private static UsageRecord validate(UsageRecord record) {
+    private static StoreUsageAction.UsageRecord validate(StoreUsageAction.UsageRecord record) {
         return new RestStoreUsageAction.RecordValidator(NOW).validate(
             0,
             record.id(),
@@ -185,7 +194,7 @@ public class RestStoreUsageActionTests extends RestActionTestCase {
         return validate(record(type, id)).id();
     }
 
-    private static void assertInvalid(UsageRecord record, String message) {
+    private static void assertInvalid(StoreUsageAction.UsageRecord record, String message) {
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validate(record));
         assertThat(e.getMessage(), equalTo(message));
     }

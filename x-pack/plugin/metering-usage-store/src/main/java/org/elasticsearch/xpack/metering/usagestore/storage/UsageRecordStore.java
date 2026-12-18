@@ -5,9 +5,10 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.storage;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.xpack.metering.usagestore.StoreUsageAction;
 
 import java.util.List;
 
@@ -20,5 +21,5 @@ public interface UsageRecordStore {
      * Stores a batch of records that passed validation.
      * In case of failures, the whole batch should be resent.
      */
-    void write(List<UsageRecord> records, ActionListener<Void> listener);
+    void write(List<StoreUsageAction.UsageRecord> records, ActionListener<Void> listener);
 }

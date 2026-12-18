@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
@@ -25,6 +26,7 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 
@@ -60,6 +62,12 @@ import static org.hamcrest.Matchers.not;
 public class ChildReadsTests extends ESTestCase {
 
     private static final List<String> UNMAPPED_MODES = List.of("nullify", "load", "load_all");
+    private static final List<String> ALL_MODES = List.of(
+        "",
+        "SET unmapped_fields=\"nullify\"; ",
+        "SET unmapped_fields=\"load\"; ",
+        "SET unmapped_fields=\"load_all\"; "
+    );
     private static final List<String> MODES = List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ");
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
@@ -525,6 +533,172 @@ public class ChildReadsTests extends ESTestCase {
             assertThat(mode, Expressions.names(plan.output()), contains("a.host"));
             assertThat(mode, reads(plan), empty());
         }
+    }
+
+    /**
+     * A branch of a union, of a view or of a {@code FORK} that lacks a column of a sibling answers the name of that column like any
+     * other name: a map-like column of the branch that has such a child is read, in every mode of {@code unmapped_fields}, and
+     * nothing of that name is loaded or nullified in the branch.
+     */
+    public void testABranchAnswersTheColumnOfASiblingFromItsMap() {
+        for (String query : List.of(
+            "FROM kw, (FROM flat) | KEEP attrs.host",
+            "FROM (FROM kw), (FROM flat) | EVAL h = attrs.host | KEEP h",
+            "FROM (FROM flat), (FROM kw) | WHERE attrs.host == \"x\" | KEEP attrs.host",
+            "FROM (FROM kw), (FROM flat), (FROM plain) | KEEP attrs.host",
+            // a view is a branch like any other: the child of its map is no unmapped field, so its own setting does not matter
+            "FROM kw, v | KEEP attrs.host",
+            "FROM v, kw | WHERE attrs.host == \"x\" | KEEP attrs.host",
+            "FROM flat | FORK (EVAL attrs.host = \"x\") (WHERE true) | KEEP attrs.host"
+        )) {
+            for (String set : ALL_MODES) {
+                String statement = set + query;
+                LogicalPlan plan = branches().statement(statement);
+                assertThat(statement, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+                assertThat(statement, branchReads(plan), contains("flat"));
+                assertThat(statement, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            }
+        }
+    }
+
+    /**
+     * Only a map of the branch itself answers: after {@code RENAME attrs AS a} the branch has no {@code attrs}, so the name is under
+     * no map there, and the branch contributes nulls or, under {@code load_all}, loads the field.
+     */
+    public void testABranchWithoutTheMapDoesNotReadAChild() {
+        for (String set : ALL_MODES) {
+            LogicalPlan plan = branches().statement(set + "FROM kw, (FROM flat | RENAME attrs AS a) | KEEP attrs.host");
+            assertThat(set, reads(plan), empty());
+            assertThat(set, fieldsOfAll(plan, "flat").contains("attrs.host"), equalTo(set.contains("load_all")));
+        }
+    }
+
+    /**
+     * The child is a column of the branch then, and is treated as one: a sibling that has the column with another type makes it a
+     * column that cannot be used in a union, and an error in a {@code FORK}.
+     */
+    public void testAChildOfABranchWithAnotherTypeThanTheColumnOfASibling() {
+        for (String set : ALL_MODES) {
+            for (String query : List.of("FROM kwint, (FROM flat) | KEEP attrs.host", "FROM (FROM flat), (FROM kwint) | KEEP attrs.host")) {
+                LogicalPlan plan = branches().statement(set + query);
+                assertThat(set + query, EsqlTestUtils.singleValue(plan.output()), instanceOf(UnsupportedAttribute.class));
+                assertThat(set + query, branchReads(plan), contains("flat"));
+            }
+            branches().statementError(
+                set + "FROM flat | FORK (EVAL attrs.host = 1) (WHERE true) | KEEP attrs.host",
+                containsString("Column [attrs.host] has conflicting data types in FORK branches: [KEYWORD] and [INTEGER]")
+            );
+        }
+    }
+
+    /**
+     * A sibling in which the name is unmapped has a column of that name: of the null type under {@code nullify}, which is another
+     * type than that of the child, and a keyword under {@code load}.
+     */
+    public void testAChildOfABranchNextToAnUnmappedFieldOfASibling() {
+        String query = "FROM (FROM plain | WHERE attrs.host == \"x\"), (FROM flat) | KEEP attrs.host";
+        branches().error(query, containsString("Unknown column [attrs.host]"));
+        LogicalPlan plan = branches().statement("SET unmapped_fields=\"nullify\"; " + query);
+        assertThat(EsqlTestUtils.singleValue(plan.output()), instanceOf(UnsupportedAttribute.class));
+        assertThat(branchReads(plan), contains("flat"));
+        for (String mode : List.of("load", "load_all")) {
+            plan = branches().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            assertThat(mode, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+            assertThat(mode, branchReads(plan), contains("flat"));
+            assertThat(mode, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            assertThat(mode, fieldsOfAll(plan, "plain"), hasItem("attrs.host"));
+        }
+
+        // In a FORK the unmapped field of one branch is not copied into the branch that has the map
+        query = "FROM flat | FORK (WHERE attrs.host == \"x\") (DROP attrs | WHERE attrs.host == \"y\") | KEEP attrs.host";
+        branches().statementError(
+            "SET unmapped_fields=\"nullify\"; " + query,
+            containsString("Column [attrs.host] has conflicting data types in FORK branches: [KEYWORD] and [NULL]")
+        );
+        for (String mode : List.of("load", "load_all")) {
+            plan = branches().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            assertThat(mode, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+            // the first branch reads the child where it is written and for the column of the FORK
+            assertThat(mode, branchReads(plan), contains("flat"));
+            List<List<String>> relations = plan.collect(EsRelation.class).stream().map(r -> Expressions.names(r.output())).toList();
+            assertThat(mode, relations.stream().filter(fields -> fields.contains("attrs.host")).count(), equalTo(1L));
+        }
+    }
+
+    /**
+     * A name is not read backwards: a branch that has a column {@code attrs.host} and no {@code attrs} contributes nulls to the map
+     * {@code attrs} of a sibling.
+     */
+    public void testAColumnOfABranchIsNoMapOfASibling() {
+        for (String set : ALL_MODES) {
+            LogicalPlan plan = branches().statement(set + "FROM (FROM flat), (FROM kw) | KEEP attrs, attrs.host");
+            assertThat(set, Expressions.names(plan.output()), contains("attrs", "attrs.host"));
+            assertThat(set, plan.output().getFirst().dataType(), equalTo(DataType.FLATTENED));
+            assertThat(set, branchReads(plan), contains("flat"));
+            assertThat(set, fieldsOfAll(plan, "kw"), not(hasItem("attrs")));
+        }
+    }
+
+    /**
+     * Without the setting a branch is not asked for a child.
+     */
+    public void testABranchIsNotAskedForAChildWithoutTheSetting() {
+        for (String query : List.of(
+            "FROM kw, (FROM flat) | KEEP attrs.host",
+            "FROM kw, v | KEEP attrs.host",
+            "FROM flat | FORK (EVAL attrs.host = \"x\") (WHERE true) | KEEP attrs.host"
+        )) {
+            for (String set : ALL_MODES) {
+                TestAnalyzer analyzer = withBranches(analyzer().addIndex(flatIndex()).minimumTransportVersion(TransportVersion.current()));
+                if (set.contains("load_all") && query.contains("v |") == false) {
+                    // load_all loads the column of the sibling into a branch that is no view, which the verifier rejects under a
+                    // flattened field
+                    analyzer.statementError(set + query, containsString("Loading subfield [attrs.host] when parent [attrs] is of"));
+                    continue;
+                }
+                LogicalPlan plan = analyzer.statement(set + query);
+                assertThat(set + query, reads(plan), empty());
+                assertThat(set + query, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            }
+        }
+    }
+
+    /** {@link #flat()} with an index {@code kw} and an index {@code kwint} that map {@code attrs.host}, and a view {@code v}. */
+    private static TestAnalyzer branches() {
+        return withBranches(flat());
+    }
+
+    private static TestAnalyzer withBranches(TestAnalyzer analyzer) {
+        return analyzer.addIndex(index("kw", IndexMode.STANDARD, Map.of("attrs.host", field("attrs.host", DataType.KEYWORD))))
+            .addIndex(index("kwint", IndexMode.STANDARD, Map.of("attrs.host", field("attrs.host", DataType.INTEGER))))
+            .addIndex(
+                index("plain", IndexMode.STANDARD, Map.of("id", field("id", DataType.INTEGER), "name", field("name", DataType.KEYWORD)))
+            )
+            .addView("v", "FROM flat");
+    }
+
+    /** The index below each {@code EVAL} that reads a child under the name {@code attrs.host}: the branch that answers the name. */
+    private static List<String> branchReads(LogicalPlan plan) {
+        List<String> indices = new ArrayList<>();
+        plan.forEachDown(Eval.class, eval -> {
+            for (Alias field : eval.fields()) {
+                if (field.name().equals("attrs.host") && field.child() instanceof ChildRead) {
+                    indices.add(EsqlTestUtils.singleValue(eval.collect(EsRelation.class)).indexPattern());
+                }
+            }
+        });
+        return indices;
+    }
+
+    /** The names of the fields of every relation of {@code index} in {@code plan}. */
+    private static List<String> fieldsOfAll(LogicalPlan plan, String index) {
+        List<String> fields = new ArrayList<>();
+        for (EsRelation relation : plan.collect(EsRelation.class)) {
+            if (relation.indexPattern().equals(index)) {
+                fields.addAll(Expressions.names(relation.output()));
+            }
+        }
+        return fields;
     }
 
     private static TestAnalyzer flat() {

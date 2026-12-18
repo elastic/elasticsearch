@@ -3029,6 +3029,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 case LOAD, NULLIFY, LOAD_ALL -> fork != null;
                 case DEFAULT -> false;
             };
+            boolean children = ChildReads.enabled(context);
             List<Attribute> outputUnion = new ArrayList<>(MergePlan.mergeColumns(mergePlan.children(), mergePlan.output()));
             // DROP of an unmapped field in a branch is a mention: the field is materialized in that branch's source but dropped from its
             // output, so MergePlan.outputUnion misses it. Surface it as a FORK column when a sibling branch can surface it (the dropping
@@ -3060,7 +3061,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // A column the branch can't load from its own source contributes nulls, without anything to do here.
                 List<Alias> aliases = new ArrayList<>(missing.size());
                 List<FieldAttribute> toLoad = new ArrayList<>();
+                Scope branchScope = children && missing.isEmpty() == false ? Scope.of(logicalPlan.output()) : null;
                 for (Attribute attr : missing) {
+                    // The name of a column that a sibling has means in this branch what it means anywhere: the child of a map-like
+                    // column of the branch comes before an unmapped field of that name, so it is read and never loaded
+                    Alias child = branchScope != null ? childOfBranch(attr, branchScope, source) : null;
+                    if (child != null) {
+                        aliases.add(child);
+                        continue;
+                    }
                     loadMissingFromSource(
                         mergePlan,
                         i,
@@ -3088,7 +3097,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     }
                 }
 
-                // the columns converted from what was loaded
+                // the columns converted from what was loaded, and the children that were read
                 if (aliases.size() > 0) {
                     logicalPlan = new Eval(source, logicalPlan, aliases);
                     changed = true;
@@ -3105,6 +3114,25 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 newOutput = keepExistingUnsupportedAttributes(newOutput, mergePlan.output());
             }
             return mergePlan.replaceSubPlansAndOutput(newSubPlans, newOutput);
+        }
+
+        /**
+         * The column {@code attr} of a merge in a branch that lacks it, when the name of the column is the child of a map-like column
+         * of the branch, see {@link Scope#meaning}: the read of that child under the name of the column. {@code null} when the name
+         * is no child in the branch, which then contributes nulls to the column or loads it, see {@link #loadMissingFromSource}.
+         * <p>
+         * In {@code FROM kw, (FROM flat)}, where {@code kw} maps {@code attrs.host} and {@code flat} maps {@code attrs} as
+         * {@code flattened}, the branch of {@code flat} contributes the key {@code host} of {@code attrs} to {@code attrs.host}.
+         */
+        @Nullable
+        private static Alias childOfBranch(Attribute attr, Scope branchScope, Source source) {
+            if (attr.synthetic() || attr instanceof MetadataAttribute) {
+                return null;
+            }
+            UnresolvedAttribute name = new UnresolvedAttribute(source, attr.name());
+            return branchScope.meaning(name, true) instanceof Scope.Child child
+                ? new Alias(source, attr.name(), ChildReads.read(name, child))
+                : null;
         }
 
         /**

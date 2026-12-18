@@ -12,6 +12,7 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -23,6 +24,7 @@ import java.util.Map;
 import java.util.SortedMap;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -79,6 +81,51 @@ public class DatasetNestedExpandSerializationTests extends AbstractLogicalPlanSe
         assertEquals("items.parts", ((DatasetNestedAttribute) parts).fieldPath());
         assertThat(copy.column().childFields().keySet(), hasItem("dims.w"));
         assertEquals(expand, copy);
+    }
+
+    /** A path two fields share has no field, so its column reads back as the unsupported column that was written. */
+    public void testAPathTwoFieldsShareReadsBackAsWritten() throws IOException {
+        DatasetField element = DatasetField.struct(
+            "element",
+            true,
+            Map.of(
+                "a.b",
+                DatasetField.value("a.b", DataType.KEYWORD, true),
+                "a",
+                DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)))
+            )
+        );
+        DatasetField field = DatasetField.list("items", true, element);
+        DatasetNestedAttribute column = new DatasetNestedAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            field,
+            "items",
+            Nullability.TRUE,
+            null,
+            false
+        );
+        DatasetNestedExpand expand = expand(randomChild(0), column, true);
+        assertThat(expand.expanded().get(expand.paths().indexOf("a.b")), instanceOf(UnsupportedAttribute.class));
+        DatasetNestedExpand copy = copyInstance(expand, TransportVersionUtils.randomVersionSupporting(DatasetNestedExpand.VERSION));
+        assertThat(copy.expanded().get(copy.paths().indexOf("a.b")), instanceOf(UnsupportedAttribute.class));
+        assertEquals(expand, copy);
+    }
+
+    /** An expansion whose child columns and paths differ in number is refused when it is read. */
+    public void testReadRefusesUnequalColumnsAndPaths() {
+        DatasetNestedExpand expand = expand(randomChild(0), randomColumn(), true);
+        List<String> fewer = expand.paths().subList(1, expand.paths().size());
+        DatasetNestedExpand unequal = new DatasetNestedExpand(Source.EMPTY, expand.child(), expand.column(), expand.expanded(), fewer);
+        IOException e = expectThrows(
+            IOException.class,
+            () -> copyInstance(unequal, TransportVersionUtils.randomVersionSupporting(DatasetNestedExpand.VERSION))
+        );
+        assertThat(
+            e.getMessage(),
+            equalTo("NESTED_EXPAND has [" + expand.expanded().size() + "] child columns and [" + fewer.size() + "] paths")
+        );
     }
 
     /** {@code items}: a list of structs with a value, a struct holding a value, a list of structs and a map. */

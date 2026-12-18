@@ -8,9 +8,12 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.apache.parquet.example.data.Group;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
@@ -21,12 +24,20 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -95,6 +106,13 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
         }
         String dataset = registerDataset("across", glob(dir), Map.of());
         assertRows("FROM " + dataset + " | NESTED_EXPAND items | SORT id, items.qty | KEEP id, items.qty | LIMIT 1000", expected);
+        // The scan, which expands the list, ran on both data nodes, so at least one of them got the plan over the wire
+        EsqlQueryRequest profiled = request("FROM " + dataset + " | NESTED_EXPAND items | KEEP id, items.qty | LIMIT 1000");
+        profiled.profile(true);
+        try (var response = run(profiled, TIMEOUT)) {
+            assertThat(getValuesList(response), hasSize(expected.size()));
+            assertThat("the scan must run on both data nodes", externalScanNodeNames(response).size(), greaterThanOrEqualTo(2));
+        }
         assertRows("FROM " + dataset + " | NESTED_EXPAND items | STATS c = COUNT(*)", List.of(List.of((long) expected.size())));
         assertRows(
             "FROM " + dataset + " | NESTED_EXPAND items | WHERE items.qty IS NOT NULL | STATS c = COUNT(*)",
@@ -219,7 +237,8 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
 
     /**
      * One file has {@code qty} as an integer and another as a string. The two types merge to a keyword, and the file whose
-     * {@code qty} is an integer reads null for it. A top-level column of these two types would read the integers as text.
+     * {@code qty} is an integer reads null for it, with a warning. A top-level column of these two types would read the integers
+     * as text.
      */
     public void testFilesWithANumberAndAStringForAnElementField() throws Exception {
         Path dir = createTempDir().resolve("number_and_string");
@@ -236,6 +255,73 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
         String query = "FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, items.qty";
         assertColumns(query, List.of("id:LONG", "items.qty:KEYWORD"));
         assertRows(query, List.of(row(0L, null), row(1L, null), row(10L, "s0"), row(11L, "s1")));
+        List<String> warnings = warnings(query, 4);
+        assertThat(warnings, hasItem(containsString("Some columns in [part-0.parquet] have a type the query cannot read; returning null")));
+        assertThat(warnings, hasItem(containsString("column [items.qty]: [long] in the file, [keyword] in the query")));
+    }
+
+    /**
+     * A sort on a parent column with a limit far below the rows read: the reader gets the sort's threshold on {@code id} while
+     * it expands. Row {@code id} has one element when {@code id} is even and two when it is odd.
+     */
+    public void testSortOnAParentColumnWithALimit() throws Exception {
+        Path dir = createTempDir().resolve("top");
+        Files.createDirectories(dir);
+        int files = 4;
+        int rowsPerFile = 2000;
+        for (int f = 0; f < files; f++) {
+            int base = f * rowsPerFile;
+            writeParquet(
+                dir.resolve("part-" + f + ".parquet"),
+                "message m { required int64 id; " + ITEMS + " }",
+                rowsPerFile,
+                8 * 1024,
+                (g, r) -> {
+                    long id = base + r;
+                    g.add("id", id);
+                    addItems(g, id, (int) (id % 2) + 1);
+                }
+            );
+        }
+        String dataset = registerDataset("top", glob(dir), Map.of());
+        long last = files * rowsPerFile - 1;
+        List<List<Object>> rows = new ArrayList<>(
+            rows("FROM " + dataset + " | NESTED_EXPAND items | SORT id DESC | LIMIT 3 | KEEP id, items.qty")
+        );
+        rows.sort(Comparator.comparing((List<Object> r) -> (Long) r.get(0)).thenComparing(r -> (Long) r.get(1)));
+        assertThat(rows, equalTo(List.of(row(last - 1, (last - 1) * 10), row(last, last * 10), row(last, last * 10 + 1))));
+        assertRows(
+            "FROM " + dataset + " | NESTED_EXPAND items | SORT id DESC, items.qty DESC | LIMIT 3 | KEEP id, items.qty",
+            List.of(row(last, last * 10 + 1), row(last, last * 10), row(last - 1, (last - 1) * 10))
+        );
+    }
+
+    /**
+     * Under {@code first_file_wins} the second file has a top-level column literally named {@code items.sku}, which the first
+     * file, and so the dataset's schema, lacks. The element field of that name is read from both files.
+     */
+    public void testALaterFileWithATopLevelColumnNamedLikeAnElementField() throws Exception {
+        Path dir = createTempDir().resolve("dotted");
+        Files.createDirectories(dir);
+        writeParquet(dir.resolve("part-0.parquet"), "message m { required int64 id; " + ITEMS + " }", 2, 1024, (g, r) -> {
+            g.add("id", (long) r);
+            addItems(g, r, 1);
+        });
+        writeParquet(
+            dir.resolve("part-1.parquet"),
+            "message m { required int64 id; optional int64 items.sku; " + ITEMS + " }",
+            2,
+            1024,
+            (g, r) -> {
+                g.add("id", 10L + r);
+                g.add("items.sku", 7L);
+                addItems(g, 10L + r, 1);
+            }
+        );
+        String dataset = registerDataset("dotted", glob(dir), Map.of("schema_resolution", "first_file_wins", "file_sort_by", "name"));
+        String query = "FROM " + dataset + " | NESTED_EXPAND items | SORT id | KEEP id, items.sku, items.qty";
+        assertColumns(query, List.of("id:LONG", "items.sku:KEYWORD", "items.qty:LONG"));
+        assertRows(query, List.of(row(0L, "s0", 0L), row(1L, "s0", 10L), row(10L, "s0", 100L), row(11L, "s0", 110L)));
     }
 
     private static String itemsWithQty(String type) {
@@ -280,6 +366,38 @@ public class ExternalParquetNestedExpandDistributedIT extends AbstractExternalDa
         try (var response = run(request(query), TIMEOUT)) {
             assertThat(query, response.columns().stream().map(c -> c.name() + ":" + c.type()).toList(), equalTo(expected));
         }
+    }
+
+    /**
+     * Runs {@code query} on a random node and returns the {@code Warning} headers of its response, asserting the row count
+     * first so that a query that returned nothing cannot pass for one that warned.
+     */
+    private List<String> warnings(String query, int expectedRows) throws Exception {
+        String coordinator = internalCluster().getRandomNodeName();
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        AtomicReference<Integer> rows = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        client(coordinator).execute(EsqlQueryAction.INSTANCE, request(query), ActionListener.wrap(response -> {
+            try {
+                rows.set(getValuesList(response).size());
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator)
+                    .getThreadPool()
+                    .getThreadContext();
+                warnings.addAll(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            } finally {
+                latch.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            latch.countDown();
+        }));
+        assertTrue("query did not complete in time", latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw new AssertionError("the query failed", failure.get());
+        }
+        assertThat("rows returned", rows.get(), equalTo(expectedRows));
+        return warnings;
     }
 
     private static List<Object> row(Object... values) {

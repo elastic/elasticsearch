@@ -408,6 +408,17 @@ public class DatasetFieldTests extends ESTestCase {
         assertThat(roundTrip(deepest), equalTo(deepest));
     }
 
+    /** A tag that names no kind is refused, rather than read as some kind. */
+    public void testWireRefusesAnUnknownKind() {
+        UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> serializeDeserialize(LONG_VALUE, (out, field) -> {
+            out.writeByte((byte) 4);
+            out.writeString(field.name());
+            out.writeBoolean(field.nullable());
+        }, DatasetFieldSerialization::readFrom));
+        assertThat(e.getCause(), instanceOf(IOException.class));
+        assertThat(e.getCause().getMessage(), equalTo("unknown dataset field kind [4]"));
+    }
+
     private static DatasetField roundTrip(DatasetField field) {
         return serializeDeserialize(field, DatasetFieldSerialization::writeTo, DatasetFieldSerialization::readFrom);
     }

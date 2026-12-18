@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
@@ -182,10 +181,13 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         return new DatasetNestedExpand(source, child, column, rebuilt, paths);
     }
 
-    /** The child column at {@code path} as the analyzer made it: a list or a map below the element carries its field. */
+    /**
+     * The child column at {@code path} as the analyzer made it: a list or a map below the element carries its field. A path
+     * two fields share has no field; its column is the unsupported one the analyzer made, read back as it was written.
+     */
     private static Attribute withField(DatasetNestedAttribute column, Attribute attribute, String path) {
         DatasetField field = column.childField(path);
-        if (field == null || attribute.getClass() != ReferenceAttribute.class) {
+        if (field == null) {
             return attribute;
         }
         return switch (field.kind()) {
@@ -195,7 +197,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /** Reject older peers before writing the expansion. */
-    public static void checkVersion(StreamOutput out) throws IOException {
+    private static void checkVersion(StreamOutput out) throws IOException {
         if (out.getTransportVersion().supports(VERSION) == false) {
             throw new IOException("NESTED_EXPAND requires dataset nested expansion transport support");
         }

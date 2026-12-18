@@ -1271,12 +1271,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.INDEX_ONLY);
+    }
+
+    protected static IndexShard findSearchShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.SEARCH_ONLY);
+    }
+
+    private static IndexShard findShard(Index index, int shardId, String nodeName, ShardRouting.Role expectedRole) {
         IndicesService indicesService = internalCluster().getInstance(IndicesService.class, nodeName);
         IndexService indexService = indicesService.indexService(index);
         if (indexService != null) {
             IndexShard shard = indexService.getShardOrNull(shardId);
             if (shard != null) {
-                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(ShardRouting.Role.INDEX_ONLY));
+                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(expectedRole));
                 return shard;
             }
         }

@@ -263,27 +263,18 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
     }
 
     @Override
-<<<<<<< HEAD
-    public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
-        CodecUtil.checksumEntireFile(data, merge);
-        CodecUtil.checksumEntireFile(addressing, merge);
-        CodecUtil.checksumEntireFile(lengths, merge);
-        CodecUtil.checksumEntireFile(navigation, merge);
-        CodecUtil.checksumEntireFile(skipIndex, merge);
-=======
     public long bloomFilterBytes(FieldInfo field) throws IOException {
         final Column column = columns.get(field.number);
         return column != null && column.metadata() instanceof StringColumnMetadata string ? MembershipFilterRegion.bytes(string) : 0L;
     }
 
     @Override
-    public void checkIntegrity() throws IOException {
-        CodecUtil.checksumEntireFile(data);
-        CodecUtil.checksumEntireFile(addressing);
-        CodecUtil.checksumEntireFile(lengths);
-        CodecUtil.checksumEntireFile(navigation);
-        CodecUtil.checksumEntireFile(skipIndex);
->>>>>>> fd618fc795747c95f60a9bd1c1a61cfee4eee551
+    public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
+        CodecUtil.checksumEntireFile(data, merge);
+        CodecUtil.checksumEntireFile(addressing, merge);
+        CodecUtil.checksumEntireFile(lengths, merge);
+        CodecUtil.checksumEntireFile(navigation, merge);
+        CodecUtil.checksumEntireFile(skipIndex, merge);
     }
 
     @Override

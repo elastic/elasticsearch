@@ -28,6 +28,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.Uid;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.Set;
@@ -124,7 +125,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             }
 
             @Override
-            public int getDocCount() throws IOException {
+            public int getDocCount() {
                 // All docs have a synthetic id, except NOOP tombstones
                 return docsWithSyntheticId();
             }
@@ -135,13 +136,13 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             }
 
             @Override
-            public long getSumTotalTermFreq() throws IOException {
+            public long getSumTotalTermFreq() {
                 // Frequencies are not indexed, in which case this must be equal to the sum of the doc frequencies
                 return getSumDocFreq();
             }
 
             @Override
-            public long getSumDocFreq() throws IOException {
+            public long getSumDocFreq() {
                 // Every doc that has a synthetic id has exactly one term
                 return docsWithSyntheticId();
             }
@@ -172,10 +173,14 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
      * Returns the number of documents that have a synthetic _id in the segment. Computing it can require scanning the segment, so the
      * value is computed on first use and then kept around.
      */
-    private int docsWithSyntheticId() throws IOException {
+    private int docsWithSyntheticId() {
         int count = docsWithSyntheticId;
         if (count == -1) {
-            count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs).countDocsWithTsId();
+            try {
+                count = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs).countDocsWithTsId();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
             docsWithSyntheticId = count;
         }
         return count;

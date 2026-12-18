@@ -172,6 +172,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         );
     }
 
+    @SuppressWarnings("this-escape")
     public VirtualBatchedCompoundCommit(
         ShardId shardId,
         Directory directory,

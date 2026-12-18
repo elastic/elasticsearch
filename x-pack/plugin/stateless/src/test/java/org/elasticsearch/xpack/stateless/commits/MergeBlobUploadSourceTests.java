@@ -77,7 +77,7 @@ public class MergeBlobUploadSourceTests extends ESTestCase {
     /// is closed.
     private SegmentCommitInfo mergedSegment(boolean compound) throws IOException {
         final var mergePolicy = new TieredMergePolicy();
-        mergePolicy.setNoCFSRatio(compound ? 1.0 : 0.0);
+        // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163164): CFS thresholds moved to CompoundFormat
         indexWriter = new IndexWriter(directory, new IndexWriterConfig(new KeywordAnalyzer()).setMergePolicy(mergePolicy));
         final int segments = between(2, 4);
         for (int segment = 0; segment < segments; segment++) {

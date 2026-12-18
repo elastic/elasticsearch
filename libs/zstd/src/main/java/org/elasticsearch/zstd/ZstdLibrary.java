@@ -97,7 +97,7 @@ interface ZstdLibrary {
      * {@link ZstdHeapFallback#compress2Heap}.
      */
     @Function("ZSTD_compress2")
-    @Critical(fallbackAdapter = ZstdHeapFallback.class)
+    @Critical
     long compress2Heap(MemorySegment cctx, MemorySegment dst, long dstCap, MemorySegment src, long srcSize);
 
     /**

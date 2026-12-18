@@ -1,11 +1,7 @@
 apply plugin: 'elasticsearch.internal-cluster-test'
 apply plugin: 'elasticsearch.internal-es-plugin'
 apply plugin: 'elasticsearch.internal-test-artifact'
-<<<<<<< HEAD
-=======
-apply plugin: 'elasticsearch.foreign-api'
 apply plugin: 'elasticsearch.internal-heap-pressure-test'
->>>>>>> fd618fc795747c95f60a9bd1c1a61cfee4eee551
 
 esplugin {
   name = 'searchable-snapshots'

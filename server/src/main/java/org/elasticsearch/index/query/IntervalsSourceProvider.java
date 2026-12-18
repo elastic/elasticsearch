@@ -27,6 +27,7 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.VersionedNamedWriteable;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.Fuzziness;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
@@ -44,12 +45,7 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.util.ArrayList;
-<<<<<<< HEAD
-=======
 import java.util.Collection;
-import java.util.HashSet;
-import java.util.LinkedHashMap;
->>>>>>> fd618fc795747c95f60a9bd1c1a61cfee4eee551
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -1349,9 +1345,9 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
 
         @Override
         public IntervalsSource getSource(SearchExecutionContext context, TextFamilyFieldType fieldType) throws IOException {
-            // the filter needs all intervals of its source, so it does not group alternatives, see getUngroupedSource
+            // the filter needs all intervals of its source, so it does not group alternatives
             return new BetweenIntervalsSource(
-                source.getUngroupedSource(context, fieldType),
+                source.getSource(context, fieldType),
                 startPosition == null ? 0 : startPosition,
                 endPosition == null ? Integer.MAX_VALUE : endPosition
             );
@@ -1480,8 +1476,8 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
          * enclosing source needs: in {@code a b c}, {@code a} hides {@code a b} that is next to {@code c}.
          */
         @Override
-        public Collection<IntervalsSource> pullUpDisjunctions() {
-            Collection<IntervalsSource> inner = in.pullUpDisjunctions();
+        public Collection<IntervalsSource> pullUpDisjunctions(int maxGaps) {
+            Collection<IntervalsSource> inner = in.pullUpDisjunctions(maxGaps);
             if (inner.size() == 1) {
                 return List.of(this);
             }
@@ -1500,6 +1496,11 @@ public abstract class IntervalsSourceProvider implements NamedWriteable, ToXCont
         @Override
         public int minExtent() {
             return in.minExtent();
+        }
+
+        @Override
+        public int maxExtent() {
+            return in.maxExtent();
         }
 
         @Override

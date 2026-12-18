@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.InsertEmptyBucketsAf
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.LiteralsOnTheRight;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.MaterializeRelationClassAndName;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PartiallyFoldCase;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PostponeInjectiveConversionAboveAggregate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEmptyRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEquals;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PropagateEvalFoldables;
@@ -347,6 +348,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new ConstantFolding(),
             new ReplaceDeferredRegex(),
             new PruneRedundantAggregateGroupings(),
+            new PostponeInjectiveConversionAboveAggregate(),
             new ReplaceTsInfoWithMetricsInfo(),
             /* Then deduplicate aggregations
                We need this after the constant folding

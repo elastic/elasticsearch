@@ -920,6 +920,89 @@ public class DesiredBalanceReconcilerTests extends ESAllocationTestCase {
         assertThat(allocationStats.get().allocationStatsByRole().get(ShardRouting.Role.DEFAULT).shardsWithExhaustedRetries(), equalTo(0L));
     }
 
+    public void testDoesNotReportShardsIgnoredForOtherReasons() {
+        final int maxRetries = between(1, 5);
+        final var indexMetadata = IndexMetadata.builder("index-0")
+            .settings(
+                indexSettings(IndexVersion.current(), between(1, 10), 0).put(
+                    MaxRetryAllocationDecider.SETTING_ALLOCATION_MAX_RETRY.getKey(),
+                    maxRetries
+                )
+            )
+            .build();
+        final var clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(discoveryNodes(2))
+            .metadata(Metadata.builder().put(indexMetadata, true))
+            .routingTable(RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY).addAsNew(indexMetadata))
+            .build();
+
+        // give each copy a random number of failed allocations, from none to more than the limit, but keep the first one
+        // below the limit so that there is always at least one copy which is ignored for some other reason
+        long expectedShardsWithExhaustedRetries = 0;
+        long expectedOldestUnassignedTimeMillis = Long.MAX_VALUE;
+        final var routingNodes = clusterState.mutableRoutingNodes();
+        final var unassignedIterator = routingNodes.unassigned().iterator();
+        boolean firstCopy = true;
+        while (unassignedIterator.hasNext()) {
+            final var shardRouting = unassignedIterator.next();
+            final var unassignedInfo = shardRouting.unassignedInfo();
+            final int failedAllocations = between(0, firstCopy ? maxRetries - 1 : maxRetries + 1);
+            firstCopy = false;
+            final long unassignedTimeMillis = randomNonNegativeLong();
+            if (failedAllocations >= maxRetries) {
+                expectedShardsWithExhaustedRetries++;
+                expectedOldestUnassignedTimeMillis = Math.min(expectedOldestUnassignedTimeMillis, unassignedTimeMillis);
+            }
+            unassignedIterator.updateUnassigned(
+                new UnassignedInfo(
+                    failedAllocations > 0 ? UnassignedInfo.Reason.ALLOCATION_FAILED : unassignedInfo.reason(),
+                    unassignedInfo.message(),
+                    unassignedInfo.failure(),
+                    failedAllocations,
+                    unassignedInfo.unassignedTimeNanos(),
+                    unassignedTimeMillis,
+                    unassignedInfo.delayed(),
+                    unassignedInfo.lastAllocationStatus(),
+                    unassignedInfo.failedNodeIds(),
+                    unassignedInfo.lastAllocatedNodeId()
+                ),
+                shardRouting.recoverySource(),
+                new RoutingChangesObserver.DelegatingRoutingChangesObserver()
+            );
+        }
+
+        // every copy is ignored, either because it has exhausted its retries or because some other decider says no
+        final var routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .routingNodes(routingNodes)
+            .allocationDeciders(new MaxRetryAllocationDecider(), new AllocationDecider() {
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    return Decision.NO;
+                }
+            })
+            .mutable();
+        final var allocationStats = new AtomicReference<DesiredBalanceMetrics.AllocationStats>();
+        reconcile(routingAllocation, desiredBalance(clusterState, (shardId, nodeId) -> true), allocationStats);
+
+        assertThat(routingAllocation.routingNodes().unassigned().ignored().size(), equalTo(indexMetadata.getNumberOfShards()));
+        assertThat(
+            allocationStats.get().allocationStatsByRole(),
+            equalTo(
+                expectedShardsWithExhaustedRetries == 0
+                    ? Map.of()
+                    : Map.of(
+                        ShardRouting.Role.DEFAULT,
+                        new DesiredBalanceMetrics.RoleAllocationStats(
+                            0,
+                            0,
+                            expectedShardsWithExhaustedRetries,
+                            expectedOldestUnassignedTimeMillis
+                        )
+                    )
+            )
+        );
+    }
+
     public void testMoveShards() {
         /**
          * Set up 4 nodes and an index of 3 shards with 1 replica each (6 shard copies).

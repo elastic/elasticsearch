@@ -90,7 +90,10 @@ final class ListExpander implements Releasable {
         int entriesKnown(int enough) {
             EntryBits starts = pages.rowStarts();
             try {
-                while (starts.size() < enough && (starts.size() == 0 || pages.allPagesRead() == false) && readOn()) {
+                while (starts.size() < enough && (starts.size() == 0 || pages.allPagesRead() == false)) {
+                    if (readOn() == false) {
+                        break;
+                    }
                 }
             } catch (RuntimeException e) {
                 throw readFailure(e);
@@ -103,7 +106,7 @@ final class ListExpander implements Releasable {
 
         RuntimeException readFailure(RuntimeException e) {
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
-            RuntimeException cause = e instanceof BufferUnderflowException || e instanceof IndexOutOfBoundsException
+            RuntimeException cause = e instanceof BufferUnderflowException
                 ? new IllegalArgumentException("the page ends before its values", e)
                 : e;
             return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
@@ -288,6 +291,8 @@ final class ListExpander implements Releasable {
     private boolean rowMayContinue;
     /** Whether the last entry read is the one of a null or empty list, whose row then cannot go on. */
     private boolean lastEntryHasNoList;
+    /** Whether a read failed after some child was decoded: the children no longer stand at the same entry. */
+    private boolean readFailed;
 
     /** Whether the last row read was kept. A batch that continues it follows that. */
     private boolean lastRowKept;
@@ -407,6 +412,7 @@ final class ListExpander implements Releasable {
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
+        checkNoReadFailed();
         // One entry more than the batch can take, to know whether its last row goes on.
         int left = reference.entriesKnown(maxEntries == Integer.MAX_VALUE ? maxEntries : maxEntries + 1);
         EntryBits starts = reference.pages.rowStarts();
@@ -501,6 +507,7 @@ final class ListExpander implements Releasable {
      * @param keptCount how many rows are kept
      */
     Expanded read(@Nullable int[] keptRows, int keptCount, BlockFactory blockFactory) {
+        checkNoReadFailed();
         boolean keepsAll = continuesRow ? lastRowKept : keptCount == rows;
         long rowBytes = (long) entries * Integer.BYTES;
         failed.clear();
@@ -562,6 +569,7 @@ final class ListExpander implements Releasable {
             return expanded;
         } finally {
             if (success == false) {
+                readFailed = true;
                 Releasables.close(Releasables.wrap(blocks), rowsCharge);
             }
         }
@@ -732,6 +740,12 @@ final class ListExpander implements Releasable {
             leaf.pages.getTotalValueCount(),
             rowsBeforeGroup
         );
+    }
+
+    private void checkNoReadFailed() {
+        if (readFailed) {
+            throw new IllegalStateException("a read of [" + plan.column() + "] failed, so no more of it can be read");
+        }
     }
 
     private IllegalArgumentException startsInsideRow(String name) {

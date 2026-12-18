@@ -147,6 +147,13 @@ public class FieldNameUtilsTests extends ESTestCase {
         );
     }
 
+    public void testNestedExpandOfAnAliasOfACollectionUnderAnObjectAsksForTheCollectionAndTheObject() {
+        assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        String query = "from test | eval o = obj.items | nested_expand o | keep id";
+        assertFieldNames(query, Set.of("id", "id.*", "obj", "obj.items", "obj.items.*", "o", "o.*", "_index"));
+        assertThat(nestedScope(query), is(true));
+    }
+
     public void testNestedExpandOfARenamedCollectionAsksForTheCollection() {
         assumeTrue("NESTED_EXPAND required", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
         String query = "from test | rename items as i | nested_expand i | keep id";

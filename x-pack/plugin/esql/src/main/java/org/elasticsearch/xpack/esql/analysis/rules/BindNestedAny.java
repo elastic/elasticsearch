@@ -563,7 +563,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             bound,
             channels,
             relativePaths,
-            column.field().prunedToChildPaths(relativePaths),
+            column.field().withChildFields(Set.copyOf(relativePaths)::contains),
             configuration
         );
     }

@@ -97,7 +97,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     public void testWhereBindsToTheDatasetForm() {
         DatasetNestedPredicate predicate = datasetPredicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)"));
         assertThat(predicate.path(), equalTo("answers"));
-        assertThat(predicate.list(), equalTo(answers().prunedToChildPaths(List.of("ttl"))));
+        assertThat(predicate.list(), equalTo(answers().withChildFields(Set.of("ttl")::contains)));
         assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
     }
 

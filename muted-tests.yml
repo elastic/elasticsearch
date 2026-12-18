@@ -570,3 +570,33 @@ tests:
   - :x-pack:plugin:searchable-snapshots:heapPressureTest
   method: testHeldRequestCacheHitsDoNotKillTheDataNode
   issue: https://github.com/elastic/elasticsearch/issues/170726
+- class: org.elasticsearch.indices.breaker.HierarchyCircuitBreakerServiceTests
+  tasks:
+  - :server:test
+  method: testParentTriggersG1GCBeforeBreaking
+  issue: https://github.com/elastic/elasticsearch/issues/170974
+- class: org.elasticsearch.index.codec.columnar.ColumnarKeywordCodecTests
+  tasks:
+  - :server:test
+  method: testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+  issue: https://github.com/elastic/elasticsearch/issues/170976
+- class: org.elasticsearch.index.codec.tsdb.ES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170979
+- class: org.elasticsearch.index.codec.tsdb.es95.ES95VsES819DocValuesDuelTests
+  tasks:
+  - :server:test
+  method: testDuel
+  issue: https://github.com/elastic/elasticsearch/issues/170981
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testFanOutCoordinatorCloseThrowAtEofAndFailureCompletesListenerOnce
+  issue: https://github.com/elastic/elasticsearch/issues/170992
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
+  issue: https://github.com/elastic/elasticsearch/issues/171004

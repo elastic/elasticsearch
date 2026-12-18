@@ -132,6 +132,7 @@ public class ReindexMetadataTests extends AbstractAsyncBulkByPaginatedSearchActi
                 randomBoolean() ? null : Version.CURRENT,
                 randomPositiveTimeValue(),
                 null,
+                null,
                 new ReindexSettings(),
                 NoopCircuitBreaker.INSTANCE
             );

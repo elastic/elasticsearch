@@ -45,6 +45,8 @@ public class TransportDeleteByQueryAction extends HandledTransportAction<DeleteB
     private final DeleteByQueryMetrics deleteByQueryMetrics;
     @Nullable
     private final BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics;
+    @Nullable
+    private final BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics;
     private final TimeValue taskShutdownGracePeriod;
     private final ReindexSettings reindexSettings;
     private final CircuitBreaker requestBreaker;
@@ -60,6 +62,7 @@ public class TransportDeleteByQueryAction extends HandledTransportAction<DeleteB
         ProjectResolver projectResolver,
         @Nullable DeleteByQueryMetrics deleteByQueryMetrics,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         ReindexSettings reindexSettings,
         CircuitBreakerService circuitBreakerService
     ) {
@@ -71,6 +74,7 @@ public class TransportDeleteByQueryAction extends HandledTransportAction<DeleteB
         this.projectResolver = projectResolver;
         this.deleteByQueryMetrics = deleteByQueryMetrics;
         this.bulkByPaginatedSearchSearchContextMetrics = bulkByPaginatedSearchSearchContextMetrics;
+        this.bulkByPaginatedSearchBulkMetrics = bulkByPaginatedSearchBulkMetrics;
         // todo: if relocations are added to delete-by-query and it gets its own timeout setting, this should be updated.
         // without this safe default, adding relocations to delete-by-query without updating this might open it up to race conditions.
         this.taskShutdownGracePeriod = ShutdownPrepareService.MAXIMUM_REINDEXING_TIMEOUT_SETTING.get(clusterService.getSettings());
@@ -113,6 +117,7 @@ public class TransportDeleteByQueryAction extends HandledTransportAction<DeleteB
                         }
                     }),
                     bulkByPaginatedSearchSearchContextMetrics,
+                    bulkByPaginatedSearchBulkMetrics,
                     taskShutdownGracePeriod,
                     reindexSettings,
                     requestBreaker

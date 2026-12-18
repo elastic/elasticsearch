@@ -156,6 +156,7 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             null,
             randomTimeValue(),
             null,
+            null,
             new ReindexSettings(),
             NoopCircuitBreaker.INSTANCE
         );
@@ -193,6 +194,7 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             listener(),
             null,
             randomTimeValue(),
+            null,
             null,
             new ReindexSettings(),
             NoopCircuitBreaker.INSTANCE
@@ -319,6 +321,7 @@ public class ReindexIdTests extends AbstractAsyncBulkByPaginatedSearchActionTest
             listener(),
             randomBoolean() ? null : Version.CURRENT,
             randomPositiveTimeValue(),
+            null,
             null,
             new ReindexSettings(),
             NoopCircuitBreaker.INSTANCE

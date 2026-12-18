@@ -139,6 +139,8 @@ public class Reindexer {
     private final ReindexMetrics reindexMetrics;
     @Nullable
     private final BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics;
+    @Nullable
+    private final BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics;
     private final TaskManager taskManager;
     private final TransportService transportService;
     private final ReindexRelocationNodePicker relocationNodePicker;
@@ -157,6 +159,7 @@ public class Reindexer {
         ReindexSslConfig reindexSslConfig,
         @Nullable ReindexMetrics reindexMetrics,
         @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+        @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
         TransportService transportService,
         ReindexRelocationNodePicker relocationNodePicker,
         FeatureService featureService,
@@ -172,6 +175,7 @@ public class Reindexer {
         this.reindexSslConfig = reindexSslConfig;
         this.reindexMetrics = reindexMetrics;
         this.bulkByPaginatedSearchSearchContextMetrics = bulkByPaginatedSearchSearchContextMetrics;
+        this.bulkByPaginatedSearchBulkMetrics = bulkByPaginatedSearchBulkMetrics;
         this.taskManager = transportService.getTaskManager(); // implicit null check
         this.transportService = transportService;
         this.relocationNodePicker = Objects.requireNonNull(relocationNodePicker);
@@ -310,6 +314,7 @@ public class Reindexer {
                 remoteVersion,
                 reindexShutdownGracePeriod,
                 bulkByPaginatedSearchSearchContextMetrics,
+                bulkByPaginatedSearchBulkMetrics,
                 reindexSettings,
                 requestBreaker
             );
@@ -1014,6 +1019,7 @@ public class Reindexer {
             @Nullable Version remoteVersion,
             TimeValue maxTaskShutdownGracePeriod,
             @Nullable BulkByPaginatedSearchSearchContextMetrics bulkByPaginatedSearchSearchContextMetrics,
+            @Nullable BulkByPaginatedSearchBulkMetrics bulkByPaginatedSearchBulkMetrics,
             ReindexSettings reindexSettings,
             CircuitBreaker requestBreaker
         ) {
@@ -1036,6 +1042,7 @@ public class Reindexer {
                 sslConfig,
                 remoteVersion,
                 bulkByPaginatedSearchSearchContextMetrics,
+                bulkByPaginatedSearchBulkMetrics,
                 BulkByPaginatedSearchSearchContextMetrics.TaskKind.REINDEX,
                 request.getRemoteInfo() != null,
                 maxTaskShutdownGracePeriod,

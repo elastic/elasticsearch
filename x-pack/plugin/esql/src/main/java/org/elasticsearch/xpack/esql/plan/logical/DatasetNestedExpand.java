@@ -24,17 +24,20 @@ import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
 import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerialization;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
+import static org.elasticsearch.xpack.esql.common.Failure.fail;
+
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
  * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
  * into the dataset's scan. The coordinator refuses an expansion that rule could not move, with
- * {@link #checkCanMoveIntoScan}.
+ * {@link #checkPlan}.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");
@@ -99,33 +102,34 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /**
-     * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why.
+     * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why,
+     * and each command after an expansion that no test runs over a dataset: {@code COMPLETION} and {@code RERANK}.
      * <p>
      * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
      */
-    public static void checkCanMoveIntoScan(LogicalPlan plan, Failures failures) {
+    public static void checkPlan(LogicalPlan plan, Failures failures) {
         if (plan instanceof DatasetNestedExpand expand) {
-            check(expand, DatasetExpansionChain.ALL_ROWS, failures);
+            failures.add(whyNot(expand, DatasetExpansionChain.ALL_ROWS));
         }
         plan.forEachDown(parent -> {
-            for (LogicalPlan child : parent.children()) {
-                if (child instanceof DatasetNestedExpand expand) {
-                    check(
-                        expand,
-                        parent instanceof Limit limit ? DatasetExpansionChain.limitRows(limit.limit()) : DatasetExpansionChain.ALL_ROWS,
-                        failures
+            if (parent instanceof InferencePlan<?> inference) {
+                List<DatasetNestedExpand> below = inference.child().collect(DatasetNestedExpand.class);
+                if (below.isEmpty() == false) {
+                    failures.add(
+                        fail(inference, "[{}] cannot run after [{}] on a dataset", inference.sourceText(), below.getFirst().sourceText())
                     );
                 }
             }
+            for (LogicalPlan child : parent.children()) {
+                if (child instanceof DatasetNestedExpand expand) {
+                    long needed = parent instanceof Limit limit
+                        ? DatasetExpansionChain.limitRows(limit.limit())
+                        : DatasetExpansionChain.ALL_ROWS;
+                    failures.add(whyNot(expand, needed));
+                }
+            }
         });
-    }
-
-    private static void check(DatasetNestedExpand expand, long needed, Failures failures) {
-        Failure failure = whyNot(expand, needed);
-        if (failure != null) {
-            failures.add(failure);
-        }
     }
 
     @Nullable

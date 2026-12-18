@@ -16,6 +16,7 @@ import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.MessageTypeParser;
+import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.query.QueryBuilders;
@@ -37,7 +38,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -47,6 +51,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 /**
  * End-to-end regression for the Parquet MAP footer-stats crash. A Parquet {@code MAP<K,V>} has two
@@ -58,11 +63,21 @@ import static org.hamcrest.Matchers.hasSize;
  * <p>
  * It also reads lists of structs, which read as null as a column, and with {@code NESTED_EXPAND} give one row per element.
  */
-public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
+public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT implements EnrichClusterPluginSupport {
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(ParquetDataSourcePlugin.class);
+    }
+
+    @Override
+    protected Collection<Class<? extends Plugin>> nodePlugins() {
+        return addEnrichPlugins(new ArrayList<>(super.nodePlugins()));
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return enrichNodeSettings(super.nodeSettings(nodeOrdinal, otherSettings));
     }
 
     @Override
@@ -250,14 +265,7 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
      */
     public void testNestedExpandInOtherCommands() throws Exception {
         registerItems();
-        assertAcked(
-            indicesAdmin().prepareCreate("lk")
-                .setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
-                .setMapping("id", "type=long", "note", "type=keyword")
-        );
-        prepareIndex("lk").setSource("id", 1L, "note", "one").get();
-        prepareIndex("lk").setSource("id", 4L, "note", "four").get();
-        refresh("lk");
+        createLookupIndex();
         List<String> idAndQty = List.of("id:LONG", "items.qty:LONG");
         List<List<Object>> rows = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
 
@@ -372,6 +380,273 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
                 )
             );
         }
+    }
+
+    /** Commands after the expansion run on its rows: {@code FORK}, {@code MV_EXPAND}, {@code SAMPLE} and {@code CHANGE_POINT}. */
+    public void testCommandsAfterTheExpansion() throws Exception {
+        registerItems();
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | FORK (WHERE items.qty > 1) (WHERE id == 1) | SORT _fork, id, items.qty"
+                + " | KEEP _fork, id, items.qty",
+            List.of("_fork:KEYWORD", "id:LONG", "items.qty:LONG"),
+            List.of(row("fork1", 1L, 2L), row("fork1", 4L, 3L), row("fork2", 1L, 1L), row("fork2", 1L, 2L))
+        );
+
+        List<List<Object>> mvExpanded = new ArrayList<>();
+        for (List<Object> r : ALL_ROWS) {
+            mvExpanded.add(row(r.get(0), r.get(3), r.get(1)));
+            mvExpanded.add(row(r.get(0), r.get(3), "z"));
+        }
+        String mvExpand = "FROM items | NESTED_EXPAND items | EVAL t = MV_APPEND(name, \"z\") | MV_EXPAND t";
+        assertColumnsAndRows(
+            mvExpand + " | SORT id, items.qty, t | KEEP id, items.qty, t",
+            List.of("id:LONG", "items.qty:LONG", "t:KEYWORD"),
+            mvExpanded
+        );
+        assertSomeOf(mvExpand + " | LIMIT 3 | KEEP id, items.qty, t", 3, mvExpanded);
+
+        List<List<Object>> idAndQty = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+        assertSomeOf("FROM items | NESTED_EXPAND items | SAMPLE 0.5 | KEEP id, items.qty", -1, idAndQty);
+
+        // Too few rows for a change point, so each row is kept with none
+        assertColumnsAndRows(
+            "FROM items | NESTED_EXPAND items | SORT id | LIMIT 100 | CHANGE_POINT items.qty ON id | SORT id, items.qty"
+                + " | KEEP id, items.qty, type, pvalue",
+            List.of("id:LONG", "items.qty:LONG", "type:KEYWORD", "pvalue:DOUBLE"),
+            ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3), null, null)).toList()
+        );
+    }
+
+    /**
+     * {@code ENRICH} after the expansion runs on its rows when the policy is read here or on any node. A remote policy is
+     * refused for any dataset, and {@code ENRICH} before the expansion is refused.
+     */
+    public void testEnrichBeforeAndAfterTheExpansion() throws Exception {
+        registerItems();
+        setupEnrichPolicy(client(), "items_policy", 5);
+        try {
+            List<List<Object>> enriched = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3), "enrich_" + r.get(0))).toList();
+            for (String policy : List.of("items_policy", "_any:items_policy", "_coordinator:items_policy")) {
+                assertColumnsAndRows(
+                    "FROM items | NESTED_EXPAND items | ENRICH " + policy + " ON id | SORT id, items.qty | KEEP id, items.qty, enrich_name",
+                    List.of("id:LONG", "items.qty:LONG", "enrich_name:KEYWORD"),
+                    enriched
+                );
+            }
+            assertRefused(
+                "FROM items | NESTED_EXPAND items | ENRICH _remote:items_policy ON id",
+                "ENRICH with remote policy can't be executed after [FROM items]"
+            );
+            assertRefused(
+                "FROM items | ENRICH items_policy ON id | NESTED_EXPAND items",
+                "[ENRICH items_policy ON id] cannot run before [NESTED_EXPAND items] on a dataset"
+            );
+        } finally {
+            deleteEnrichPolicy(client(), "items_policy");
+        }
+    }
+
+    /** Shapes refused with a message naming what is not supported. */
+    public void testShapesThatAreRefused() throws Exception {
+        registerItems();
+        createLookupIndex();
+        assertRefused("TS items | NESTED_EXPAND items | STATS c = COUNT(*)", "TS command is not supported for datasets");
+        assertRefused(
+            "FROM items | WHERE NESTED_ANY(items, items.qty > 1) | NESTED_EXPAND items",
+            "NESTED_ANY is not supported over a dataset"
+        );
+        // The expansion replaced the list, so there is no column to look into
+        assertRefused("FROM items | NESTED_EXPAND items | WHERE NESTED_ANY(items, items.qty > 1)", "Unknown column [items]");
+        assertRefused(
+            "FROM lk, items | NESTED_EXPAND items",
+            "NESTED_EXPAND cannot read [items]: it is not a list of structs, or it comes from a FORK, a JOIN subquery or several"
+                + " sources"
+        );
+        assertRefused(
+            "FROM items | LIMIT 2 | NESTED_EXPAND items | LIMIT 5",
+            "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"
+        );
+        assertRefused(
+            "FROM items | NESTED_EXPAND items | WHERE QSTR(\"items.sku:x\")",
+            "[QSTR] function cannot be used after NESTED_EXPAND"
+        );
+        assertRefused("FROM items | NESTED_EXPAND items | WHERE KQL(\"items.sku:x\")", "[KQL] function cannot be used after NESTED_EXPAND");
+    }
+
+    /** A subquery holding the expansion next to an index in one {@code FROM}. */
+    public void testExpansionInASubqueryNextToAnIndex() throws Exception {
+        registerItems();
+        createLookupIndex();
+        List<List<Object>> expected = new ArrayList<>();
+        for (List<Object> r : ALL_ROWS) {
+            expected.add(row(r.get(0), r.get(3), null));
+        }
+        expected.add(row(1L, null, "one"));
+        expected.add(row(4L, null, "four"));
+        expected.sort(
+            Comparator.comparing((List<Object> r) -> (Long) r.get(0))
+                .thenComparing(r -> (Long) r.get(1), Comparator.nullsLast(Comparator.naturalOrder()))
+                .thenComparing(r -> (String) r.get(2), Comparator.nullsLast(Comparator.naturalOrder()))
+        );
+        assertColumnsAndRows(
+            "FROM lk, (FROM items | NESTED_EXPAND items | KEEP id, items.qty) | SORT id, items.qty, note | KEEP id, items.qty, note",
+            List.of("id:LONG", "items.qty:LONG", "note:KEYWORD"),
+            expected
+        );
+    }
+
+    /** Commands before the expansion that it can move below: a large enough limit, {@code EVAL} and {@code RENAME}. */
+    public void testCommandsBeforeTheExpansion() throws Exception {
+        registerItems();
+        List<List<Object>> idAndQty = ALL_ROWS.stream().map(r -> row(r.get(0), r.get(3))).toList();
+        assertSomeOf("FROM items | LIMIT 5 | NESTED_EXPAND items | LIMIT 5 | KEEP id, items.qty", 5, idAndQty);
+        assertColumnsAndRows(
+            "FROM items | EVAL x = id + 1 | NESTED_EXPAND items | SORT x, items.qty | KEEP x, items.qty",
+            List.of("x:LONG", "items.qty:LONG"),
+            ALL_ROWS.stream().map(r -> row((Long) r.get(0) + 1, r.get(3))).toList()
+        );
+        assertColumnsAndRows(
+            "FROM items | RENAME items AS i | NESTED_EXPAND i | SORT id, i.qty | KEEP id, i.qty",
+            List.of("id:LONG", "i.qty:LONG"),
+            idAndQty
+        );
+        assertColumnsAndRows(
+            "FROM items | RENAME id AS j | NESTED_EXPAND items | SORT j, items.qty | KEEP j, items.qty",
+            List.of("j:LONG", "items.qty:LONG"),
+            idAndQty
+        );
+    }
+
+    /** Full-text functions on an element column match the element's own value. */
+    public void testFullTextFunctionsOnAnElementColumn() throws Exception {
+        registerItems();
+        for (String condition : List.of("MATCH(items.sku, \"y\")", "items.sku : \"y\"", "MATCH_PHRASE(items.sku, \"y\")")) {
+            assertColumnsAndRows(
+                "FROM items | NESTED_EXPAND items | WHERE " + condition + " | KEEP id, items.sku",
+                List.of("id:LONG", "items.sku:KEYWORD"),
+                List.of(row(1L, "y"))
+            );
+        }
+    }
+
+    /** A dataset partitioned in directories: the partition column is a parent column of each element row. */
+    public void testHivePartitionedDataset() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        Path root = createTempDir().resolve("partitioned");
+        for (int p = 1; p <= 2; p++) {
+            Path dir = root.resolve("p=" + p);
+            Files.createDirectories(dir);
+            long base = p * 10L;
+            writeParquet(dir.resolve("part.parquet"), "message m { required int64 id; " + ITEMS_LIST + " }", 2, 1024, (g, r) -> {
+                g.add("id", base + r);
+                Group items = g.addGroup("items");
+                for (int k = 0; k <= r; k++) {
+                    items.addGroup("list").addGroup("element").append("sku", "s" + k).append("qty", base + r + k);
+                }
+            });
+        }
+        registerDataset("partitioned", StoragePath.fileUri(root) + "/**/*.parquet", Map.of());
+        List<String> columns = List.of("p:INTEGER", "id:LONG", "items.qty:LONG");
+        List<List<Object>> all = List.of(
+            row(1, 10L, 10L),
+            row(1, 11L, 11L),
+            row(1, 11L, 12L),
+            row(2, 20L, 20L),
+            row(2, 21L, 21L),
+            row(2, 21L, 22L)
+        );
+        assertColumnsAndRows("FROM partitioned | NESTED_EXPAND items | SORT id, items.qty | KEEP p, id, items.qty", columns, all);
+        for (String query : List.of(
+            "FROM partitioned | WHERE p == 2 | NESTED_EXPAND items | SORT id, items.qty | KEEP p, id, items.qty",
+            "FROM partitioned | NESTED_EXPAND items | WHERE p == 2 | SORT id, items.qty | KEEP p, id, items.qty"
+        )) {
+            assertColumnsAndRows(query, columns, all.subList(3, 6));
+        }
+        assertColumnsAndRows(
+            "FROM partitioned | NESTED_EXPAND items | STATS c = COUNT(*) BY p | SORT p",
+            List.of("c:LONG", "p:INTEGER"),
+            List.of(row(3L, 1), row(3L, 2))
+        );
+    }
+
+    /**
+     * A declared mapping reads the parent column {@code name} as a number. The third row's {@code x} cannot be read: by
+     * default the query fails, under {@code null_field} it reads null, and under {@code skip_row} the row and so its elements
+     * are dropped.
+     */
+    public void testDeclaredMappingAndErrorModes() throws Exception {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        Path file = writeParquet(
+            createTempDir().resolve("numbers.parquet"),
+            "message m { required int64 id; optional binary name (UTF8); " + ITEMS_LIST + " }",
+            4,
+            1024,
+            (g, r) -> {
+                g.add("id", r + 1L);
+                g.add("name", r == 2 ? "x" : String.valueOf(r * 10));
+                g.addGroup("items").addGroup("list").addGroup("element").append("sku", "s" + r).append("qty", r * 10L);
+            }
+        );
+        LinkedHashMap<String, DatasetFieldMapping> declared = new LinkedHashMap<>();
+        declared.put("name", new DatasetFieldMapping("long", null));
+        String query = "FROM %s | NESTED_EXPAND items | SORT id | KEEP id, name, items.qty";
+        List<String> columns = List.of("id:LONG", "name:LONG", "items.qty:LONG");
+
+        registerNonStrictDataset("numbers", StoragePath.fileUri(file), declared, Map.of());
+        Exception e = expectThrows(Exception.class, () -> run(syncEsqlQueryRequest(String.format(Locale.ROOT, query, "numbers"))).close());
+        assertThat(e.getMessage(), containsString("column [name]: cannot read [keyword] as [long]: Cannot parse number [x]"));
+
+        registerNonStrictDataset("numbers_null", StoragePath.fileUri(file), declared, Map.of("error_mode", "null_field"));
+        assertColumnsAndRows(
+            String.format(Locale.ROOT, query, "numbers_null"),
+            columns,
+            List.of(row(1L, 0L, 0L), row(2L, 10L, 10L), row(3L, null, 20L), row(4L, 30L, 30L))
+        );
+
+        registerNonStrictDataset("numbers_skip", StoragePath.fileUri(file), declared, Map.of("error_mode", "skip_row"));
+        assertColumnsAndRows(
+            String.format(Locale.ROOT, query, "numbers_skip"),
+            columns,
+            List.of(row(1L, 0L, 0L), row(2L, 10L, 10L), row(4L, 30L, 30L))
+        );
+    }
+
+    private static final String ITEMS_LIST = """
+        optional group items (LIST) {
+          repeated group list {
+            optional group element {
+              optional binary sku (UTF8);
+              optional int64 qty;
+            }
+          }
+        }
+        """;
+
+    /** Asserts the query returns {@code size} rows, or at most all of them for {@code -1}, each one of {@code all}. */
+    private void assertSomeOf(String query, int size, List<List<Object>> all) {
+        try (var response = run(syncEsqlQueryRequest(query))) {
+            List<List<Object>> rows = getValuesList(response);
+            if (size >= 0) {
+                assertThat(query, rows, hasSize(size));
+            } else {
+                assertThat(query, rows.size(), lessThanOrEqualTo(all.size()));
+            }
+            for (List<Object> r : rows) {
+                assertThat(query, all, hasItem(r));
+            }
+        }
+    }
+
+    /** A lookup index {@code lk} with {@code id} and {@code note}: {@code 1, one} and {@code 4, four}. */
+    private void createLookupIndex() {
+        assertAcked(
+            indicesAdmin().prepareCreate("lk")
+                .setSettings(Settings.builder().put("index.mode", "lookup").put("index.number_of_shards", 1))
+                .setMapping("id", "type=long", "note", "type=keyword")
+        );
+        prepareIndex("lk").setSource("id", 1L, "note", "one").get();
+        prepareIndex("lk").setSource("id", 4L, "note", "four").get();
+        refresh("lk");
     }
 
     /**

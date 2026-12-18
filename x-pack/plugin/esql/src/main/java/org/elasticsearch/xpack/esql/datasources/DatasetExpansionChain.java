@@ -50,7 +50,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * into the dataset's scan. After the move the scan reads one row per element, and the commands in between run on element
  * rows. So only commands that give the same answer on element rows are allowed.
  * <p>
- * Two places walk their plan with {@link #check}: the coordinator, in {@link DatasetNestedExpand#checkCanMoveIntoScan}, and
+ * Two places walk their plan with {@link #check}: the coordinator, in {@link DatasetNestedExpand#checkPlan}, and
  * the local physical rule that does the move, {@code PushNestedExpandToExternalSource}. So both accept the same commands.
  * The rule can still decline a plan for a reason it only sees where the scan is built. The query then fails when that plan
  * is turned into operators. The rule declines when:

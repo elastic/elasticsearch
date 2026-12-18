@@ -12,6 +12,12 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
@@ -20,6 +26,8 @@ import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.tree.EsqlNodeSubclassTests;
@@ -154,9 +162,41 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         assertEquals(List.of("[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(expand));
     }
 
+    /**
+     * {@code COMPLETION} and {@code RERANK} after an expansion of a dataset are refused, also when other commands sit between
+     * them and the expansion. No test runs either command over a dataset.
+     */
+    public void testInferenceAfterTheExpansionIsRefused() {
+        LogicalPlan expanded = analyze("FROM ds | NESTED_EXPAND items | KEEP id | LIMIT 5");
+        Attribute id = expanded.output().getFirst();
+        LogicalPlan completion = new Completion(
+            new Source(1, 52, "COMPLETION c = id"),
+            expanded,
+            Literal.keyword(Source.EMPTY, "completion-inference-id"),
+            Literal.integer(Source.EMPTY, 10),
+            id,
+            new ReferenceAttribute(Source.EMPTY, "c", DataType.KEYWORD)
+        );
+        assertEquals(List.of("[COMPLETION c = id] cannot run after [NESTED_EXPAND items] on a dataset"), refusals(completion));
+        LogicalPlan rerank = new Rerank(
+            new Source(1, 52, "RERANK \"q\" ON id"),
+            expanded,
+            Literal.keyword(Source.EMPTY, "reranking-inference-id"),
+            Literal.integer(Source.EMPTY, 10),
+            Literal.keyword(Source.EMPTY, "q"),
+            List.of(new Alias(Source.EMPTY, "id", id)),
+            new ReferenceAttribute(Source.EMPTY, "_score", DataType.DOUBLE)
+        );
+        assertEquals(List.of("[RERANK \"q\" ON id] cannot run after [NESTED_EXPAND items] on a dataset"), refusals(rerank));
+        // Without the expansion below, neither is refused here
+        LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
+        assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));
+        assertEquals(List.of(), refusals(rerank.replaceChildrenSameSize(List.of(plain))));
+    }
+
     private static List<String> refusals(LogicalPlan plan) {
         Failures failures = new Failures();
-        DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);
+        DatasetNestedExpand.checkPlan(plan, failures);
         return failures.failures().stream().map(Failure::message).toList();
     }
 

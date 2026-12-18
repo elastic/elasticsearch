@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
@@ -185,6 +186,23 @@ public class CrossClusterDatasetIT extends AbstractCrossClusterTestCase {
                 assertThat(getValuesList(resp), empty());
             }
         }
+    }
+
+    /**
+     * {@code NESTED_EXPAND} over a remote dataset fails the way the remote dataset alone does: the name is not found there,
+     * before the expansion is looked at.
+     */
+    public void testNestedExpandOfARemoteDatasetFailsLikeAMissingName() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND_DATASET.isEnabled());
+        String query = "FROM " + REMOTE_CLUSTER_1 + ":%s | NESTED_EXPAND items";
+        Exception e = expectThrows(Exception.class, () -> runQuery(String.format(Locale.ROOT, query, REMOTE_DATASET), null));
+        Throwable cause = ExceptionsHelper.unwrapCause(e);
+        assertThat(cause.getMessage(), containsString("Unknown index [" + REMOTE_CLUSTER_1 + ":" + REMOTE_DATASET + "]"));
+        Exception control = expectThrows(Exception.class, () -> runQuery(String.format(Locale.ROOT, query, NO_SUCH_NAME), null));
+        assertThat(
+            cause.getMessage().replace(REMOTE_DATASET, "<name>"),
+            equalTo(ExceptionsHelper.unwrapCause(control).getMessage().replace(NO_SUCH_NAME, "<name>"))
+        );
     }
 
     /**

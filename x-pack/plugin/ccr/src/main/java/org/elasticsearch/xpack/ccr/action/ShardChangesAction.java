@@ -39,6 +39,7 @@ import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RawIndexingDataTransportRequest;
@@ -340,6 +341,7 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
     public static class TransportAction extends TransportSingleShardAction<Request, Response> {
 
         private final IndicesService indicesService;
+        private final RecoverySettings recoverySettings;
 
         @Inject
         public TransportAction(
@@ -349,7 +351,8 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
             ActionFilters actionFilters,
             ProjectResolver projectResolver,
             IndexNameExpressionResolver indexNameExpressionResolver,
-            IndicesService indicesService
+            IndicesService indicesService,
+            RecoverySettings recoverySettings
         ) {
             super(
                 NAME,
@@ -363,6 +366,7 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
                 threadPool.executor(ThreadPool.Names.SEARCH)
             );
             this.indicesService = indicesService;
+            this.recoverySettings = recoverySettings;
         }
 
         @Override
@@ -376,7 +380,8 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
                 request.getFromSeqNo(),
                 request.getMaxOperationCount(),
                 request.getExpectedHistoryUUID(),
-                request.getMaxBatchSize()
+                request.getMaxBatchSize(),
+                recoverySettings.getMaxPreloadedSourceSize().getBytes()
             );
             // must capture after snapshotting operations to ensure this MUS is at least the highest MUS of any of these operations.
             final long maxSeqNoOfUpdatesOrDeletes = indexShard.getMaxSeqNoOfUpdatesOrDeletes();
@@ -534,6 +539,7 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
      * @param maxOperationCount the maximum number of operations
      * @param expectedHistoryUUID the expected history UUID for the shard
      * @param maxBatchSize the maximum batch size
+     * @param maxPreloadedSourceBytes the most bytes of source that the snapshot may read ahead of time
      * @return the operations
      * @throws IOException if an I/O exception occurs reading the operations
      */
@@ -543,7 +549,8 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
         final long fromSeqNo,
         final int maxOperationCount,
         final String expectedHistoryUUID,
-        final ByteSizeValue maxBatchSize
+        final ByteSizeValue maxBatchSize,
+        final long maxPreloadedSourceBytes
     ) throws IOException {
         if (indexShard.state() != IndexShardState.STARTED) {
             throw new IndexShardNotStartedException(indexShard.shardId(), indexShard.state());
@@ -567,7 +574,8 @@ public class ShardChangesAction extends ActionType<ShardChangesAction.Response> 
                 true,
                 true,
                 false,
-                maxBatchSize.getBytes()
+                maxBatchSize.getBytes(),
+                maxPreloadedSourceBytes
             )
         ) {
             Translog.Operation op;

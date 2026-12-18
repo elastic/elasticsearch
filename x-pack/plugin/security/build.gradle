@@ -18,7 +18,7 @@ base {
   archivesName = 'x-pack-security'
 }
 
-def guavaDependency = 'com.google.guava:guava:33.7.2-jre'
+def guavaDependency = 'com.google.guava:guava:33.8.0-jre'
 def failureAccessDependency = 'com.google.guava:failureaccess:1.0.3'
 
 configurations {

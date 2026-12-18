@@ -183,25 +183,8 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
             write(ChunkRangeSkip.NO_VALUES, null, null);
             return;
         }
-        final BytesRef min = minimum.get();
-        final BytesRef max = maximum.get();
-        final int length = Math.min(sharedLength(min, max), ChunkRangeSkip.MAX_SHARED_BYTES) + boundBytes;
-        final byte[] lower = prefix(min, length);
-        if (max.length <= length) {
-            write((byte) 0, lower, prefix(max, length));
-            return;
-        }
-        int end = length;
-        while (end > 0 && max.bytes[max.offset + end - 1] == (byte) 0xFF) {
-            end--;
-        }
-        if (end == 0) {
-            write(ChunkRangeSkip.UNBOUNDED_ABOVE, lower, null);
-            return;
-        }
-        final byte[] rounded = prefix(max, end);
-        rounded[end - 1]++;
-        write((byte) 0, lower, rounded);
+        final ChunkBounds bounds = ChunkBounds.of(minimum.get(), maximum.get(), boundBytes);
+        write(bounds.upper() == null ? ChunkRangeSkip.UNBOUNDED_ABOVE : (byte) 0, bounds.lower(), bounds.upper());
     }
 
     private void write(byte flags, byte[] lower, byte[] upper) throws IOException {
@@ -240,22 +223,6 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         payloadBuffer.copyTo(payloadOutput);
         directoryBuffer = null;
         payloadBuffer = null;
-    }
-
-    private static byte[] prefix(BytesRef value, int length) {
-        return Arrays.copyOfRange(value.bytes, value.offset, value.offset + Math.min(value.length, length));
-    }
-
-    private static int sharedLength(BytesRef left, BytesRef right) {
-        final int mismatch = Arrays.mismatch(
-            left.bytes,
-            left.offset,
-            left.offset + left.length,
-            right.bytes,
-            right.offset,
-            right.offset + right.length
-        );
-        return mismatch < 0 ? left.length : mismatch;
     }
 
     private static int sharedLength(byte[] lower, byte[] upper) {

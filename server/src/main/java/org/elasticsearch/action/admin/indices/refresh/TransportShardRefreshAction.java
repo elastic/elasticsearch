@@ -23,6 +23,7 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.Settings;
@@ -163,6 +164,17 @@ public class TransportShardRefreshAction extends TransportReplicationAction<
         ) {
             var primaryTerm = replicaRequest.primaryRefreshResult.primaryTerm();
             var generation = replicaRequest.primaryRefreshResult.generation();
+
+            // NOCOMMIT: temporary logging to confirm root cause of latest testWithTightDataNodeRecoveryThrottling failure
+            if (logger.isDebugEnabled()) {
+                logger.debug(
+                    "{} sending unpromotable refresh for primary term [{}] generation [{}] to search shards {}",
+                    replicaRequest.shardId(),
+                    primaryTerm,
+                    generation,
+                    indexShardRoutingTable.assignedUnpromotableShards().stream().map(ShardRouting::shortSummary).toList()
+                );
+            }
 
             transportService.sendRequest(
                 transportService.getLocalNode(),

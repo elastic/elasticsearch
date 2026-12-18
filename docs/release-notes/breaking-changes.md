@@ -12,6 +12,16 @@ If you are migrating from a version prior to version 9.0, you must first upgrade
 
 % ## Next version [elasticsearch-nextversion-breaking-changes]
 
+```{applies_to}
+stack: ga 9.5.9
+```
+## 9.5.9 [elasticsearch-9.5.9-breaking-changes]
+
+Inference:
+* [Inference API] Do not replace templates in custom service values [#169840](https://github.com/elastic/elasticsearch/pull/169840) (issue: [#169815](https://github.com/elastic/elasticsearch/issues/169815))
+
+
+
 ## 9.5.8 [elasticsearch-9.5.8-breaking-changes]
 
 There are no breaking changes associated with this release.

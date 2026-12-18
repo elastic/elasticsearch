@@ -54,7 +54,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
     private final boolean nodeLevelReduction = randomBoolean();
 
     /**
-     * The result and the profile of one run.
+     * The result and the profile of one run. Each column is its name and its type, like {@code payload:keyword}.
      */
     protected record Run(List<String> columns, List<List<Object>> rows, List<DriverProfile> drivers) {}
 
@@ -298,7 +298,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
 
         Run run = runBoth("FROM " + index + " | SORT unique_sort + 1 DESC | LIMIT 3");
-        assertThat(run.columns(), equalTo(List.of("payload", "unique_sort")));
+        assertThat(run.columns(), equalTo(List.of("payload:keyword", "unique_sort:long")));
         assertThat(run.rows(), equalTo(List.of(List.of("payload-7", 7L), List.of("payload-6", 6L), List.of("payload-5", 5L))));
         assertFetched(run, 3);
         assertLoadedOnlyBeforeTheCut(run, "unique_sort");
@@ -661,6 +661,110 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         assertFetchedOnly(run, "payload");
     }
 
+    /**
+     * {@code FUSE} merges the rows that two branches found for one document. The fetch loads the columns of the final
+     * winners once each, from the readers of the query's snapshot. {@code 60} is in both branches, so its score is the
+     * highest.
+     */
+    public void testFuseFetchesTheColumnsOfTheFinalWinners() {
+        assumeQuerySnapshot();
+        Run run = runBoth(
+            "FROM "
+                + indexName
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, payload"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(List.of(List.of(60L, "payload-60"), List.of(63L, "payload-63"), List.of(62L, "payload-62"), List.of(58L, "payload-58")))
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "payload");
+    }
+
+    /**
+     * {@code FUSE} keeps every value of the first row of a document, and {@code null} for a document without values.
+     * The fetch loads the same values. {@code 6} is in both branches, so its score is the highest.
+     */
+    public void testFuseFetchesMultiValuedAndMissingColumns() {
+        assumeQuerySnapshot();
+        String index = indexName + "_fuse_values";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(indexSettings(2, 0))
+                .setMapping("unique_sort", "type=long", "tags", "type=keyword", "sparse", "type=keyword", "empty", "type=keyword")
+        );
+        BulkRequestBuilder bulk = client().prepareBulk();
+        for (int i = 0; i < 10; i++) {
+            Object tags = i % 2 == 0 ? List.of("a" + i, "b" + i) : "a" + i;
+            if (i % 3 == 0) {
+                bulk.add(prepareIndex(index).setSource("unique_sort", i, "tags", tags, "sparse", "sparse-" + i));
+            } else {
+                bulk.add(prepareIndex(index).setSource("unique_sort", i, "tags", tags));
+            }
+        }
+        bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();
+
+        Run run = runBoth(
+            "FROM "
+                + index
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE unique_sort % 2 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, tags, sparse, empty"
+        );
+        assertThat(
+            run.rows(),
+            equalTo(
+                List.of(
+                    Arrays.asList(6L, List.of("a6", "b6"), "sparse-6", null),
+                    Arrays.asList(9L, "a9", "sparse-9", null),
+                    Arrays.asList(8L, List.of("a8", "b8"), null, null),
+                    Arrays.asList(4L, List.of("a4", "b4"), null, null)
+                )
+            )
+        );
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "tags");
+        assertFetchedOnly(run, "sparse");
+    }
+
+    /**
+     * {@code FUSE} returns a {@code text} column as {@code keyword}, with the fetch as without it. {@code FUSE LINEAR}
+     * collects the rows of every branch before it scores them, and the {@code _doc} of each row waits with it.
+     */
+    public void testFuseFetchesATextColumn() {
+        assumeQuerySnapshot();
+        String index = createTextIndex();
+        Run run = runBoth(
+            "FROM "
+                + index
+                + " METADATA _id, _index, _score"
+                + " | FORK (WHERE MATCH(content, \"jumps\") | SORT unique_sort DESC | LIMIT 3)"
+                + " (WHERE unique_sort % 3 == 0 | SORT unique_sort DESC | LIMIT 3)"
+                + " | FUSE LINEAR"
+                + " | SORT _score DESC, unique_sort DESC"
+                + " | LIMIT 4"
+                + " | KEEP unique_sort, content"
+        );
+        assertThat(run.columns(), equalTo(List.of("unique_sort:long", "content:keyword")));
+        assertThat(run.rows(), hasSize(4));
+        for (List<Object> row : run.rows()) {
+            String verb = (Long) row.getFirst() % 2 == 0 ? "jumps" : "sleeps";
+            assertThat(row.get(1), equalTo("The quick brown fox number " + row.getFirst() + " " + verb));
+        }
+        assertFetched(run, 4);
+        assertFetchedOnly(run, "content");
+    }
+
     public void testFetchesTheSyntheticSource() {
         String index = indexName + "_synthetic";
         assertAcked(
@@ -988,7 +1092,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
             .profile(true);
         try (EsqlQueryResponse response = client().execute(EsqlQueryAction.INSTANCE, request).actionGet(1, TimeUnit.MINUTES)) {
             return new Run(
-                response.columns().stream().map(ColumnInfoImpl::name).toList(),
+                response.columns().stream().map(column -> column.name() + ":" + column.outputType()).toList(),
                 EsqlTestUtils.getValuesList(response),
                 response.profile().drivers()
             );

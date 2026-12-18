@@ -29,14 +29,6 @@ public class WideUnionAllIT extends AbstractEsqlIntegTestCase {
 
     private static final int FIELD_COUNT = 5_000;
 
-    @Override
-    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
-        return Settings.builder()
-            .put(super.nodeSettings(nodeOrdinal, otherSettings))
-            .put("esql.query.settings.wildcards_match_views", true)
-            .build();
-    }
-
     @Before
     public void createWideIndex() {
         Map<String, Object> properties = new HashMap<>();
@@ -83,7 +75,7 @@ public class WideUnionAllIT extends AbstractEsqlIntegTestCase {
                 )
             );
         }
-        assertLimitZero("SET wildcards_match_views=false; FROM * | LIMIT 0", false);
+        assertLimitZero("FROM *, -wide_view_* | LIMIT 0", false);
         assertLimitZero("FROM * | LIMIT 0", conflictingTypes);
         assertLimitZero("FROM wide, wide_view_0 | LIMIT 0", conflictingTypes);
     }

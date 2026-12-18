@@ -162,6 +162,28 @@ record ExpansionPlan(
     }
 
     /**
+     * Where the next list of a chain is looked for: the file, then the element of the list before.
+     *
+     * @param list           the list whose element this is, or {@code null} for the file
+     * @param describedDepth the depth of that element as inference counts it, which describes fields only up to a depth
+     */
+    private record Scope(GroupType group, String[] path, @Nullable String list, int describedDepth) {
+        static Scope of(MessageType fileSchema) {
+            return new Scope(fileSchema, new String[0], null, 0);
+        }
+
+        /** In an element a repeated group is a list without the annotation. At the top of a file it is a struct. */
+        boolean inElement() {
+            return list != null;
+        }
+
+        /** The name of {@code column} below this scope. */
+        String nameBelow(String column) {
+            return list == null ? column : column.substring(list.length() + 1);
+        }
+    }
+
+    /**
      * @param declaredTypes the names of the columns whose type the dataset declares, which may be converted in more ways
      * @param dateFormats   the date format the dataset declares for a column, by its name
      */
@@ -178,27 +200,20 @@ record ExpansionPlan(
         Set<String> childrenInFile = new HashSet<>();
         List<String> nullReasons = new ArrayList<>();
         List<SharedStruct> shared = new ArrayList<>();
-        // Where the next list is looked for: the file, then the element of the list before.
-        GroupType scope = fileSchema;
-        String[] scopePath = new String[0];
-        String scopeName = null;
-        // The depth of that element as inference counts it, which describes fields only up to a depth.
-        int describedDepth = 0;
+        Scope scope = Scope.of(fileSchema);
         for (ExpansionRequest list : request.chain()) {
             String column = list.column();
             int listDepth = steps.size() + 1;
-            // In an element a repeated group is a list without the annotation. At the top of a file it is a struct.
-            boolean inElement = listDepth > 1;
+            boolean inElement = scope.inElement();
             String[] below = find(
-                scope,
-                scopeName == null ? column : column.substring(scopeName.length() + 1),
+                scope.group(),
+                scope.nameBelow(column),
                 field -> isListOfStructs(field) || (inElement && isRepeatedStruct(field))
             );
-            int elementDepth = below == null ? 0 : describedDepth + below.length + 1;
-            String[] repeatedPath = below == null ? null : repeatedPath(fileSchema, append(scopePath, below), inElement);
-            String otherShape = below == null
-                ? null
-                : otherShape(fileSchema, append(scopePath, below), repeatedPath, elementDepth, listDepth);
+            int elementDepth = below == null ? 0 : scope.describedDepth() + below.length + 1;
+            String[] collectionPath = below == null ? null : append(scope.path(), below);
+            String[] repeatedPath = below == null ? null : repeatedPath(fileSchema, collectionPath, inElement);
+            String otherShape = below == null ? null : otherShape(fileSchema, collectionPath, repeatedPath, elementDepth, listDepth);
             if (below == null || otherShape != null) {
                 if (otherShape != null) {
                     nullReasons.add(DeclaredTypeCoercions.uncoercibleColumnDetail(column, otherShape, "a list of structs"));
@@ -212,7 +227,7 @@ record ExpansionPlan(
                 break;
             }
             Type repeated = fileSchema.getType(repeatedPath);
-            GroupType collection = fileSchema.getType(append(scopePath, below)).asGroupType();
+            GroupType collection = fileSchema.getType(collectionPath).asGroupType();
             // A repeated group without the annotation is its own element.
             GroupType element = collection == repeated ? collection : ParquetFormatReader.listElement(collection).asGroupType();
             // Two-level lists use the repeated group itself as the element.
@@ -241,10 +256,7 @@ record ExpansionPlan(
             }
             shared.addAll(sharedStructs(fileSchema, column, elementPath, fields, steps.size()));
             steps.add(step);
-            scope = element;
-            scopePath = elementPath;
-            scopeName = column;
-            describedDepth = elementDepth;
+            scope = new Scope(element, elementPath, column, elementDepth);
         }
         if (steps.isEmpty()) {
             return nullReasons.isEmpty()
@@ -252,7 +264,7 @@ record ExpansionPlan(
                 : new Resolved(null, Set.copyOf(childrenInFile), List.copyOf(nullReasons), List.of());
         }
         int innermost = steps.size() - 1;
-        String[] elementPath = scopePath;
+        String[] elementPath = scope.path();
         List<ColumnDescriptor> fileColumns = fileSchema.getColumns();
         ColumnInfo reference = fields.stream()
             .filter(field -> field.step() == innermost)

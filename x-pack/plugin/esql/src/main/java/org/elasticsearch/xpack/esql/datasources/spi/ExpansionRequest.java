@@ -53,22 +53,7 @@ public final class ExpansionRequest {
      *                                  children have the same path
      */
     public static ExpansionRequest of(DatasetField list) {
-        if (list.isListOfStructs() == false) {
-            throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
-        }
-        SortedMap<String, DatasetField> children = new TreeMap<>();
-        list.childFields().forEach((path, fields) -> {
-            String name = list.name() + "." + path;
-            if (fields.size() > 1) {
-                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
-            }
-            DatasetField child = fields.getFirst();
-            if (child.kind() != DatasetField.Kind.VALUE) {
-                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
-            }
-            children.put(name, child.withName(name));
-        });
-        return new ExpansionRequest(list.name(), children);
+        return requestOf(list, false);
     }
 
     /**
@@ -79,7 +64,7 @@ public final class ExpansionRequest {
      *                                  an element holds two lists of structs, or two children have the same path
      */
     public static ExpansionRequest ofChain(DatasetField list) {
-        ExpansionRequest request = chainOf(list);
+        ExpansionRequest request = requestOf(list, true);
         Set<String> names = new HashSet<>();
         for (ExpansionRequest step : request.chain()) {
             checkOnce(list, step.column, names);
@@ -97,7 +82,8 @@ public final class ExpansionRequest {
         }
     }
 
-    private static ExpansionRequest chainOf(DatasetField list) {
+    /** @param chain whether a child that is a list of structs is expanded as the next list, or refused */
+    private static ExpansionRequest requestOf(DatasetField list, boolean chain) {
         if (list.isListOfStructs() == false) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
@@ -111,6 +97,8 @@ public final class ExpansionRequest {
             DatasetField child = leaf.getValue().getFirst();
             if (child.kind() == DatasetField.Kind.VALUE) {
                 children.put(name, child.withName(name));
+            } else if (chain == false) {
+                throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
             } else if (child.isListOfStructs() == false) {
                 throw new IllegalArgumentException(
                     "cannot expand [" + list.name() + "]: [" + name + "] is a list of values or of lists, or a map"
@@ -121,7 +109,7 @@ public final class ExpansionRequest {
                     "cannot expand [" + list.name() + "]: [" + inner.column + "] and [" + name + "] are both lists of structs"
                 );
             } else {
-                inner = chainOf(child.withName(name));
+                inner = requestOf(child.withName(name), true);
             }
         }
         return new ExpansionRequest(list.name(), children, inner);

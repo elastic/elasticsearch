@@ -332,12 +332,7 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.allPages = allPages;
         this.rowGroup = rowGroup;
-        // One mapping, from an entry to its row, cannot expand a list inside the element.
-        if (plan.steps().size() != 1) {
-            throw new IllegalArgumentException(
-                "cannot expand [" + plan.steps().get(1).column() + "]: a list inside an element of [" + plan.column() + "] is not expanded"
-            );
-        }
+        assert plan.steps().size() == 1 : "a chain of lists is refused before it is read";
         boolean success = false;
         this.childOf = new Child[plan.fields().size()];
         try {
@@ -374,6 +369,15 @@ final class ListExpander implements Releasable {
         DataType inFile = info.fileEsqlType();
         boolean parsesDates = inFile != null && DataType.isString(inFile) && info.esqlType() == DataType.DATETIME;
         return parsesDates || ParquetColumnDecoding.needsBlockCast(inFile, info.esqlType(), info.dateFormatter() != null);
+    }
+
+    /** One mapping, from an entry to its row, cannot expand a list inside the element: a plan with one is not read. */
+    static void checkExpandable(ExpansionPlan plan) {
+        if (plan.steps().size() != 1) {
+            throw new IllegalStateException(
+                "cannot expand [" + plan.steps().get(1).column() + "]: a list inside an element of [" + plan.column() + "] is not expanded"
+            );
+        }
     }
 
     /** Fills {@link #leaves} and {@link #children}, and gives the leaf that drives the batches. */

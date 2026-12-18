@@ -416,9 +416,9 @@ public class ListExpanderTests extends ListReadTestCase {
         DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("n", value("n", DataType.LONG))));
         ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), parts), FILE).plan();
         assertEquals(2, plan.steps().size());
-        IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> expander(plan, leaf -> pages(), true, 1, 0, blockFactory)
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> new RowExpansion(plan, List.of(), FILE, blockFactory, false, null, null)
         );
         assertEquals("cannot expand [items.parts]: a list inside an element of [items] is not expanded", e.getMessage());
     }

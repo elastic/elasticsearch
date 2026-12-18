@@ -256,9 +256,10 @@ final class ListExpander implements Releasable {
     }
 
     /**
-     * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer only to end
-     * where a row does, or with the row group: the pages of the file do not end a batch. A row is split over batches only
-     * when it has more entries than that.
+     * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer to end
+     * where a row does, or where a page of the leaf that drives the batches does, since no page is read before the values
+     * of the one before are decoded. A row is split over batches when it has more entries than that, or goes on in the
+     * next page.
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;

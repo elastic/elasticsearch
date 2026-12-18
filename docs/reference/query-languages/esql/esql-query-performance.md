@@ -442,6 +442,8 @@ Once a query is written, several tools help confirm whether it is actually fast 
 
 In [Discover](docs-content://explore-analyze/discover.md) or within a [dashboard](docs-content://explore-analyze/dashboards.md), select **Inspect** to see the {{esql}} query sent to the cluster and the `took` value, which is the server-side execution time in milliseconds. This helps clarify if the root cause is the query itself, the network, or {{kib}}'s rendering.
 
+{applies_to}`serverless: ga` {applies_to}`stack: ga 9.7+` To see where the time goes inside the query, open the **View** dropdown in the **Inspector** and select **Query profile**. {{kib}} runs the query again with profiling turned on and shows how long planning, execution, and each command took. Refer to [](docs-content://explore-analyze/query-filter/languages/esql-kibana.md#esql-kibana-query-profile).
+
 ### Query activity
 
 ```{applies_to}

@@ -3591,9 +3591,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
                 // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
-                if (resolvedExpansion.nullReasons().isEmpty() == false && rowCount(blocks, pruningSurvivors) > 0) {
-                    warnReadsNull(safeObjectName(object.path()), resolvedExpansion.nullReasons(), warningSink);
-                }
+                warnReadsNull(safeObjectName(object.path()), nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors), warningSink);
                 if (counters != null && pruningSurvivors != null) {
                     for (boolean kept : pruningSurvivors) {
                         counters.addRowGroupFiltered(kept);
@@ -3705,9 +3703,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             declaredTypeColumns,
             errorPolicy,
             // A file that gives no row has no row whose list reads null, as on the read that needs no columns.
-            resolvedExpansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) > 0
-                ? resolvedExpansion.nullReasons()
-                : List.of(),
+            nullReasonsWithRows(resolvedExpansion, blocks, pruningSurvivors),
             resolvedExpansion.unconvertible(),
             warningSink
         );
@@ -5730,6 +5726,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             warnReadsNull(fileLocation, nullDetails, warningSink);
         }
         return dropReason;
+    }
+
+    /** Why the list or a child reads null, for a file that gives rows; a file that gives none has no row to warn of. */
+    private static List<String> nullReasonsWithRows(
+        ExpansionPlan.Resolved expansion,
+        List<BlockMetaData> blocks,
+        @Nullable boolean[] pruningSurvivors
+    ) {
+        return expansion.nullReasons().isEmpty() || rowCount(blocks, pruningSurvivors) == 0 ? List.of() : expansion.nullReasons();
     }
 
     private static void warnReadsNull(String fileLocation, List<String> details, @Nullable Consumer<String> warningSink) {

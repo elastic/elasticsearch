@@ -744,11 +744,8 @@ public class ChildPageReaderTests extends ListReadTestCase {
             }
         };
         try (ChildPageReader x = childPages(broken, plan().reference().descriptor(), "items.x", MissingElements.of(plan(), breaker))) {
-            ParquetReadFailures.Placed e = (ParquetReadFailures.Placed) expectThrows(ParquetDecodingException.class, x::readDictionaryPage);
-            assertEquals(
-                "Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress",
-                ((Exception) e).getMessage()
-            );
+            Exception e = expectThrows(ListDecodingException.class, x::readDictionaryPage);
+            assertEquals("Failed to read Parquet column [items.x] in file [" + FILE + "]: could not decompress", e.getMessage());
         }
     }
 

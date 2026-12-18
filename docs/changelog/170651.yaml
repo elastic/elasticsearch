@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170651
+summary: Prune Parquet row groups on IP dictionaries
+type: enhancement

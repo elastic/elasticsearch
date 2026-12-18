@@ -21,6 +21,7 @@ import org.elasticsearch.tasks.TaskCancelledException;
 
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -59,6 +60,7 @@ public final class ExchangeSourceHandler {
 
     private final AtomicInteger nextSinkId = new AtomicInteger();
     private final Map<Integer, RemoteSink> remoteSinks = ConcurrentCollections.newConcurrentMap();
+    private final SubscribableListener<Void> inputsStopped = new SubscribableListener<>();
 
     /**
      * Creates a new ExchangeSourceHandler.
@@ -300,6 +302,10 @@ public final class ExchangeSourceHandler {
     ) {
         final int sinkId = nextSinkId.incrementAndGet();
         remoteSinks.put(sinkId, remoteSink);
+        if (inputsStopped()) {
+            // Added while or after the others were asked
+            remoteSink.stopInputs(ActionListener.noop());
+        }
         final ActionListener<Void> sinkListener = ActionListener.assertAtLeastOnce(
             ActionListener.notifyOnce(ActionListener.runBefore(listener, () -> remoteSinks.remove(sinkId)))
         );
@@ -349,6 +355,37 @@ public final class ExchangeSourceHandler {
             for (RemoteSink remoteSink : remoteSinks.values()) {
                 // RemoteSink#close never throws and always completes its listener
                 remoteSink.close(refs.acquire());
+            }
+        }
+    }
+
+    /** Whether {@link #stopInputs} was called: the sinks that are added from now on are asked to stop their inputs right away. */
+    public boolean inputsStopped() {
+        return inputsStopped.isDone();
+    }
+
+    /** Adds a listener that completes, on any thread, once {@link #stopInputs} is called. */
+    public void addInputsStoppedListener(ActionListener<Void> listener) {
+        inputsStopped.addListener(listener);
+    }
+
+    /**
+     * Asks every remote exchange sink to stop what feeds it, see {@link RemoteSink#stopInputs}. This source keeps fetching pages.
+     *
+     * @param listener told whether any sink stopped a driver. A sink that fails to answer counts as one that did not.
+     */
+    public void stopInputs(ActionListener<Boolean> listener) {
+        inputsStopped.onResponse(null);
+        AtomicBoolean stopped = new AtomicBoolean();
+        try (EsqlRefCountingListener refs = new EsqlRefCountingListener(listener.map(v -> stopped.get()))) {
+            for (RemoteSink remoteSink : remoteSinks.values()) {
+                ActionListener<Void> ref = refs.acquire();
+                remoteSink.stopInputs(ActionListener.wrap(cut -> {
+                    if (cut) {
+                        stopped.set(true);
+                    }
+                    ref.onResponse(null);
+                }, e -> ref.onResponse(null)));
             }
         }
     }

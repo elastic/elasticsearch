@@ -27,6 +27,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.Warnings;
 import org.elasticsearch.compute.operator.lookup.EnrichQuerySourceOperator;
 import org.elasticsearch.compute.operator.lookup.LookupEnrichQueryGenerator;
@@ -162,12 +163,13 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
         List<Page> pages,
         BlockFactory blockFactory,
         long bytesRead,
+        long cpuNanos,
         Collection<String> warnings
     ) {
         if (pages.size() != 1) {
             throw new UnsupportedOperationException("ENRICH always makes a single page of output");
         }
-        return new LookupResponse(pages.getFirst(), blockFactory, bytesRead, List.copyOf(warnings));
+        return new LookupResponse(pages.getFirst(), blockFactory, bytesRead, cpuNanos, List.copyOf(warnings));
     }
 
     @Override
@@ -308,12 +310,14 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
 
         private Page page;
         private final long bytesRead;
+        private final long cpuNanos;
         private final List<String> warnings;
 
-        private LookupResponse(Page page, BlockFactory blockFactory, long bytesRead, List<String> warnings) {
+        LookupResponse(Page page, BlockFactory blockFactory, long bytesRead, long cpuNanos, List<String> warnings) {
             super(blockFactory);
             this.page = page;
             this.bytesRead = bytesRead;
+            this.cpuNanos = cpuNanos;
             this.warnings = warnings == null ? List.of() : warnings;
         }
 
@@ -336,11 +340,17 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
                     .map(s -> HeaderWarning.decodeAndUnescape(HeaderWarning.extractWarningValueFromWarningHeader(s, false)))
                     .toList();
             }
+            this.cpuNanos = in.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS) ? in.readVLong() : 0L;
         }
 
         @Override
         public long bytesRead() {
             return bytesRead;
+        }
+
+        @Override
+        public long cpuNanos() {
+            return cpuNanos;
         }
 
         @Override
@@ -359,6 +369,9 @@ public class EnrichLookupService extends AbstractLookupService<EnrichLookupServi
             }
             if (out.getTransportVersion().supports(ESQL_LOOKUP_RESPONSE_WARNINGS)) {
                 out.writeStringCollection(warnings);
+            }
+            if (out.getTransportVersion().supports(DriverCompletionInfo.ESQL_LOOKUP_CPU_NANOS)) {
+                out.writeVLong(cpuNanos);
             }
         }
 

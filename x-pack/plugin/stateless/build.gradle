@@ -57,6 +57,7 @@ dependencies {
   internalClusterTestImplementation project(xpackModule('async-search'))
   internalClusterTestImplementation project(xpackModule('esql'))
   internalClusterTestImplementation project(xpackModule('esql-core'))
+  internalClusterTestImplementation project(xpackModule('transform'))
   internalClusterTestImplementation project(':x-pack:plugin:encryption')
   internalClusterTestImplementation project(':x-pack:plugin:encryption:spi')
   internalClusterTestImplementation 'com.google.cloud:google-cloud-storage:2.71.0'

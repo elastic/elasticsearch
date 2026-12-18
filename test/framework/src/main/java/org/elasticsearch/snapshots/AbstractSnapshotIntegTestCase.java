@@ -686,13 +686,32 @@ public abstract class AbstractSnapshotIntegTestCase extends ESIntegTestCase {
      * @return the restore UUID, which the exception carries as its recovery ID
      */
     public static String blockAndStartRestore(String repoName, String snapshotName, String indexName, boolean reportShardRestoring) {
+        return blockAndStartRestore(repoName, snapshotName, indexName, reportShardRestoring, false);
+    }
+
+    /**
+     * As {@link #blockAndStartRestore(String, String, String, boolean)}, but the caller states whether {@code indexName} is restored over
+     * the index of that name that already exists, as {@link RestoreSnapshotRequest#restoreOverExisting()} has it, in which case the index
+     * must exist and stays open. Otherwise the index must not exist.
+     *
+     * @return the restore UUID, which the exception carries as its recovery ID
+     */
+    public static String blockAndStartRestore(
+        String repoName,
+        String snapshotName,
+        String indexName,
+        boolean reportShardRestoring,
+        boolean restoreOverExisting
+    ) {
         blockAllDataNodes(repoName);
         final String restoreUuid = UUIDs.randomBase64UUID();
         final PlainActionFuture<RestoreService.RestoreCompletionResponse> started = new PlainActionFuture<>();
         internalCluster().getCurrentMasterNodeInstance(RestoreService.class)
             .restoreSnapshot(
                 ProjectId.DEFAULT,
-                new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, repoName, snapshotName).indices(indexName).waitForCompletion(false),
+                new RestoreSnapshotRequest(TEST_REQUEST_TIMEOUT, repoName, snapshotName).indices(indexName)
+                    .restoreOverExisting(restoreOverExisting)
+                    .waitForCompletion(false),
                 restoreUuid,
                 reportShardRestoring,
                 started,

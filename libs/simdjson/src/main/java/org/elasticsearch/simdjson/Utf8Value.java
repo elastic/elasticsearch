@@ -25,6 +25,12 @@ public sealed interface Utf8Value permits MaterializedUtf8Value, RawJsonUtf8Valu
     int maxLength();
 
     /**
+     * Whether {@link #copyTo} may write up to {@link SimdJsonSupport#DESTINATION_PADDING} bytes past the length it returns, because
+     * simdjson copies a vector at a time. A caller that reserves no padding must not copy such a value.
+     */
+    boolean needsDestinationPadding();
+
+    /**
      * Writes the UTF-8 bytes of the value to {@code dst} starting at {@code dstOffset}, and returns how many
      * bytes form the value. {@code dst} must have room for {@link #maxLength()} bytes from {@code dstOffset}, plus
      * {@link SimdJsonSupport#DESTINATION_PADDING} bytes for a value that simdjson copies a vector at a time;

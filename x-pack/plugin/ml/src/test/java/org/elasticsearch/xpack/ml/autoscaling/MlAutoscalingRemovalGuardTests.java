@@ -55,6 +55,7 @@ import static org.elasticsearch.xpack.ml.MachineLearning.MAX_MACHINE_MEMORY_PERC
 import static org.elasticsearch.xpack.ml.MachineLearning.MAX_OPEN_JOBS_PER_NODE;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -69,6 +70,7 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
 
     private static final String LOGGER = RemovalGuardGate.class.getCanonicalName();
     private static final String MARKER = RemovalGuardGate.LOG_MARKER;
+    private static final String NO_RECEIVING_NODE = "no ML node has jobs that fit together on one other node";
 
     private final Map<String, Long> jobMemory = new HashMap<>();
     private final PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
@@ -228,8 +230,8 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         shutdowns = new NodesShutdownMetadata(Map.of(nodeId, shutdown));
     }
 
-    private MlAutoscalingStats stats(RemovalGuardGate gate) {
-        ClusterState state = ClusterState.builder(new ClusterName("test"))
+    private ClusterState clusterState() {
+        return ClusterState.builder(new ClusterName("test"))
             .nodes(nodes())
             .metadata(
                 Metadata.builder()
@@ -238,9 +240,41 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
                     .putCustom(TrainedModelAssignmentMetadata.NAME, inference.build())
             )
             .build();
+    }
+
+    private MlAutoscalingStats stats(RemovalGuardGate gate) {
         PlainActionFuture<MlAutoscalingStats> future = new PlainActionFuture<>();
-        MlAutoscalingResourceTracker.getMlAutoscalingStats(state, clusterSettings(), memoryTracker(), Settings.EMPTY, gate, future);
+        MlAutoscalingResourceTracker.getMlAutoscalingStats(
+            clusterState(),
+            clusterSettings(),
+            memoryTracker(),
+            Settings.EMPTY,
+            gate,
+            future
+        );
         return future.actionGet();
+    }
+
+    /** The guard on its own, to see which node it picks. The wiring is the one of the production entry. */
+    private RemovalGuard.Assessment assess() {
+        ClusterState state = clusterState();
+        MlMemoryTracker tracker = memoryTracker();
+        ClusterSettings settings = clusterSettings();
+        NodeLoadDetector detector = new NodeLoadDetector(tracker);
+        var assignments = TrainedModelAssignmentMetadata.fromState(state);
+        return RemovalGuard.assess(
+            new MlAutoscalingContext(state),
+            tracker,
+            state.metadata().nodeShutdowns().getAllNodeIds(),
+            node -> detector.detectNodeLoad(
+                state,
+                assignments,
+                node,
+                settings.get(MAX_OPEN_JOBS_PER_NODE),
+                settings.get(MAX_MACHINE_MEMORY_PERCENT),
+                settings.get(USE_AUTO_MACHINE_MEMORY_PERCENT)
+            )
+        );
     }
 
     private static MlAutoscalingStats withoutRemoval(MlAutoscalingStats base) {
@@ -320,9 +354,9 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         jobs("node-2", 1, 0.3);
     }
 
-    public void testJobsOfLeastLoadedNodeFitSeveralNodesButNoSingleNode() {
+    public void testNoRetiringNodeWhenEveryNodeIsUnsafe() {
         reviewScenario();
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        assertDenied(NO_RECEIVING_NODE);
     }
 
     public void testSnapshotUpgradeCountsInTheBatchOfAJobs() {
@@ -331,80 +365,105 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         snapshotUpgrade("node-0-upgrade", "node-0", fraction(0.18), SnapshotUpgradeState.LOADING_OLD_STATE);
         jobs("node-1", 1, 0.55);
         jobs("node-2", 1, 0.55);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        assertDenied(NO_RECEIVING_NODE);
     }
 
-    public void testRemovalOfAnyNodeIsChecked() {
-        // node-1 holds four jobs, which is all the live limit allows. Neither of the other nodes has four free slots.
-        // The legacy check reads the limit from the node settings and models the removal of node-0 only.
+    public void testJobSlotsOfTheReceivingNodeAreChecked() {
+        // The live limit is 4 jobs per node and the nodes hold 3, 4 and 4. No node has room for the jobs of another node.
+        // The legacy check reads the limit from the node settings and finds room.
         clusterSettingValues = Settings.builder().put(MAX_OPEN_JOBS_PER_NODE.getKey(), 4).build();
-        jobs("node-0", 1, 0.1);
+        jobs("node-0", 3, 0.1);
         jobs("node-1", 4, 0.1);
-        jobs("node-2", 2, 0.1);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        jobs("node-2", 4, 0.1);
+        assertDenied(NO_RECEIVING_NODE);
     }
 
-    public void testSurvivorMustAcceptTheJobsAccordingToTheAllocator() {
-        // The job on node-0 needs a node that supports its model snapshot. The other nodes are older, so it fits nowhere else.
+    public void testReceivingNodeMustAcceptTheJobsAccordingToTheAllocator() {
+        // Every job needs a node that supports its model snapshot, and every node is too old, so no job fits on another node.
+        nodesWithOldConfigVersion.addAll(Set.of("node-0", "node-1", "node-2"));
+        snapshotBoundJob("node-0-job", "node-0", 0.1);
+        snapshotBoundJob("node-1-job", "node-1", 0.3);
+        snapshotBoundJob("node-2-job", "node-2", 0.3);
+        assertDenied(NO_RECEIVING_NODE);
+    }
+
+    public void testAnotherNodeRetiresWhenTheLeastLoadedNodeHasNoReceivingNode() {
+        // Legacy models the removal of node-0, the least loaded node. Its job needs a recent node and the others are too old.
+        // The plain jobs of node-1 and node-2 each fit on the other node, so one of them can go.
         nodesWithOldConfigVersion.addAll(Set.of("node-1", "node-2"));
-        var job = JobTests.buildJobBuilder("node-0-job")
-            .setModelSnapshotId("snapshot")
-            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
-            .build();
-        var params = new OpenJobAction.JobParams("node-0-job");
-        params.setJob(job);
-        anomalyDetectionJob("node-0-job", "node-0", fraction(0.1), params);
+        snapshotBoundJob("node-0-job", "node-0", 0.1);
         jobs("node-1", 1, 0.3);
         jobs("node-2", 1, 0.3);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        assertRemovalAllowed();
+        assertThat(assess().retiringNode().getId(), equalTo("node-1"));
     }
 
-    public void testInferenceMemoryOnSurvivorsIsCounted() {
-        // The model on node-1 takes the same memory as a job would, so the batch of node-0 does not fit there.
+    public void testInferenceOnReceivingNodesIsCounted() {
+        // The models take 0.42 on node-1 and node-2. Node-0 needs 0.54 and no other node has that free. The job of node-1
+        // and its model need 0.52 and node-0 and node-2 have 0.46 and 0.48 free.
         jobs("node-0", 3, 0.18);
-        deployModel("node-1", fraction(0.55));
-        jobs("node-2", 1, 0.55);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        jobs("node-1", 1, 0.1);
+        deployModel("node-1", fraction(0.42));
+        jobs("node-2", 1, 0.1);
+        deployModel("node-2", fraction(0.42));
+        assertDenied(NO_RECEIVING_NODE);
     }
 
-    public void testInferenceMemoryOfTheVictimIsCounted() {
-        // The job of node-0 needs a node that supports its model snapshot, and node-2 is too old, so node-1 is its only survivor.
+    public void testInferenceMemoryOfTheRetiringNodeIsCounted() {
+        // The job of node-0 needs a node that supports its model snapshot, and node-2 is too old, so node-1 is its only receiving node.
         // Node-1 has 0.45 free: the job needs 0.18, but the model of node-0 needs 0.3 more, together 0.48.
-        // The jobs of node-1 and node-2 fit elsewhere (node-1 moves to node-2, node-2 to node-0), so only node-0 can be denied.
+        // The jobs of node-1 and node-2 fit nowhere else, so every node is unsafe.
         nodesWithOldConfigVersion.add("node-2");
-        var job = JobTests.buildJobBuilder("node-0-job")
-            .setModelSnapshotId("snapshot")
-            .setModelSnapshotMinVersion(MlConfigVersion.V_11)
-            .build();
-        var params = new OpenJobAction.JobParams("node-0-job");
-        params.setJob(job);
-        anomalyDetectionJob("node-0-job", "node-0", fraction(0.18), params);
+        snapshotBoundJob("node-0-job", "node-0", 0.18);
         deployModel("node-0", fraction(0.3));
         jobs("node-1", 1, 0.55);
-        jobs("node-2", 1, 0.2);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        jobs("node-2", 1, 0.53);
+        assertDenied(NO_RECEIVING_NODE);
     }
 
     public void testInferenceOnAThirdNodeIsStillCounted() {
-        // As the test before, but the model also runs on node-2. It stays up there, yet the rebalancer may restore the lost
-        // allocation on node-1 before the job of node-0 is placed, so the guard keeps the conservative count and denies.
-        nodesWithOldConfigVersion.add("node-2");
+        // The model of node-0 also runs on node-2, so it stays up there. Yet the rebalancer may restore the lost allocation on node-1
+        // before the job of node-0 is placed, so the guard charges it: 0.18 + 0.3 does not fit the 0.35 free on node-1.
+        // The jobs of the other nodes fit nowhere else. Legacy needs node-3 to hold the model, so there are four nodes.
+        nodeCount = 4;
+        nodesWithOldConfigVersion.addAll(Set.of("node-2", "node-3"));
         snapshotBoundJob("node-0-job", "node-0", 0.18);
         deployModelOn(fraction(0.3), "node-0", "node-2");
-        jobs("node-1", 1, 0.55);
-        jobs("node-2", 1, 0.1);
-        assertDenied("the jobs of a node do not fit together on any single other node");
+        jobs("node-1", 1, 0.65);
+        jobs("node-2", 1, 0.55);
+        jobs("node-3", 1, 0.6);
+        assertDenied(NO_RECEIVING_NODE);
     }
 
-    public void testInferenceAlreadyOnTheSurvivorIsNotCountedAgain() {
-        // The model runs on node-0 and node-1, so removing node-0 loads nothing on node-1. Node-1 has 0.25 free after its own
-        // job and model: the job of node-0 needs 0.18, which fits. Counting the model again (0.48) would deny it.
-        nodesWithOldConfigVersion.add("node-2");
-        snapshotBoundJob("node-0-job", "node-0", 0.18);
+    public void testInferenceAlreadyOnTheReceivingNodeIsNotCharged() {
+        // The model runs on both nodes, so removing node-0 loads nothing on node-1. Node-1 has 0.4 free: the job of node-0 needs 0.18.
+        // Charging the model again (0.48) would make node-0 unsafe and node-1 would retire instead.
+        nodeCount = 2;
+        jobs("node-0", 1, 0.18);
         deployModelOn(fraction(0.3), "node-0", "node-1");
-        jobs("node-1", 1, 0.45);
-        jobs("node-2", 1, 0.2);
-        assertRemovalAllowed();
+        jobs("node-1", 1, 0.3);
+        assertThat(assess().retiringNode().getId(), equalTo("node-0"));
+    }
+
+    public void testRetiringNodeHasTheLeastJobMemory() {
+        removableScenario();
+        assertThat(assess().retiringNode().getId(), equalTo("node-0"));
+    }
+
+    public void testRetiringNodeTiesGoToTheFewestJobsThenTheName() {
+        // Every node moves the same job memory. Node-0 has two jobs and the other nodes have one.
+        long half = fraction(0.1);
+        anomalyDetectionJob("node-0-job-0", "node-0", half);
+        anomalyDetectionJob("node-0-job-1", "node-0", half);
+        anomalyDetectionJob("node-1-job", "node-1", 2 * half);
+        anomalyDetectionJob("node-2-job", "node-2", 2 * half);
+        assertThat(assess().retiringNode().getId(), equalTo("node-1"));
+    }
+
+    public void testNodeWithoutJobsRetiresFirst() {
+        jobs("node-0", 1, 0.1);
+        jobs("node-1", 1, 0.3);
+        assertThat(assess().retiringNode().getId(), equalTo("node-2"));
     }
 
     /** A job that only a node with a recent config version accepts, so that nodes marked old cannot take it. */
@@ -443,7 +502,7 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
         assertDenied("a job or a node load could not be resolved");
     }
 
-    public void testRemovalIsAllowedWhenEveryNodeHasACommonSurvivor() {
+    public void testRemovalIsAllowedWhenARetiringNodeExists() {
         removableScenario();
         assertRemovalAllowed();
     }
@@ -455,5 +514,6 @@ public class MlAutoscalingRemovalGuardTests extends ESTestCase {
 
     public void testIdleTierKeepsLegacyDecision() {
         assertRemovalAllowed();
+        assertThat(assess().retiringNode(), nullValue());
     }
 }

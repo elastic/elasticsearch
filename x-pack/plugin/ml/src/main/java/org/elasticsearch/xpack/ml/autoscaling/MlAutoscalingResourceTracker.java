@@ -141,7 +141,7 @@ public final class MlAutoscalingResourceTracker {
             mlDummyAutoscalingEntity,
             clusterSettings.get(MachineLearning.ALLOCATED_PROCESSORS_SCALE),
             removalGuardGate,
-            () -> RemovalGuard.check(autoscalingContext, mlMemoryTracker, shuttingDownNodeIds, nodeLoadOf),
+            () -> RemovalGuard.assess(autoscalingContext, mlMemoryTracker, shuttingDownNodeIds, nodeLoadOf).denial(),
             listener
         );
     }

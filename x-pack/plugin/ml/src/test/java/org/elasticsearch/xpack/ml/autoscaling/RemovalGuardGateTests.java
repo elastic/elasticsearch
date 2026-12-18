@@ -24,7 +24,7 @@ public class RemovalGuardGateTests extends ESTestCase {
     private final AtomicLong now = new AtomicLong();
 
     private static Denial aDenial() {
-        return randomFrom(Denial.NO_COMMON_SURVIVOR, Denial.SHUTDOWN, Denial.SAVING_NEW_STATE, Denial.UNRESOLVED);
+        return randomFrom(Denial.NO_RECEIVING_NODE, Denial.SHUTDOWN, Denial.SAVING_NEW_STATE, Denial.UNRESOLVED);
     }
 
     public void testDisabledGateAllowsTheRemovalWhateverTheCheckSays() {

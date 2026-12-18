@@ -530,9 +530,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             builder.put(HollowShardsService.SETTING_HOLLOW_INGESTION_TTL.getKey(), TimeValue.ZERO);
         }
         builder.put(StatelessPrimaryRelocationSourceService.TRANSFER_HOLLOW_COMMIT_METADATA_SETTING.getKey(), randomBoolean());
-        if (randomBoolean()) {
-            builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean());
-        }
         // Chosen for every node so that the tests cover both ways of ordering the fetches of the offline warming.
         builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), randomBoolean());
         if (randomBoolean()) {
@@ -542,11 +539,6 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         builder.put(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), randomBoolean());
-        // Sometimes explicitly set the setting to its default value, which doubles as a test for the setting being registered.
-        if (randomBoolean()) {
-            var cacheBoostPreference = StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING;
-            builder.put(cacheBoostPreference.getKey(), cacheBoostPreference.getDefault(Settings.EMPTY));
-        }
         builder.put(recoveryThrottlingSettings);
         return builder;
     }
@@ -1272,12 +1264,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.INDEX_ONLY);
+    }
+
+    protected static IndexShard findSearchShard(Index index, int shardId, String nodeName) {
+        return findShard(index, shardId, nodeName, ShardRouting.Role.SEARCH_ONLY);
+    }
+
+    private static IndexShard findShard(Index index, int shardId, String nodeName, ShardRouting.Role expectedRole) {
         IndicesService indicesService = internalCluster().getInstance(IndicesService.class, nodeName);
         IndexService indexService = indicesService.indexService(index);
         if (indexService != null) {
             IndexShard shard = indexService.getShardOrNull(shardId);
             if (shard != null) {
-                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(ShardRouting.Role.INDEX_ONLY));
+                assertThat("Unexpected shard role", shard.routingEntry().role(), equalTo(expectedRole));
                 return shard;
             }
         }

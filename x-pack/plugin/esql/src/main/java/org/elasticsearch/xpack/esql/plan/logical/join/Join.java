@@ -273,7 +273,8 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     public static List<Attribute> makeReference(List<Attribute> output) {
         List<Attribute> out = new ArrayList<>(output.size());
         for (Attribute a : output) {
-            if (a.resolved() && a instanceof ReferenceAttribute == false) {
+            // An exact match, as a nested column is a reference that carries its field
+            if (a.resolved() && a.getClass() != ReferenceAttribute.class) {
                 out.add(new ReferenceAttribute(a.source(), a.qualifier(), a.name(), a.dataType(), a.nullable(), a.id(), a.synthetic()));
             } else {
                 out.add(a);
@@ -387,6 +388,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                     // We check LIMITs in LookupJoin pre-optimization so they are still not allowed there
                     if (plan instanceof PipelineBreaker
                         || (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR)) {
+                        String reason = plan instanceof HashJoin hashJoin && hashJoin.buildSideIsSeparateQuery()
+                            ? "; this JOIN on a subquery runs on the coordinating cluster; "
+                                + "move LOOKUP JOIN before the join or use [_coordinator:]"
+                            : "";
                         failures.add(
                             fail(
                                 this,
@@ -394,12 +399,15 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
                                     + plan.source().text()
                                     + "]"
                                     + plan.source().source()
+                                    + reason
                             )
                         );
                     }
                 }
             }
-            for (LogicalPlan child : plan.children()) {
+            // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
+            // join itself blocks this one when it runs on the coordinator, as it does when its left side reads a remote cluster.
+            for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
                 checkForRemoteJoinBlockers(child, failures);
             }
         }

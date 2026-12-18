@@ -22,6 +22,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonReaderStatus;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalStats;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
@@ -36,7 +37,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -67,6 +70,51 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
             blocks[c] = builders[c].build();
         }
         return new Page(blocks);
+    }
+
+    /**
+     * Provenance is stamped on the final snapshot only, the one that reaches the coordinator, and never overrides a
+     * key the producer set itself.
+     */
+    public void testFinalSnapshotCarriesProvenance() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        buffer.statsProvenance(
+            path -> Map.of(ExternalStats.SOURCE_IDENTITY_KEY, "producer", ExternalStats.OBJECT_VERSION_KEY, "v-" + path)
+        );
+        List<Map<String, Object>> contributions = buffer.capturedSourceMetadataSink()
+            .computeIfAbsent("a", k -> Collections.synchronizedList(new ArrayList<>()));
+        contributions.add(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L));
+        contributions.add(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L, ExternalStats.OBJECT_VERSION_KEY, "own"));
+
+        assertEquals(
+            "an in-flight snapshot is not stamped",
+            List.of(Map.of(ExternalStats.MTIME_MILLIS_KEY, 1L), contributions.get(1)),
+            buffer.capturedSourceMetadataSnapshot().get("a")
+        );
+
+        buffer.finish(true);
+        assertTrue(buffer.isFinished());
+        assertEquals(
+            List.of(
+                Map.of(
+                    ExternalStats.MTIME_MILLIS_KEY,
+                    1L,
+                    ExternalStats.SOURCE_IDENTITY_KEY,
+                    "producer",
+                    ExternalStats.OBJECT_VERSION_KEY,
+                    "v-a"
+                ),
+                Map.of(
+                    ExternalStats.MTIME_MILLIS_KEY,
+                    1L,
+                    ExternalStats.SOURCE_IDENTITY_KEY,
+                    "producer",
+                    ExternalStats.OBJECT_VERSION_KEY,
+                    "own"
+                )
+            ),
+            buffer.capturedSourceMetadataSnapshot().get("a")
+        );
     }
 
     public void testWaitForSpaceReturnsCompletedWhenBufferHasRoom() {
@@ -157,6 +205,46 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         assertSame("STOP keeps the queued page reachable", queued, buffer.pollPage());
         queued.releaseBlocks();
         buffer.finish(true);
+    }
+
+    /** STOP marks a running read partial before the buffer completes, so the driver's final status carries it. */
+    public void testStopMarksPartialBeforeCompletion() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        AtomicBoolean partialAtCompletion = new AtomicBoolean();
+        buffer.addCompletionListener(ActionListener.running(() -> partialAtCompletion.set(buffer.isPartial())));
+
+        assertTrue(buffer.stop());
+        assertTrue(buffer.isFinished());
+        assertTrue(partialAtCompletion.get());
+    }
+
+    /** STOP after the producer finished on its own cuts nothing and leaves the read complete. */
+    public void testStopAfterNaturalFinishIsNotPartial() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        assertTrue(buffer.finish(false));
+
+        assertFalse(buffer.stop());
+        assertFalse(buffer.isPartial());
+    }
+
+    /** STOP racing natural EOF: exactly one wins, and the read is partial only if STOP won. */
+    public void testStopRacingNaturalFinishIsPartialOnlyIfStopWins() throws Exception {
+        for (int i = 0; i < 100; i++) {
+            AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+            CyclicBarrier barrier = new CyclicBarrier(2);
+            AtomicBoolean eofWon = new AtomicBoolean();
+            Thread producer = new Thread(() -> {
+                safeAwait(barrier);
+                eofWon.set(buffer.finish(false));
+            });
+            producer.start();
+            safeAwait(barrier);
+            boolean stopWon = buffer.stop();
+            producer.join();
+
+            assertNotEquals(stopWon, eofWon.get());
+            assertEquals(stopWon, buffer.isPartial());
+        }
     }
 
     public void testWaitForReadyOrFinishedCompletesOnFailure() {

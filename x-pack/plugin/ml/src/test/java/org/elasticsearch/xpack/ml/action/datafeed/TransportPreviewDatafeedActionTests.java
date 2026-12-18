@@ -13,31 +13,49 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesBuilder;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.TransportFieldCapabilitiesAction;
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.indices.SystemIndices;
+import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.search.aggregations.AggregationBuilders;
 import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.search.crossproject.NoMatchingProjectException;
+import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
+import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.ml.action.PreviewDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.ChunkingConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchIntervalTests;
+import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.security.cloud.CloudCredentialsExtension;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
 import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.MachineLearningExtensionHolder;
+import org.elasticsearch.xpack.ml.datafeed.DatafeedRunnerTests;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
+import org.elasticsearch.xpack.ml.datafeed.persistence.DatafeedConfigProvider;
+import org.elasticsearch.xpack.ml.job.persistence.JobConfigProvider;
 import org.junit.After;
 import org.junit.Before;
 import org.mockito.stubbing.Answer;
@@ -53,6 +71,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.core.security.cloud.CloudCredentialTestUtils.randomCloudCredentialEncryptedData;
 import static org.hamcrest.Matchers.containsString;
@@ -62,6 +81,7 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -96,6 +116,59 @@ public class TransportPreviewDatafeedActionTests extends ESTestCase {
         assertThat(exception.getMessage(), containsString("cluster upgrade is in progress"));
         assertThat(exception.getMessage(), containsString("before previewing it"));
         assertThat(exception.getMessage(), containsString("esql-datafeed"));
+    }
+
+    /** Runs the real action, so it fails if the preview callback chain stops wording a missing-project failure. */
+    public void testPreviewWhenSourceProjectIsMissingShouldFailWithThePreviewAction() {
+        Client client = mock(Client.class);
+        when(client.threadPool()).thenReturn(threadPool);
+        doAnswer(invocation -> {
+            invocation.<ActionListener<FieldCapabilitiesResponse>>getArgument(2).onFailure(new NoMatchingProjectException("remote1", null));
+            return null;
+        }).when(client).execute(same(TransportFieldCapabilitiesAction.TYPE), any(FieldCapabilitiesRequest.class), any());
+        ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.localNode()).thenReturn(DiscoveryNodeUtils.create("node"));
+        when(clusterService.state()).thenReturn(ClusterState.EMPTY_STATE);
+        TransportPreviewDatafeedAction action = new TransportPreviewDatafeedAction(
+            Settings.builder().put(XPackSettings.SECURITY_ENABLED.getKey(), false).build(),
+            threadPool,
+            mock(TransportService.class),
+            ActionFilters.EMPTY,
+            client,
+            clusterService,
+            mock(JobConfigProvider.class),
+            mock(DatafeedConfigProvider.class),
+            new NamedXContentRegistry(new SearchModule(Settings.EMPTY, List.of()).getNamedXContents()),
+            new MachineLearningExtensionHolder()
+        );
+        Job.Builder job = DatafeedRunnerTests.createDatafeedJob();
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("df", job.getId()).setIndices(List.of("remote1:logs")).build();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+
+        action.execute(
+            new Task(1, "transport", PreviewDatafeedAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            new PreviewDatafeedAction.Request(datafeed, job, 0L, 1000L),
+            ActionListener.wrap(r -> fail("expected failure"), failure::set)
+        );
+
+        assertThat(failure.get(), instanceOf(NoMatchingProjectException.class));
+        assertThat(((NoMatchingProjectException) failure.get()).status(), equalTo(RestStatus.NOT_FOUND));
+        assertThat(failure.get().getMessage(), containsString("Cannot preview datafeed [df]."));
+        assertThat(failure.get().getCause(), instanceOf(NoMatchingProjectException.class));
+        assertThat(failure.get().getCause().getMessage(), equalTo("No such project: [remote1]"));
+        assertThat(failure.get().getMessage(), containsString("(No such project: [remote1])"));
+    }
+
+    public void testPreviewWhenOtherFailureShouldPassItThroughUnchanged() {
+        DatafeedConfig.Builder builder = new DatafeedConfig.Builder("df", "job");
+        builder.setEsqlQuery("FROM logs | KEEP @timestamp");
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        ActionListener<PreviewDatafeedAction.Response> listener = ActionListener.wrap(r -> fail("expected failure"), failure::set);
+        IllegalStateException other = new IllegalStateException("boom");
+
+        TransportPreviewDatafeedAction.enrichProjectRoutingFailure(listener, builder.build()).onFailure(other);
+
+        assertThat(failure.get(), org.hamcrest.Matchers.sameInstance(other));
     }
 
     public void testClassicDatafeedAlwaysAllowedToPreview() {

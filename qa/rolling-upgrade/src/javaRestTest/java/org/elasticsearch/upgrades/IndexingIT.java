@@ -61,6 +61,44 @@ public class IndexingIT extends AbstractRollingUpgradeTestCase {
     }
 
     public void testIndexing() throws IOException {
+        if (isOldCluster()) {
+            setVerboseShardLogging(true);
+        }
+        try {
+            doTestIndexing();
+        } finally {
+            if (isUpgradedCluster()) {
+                setVerboseShardLogging(false);
+            }
+        }
+    }
+
+    /**
+     * Enables or resets verbose logging of shard recoveries, engine refreshes and merges. {@link #testIndexing()} has failed with a
+     * document missing from a count right after the last node was upgraded, and the default logging does not show whether the shard
+     * was relocating or merging at that moment.
+     */
+    private void setVerboseShardLogging(boolean enable) throws IOException {
+        Request request = new Request("PUT", "/_cluster/settings");
+        request.setJsonEntity(
+            Strings.format(
+                """
+                    {"persistent": {
+                      "logger.org.elasticsearch.indices.recovery": %s,
+                      "logger.org.elasticsearch.index.shard": %s,
+                      "logger.org.elasticsearch.index.engine": %s,
+                      "logger.org.elasticsearch.index.merge": %s
+                    }}""",
+                enable ? "\"DEBUG\"" : "null",
+                enable ? "\"DEBUG\"" : "null",
+                enable ? "\"TRACE\"" : "null",
+                enable ? "\"TRACE\"" : "null"
+            )
+        );
+        client().performRequest(request);
+    }
+
+    private void doTestIndexing() throws IOException {
         if (isMixedCluster()) {
             Request waitForYellow = new Request("GET", "/_cluster/health");
             waitForYellow.addParameter("wait_for_nodes", "3");
@@ -78,6 +116,7 @@ public class IndexingIT extends AbstractRollingUpgradeTestCase {
 
         if (isOldCluster()) {
             String indexMode = randomlyUseColumnarMode() ? ", \"index.mode\": \"columnar\"" : "";
+            logger.info("creating the test indices with additional settings [{}]", indexMode);
             Request createTestIndex = new Request("PUT", "/test_index");
             createTestIndex.setJsonEntity("{\"settings\": {\"index.number_of_replicas\": 0" + indexMode + "}}");
             useIgnoreMultipleMatchingTemplatesWarningsHandler(createTestIndex);
@@ -473,10 +512,37 @@ public class IndexingIT extends AbstractRollingUpgradeTestCase {
         searchTestIndexRequest.addParameter(TOTAL_HITS_AS_INT_PARAM, "true");
         searchTestIndexRequest.addParameter("filter_path", "hits.total");
         Response searchTestIndexResponse = client().performRequest(searchTestIndexRequest);
-        assertEquals(
-            "{\"hits\":{\"total\":" + count + "}}",
-            EntityUtils.toString(searchTestIndexResponse.getEntity(), StandardCharsets.UTF_8)
-        );
+        String expected = "{\"hits\":{\"total\":" + count + "}}";
+        String actual = EntityUtils.toString(searchTestIndexResponse.getEntity(), StandardCharsets.UTF_8);
+        if (expected.equals(actual) == false) {
+            // Capture which document is missing, and where the shard is and what it is doing, before failing the test.
+            logger.info("count mismatch on [{}]: expected [{}] but got [{}]", index, expected, actual);
+            // List the documents first, as close to the failed count as possible, in case the condition is transient.
+            String listDocuments = "/" + index + "/_search?size=100&seq_no_primary_term=true&_source=false&sort=_seq_no";
+            logResponse("POST", listDocuments);
+            logResponse("GET", "/_cat/shards/" + index + "?v&h=index,shard,prirep,state,docs,node,unassigned.reason");
+            logResponse("GET", "/_cat/recovery/" + index + "?v&h=index,shard,time,type,stage,source_node,target_node,translog_ops");
+            logResponse("GET", "/" + index + "/_segments");
+            logResponse("GET", "/" + index + "/_settings?flat_settings=true");
+            logResponse("GET", "/" + index + "/_stats/docs,refresh,indexing,segments?level=shards");
+            // List them again after an explicit refresh, to tell a document that is late from one that is lost.
+            logResponse("POST", "/" + index + "/_refresh");
+            logResponse("POST", listDocuments);
+        }
+        assertEquals("unexpected document count in [" + index + "]", expected, actual);
+    }
+
+    /**
+     * Logs the response to a request made only to help diagnose a failure. It never throws, so that the assertion that follows
+     * still reports the original failure.
+     */
+    private void logResponse(String method, String endpoint) {
+        try {
+            String body = EntityUtils.toString(client().performRequest(new Request(method, endpoint)).getEntity(), StandardCharsets.UTF_8);
+            logger.info("{} {} returned:\n{}", method, endpoint, body);
+        } catch (Exception e) {
+            logger.warn(() -> Strings.format("%s %s failed", method, endpoint), e);
+        }
     }
 
     // TODO[lor]: replace this check with a (historical) feature check ("supports bulk requests")

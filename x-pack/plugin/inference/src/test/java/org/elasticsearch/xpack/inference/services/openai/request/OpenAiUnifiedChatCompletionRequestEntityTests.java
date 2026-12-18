@@ -59,7 +59,6 @@ public class OpenAiUnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "test-endpoint",
-                "n": 1,
                 "stream": true,
                 "stream_options": {
                     "include_usage": true
@@ -105,7 +104,6 @@ public class OpenAiUnifiedChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "gpt-5.6",
-                "n": 1,
                 "stream": false,
                 "user": "a_user",
                 "reasoning_effort": "none"
@@ -158,7 +156,6 @@ public class OpenAiUnifiedChatCompletionRequestEntityTests extends ESTestCase {
                 ],
                 "max_completion_tokens": 128,
                 "model": "gpt-5.6",
-                "n": 1,
                 "stream": false,
                 "user": "a_user"
             }

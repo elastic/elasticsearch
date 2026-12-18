@@ -260,7 +260,10 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
                         virtualBatchedCompoundCommit.appendCommit(
                             statelessCommitRef,
                             randomBoolean(),
-                            readTimestampFieldValueRangeAcrossAdditionalSegments(statelessCommitRef, mapper.mappers())
+                            new LuceneSegmentsMetadata(
+                                readTimestampFieldValueRangeAcrossAdditionalSegments(statelessCommitRef, mapper.mappers()),
+                                Map.of()
+                            )
                         )
                     );
                 }

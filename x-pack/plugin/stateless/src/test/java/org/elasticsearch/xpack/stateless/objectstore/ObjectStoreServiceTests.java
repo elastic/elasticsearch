@@ -97,6 +97,7 @@ import org.elasticsearch.xpack.stateless.commits.StaleCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
@@ -572,7 +573,9 @@ public class ObjectStoreServiceTests extends ESTestCase {
                     )
                 ) {
                     for (StatelessCommitRef statelessCommitRef : indexCommits) {
-                        assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+                        assertTrue(
+                            virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY)
+                        );
                     }
                     virtualBatchedCompoundCommit.freeze();
                     try (var vbccInputStream = virtualBatchedCompoundCommit.getFrozenInputStreamForUpload()) {
@@ -682,7 +685,9 @@ public class ObjectStoreServiceTests extends ESTestCase {
                     )
                 ) {
                     for (var indexCommit : indexCommits) {
-                        assertTrue(virtualBatchedCompoundCommit.appendCommit(indexCommit, useReplicatedRanges, null));
+                        assertTrue(
+                            virtualBatchedCompoundCommit.appendCommit(indexCommit, useReplicatedRanges, LuceneSegmentsMetadata.EMPTY)
+                        );
                         assertThat(getCommitSize(indexCommit), greaterThan(regionSize.getBytes()));
                     }
                     virtualBatchedCompoundCommit.freeze();

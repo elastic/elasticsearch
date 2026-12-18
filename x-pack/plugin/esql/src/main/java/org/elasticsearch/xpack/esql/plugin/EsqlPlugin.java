@@ -10,6 +10,7 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
@@ -38,6 +39,7 @@ import org.elasticsearch.compute.operator.AggregationOperator;
 import org.elasticsearch.compute.operator.AsyncOperator;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverStatus;
+import org.elasticsearch.compute.operator.EvalOperator;
 import org.elasticsearch.compute.operator.GroupedLimitOperator;
 import org.elasticsearch.compute.operator.HashAggregationOperator;
 import org.elasticsearch.compute.operator.LimitOperator;
@@ -59,12 +61,14 @@ import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.PluginComponentBinding;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -195,10 +199,13 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.querydsl.query.SingleValueQuery;
 import org.elasticsearch.xpack.esql.querydsl.query.TsidPrefixRangeQueryBuilder;
+import org.elasticsearch.xpack.esql.querydsl.query.TsidSampleQueryBuilder;
 import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
+import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -304,6 +311,33 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     );
 
     /**
+     * Bounds how long a sender waits for newer routing after every currently eligible copy has failed as unavailable.
+     * Zero turns the wait off. A shard whose copies have all failed is then resolved again at once on the current routing: untried
+     * copies first, relocation targets included, then the active copies, leaving out a node that could not be reached for the shard.
+     */
+    public static final Setting<TimeValue> SHARD_ROUTING_WAIT_TIMEOUT = Setting.timeSetting(
+        "esql.query.shard_routing_wait_timeout",
+        TimeValue.timeValueSeconds(30),
+        TimeValue.ZERO,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Whether a node that shuts down gracefully stops admitting the exchanges of new shard-bound data node work once its shards can be
+     * served elsewhere, and of new work over external splits, and waits for those it admitted, as well as for the cross-cluster
+     * exchanges it admitted before then, see {@link #startDrainOnShutdown()}.
+     * Read when the drain starts; changing it later has no effect on a drain in progress. Set to false, the node refuses nothing and
+     * does not drain: it only waits for its awaited tasks. An escape hatch for operators.
+     */
+    public static final Setting<Boolean> SHUTDOWN_ADMISSION_GATE_ENABLED = Setting.boolSetting(
+        "esql.shutdown.admission_gate.enabled",
+        true,
+        Setting.Property.NodeScope,
+        Setting.Property.OperatorDynamic
+    );
+
+    /**
      * Controls whether LOOKUP JOIN uses the streaming lookup operator, which streams pages to the
      * lookup node instead of performing a request per input page. Acts as an escape hatch to fall
      * back to the non-streaming operator; even when enabled, streaming is only used if all target
@@ -333,6 +367,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * Whether a name under a {@code flattened} field is a field: the key of that name.
      */
     public static final FeatureFlag FLATTENED_KEYS_FEATURE_FLAG = new FeatureFlag("esql_flattened_subfields");
+
+    /**
+     * Whether nested fields can be queried: the {@code NESTED_EXPAND} command and the {@code NESTED_ANY} function.
+     */
+    public static final FeatureFlag NESTED_FEATURE_FLAG = new FeatureFlag("esql_nested");
 
     public static final Setting<TimeValue> ESQL_QUERYLOG_THRESHOLD_WARN_SETTING = Setting.timeSetting(
         "esql.querylog.threshold.warn",
@@ -426,6 +465,16 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
+    private final SetOnce<StreamWriteNotifier> streamWriteNotifier = new SetOnce<>();
+    private final SetOnce<ShardRefresher> streamShardRefresher = new SetOnce<>();
+    /** Set by {@link #createComponents}; closes its admission in {@link #startDrainOnShutdown()}. */
+    private final SetOnce<ExchangeService> exchangeService = new SetOnce<>();
+    /** Set by {@link #createComponents}; records the duration of the drain in {@link #startDrainOnShutdown()}. */
+    private final SetOnce<ShutdownAdmissionMetrics> shutdownAdmissionMetrics = new SetOnce<>();
+    /** The listener the first {@link #startDrainOnShutdown()} that closed admission returned, returned again by any later call. */
+    private SubscribableListener<Void> drain; // guarded by this
+    /** The current value of {@link #SHUTDOWN_ADMISSION_GATE_ENABLED}, read by {@link #startDrainOnShutdown()}. */
+    private volatile boolean shutdownAdmissionGateEnabled = true;
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -447,6 +496,13 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
+        StreamWriteNotifier writeNotifier = new StreamWriteNotifier(services.threadPool());
+        ShardRefresher shardRefresher = new ShardRefresher(
+            services.threadPool(),
+            shardId -> services.indicesService().indexServiceSafe(shardId.getIndex()).getShard(shardId.id()).refresh("esql_stream_results")
+        );
+        this.streamWriteNotifier.set(writeNotifier);
+        this.streamShardRefresher.set(shardRefresher);
         // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
         this.streamMetrics.set(
             RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
@@ -561,6 +617,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_GLOB_EXPANSION, maxGlobExpansion::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_LISTED_OBJECTS, maxListedObjects::set);
         clusterSettings.initializeAndWatchIfRegistered(ExternalSourceSettings.MAX_DIRECTORY_LISTINGS, maxDirectoryListings::set);
+        clusterSettings.initializeAndWatch(SHUTDOWN_ADMISSION_GATE_ENABLED, enabled -> shutdownAdmissionGateEnabled = enabled);
         if (federationRegistered) {
             clusterSettings.addSettingsUpdateConsumer(ExternalSourceCacheSettings.CACHE_ENABLED, cacheService::setEnabled);
         }
@@ -710,7 +767,18 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             inventoryCounters
         );
 
+        exchangeService.set(
+            new ExchangeService(
+                services.clusterService().getSettings(),
+                services.threadPool(),
+                ThreadPool.Names.SEARCH,
+                blockFactoryProvider.blockFactory()
+            )
+        );
+        shutdownAdmissionMetrics.set(new ShutdownAdmissionMetrics(services.telemetryProvider().getMeterRegistry(), exchangeService.get()));
         return List.of(
+            writeNotifier,
+            shardRefresher,
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
                 services.telemetryProvider().getMeterRegistry(),
@@ -729,13 +797,12 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 maxListedObjects::get,
                 maxDirectoryListings::get
             ),
-            new ExchangeService(
-                services.clusterService().getSettings(),
-                services.threadPool(),
-                ThreadPool.Names.SEARCH,
-                blockFactoryProvider.blockFactory()
-            ),
+            exchangeService.get(),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
+            new ReplicaSelectionStats(
+                new ResponseCollectorService(services.clusterService()),
+                services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME)
+            ),
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,
@@ -762,6 +829,18 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 Federation.isAvailable(settings)
             )
         );
+    }
+
+    @Override
+    public void onIndexModule(IndexModule indexModule) {
+        if (EsqlStreamResultsIndexDescriptor.INDEX.equals(indexModule.getIndex().getName())) {
+            StreamWriteNotifier notifier = streamWriteNotifier.get();
+            ShardRefresher refresher = streamShardRefresher.get();
+            assert notifier != null && refresher != null : "indices are created after the components";
+            indexModule.addIndexOperationListener(notifier);
+            indexModule.addIndexEventListener(notifier);
+            indexModule.addIndexEventListener(refresher);
+        }
     }
 
     private void setupSharedSecrets() {
@@ -796,6 +875,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_DEFAULT_SIZE,
                 AnalyzerSettings.QUERY_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE,
                 QUERY_ALLOW_PARTIAL_RESULTS,
+                SHARD_ROUTING_WAIT_TIMEOUT,
+                SHUTDOWN_ADMISSION_GATE_ENABLED,
                 LOOKUP_JOIN_STREAMING,
                 FLATTENED_ENABLED,
                 ESQL_QUERYLOG_THRESHOLD_TRACE_SETTING,
@@ -840,6 +921,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // unregistered these keys are unknown, so carrying one in elasticsearch.yml fails startup instead of
         // configuring a feature that is not there.
         settings.addAll(Federation.settings());
+
+        // The batch settings of stored result reads, registered only where results are stored.
+        settings.addAll(TransportEsqlStreamGetResultsAction.settings());
 
         return Collections.unmodifiableList(settings);
     }
@@ -913,7 +997,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      *     <li>on the coordinator, the async query tasks, which outlive the HTTP request that started them and only complete once the
      *     result is stored;</li>
      *     <li>on the nodes holding the queried shards, the data node tasks;</li>
-     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks;</li>
+     *     <li>on the node of a remote cluster that a cross-cluster query enters through, the cluster tasks, and the field resolution
+     *     tasks, which are how the planning of the query reaches that cluster. On the coordinator the field resolution runs within the
+     *     planning of a query whose HTTP request or async task is waited for already, so the name adds nothing there;</li>
      *     <li>on the nodes holding the lookup or enrich shards, the lookup tasks.</li>
      * </ul>
      * The compute and exchange tasks are not listed: they only run while one of the above is still running, since those tasks wait
@@ -927,9 +1013,53 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             EsqlQueryAction.NAME + AsyncTaskManagementService.ASYNC_ACTION_SUFFIX,
             ComputeService.DATA_ACTION_NAME,
             ComputeService.CLUSTER_ACTION_NAME,
+            EsqlResolveFieldsAction.NAME,
             EnrichLookupService.LOOKUP_ACTION_NAME,
             LookupFromIndexService.LOOKUP_ACTION_NAME
         );
+    }
+
+    /**
+     * Stops admitting the exchanges that a coordinator opens here for shard-bound data node work or for external splits, and completes
+     * once those already admitted have finished. Such an exchange is opened by one request and used by the data node request that
+     * follows; until the latter arrives no task represents it, so {@link #getActionsToAwaitOnShutdown()} alone could close the node in
+     * between. A coordinator whose open is refused resolves the shards again and retries them on another node, or hands the external
+     * splits to another worker. Any data node request that is
+     * still running when the exchanges have finished is covered by the task wait that follows. The drain also waits for the
+     * exchanges a remote coordinator opened here for a cross-cluster query before the cutoff; those opened after it are still
+     * admitted, and not waited for, as are exchanges opened without a kind.
+     * <p>
+     * No deadline is passed in: with {@code node.maximum_shutdown_grace_period} set the server stops waiting for the drain at its
+     * deadline, and with the default there is none. The exchanges end by themselves, at the latest through the inactive-sink reaper.
+     * <p>
+     * Once the drain completes it is logged and its duration recorded, see {@link ShutdownAdmissionMetrics}. A failure to do either
+     * fails the returned listener, which the server takes as a completed drain. A later call returns the same listener, and logs and
+     * records nothing more.
+     * <p>
+     * With {@link #SHUTDOWN_ADMISSION_GATE_ENABLED} set to false, admission stays open and there is nothing to wait for here.
+     */
+    @Override
+    public synchronized SubscribableListener<Void> startDrainOnShutdown() {
+        ExchangeService service = exchangeService.get();
+        if (service == null) {
+            return SubscribableListener.nullSuccess();
+        }
+        if (drain != null) {
+            return drain;
+        }
+        if (shutdownAdmissionGateEnabled == false) {
+            logger.info("still admitting new exchanges while shutting down, as [{}] is [false]", SHUTDOWN_ADMISSION_GATE_ENABLED.getKey());
+            return SubscribableListener.nullSuccess();
+        }
+        drain = service.closeAdmission().andThenAccept(summary -> {
+            logger.info(
+                "all [{}] exchanges admitted before the cutoff finished, after [{}]",
+                summary.admittedAtCutoff(),
+                summary.duration()
+            );
+            shutdownAdmissionMetrics.get().recordDrainDuration(summary.duration());
+        });
+        return drain;
     }
 
     @Override
@@ -1007,6 +1137,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         List<NamedWriteableRegistry.Entry> entries = new ArrayList<>();
         entries.add(DriverStatus.ENTRY);
         entries.add(AbstractPageMappingOperator.Status.ENTRY);
+        entries.add(EvalOperator.PerEvaluatorStatus.ENTRY);
         entries.add(FetchDocsSourceOperator.Status.ENTRY);
         entries.add(FetchOperator.Status.ENTRY);
         entries.add(AbstractPageMappingToIteratorOperator.Status.ENTRY);
@@ -1028,6 +1159,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         entries.add(ValuesSourceReaderOperatorStatus.ENTRY);
         entries.add(SingleValueQuery.ENTRY);
         entries.add(TsidPrefixRangeQueryBuilder.ENTRY);
+        entries.add(TsidSampleQueryBuilder.ENTRY);
         entries.add(AsyncOperator.Status.ENTRY);
         entries.add(EnrichQuerySourceOperator.Status.ENTRY);
         entries.add(LookupQueryOperator.Status.ENTRY);

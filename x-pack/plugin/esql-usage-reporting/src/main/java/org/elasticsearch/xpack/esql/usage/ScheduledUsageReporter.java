@@ -39,10 +39,10 @@ import java.util.stream.Collectors;
  * <p>
  * The period given to the {@link UsageRecordBuilder} is the window the snapshot really covers: the time since the previous drain, or
  * since this reporter was created, which is when the accumulator started, for the first one. It is the configured period only when
- * every cycle runs on time, and it is shorter for the first cycle and longer after a cycle that overran boundaries. The drain time, which
- * is the id of the records, is the boundary the cycle was scheduled for and not the instant it ran, so that ids are aligned: a timer
- * that fires late attributes the usage of its delay to the window before the boundary. A window shorter than a second is sent with a
- * {@code period_seconds} of 0.
+ * every cycle runs on time, and it is shorter for the first cycle and longer after a cycle that overran boundaries; the builder keeps
+ * it in the metadata of the records. The drain time, which is the {@code usage_timestamp} and the end of the id of the records, is the
+ * boundary the cycle was scheduled for and not the instant it ran, so that ids are aligned: a timer that fires late attributes the
+ * usage of its delay to the window before the boundary. Drain times are at least a second apart, since the id has them to the second.
  * <p>
  * The invariants that keep the count safe: a snapshot is drained once and its records are in the store before anything is published,
  * so a failure of the publisher loses nothing that the store holds (a failure of the builder or the store after the drain loses that
@@ -198,7 +198,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                     UsageReportingLogs.line(
                         UsageReportingLogs.SCHEDULE_FAILED,
                         "deployment",
-                        identity.deploymentId(),
+                        identity.logLabel(),
                         "detail",
                         "usage is not reported until the node restarts: " + e
                     ),
@@ -279,7 +279,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 "{}",
                 UsageReportingLogs.loss(
                     UsageReportingLogs.USAGE_LOST,
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     records.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
                     "store_failure",
                     records.size(),
@@ -304,14 +304,16 @@ public final class ScheduledUsageReporter implements UsageReporter {
      * builder, not this method, decides whether a snapshot has usage to report, so that there is one definition of it. The window moves
      * only when the drain itself succeeded: a drain that failed has not reset the sums, and the next one covers both windows.
      * <p>
-     * The drain time is the id of the records, in milliseconds, so it must be later than the previous one: two records with the same id
-     * are taken for a retry and the later one is lost. Scheduled boundaries are already strictly increasing; this only bumps a call
-     * that would not be later than the previous drain, which the public {@link #tick} allows.
+     * The drain time is in the id of the records, to the second, so it must be at least a second after the previous one: two records
+     * with the same id are taken for a retry and the later one is lost. Scheduled boundaries are at least a period (a second or more)
+     * apart already; this only bumps a call that is less than a second after the previous drain, which the public {@link #tick} allows
+     * and a final flush right after a tick or after a step back of the clock makes.
      */
     private Drained drainRecords(Instant now) {
         Instant drainTime = now.truncatedTo(ChronoUnit.MILLIS);
-        if (drainTime.isAfter(windowStart) == false) {
-            drainTime = windowStart.plusMillis(1);
+        Instant earliest = windowStart.plusSeconds(1);
+        if (drainTime.isBefore(earliest)) {
+            drainTime = earliest;
         }
         UsageSnapshot snapshot;
         try {
@@ -323,7 +325,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.CYCLE_ERROR,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "stage",
                     "drain",
                     "detail",
@@ -346,7 +348,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 "{}",
                 UsageReportingLogs.loss(
                     UsageReportingLogs.USAGE_LOST,
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     UsageTypes.EXTERNAL_SOURCES_CPU,
                     "build_failed",
                     0,
@@ -381,7 +383,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.CYCLE_ERROR,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "stage",
                     "publish",
                     "detail",
@@ -440,7 +442,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                             UsageReportingLogs.line(
                                 UsageReportingLogs.REFUSAL_STARTED,
                                 "deployment",
-                                identity.deploymentId(),
+                                identity.logLabel(),
                                 "detail",
                                 failure.message()
                             )
@@ -454,7 +456,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
             }
             // Cleared by an answer that accepted something or had no failure: a retryable failure says nothing about the refusal.
             if (refused == false && (accepted.isEmpty() == false || result.failures().isEmpty())) {
-                refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.deploymentId()));
+                refusal.cleared(UsageReportingLogs.line(UsageReportingLogs.REFUSAL_CLEARED, "deployment", identity.logLabel()));
             }
             if (stop) {
                 return ok;
@@ -529,7 +531,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
         String text = left.isEmpty() ? detail + "; the usage of the open window may be lost" : detail;
         String line = UsageReportingLogs.loss(
             UsageReportingLogs.USAGE_LOST,
-            identity.deploymentId(),
+            identity.logLabel(),
             left.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
             reason,
             left.size(),
@@ -559,7 +561,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                     UsageReportingLogs.line(
                         UsageReportingLogs.REPORTING_FAILING,
                         "deployment",
-                        identity.deploymentId(),
+                        identity.logLabel(),
                         "cycles",
                         failedCyclesInARow,
                         "detail",
@@ -575,7 +577,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
                 UsageReportingLogs.line(
                     UsageReportingLogs.REPORTING_RECOVERED,
                     "deployment",
-                    identity.deploymentId(),
+                    identity.logLabel(),
                     "failed_cycles",
                     failedCyclesInARow
                 )
@@ -609,7 +611,7 @@ public final class ScheduledUsageReporter implements UsageReporter {
             UsageReportingLogs.line(
                 UsageReportingLogs.SUMMARY,
                 "deployment",
-                identity.deploymentId(),
+                identity.logLabel(),
                 "node",
                 identity.nodeId(),
                 "interval_s",

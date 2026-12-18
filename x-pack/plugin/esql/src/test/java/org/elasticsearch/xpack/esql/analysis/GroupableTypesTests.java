@@ -70,7 +70,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
 
     public void testStatsByTypeMatchesIsGroupable() {
         for (DataType type : matrixTypes()) {
-            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR;
+            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR && type != DataType.TSID_DATA_TYPE;
             check(type, "FROM t | STATS c = count(*) BY f", accepted, groupingError(type));
         }
     }
@@ -78,7 +78,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
     public void testInlineStatsByTypeMatchesIsGroupable() {
         assumeTrue("INLINE STATS must be enabled", EsqlCapabilities.Cap.INLINE_STATS.isEnabled());
         for (DataType type : matrixTypes()) {
-            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR;
+            boolean accepted = type.isGroupable() && type != DataType.DENSE_VECTOR && type != DataType.TSID_DATA_TYPE;
             check(type, "FROM t | INLINE STATS c = count(*) BY f", accepted, groupingError(type));
         }
     }
@@ -94,7 +94,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         for (DataType type : matrixTypes()) {
             // _doc is never a DEDUP key, so DEDUP ignores it instead of rejecting it.
             boolean accepted = type.isGroupable() || type == DataType.DOC_DATA_TYPE;
-            check(type, "FROM t | DEDUP", accepted, dedupError(type));
+            check(type, "FROM t | DEDUP", accepted, groupingError(type));
         }
     }
 
@@ -256,11 +256,11 @@ public class GroupableTypesTests extends AnalyzerTestCase {
         if (type == DataType.DENSE_VECTOR) {
             return "cannot group by on [dense_vector] type for grouping [f]";
         }
+        // _tsid stays groupable for LIMIT BY, but a STATS rejects it because _tsid values can only be returned.
+        if (type == DataType.TSID_DATA_TYPE) {
+            return "cannot group by [f], values of type [_tsid] can only be returned";
+        }
         return "cannot group by on [" + type.typeName() + "] type for grouping [f]; use a groupable type or drop it";
-    }
-
-    private static String dedupError(DataType type) {
-        return "cannot dedup on [" + type.typeName() + "] type for column [f]; use a groupable type or drop it";
     }
 
     private static BlockFactory blockFactory() {

@@ -165,6 +165,16 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
         assertFalse(result.get("region").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return S3Configuration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenSecretsCarriedForward() {
+        var result = validator.validateDatasource(Map.of(), Set.of("access_key", "secret_key"));
+        assertTrue(result.isEmpty());
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of("bucket", "x")));
     }
@@ -184,6 +194,13 @@ public class S3DataSourceValidatorTests extends AbstractDataSourceValidatorTests
     public void testValidateDatasourceAuthCaseInsensitive() {
         var result = validator.validateDatasource(Map.of("auth", "ANONYMOUS"));
         assertEquals("anonymous", result.get("auth").nonSecretValue());  // case-insensitive fields normalized to lowercase
+        assertFalse(result.get("auth").secret());
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
         assertFalse(result.get("auth").secret());
     }
 

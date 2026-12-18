@@ -111,6 +111,7 @@ import org.elasticsearch.search.internal.ShardSearchContextId;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.scheduling.QueryScheduler;
+import org.elasticsearch.search.scheduling.SearchMemoryMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
@@ -142,6 +143,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
@@ -348,9 +350,6 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Map<Index, IndexMetadata> concreteLocalIndicesMetadata,
         String[] requestedIndices
     ) {
-        if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled() == false) {
-            return null;
-        }
         final boolean fromSlice = searchRequest.isRoutingFromSlice();
         final String requestedSlice = fromSlice ? searchRequest.searchSlice() : null;
         final boolean anySliceEnabled = concreteLocalIndicesMetadata.values()
@@ -425,28 +424,44 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
     @Override
     protected void doExecute(Task task, SearchRequest searchRequest, ActionListener<SearchResponse> listener) {
-        SearchCaptureContextBuilder searchCaptureContextBuilder = new SearchCaptureContextBuilder(
-            task,
-            namedWriteableRegistry,
-            searchRequest
-        );
+        var captureContextBuilder = new SearchCaptureContextBuilder(task, namedWriteableRegistry, searchRequest);
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
         // Close before the caller listener. A multi-search starts its next item from that listener.
+        var coordinatedListener = ActionListener.releaseBefore(coordination, listener);
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseBefore(coordination, listener),
-            searchCaptureContextBuilder,
-            l -> ActionListener.run(
-                l,
-                inner -> executeRequest(
-                    (SearchTask) task,
-                    searchRequest,
-                    inner,
-                    responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
-                    true,
-                    coordination.breaker()
-                )
+            coordinatedListener,
+            captureContextBuilder,
+            l -> executeCoordinated((SearchTask) task, searchRequest, l, coordination, captureContextBuilder::setRewrittenSource)
+        );
+    }
+
+    private void executeCoordinated(
+        SearchTask task,
+        SearchRequest searchRequest,
+        ActionListener<SearchResponse> listener,
+        QueryScheduler.QueryPart coordination,
+        Consumer<SearchSourceBuilder> onRewritten
+    ) {
+        ActionListener.run(
+            listener.<SearchResponse>map(response -> withPeakMemory(response, coordination)),
+            inner -> executeRequest(
+                task,
+                searchRequest,
+                inner,
+                responseListener -> new AsyncSearchActionProvider(responseListener, coordination),
+                true,
+                coordination.breaker(),
+                onRewritten
             )
         );
+    }
+
+    /**
+     * Adds the peak of the query on this node, which also counts the shards it searched, to {@code response}.
+     */
+    private static SearchResponse withPeakMemory(SearchResponse response, QueryScheduler.QueryPart coordination) {
+        response.setDirectoryMetrics(response.getDirectoryMetrics().merge(SearchMemoryMetrics.directoryMetricsOf(coordination)));
+        return response;
     }
 
     void executeOpenPit(
@@ -456,7 +471,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider
     ) {
         // Open point in time does not coordinate, so there is no query breaker. It does not minimize roundtrips.
-        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker);
+        executeRequest(task, original, originalListener, searchPhaseProvider, false, circuitBreaker, source -> {});
     }
 
     private void executeRequest(
@@ -465,7 +480,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         ActionListener<SearchResponse> originalListener,
         Function<ActionListener<SearchResponse>, SearchPhaseProvider> searchPhaseProvider,
         boolean collectSearchTelemetry,
-        CircuitBreaker coordinationBreaker
+        CircuitBreaker coordinationBreaker,
+        Consumer<SearchSourceBuilder> onRewritten
     ) {
         boolean resolvesCrossProject = crossProjectModeDecider.resolvesCrossProject(original);
         final long relativeStartNanos = System.nanoTime();
@@ -546,7 +562,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                             closePIT(client, original.source().pointInTimeBuilder(), () -> delegate.onFailure(e));
                         }
                     };
-                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker);
+                    executeRequest(task, original, pitListener, searchPhaseProvider, true, coordinationBreaker, onRewritten);
                 })
             );
             return;
@@ -590,6 +606,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             }
         });
         ActionListener<SearchRequest> rewriteListener = listenerWithRewriteFailures.delegateFailureAndWrap((delegate, rewritten) -> {
+            // Semantic query builders now hold inference results, before shard rewrites turn them into native vector queries.
+            onRewritten.accept(rewritten.source());
             if (ccsCheckCompatibility) {
                 checkCCSVersionCompatibility(rewritten);
             }
@@ -2095,6 +2113,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.getLocalClusterAlias(),
                 indicesAndAliases,
                 concreteLocalIndices,
+                responseCollectorService,
+                searchTransportService.getPendingSearchRequests(),
                 false
             );
 
@@ -2814,6 +2834,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     /**
      * Create a list of {@link SearchShardIterator}s for the local indices we are searching.
      * This resolves aliases and index expressions.
+     *
+     * @param collector       the statistics that adaptive replica selection ranks the copies of each shard by
+     * @param pendingRequests the requests in flight per node id, a copy that the ranking changes
      */
     List<SearchShardIterator> getLocalShardsIterator(
         ProjectState projectState,
@@ -2821,6 +2844,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         String clusterAlias,
         Set<ResolvedExpression> indicesAndAliases,
         String[] concreteIndices,
+        ResponseCollectorService collector,
+        Map<String, Long> pendingRequests,
         boolean shouldSort
     ) {
         concreteIndices = ignoreBlockedIndices(projectState, concreteIndices);
@@ -2831,15 +2856,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest.indices()
         );
         List<SearchShardRouting> shardRoutings = clusterService.operationRouting()
-            .searchShards(
-                projectState,
-                concreteIndices,
-                routingMap,
-                searchRequest.preference(),
-                responseCollectorService,
-                searchTransportService.getPendingSearchRequests(),
-                shouldSort
-            );
+            .searchShards(projectState, concreteIndices, routingMap, searchRequest.preference(), collector, pendingRequests, shouldSort);
         final Map<String, OriginalIndices> originalIndices = buildPerIndexOriginalIndices(
             projectState,
             indicesAndAliases,

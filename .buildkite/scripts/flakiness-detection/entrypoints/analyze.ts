@@ -3,7 +3,7 @@ import { mkdirSync } from "fs";
 import { readdir, readFile, writeFile } from "fs/promises";
 import { join, resolve } from "path";
 
-import { analyzeReports } from "../analyzer/junit-reports-analyzer.ts";
+import { analyzeReports, type FlakinessReport } from "../analyzer/junit-reports-analyzer.ts";
 import { deriveOutcome } from "../analyzer/outcome.ts";
 import { renderMarkdown, severity } from "../analyzer/render.ts";
 import {
@@ -57,7 +57,7 @@ const OUTCOMES_ARTIFACT_FILE = "flakiness-outcomes.json";
 const SKIPPED_FILE = "flakiness-skipped.json";
 
 // Self-reported by each batch job's never-fail wrapper (runners/buildkite.ts).
-interface JobStatus {
+export interface JobStatus {
   jobId: string;
   stepKey: string;
   kind: string;
@@ -99,11 +99,12 @@ export function allTargetTasksSkipped(taskPaths: string[], entries: TaskStatusEn
 // classification but are not themselves payload fields (the payload's
 // `infraSubtype` comes from deriveOutcome, not the wrapper). Kept separate so it
 // is not spread into the payload.
-type JobStatusWithSignals = JobStatus & { oomDetected: boolean; taskSkipped: boolean };
+export type JobStatusWithSignals = JobStatus & { oomDetected: boolean; taskSkipped: boolean };
 
 // One element of the `data-flakiness` annotation array.
-interface FlakinessPayload extends JobStatus {
+export interface FlakinessPayload extends JobStatus {
   realFailures: number;
+  exemptedFailures: number;
   suiteTimeouts: number;
   totalCases: number;
   outcome: string;
@@ -192,32 +193,68 @@ function downloadJobReports(jobId: string): string {
   return dest;
 }
 
+export interface JobReportSummary {
+  realFailures: number;
+  exemptedFailures: number;
+  suiteTimeouts: number;
+  // Only classifies the outcome; not part of the payload.
+  tempDirExhaustedMarkers: number;
+  totalCases: number;
+  failingClasses: string[];
+}
+
+/**
+ * The per-job counts a payload and its outcome are derived from. `failingClasses` names only classes with real
+ * failures, so a class whose only failures are on the non-blocking list is left out.
+ */
+export function summarizeJobReport(report: FlakinessReport): JobReportSummary {
+  const failing = report.perTest.filter((t) => t.failures > 0 && t.exemptReason === undefined);
+  return {
+    realFailures: report.totals.realFailures,
+    exemptedFailures: report.totals.exemptedFailures,
+    suiteTimeouts: report.totals.suiteTimeoutMarkers,
+    tempDirExhaustedMarkers: report.totals.tempDirExhaustedMarkers,
+    totalCases: report.batches.reduce((acc, b) => acc + b.totalCases, 0),
+    failingClasses: [...new Set(failing.map((t) => t.className))].slice(0, MAX_FAILING_CLASSES),
+  };
+}
+
 // Build one job's payload. Resilient by design: if downloading or parsing this
 // job's XML fails, fall back to classifying from rc/duration alone (zero test
 // counts) so a single bad job can never block the whole annotation. The status
 // file's rc is the most important signal anyway.
 async function buildPayload(statusWithSignals: JobStatusWithSignals): Promise<FlakinessPayload> {
+  const { jobId } = statusWithSignals;
+  let summary: JobReportSummary = {
+    realFailures: 0,
+    exemptedFailures: 0,
+    suiteTimeouts: 0,
+    tempDirExhaustedMarkers: 0,
+    totalCases: 0,
+    failingClasses: [],
+  };
+  try {
+    const dir = process.env.CI ? downloadJobReports(jobId) : join(JOBS_DIR, jobId);
+    summary = summarizeJobReport(await analyzeReports([dir]));
+  } catch (err) {
+    console.error(`Failed to analyze reports for job ${jobId}; classifying from rc/duration only:`, err);
+  }
+  return payloadFromSummary(statusWithSignals, summary);
+}
+
+/** Classify one job from its status file and the counts of its JUnit XML, and shape its payload. */
+export function payloadFromSummary(statusWithSignals: JobStatusWithSignals, summary: JobReportSummary): FlakinessPayload {
   // Split the classification-only signals from the fields that belong in the
   // payload (spread below).
   const { oomDetected, taskSkipped, ...status } = statusWithSignals;
-  let realFailures = 0;
-  let suiteTimeouts = 0;
-  let totalCases = 0;
-  let failingClasses: string[] = [];
-  try {
-    const dir = process.env.CI ? downloadJobReports(status.jobId) : join(JOBS_DIR, status.jobId);
-    const report = await analyzeReports([dir]);
-    realFailures = report.totals.realFailures;
-    suiteTimeouts = report.totals.suiteTimeoutMarkers;
-    totalCases = report.batches.reduce((acc, b) => acc + b.totalCases, 0);
-    failingClasses = [...new Set(report.perTest.filter((t) => t.failures > 0).map((t) => t.className))].slice(0, MAX_FAILING_CLASSES);
-  } catch (err) {
-    console.error(`Failed to analyze reports for job ${status.jobId}; classifying from rc/duration only:`, err);
-  }
+  const { realFailures, exemptedFailures, suiteTimeouts, tempDirExhaustedMarkers, totalCases, failingClasses } = summary;
   const derived = deriveOutcome({
     rc: status.rc,
     durationSec: status.durationSec,
     realFailures,
+    exemptedFailures,
+    suiteTimeoutMarkers: suiteTimeouts,
+    tempDirExhaustedMarkers,
     totalCases,
     timeoutThresholdSec: INNER_TIMEOUT_SEC,
     oomDetected,
@@ -226,6 +263,7 @@ async function buildPayload(statusWithSignals: JobStatusWithSignals): Promise<Fl
   const payload: FlakinessPayload = {
     ...status,
     realFailures,
+    exemptedFailures,
     suiteTimeouts,
     totalCases,
     outcome: derived.outcome,
@@ -321,6 +359,7 @@ export function notApplicablePayload(t: SkippedTest): FlakinessPayload {
     rc: 0,
     durationSec: 0,
     realFailures: 0,
+    exemptedFailures: 0,
     suiteTimeouts: 0,
     totalCases: 0,
     outcome: "not_applicable",
@@ -346,6 +385,7 @@ export function buildFailedPayload(): FlakinessPayload {
     rc: 1,
     durationSec: 0,
     realFailures: 0,
+    exemptedFailures: 0,
     suiteTimeouts: 0,
     totalCases: 0,
     outcome: "build_failed",
@@ -368,6 +408,7 @@ export function reportErrorPayload(): FlakinessPayload {
     rc: 1,
     durationSec: 0,
     realFailures: 0,
+    exemptedFailures: 0,
     suiteTimeouts: 0,
     totalCases: 0,
     outcome: "infra_fail",
@@ -382,8 +423,9 @@ export function reportErrorPayload(): FlakinessPayload {
  *
  * This is the only outcome that may fail the step, and the reason the verdict lives here rather than in the
  * batch steps, whose rc cannot tell a failing test from a timeout or an OOM-kill. `timeout`, `infra_fail`,
- * `hang` and `not_applicable` are the false failures the taxonomy exists to keep off PRs, and `build_failed`
- * means the PR is already red from its own main build, so none of them are counted.
+ * `hang` and `not_applicable` are the false failures the taxonomy exists to keep off PRs, `exempted` means
+ * only tests on the non-blocking list failed, and `build_failed` means the PR is already red from its own
+ * main build, so none of them are counted.
  */
 export function provenFlakinessJobs<T extends { outcome: string }>(payloads: T[]): T[] {
   return payloads.filter((p) => p.outcome === "flaky_detected");

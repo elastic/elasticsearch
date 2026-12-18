@@ -51,6 +51,7 @@ import java.util.function.ToLongFunction;
 
 import static org.elasticsearch.repositories.blobstore.BlobStoreRepository.READONLY_SETTING_KEY;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.notNullValue;
@@ -135,6 +136,32 @@ public class RepositoriesIT extends AbstractSnapshotIntegTestCase {
         client.admin().cluster().prepareDeleteRepository(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, "test-repo-2").get();
         repositoriesResponse = client.admin().cluster().prepareGetRepositories(TEST_REQUEST_TIMEOUT).get();
         assertThat(repositoriesResponse.repositories().size(), equalTo(0));
+    }
+
+    public void testCreateSnapshotAfterUpdatingRepositoryLocation() {
+        final var repositoryName = "test-repo";
+        createIndex("test-index");
+        ensureGreen();
+
+        final var originalPath = randomRepoPath();
+        createRepository(repositoryName, "fs", originalPath);
+        final var originalSnapshot = createFullSnapshot(repositoryName, "snapshot-at-original-location");
+        final var originalUuid = getRepositoryData(repositoryName).getUuid();
+
+        createRepository(repositoryName, "fs", randomValueOtherThan(originalPath, ESIntegTestCase::randomRepoPath));
+        final var snapshot = createFullSnapshot(repositoryName, "snapshot-at-new-location");
+        final var newRepositoryData = getRepositoryData(repositoryName);
+        assertNotEquals(originalUuid, newRepositoryData.getUuid());
+        assertEquals(List.of(snapshot.snapshotId()), List.copyOf(newRepositoryData.getSnapshotIds()));
+
+        createRepository(repositoryName, "fs", originalPath);
+        final var snapshotAfterReturning = createFullSnapshot(repositoryName, "snapshot-after-returning-to-original-location");
+        final var originalRepositoryData = getRepositoryData(repositoryName);
+        assertEquals(originalUuid, originalRepositoryData.getUuid());
+        assertThat(
+            originalRepositoryData.getSnapshotIds(),
+            containsInAnyOrder(originalSnapshot.snapshotId(), snapshotAfterReturning.snapshotId())
+        );
     }
 
     private RepositoryMetadata findRepository(List<RepositoryMetadata> repositories, String name) {

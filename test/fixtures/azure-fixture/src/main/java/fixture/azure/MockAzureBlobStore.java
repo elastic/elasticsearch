@@ -294,7 +294,8 @@ public class MockAzureBlobStore {
             @Nullable CopyInfo copyInfo
         ) {
             synchronized (writeLock) {
-                if (matches(ifNoneMatchHeaderValue)) {
+                // uncommitted blocks alone do not make the blob exist
+                if (this.contents != null && matches(ifNoneMatchHeaderValue)) {
                     throw blobAlreadyExists();
                 }
                 setContents(contents, leaseId, copyInfo);
@@ -302,8 +303,8 @@ public class MockAzureBlobStore {
         }
 
         /**
-         * Azure answers a write with {@code If-None-Match: *} to a blob that exists with 409 BlobAlreadyExists, not 412, see
-         * https://learn.microsoft.com/en-us/rest/api/storageservices/specifying-conditional-headers-for-blob-service-operations
+         * Azure answers a Put Blob or Put Block List with {@code If-None-Match: *} for a blob that exists with 409 BlobAlreadyExists, not
+         * 412, as {@code AzureStorageCleanupThirdPartyTests} sees when it runs against a real account.
          */
         private static ConflictException blobAlreadyExists() {
             return new ConflictException("BlobAlreadyExists", "The specified blob already exists.");

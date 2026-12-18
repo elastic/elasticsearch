@@ -703,6 +703,20 @@ public class ExpansionPlanTests extends ESTestCase {
         assertEquals(List.of("x"), readChildren(ExpansionPlan.resolve(schema, both, FILE).plan()));
     }
 
+    /**
+     * At the top of a file a repeated group without the annotation is a struct, and no list: a column that has the whole
+     * name that way does not hide the list below the shorter name of a struct.
+     */
+    public void testRepeatedGroupAtTheTopDoesNotHideAListBelowAStruct() {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            "message m { repeated group a.b { optional int64 x; } optional group a { optional group b (LIST) { "
+                + "repeated group list { optional group element { optional int64 x; } } } } }"
+        );
+        Resolved resolved = ExpansionPlan.resolve(schema, request("a.b", value("x", DataType.LONG)), FILE);
+        assertEquals(List.of("x"), readChildren(resolved.plan()));
+        assertEquals(List.of(), resolved.nullReasons());
+    }
+
     /** {@code items}, whose element has {@code x} and the list {@code parts} of {@code partFields}. */
     private static String listInList(String partFields) {
         return collection(

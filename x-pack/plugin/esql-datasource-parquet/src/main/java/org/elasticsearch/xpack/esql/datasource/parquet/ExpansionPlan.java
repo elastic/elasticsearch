@@ -282,6 +282,9 @@ record ExpansionPlan(
      * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
      */
     private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+        if (leaf.getMaxRepetitionLevel() == 1) {
+            return 0;
+        }
         String[] path = leaf.getPath();
         for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
             String[] node = Arrays.copyOf(path, depth);
@@ -289,7 +292,7 @@ record ExpansionPlan(
                 return fileSchema.getMaxDefinitionLevel(node);
             }
         }
-        return 0;
+        throw new IllegalStateException(String.join(".", path) + " is repeated below the element with no repeated field there");
     }
 
     /**

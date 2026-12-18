@@ -93,10 +93,9 @@ final class ListExpander implements Releasable {
 
         RuntimeException readFailure(RuntimeException e) {
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
-            RuntimeException cause = e instanceof BufferUnderflowException
-                ? new IllegalArgumentException("the page ends before its values", e)
-                : e;
-            return ParquetReadFailures.wrap(cause, "Failed to read Parquet column [" + name + "] in file [" + fileLocation + "]");
+            return pages.failure(
+                e instanceof BufferUnderflowException ? new IllegalArgumentException("the page ends before its values", e) : e
+            );
         }
 
         @Override
@@ -162,6 +161,10 @@ final class ListExpander implements Releasable {
     private final List<Child> children = new ArrayList<>();
     /** The leaf that drives the batches. */
     private final Leaf reference;
+    /** The leaves other than {@link #reference}, which are checked against it. */
+    private final List<Leaf> others;
+    /** The children other than {@link #reference}. */
+    private final List<Child> otherChildren;
     /** The child read for each field of the plan that has one. */
     private final Child[] childOf;
 
@@ -204,6 +207,8 @@ final class ListExpander implements Releasable {
         this.childOf = new Child[plan.fields().size()];
         try {
             this.reference = readLeaves(pages, breaker, coercionWarnings, informationalWarningSink);
+            this.others = leaves.stream().filter(leaf -> leaf != reference).toList();
+            this.otherChildren = children.stream().filter(child -> child != reference).toList();
             long expected = reference.pages.getTotalValueCount();
             for (Leaf child : leaves) {
                 if (child.pages.getTotalValueCount() != expected) {
@@ -330,13 +335,11 @@ final class ListExpander implements Releasable {
 
     private void checkAllRowsRead() {
         // The reference read on to find no page left. A page that another leaf still has is past that leaf's count.
-        for (Leaf leaf : leaves) {
-            if (leaf != reference) {
-                try {
-                    leaf.readOn();
-                } catch (RuntimeException e) {
-                    throw leaf.readFailure(e);
-                }
+        for (Leaf leaf : others) {
+            try {
+                leaf.readOn();
+            } catch (RuntimeException e) {
+                throw leaf.readFailure(e);
             }
         }
         if (rowsRead != rowsInGroup) {
@@ -376,9 +379,9 @@ final class ListExpander implements Releasable {
             }
             for (Child child : children) {
                 blocks[child.slot] = child.read(blockFactory);
-                checkRowStarts(child);
             }
-            children.forEach(this::checkMissingElements);
+            otherChildren.forEach(this::checkRowStarts);
+            otherChildren.forEach(this::checkMissingElements);
             plan.sharedStructs().forEach(this::checkSharedStruct);
             checkListsWithoutElements();
             for (int slot = 0; slot < blocks.length; slot++) {
@@ -403,9 +406,6 @@ final class ListExpander implements Releasable {
     }
 
     private void checkRowStarts(Child child) {
-        if (child == reference) {
-            return;
-        }
         EntryBits expected = reference.pages.rowStarts();
         EntryBits starts = child.pages.rowStarts();
         if (rowsRead == 0 && starts.size() > 0 && starts.get(0) == false) {
@@ -431,9 +431,6 @@ final class ListExpander implements Releasable {
      * where the other has none, or that the list is null where the other has an empty one or a null element.
      */
     private void checkMissingElements(Child child) {
-        if (child == reference) {
-            return;
-        }
         MissingElements expected = reference.pages.missing();
         MissingElements missing = child.pages.missing();
         int entry = missing.firstDifference(expected, entries);

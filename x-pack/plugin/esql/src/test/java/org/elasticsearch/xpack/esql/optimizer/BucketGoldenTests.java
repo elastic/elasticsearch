@@ -38,6 +38,17 @@ public class BucketGoldenTests extends GoldenTestCase {
             """, STAGES, TransportVersionUtils.randomVersionSupporting(TransportVersion.fromName("esql_bucket_include_empty_buckets")));
     }
 
+    // A NULL-typed bucket can't hold bucket values, so it becomes a plain group of InsertEmptyBuckets.
+    public void testIncludeEmptyBuckets_nullField() {
+        builder("""
+            FROM employees
+            | EVAL x = null
+            | STATS c = COUNT(*)
+              BY month = BUCKET(hire_date, 20, "1985-01-01T00:00:00Z", "1986-01-01T00:00:00Z", {"include_empty_buckets": true}),
+                 b = BUCKET(x, 10, 0, 100, {"include_empty_buckets": true})
+            """).stages(STAGES).since(ESQL_BUCKET_INCLUDE_EMPTY_BUCKETS).run();
+    }
+
     // Grouping BY the `cluster` dimension packs it, so at `pack_dims_agg` the PackDims node folds into the TimeSeriesAggregate
     // as PACKDIMSAGG; the older separate-PackDims shape lives in [before_pack_dims_agg]. The window is floored at the
     // include_empty_buckets feature this query requires.

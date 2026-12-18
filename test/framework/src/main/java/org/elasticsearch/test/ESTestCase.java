@@ -117,9 +117,11 @@ import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.PathUtils;
 import org.elasticsearch.core.PathUtilsForTesting;
 import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.RestApiVersion;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.SuppressForbidden;
@@ -668,13 +670,23 @@ public abstract class ESTestCase extends LuceneTestCase {
 
     @AfterClass
     public static void assertNoSuiteLeaks() throws IOException {
+        var leakWindow = suiteLeakWindow;
+        suiteLeakWindow = null;
         List<Closeable> toClose;
         synchronized (closeAfterSuiteBeforeLeakCheck) {
             toClose = new ArrayList<>(closeAfterSuiteBeforeLeakCheck);
             closeAfterSuiteBeforeLeakCheck.clear();
         }
-        IOUtils.close(toClose);
-        suiteLeakWindow.assertNoLeaks();
+        closeSuiteResourcesAndCheckForLeaks(toClose, leakWindow);
+    }
+
+    static void closeSuiteResourcesAndCheckForLeaks(List<Closeable> resources, @Nullable LeakTracker.TrackingWindow leakWindow)
+        throws IOException {
+        // Check even if closing fails, and retain the leak report as a suppressed failure in that case.
+        Releasable checkForLeaks = leakWindow == null ? null : leakWindow::assertNoLeaks;
+        try (checkForLeaks) {
+            IOUtils.close(resources);
+        }
     }
 
     private LeakTracker.TrackingWindow testLeakWindow;
@@ -730,14 +742,6 @@ public abstract class ESTestCase extends LuceneTestCase {
             Thread.sleep(5);
         }
         testLeakWindow.assertNoLeaks();
-    }
-
-    /**
-     * For a fixture created lazily in the first test's {@code @Before} that outlives that test: leak trackers created so far no longer
-     * count against the per-test check. The suite-level check still covers them, so the fixture must be closed by the end of the suite.
-     */
-    protected final void excludeLeakTrackersCreatedSoFarFromTestWindow() {
-        testLeakWindow = LeakTracker.newWindow();
     }
 
     private static final List<Closeable> closeAfterTest = Collections.synchronizedList(new ArrayList<>());

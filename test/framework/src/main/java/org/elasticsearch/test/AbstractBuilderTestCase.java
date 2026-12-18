@@ -313,10 +313,6 @@ public abstract class AbstractBuilderTestCase extends ESTestCase {
                 );
                 return null;
             });
-            if (rebuildServiceHolderForEachTest() == false) {
-                // the holders outlive this test and are closed in afterClass(), where the suite-level leak check covers them
-                excludeLeakTrackersCreatedSoFarFromTestWindow();
-            }
         }
 
         serviceHolder.clientInvocationHandler.delegate = this;

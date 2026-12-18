@@ -124,6 +124,7 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterCo
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessHeartbeatStore;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessPersistedClusterStateService;
+import org.elasticsearch.xpack.stateless.cluster.coordination.TransportConsistentClusterStateReadAction;
 import org.elasticsearch.xpack.stateless.commits.BCCHeaderReadExecutor;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
@@ -471,6 +472,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
 
             private TestStatelessPlugin testStatelessPlugin;
             private StatelessPrimaryRelocationSourceService primaryRelocationService;
+            private Map<ActionType<?>, TransportAction<?, ?>> actions;
+            private ActionFilters actionFilters;
 
             StatelessNode(DiscoveryNode node, TransportInterceptorFactory transportInterceptorFactory) {
                 super(node, transportInterceptorFactory);
@@ -493,6 +496,8 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 testStatelessPlugin = pluginsService.filterPlugins(TestStatelessPlugin.class).findFirst().orElseThrow();
                 testStatelessPlugin.createComponents(pluginServices);
                 actions.putAll(getActions(actionFilters));
+                this.actions = actions;
+                this.actionFilters = actionFilters;
             }
 
             @Override
@@ -519,6 +524,17 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             @Override
             public void start(ClusterState initialState) {
                 super.start(initialState);
+                // registered here rather than in doInit since it needs the coordinator, which is only created on start
+                actions.put(
+                    TransportConsistentClusterStateReadAction.TYPE,
+                    new TransportConsistentClusterStateReadAction(
+                        transportService(),
+                        actionFilters,
+                        clusterService(),
+                        testStatelessPlugin.consistencyService,
+                        coordinator()
+                    )
+                );
                 testStatelessPlugin.objectStoreService.start();
                 testStatelessPlugin.statelessCommitService.start();
                 testStatelessPlugin.translogReplicator.start();
@@ -962,7 +978,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 clusterService,
                 services.indicesService(),
                 client,
-                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService),
+                new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, client),
                 cacheService,
                 cacheWarmingService,
                 TelemetryProvider.NOOP

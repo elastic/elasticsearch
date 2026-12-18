@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.RetryableAction;
+import org.elasticsearch.action.support.ThreadedActionListener;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
@@ -26,6 +28,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
+import org.elasticsearch.xpack.stateless.cluster.coordination.TransportConsistentClusterStateReadAction;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 
 import java.util.ArrayList;
@@ -45,6 +48,7 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
     private final StatelessClusterConsistencyService consistencyService;
     private final ThreadPool threadPool;
     private final ObjectStoreService objectStoreService;
+    private final Client client;
     private final ConcurrentLinkedQueue<StaleCompoundCommit> pendingCommitsToDelete = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<StaleCompoundCommit> pendingCommitsOfRelocatingPrimariesToDelete = new ConcurrentLinkedQueue<>();
     // Auxiliary sets storing commits pending deletion. We use it to pass info about all the existing blobs to the target node during
@@ -58,11 +62,13 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
     public StatelessCommitCleaner(
         StatelessClusterConsistencyService consistencyService,
         ThreadPool threadPool,
-        ObjectStoreService objectStoreService
+        ObjectStoreService objectStoreService,
+        Client client
     ) {
         this.consistencyService = consistencyService;
         this.threadPool = threadPool;
         this.objectStoreService = objectStoreService;
+        this.client = client;
     }
 
     // protected for testing
@@ -100,7 +106,12 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
         }
     }
 
-    private class ValidateCompoundCommitsDeletionTask extends RetryableAction<Void> {
+    /**
+     * Waits for a consistent cluster state read before deciding on deletions. Checking the root blob lease alone is not enough: it
+     * detects term changes and the local node leaving the cluster, but the locally applied state can still lag behind the master's
+     * and miss that the local primary was failed and reassigned to a node which depends on the commits to delete.
+     */
+    private class ValidateCompoundCommitsDeletionTask extends RetryableAction<ClusterState> {
 
         private ValidateCompoundCommitsDeletionTask(List<StaleCompoundCommit> commitsToDelete, ActionListener<Void> listener) {
             super(
@@ -109,8 +120,8 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
                 TimeValue.timeValueMillis(50),
                 TimeValue.timeValueSeconds(5),
                 TimeValue.MAX_VALUE,
-                listener.map(v -> {
-                    deleteStaleCommitsIfIndexDeletedOrNodeIsStillPrimary(commitsToDelete);
+                listener.map(state -> {
+                    deleteStaleCommitsIfIndexDeletedOrNodeIsStillPrimary(commitsToDelete, state);
                     return null;
                 }),
                 threadPool.executor(ThreadPool.Names.GENERIC)
@@ -118,8 +129,15 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
         }
 
         @Override
-        public void tryAction(ActionListener<Void> listener) {
-            consistencyService.delayedEnsureClusterStateConsistentWithRootBlob(listener);
+        public void tryAction(ActionListener<ClusterState> listener) {
+            client.execute(
+                TransportConsistentClusterStateReadAction.TYPE,
+                new TransportConsistentClusterStateReadAction.Request(true),
+                new ThreadedActionListener<>(
+                    threadPool.generic(),
+                    listener.map(TransportConsistentClusterStateReadAction.Response::getState)
+                )
+            );
         }
 
         @Override
@@ -181,8 +199,7 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
         }
     }
 
-    private void deleteStaleCommitsIfIndexDeletedOrNodeIsStillPrimary(List<StaleCompoundCommit> commitsToDelete) {
-        ClusterState state = consistencyService.state();
+    private void deleteStaleCommitsIfIndexDeletedOrNodeIsStillPrimary(List<StaleCompoundCommit> commitsToDelete, ClusterState state) {
         boolean addedPendingCommitsOfRelocatingPrimariesToDelete = false;
         for (StaleCompoundCommit staleCompoundCommit : commitsToDelete) {
             ShardDeletionState shardDeletionState = getShardDeletionState(

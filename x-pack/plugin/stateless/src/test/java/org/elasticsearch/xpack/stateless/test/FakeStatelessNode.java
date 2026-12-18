@@ -105,6 +105,7 @@ import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.MutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
+import org.elasticsearch.xpack.stateless.cluster.coordination.TransportConsistentClusterStateReadAction;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
@@ -172,6 +173,7 @@ public class FakeStatelessNode implements Closeable {
     public final ThreadPool threadPool;
 
     public final StatelessElectionStrategy electionStrategy;
+    private final StatelessClusterConsistencyService consistencyService;
     public final StatelessSharedBlobCacheService sharedCacheService;
     public final CacheBlobReaderService cacheBlobReaderService;
     public final SharedBlobCacheWarmingService warmingService;
@@ -309,7 +311,7 @@ public class FakeStatelessNode implements Closeable {
             objectStoreService.start();
             localCloseables.add(objectStoreService);
             electionStrategy = new StatelessElectionStrategy(objectStoreService::getClusterStateBlobContainer, threadPool);
-            var consistencyService = new StatelessClusterConsistencyService(clusterService, electionStrategy, threadPool, nodeSettings);
+            consistencyService = new StatelessClusterConsistencyService(clusterService, electionStrategy, threadPool, nodeSettings);
             commitCleaner = createCommitCleaner(consistencyService, threadPool, objectStoreService);
             localCloseables.add(commitCleaner);
             WarmingRatioProvider warmingRatioProvider = new DefaultWarmingRatioProviderFactory(() -> clusterSettings).create(shardId);
@@ -755,7 +757,7 @@ public class FakeStatelessNode implements Closeable {
         ThreadPool threadPool,
         ObjectStoreService objectStoreService
     ) {
-        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService);
+        return new StatelessCommitCleaner(consistencyService, threadPool, objectStoreService, client);
     }
 
     protected SnapshotsCommitService createSnapshotsCommitService() {
@@ -816,12 +818,21 @@ public class FakeStatelessNode implements Closeable {
                 Request request,
                 ActionListener<Response> listener
             ) {
-                assert action == TransportNewCommitNotificationAction.TYPE || action == TransportFetchShardCommitsInUseAction.TYPE;
+                assert action == TransportNewCommitNotificationAction.TYPE
+                    || action == TransportFetchShardCommitsInUseAction.TYPE
+                    || action == TransportConsistentClusterStateReadAction.TYPE;
                 if (action == TransportNewCommitNotificationAction.TYPE) {
                     ((ActionListener<NewCommitNotificationResponse>) listener).onResponse(new NewCommitNotificationResponse(Set.of()));
                 } else if (action == TransportFetchShardCommitsInUseAction.TYPE) {
                     ((ActionListener<FetchShardCommitsInUseAction.Response>) listener).onResponse(
                         new FetchShardCommitsInUseAction.Response(new ClusterName("fake-cluster-name"), List.of(), List.of())
+                    );
+                } else if (action == TransportConsistentClusterStateReadAction.TYPE) {
+                    // there is no master to ask for its cluster state version, so only check the root blob lease
+                    consistencyService.delayedEnsureClusterStateConsistentWithRootBlob(
+                        ((ActionListener<TransportConsistentClusterStateReadAction.Response>) listener).map(
+                            ignored -> new TransportConsistentClusterStateReadAction.Response(clusterService.state())
+                        )
                     );
                 } else {
                     assert false : "Unexpected request type: " + action;

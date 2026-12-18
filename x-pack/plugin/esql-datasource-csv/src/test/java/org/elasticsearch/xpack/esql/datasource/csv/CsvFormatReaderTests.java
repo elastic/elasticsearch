@@ -7409,6 +7409,118 @@ public class CsvFormatReaderTests extends ESTestCase {
         assertThat(ex.getMessage(), Matchers.containsString("duplicate column names"));
     }
 
+    /**
+     * An object that is not text is reported as not a CSV file, before any header is taken from it: a typed-looking
+     * header, a one-column header, duplicate names, a zero-filled object, and bytes that decode under any charset.
+     * https://github.com/elastic/esql-planning/issues/2115
+     */
+    public void testNonTextObjectIsRejectedAsNotCsv() {
+        byte[] gzipWithColon = { 0x1f, (byte) 0x8b, 0x08, 0x00, ':', (byte) 0xff, (byte) 0xfe, '\n' };
+        byte[] colons = "\u00ff:\u00fe:\u00fd\n".repeat(20).getBytes(StandardCharsets.ISO_8859_1);
+        byte[] duplicates = "\u00ff,\u00ff\n".repeat(20).getBytes(StandardCharsets.ISO_8859_1);
+        byte[] png = { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' };
+        record Fixture(byte[] bytes, Map<String, Object> config) {}
+        List<Fixture> fixtures = List.of(
+            new Fixture(gzipWithColon, Map.of()),
+            new Fixture(colons, Map.of()),
+            new Fixture(duplicates, Map.of()),
+            new Fixture(new byte[4096], Map.of()),
+            new Fixture(gzipWithColon, Map.of("encoding", "ISO-8859-1")),
+            new Fixture(png, Map.of("header_row", false)),
+            new Fixture(png, Map.of("format", "tsv", "delimiter", "\t"))
+        );
+        for (Fixture f : fixtures) {
+            CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(f.config());
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.metadata(createStorageObject(f.bytes())));
+            assertThat(e.getMessage(), containsString("is not a " + reader.formatName().toUpperCase(Locale.ROOT) + " file"));
+        }
+    }
+
+    /** Text that merely looks odd stays text: cp1252 bytes under ISO-8859-1, a cut multi-byte character, an empty object. */
+    public void testTextObjectsAreNotRejectedAsNotCsv() throws Exception {
+        byte[] cp1252 = { 'a', '\n', (byte) 0x93, 'x', (byte) 0x94, '\n' };
+        CsvFormatReader latin = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("encoding", "ISO-8859-1"));
+        assertEquals(1, latin.metadata(createStorageObject(cp1252)).schema().size());
+        StringBuilder cut = new StringBuilder("h\n");
+        while (cut.length() < 4095) {
+            cut.append('a');
+        }
+        byte[] bytes = (cut + "\u00e9\n").getBytes(StandardCharsets.UTF_8);
+        assertEquals(1, new CsvFormatReader(blockFactory).metadata(createStorageObject(bytes)).schema().size());
+        IOException empty = expectThrows(IOException.class, () -> new CsvFormatReader(blockFactory).metadata(createStorageObject("")));
+        assertThat(empty.getMessage(), containsString("has no schema line"));
+    }
+
+    /**
+     * A declared-mapping read never samples the body, so the first split's read is where a non-text object is caught,
+     * under any error_mode.
+     */
+    public void testNonTextObjectIsRejectedOnFirstSplitRead() {
+        byte[] png = { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' };
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, false));
+        for (String mode : List.of("skip_row", "null_field")) {
+            CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
+                Map.of("header_row", false, "error_mode", mode)
+            );
+            ExternalClientException e = expectThrows(
+                ExternalClientException.class,
+                () -> reader.read(
+                    createStorageObject(png),
+                    FormatReadContext.builder().firstSplit(true).recordAligned(true).batchSize(10).readSchema(readSchema).build()
+                )
+            );
+            assertThat(e.getMessage(), containsString("is not a CSV file"));
+        }
+    }
+
+    /** A control-character delimiter is configured text, not binary; a binary object is still refused with it. */
+    public void testControlCharacterDelimiterIsNotRejectedAsNotCsv() throws Exception {
+        CsvFormatReader hive = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(Map.of("delimiter", "\u0001"));
+        assertEquals(2, hive.metadata(createStorageObject("a\u0001b\n1\u00012\n")).schema().size());
+        byte[] withNul = { 'a', 0x01, 'b', '\n', '1', 0x00, '2', '\n' };
+        ExternalClientException nul = expectThrows(ExternalClientException.class, () -> hive.metadata(createStorageObject(withNul)));
+        assertThat(nul.getMessage(), containsString("is not a CSV file"));
+        // The Hive nesting separators (\u0002 to \u0008) go with a control delimiter.
+        String hiveComplexTypes = "a\u0001b\n" + "\u0002\u0003\u0002\u0003\u0001\u0002\u0003\u0002\u0003\n".repeat(20);
+        assertEquals(2, hive.metadata(createStorageObject(hiveComplexTypes)).schema().size());
+        // Other control characters in bulk are still not text.
+        byte[] heavy = ("a\u0001b\n" + "\u0011\u0012\u0011\u0012\u0001\u0012\u0011\u0012\u0011\n".repeat(20)).getBytes(
+            StandardCharsets.UTF_8
+        );
+        ExternalClientException refused = expectThrows(ExternalClientException.class, () -> hive.metadata(createStorageObject(heavy)));
+        assertThat(refused.getMessage(), containsString("is not a CSV file"));
+    }
+
+    /** The header columns handed to every split come from the same bytes, so they are checked as well. */
+    public void testFileHeaderColumnsRefusesNonTextObject() {
+        byte[] gzip = { 0x1f, (byte) 0x8b, 0x08, 0x00, ',', 'a', '\n' };
+        CsvFormatReader reader = new CsvFormatReader(blockFactory);
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> reader.fileHeaderColumns(createStorageObject(gzip)));
+        assertThat(e.getMessage(), containsString("is not a CSV file"));
+    }
+
+    /**
+     * A split that does not own the start of the object is not checked: it can begin inside a multi-byte sequence. The
+     * bytes are ones the check refuses, so the read only gets as far as a page if the check is skipped.
+     */
+    public void testLaterSplitIsNotCheckedForText() throws Exception {
+        byte[] png = { (byte) 0x89, 'P', 'N', 'G', '\n', 0x1a, 0x00, ',', 0x01, '\n' };
+        List<DatasetField> readSchema = List.of(datasetColumn("a", DataType.KEYWORD, true), datasetColumn("b", DataType.KEYWORD, true));
+        CsvFormatReader reader = (CsvFormatReader) new CsvFormatReader(blockFactory).withConfig(
+            Map.of("header_row", false, "error_mode", "skip_row")
+        );
+        try (
+            CloseableIterator<Page> it = reader.read(
+                createStorageObject(png),
+                FormatReadContext.builder().firstSplit(false).recordAligned(true).batchSize(10).readSchema(readSchema).build()
+            )
+        ) {
+            while (it.hasNext()) {
+                it.next().releaseBlocks();
+            }
+        }
+    }
+
     private StorageObject createStorageObject(String csvContent) {
         return createStorageObject(csvContent.getBytes(StandardCharsets.UTF_8));
     }

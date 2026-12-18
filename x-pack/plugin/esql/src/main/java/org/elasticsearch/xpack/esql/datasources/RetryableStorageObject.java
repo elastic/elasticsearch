@@ -408,9 +408,9 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         AtomicBoolean cancelled = new AtomicBoolean();
         AtomicReference<InflightSlot> inflight = new AtomicReference<>(InflightSlot.NONE);
         Supplier<ThreadContext.StoredContext> issuingContext = threadContext == null ? null : threadContext.newRestorableContext(false);
-        ActionListener<DirectReadBuffer> callerListener = issuingContext == null
-            ? listener
-            : new ContextPreservingActionListener<>(issuingContext, listener);
+        OnceListener callerListener = new OnceListener(
+            issuingContext == null ? listener : new ContextPreservingActionListener<>(issuingContext, listener)
+        );
         readBytesAsyncWithRetry(
             position,
             length,
@@ -460,7 +460,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         long length,
         DirectBufferFactory factory,
         Executor executor,
-        ActionListener<DirectReadBuffer> listener,
+        OnceListener listener,
         int attempt,
         long startNanos,
         long accumulatedBackoffMillis,
@@ -501,7 +501,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         long length,
         DirectBufferFactory factory,
         Executor executor,
-        ActionListener<DirectReadBuffer> listener,
+        OnceListener listener,
         int attempt,
         long startNanos,
         long accumulatedBackoffMillis,
@@ -518,19 +518,9 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 retryCounters.addReadStall(accumulatedBackoffMillis);
                 // Do NOT route a throw from listener.onResponse into onFailure — that would
                 // trigger retry logic or double-complete the downstream listener. Propagate
-                // the exception directly so the caller's uncaught-exception handler deals with it.
-                try {
-                    listener.onResponse(result);
-                } catch (Exception e) {
-                    // listener.onResponse threw before consuming the buffer; release it so the
-                    // breaker reservation does not outlive the failed delivery.
-                    try {
-                        result.close();
-                    } catch (Exception closeEx) {
-                        e.addSuppressed(closeEx);
-                    }
-                    throw e;
-                }
+                // the exception directly so the leaf (StorageObject.readBytesAsync /
+                // AbstractMeteredStorageObject.deliverRead) closes the buffer once on failed handoff.
+                listener.onResponse(result);
             }
 
             @Override
@@ -605,6 +595,9 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                         executor
                     );
                 } catch (Exception rejected) {
+                    if (listener.isTerminal()) {
+                        throw rejected;
+                    }
                     // Scheduler/executor refused the continuation. Surface the refusal (429); record the store
                     // fault that was being retried. Do not initCause the store fault onto the refusal: query
                     // error_type walks cause and would then disagree with the 429.
@@ -626,7 +619,7 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
         long length,
         DirectBufferFactory factory,
         Executor executor,
-        ActionListener<DirectReadBuffer> listener,
+        OnceListener listener,
         int attempt,
         long startNanos,
         long accumulatedBackoffMillis,
@@ -675,7 +668,39 @@ class RetryableStorageObject implements StorageObject, ResumeBypassingStorageObj
                 executor
             );
         } catch (Exception rejected) {
+            if (listener.isTerminal()) {
+                throw rejected;
+            }
             completeWithRefusal(rejected, miss, accumulatedBackoffMillis, listener);
+        }
+    }
+
+    private static final class OnceListener implements ActionListener<DirectReadBuffer> {
+        private final ActionListener<DirectReadBuffer> delegate;
+        private final AtomicBoolean terminal = new AtomicBoolean();
+
+        private OnceListener(ActionListener<DirectReadBuffer> delegate) {
+            this.delegate = delegate;
+        }
+
+        boolean isTerminal() {
+            return terminal.get();
+        }
+
+        @Override
+        public void onResponse(DirectReadBuffer result) {
+            if (terminal.compareAndSet(false, true)) {
+                delegate.onResponse(result);
+            } else {
+                result.close();
+            }
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            if (terminal.compareAndSet(false, true)) {
+                delegate.onFailure(e);
+            }
         }
     }
 

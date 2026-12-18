@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
@@ -132,6 +133,86 @@ public class MlDailyMaintenanceServiceTests extends ESTestCase {
 
         verify(clusterService, times(triggerCount)).state();
         verifyNoMoreInteractions(client, clusterService, mlAssignmentNotifier);
+    }
+
+    public void testRestartDuringMaintenanceShouldLeaveOneSuccessor() {
+        assertRestartLeavesOneSuccessor(true);
+    }
+
+    public void testRestartAfterStoppedMaintenanceFinishesShouldLeaveOneSuccessor() {
+        assertRestartLeavesOneSuccessor(false);
+    }
+
+    public void testStartWhileStartedShouldScheduleOnce() {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        TimeValue interval = TimeValue.timeValueDays(1);
+        when(clusterService.state()).thenReturn(createClusterState(true));
+        try (
+            MlDailyMaintenanceService service = new MlDailyMaintenanceService(
+                Settings.EMPTY,
+                taskQueue.getThreadPool(),
+                client,
+                clusterService,
+                auditor,
+                mlAssignmentNotifier,
+                () -> interval,
+                TestIndexNameExpressionResolver.newInstance(),
+                true,
+                true,
+                true,
+                true
+            )
+        ) {
+            service.start();
+            service.start();
+            taskQueue.runTasksUpToTimeInOrder(interval.millis());
+            verify(clusterService).state();
+        }
+    }
+
+    private void assertRestartLeavesOneSuccessor(boolean restartDuringMaintenance) {
+        DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        TimeValue interval = TimeValue.timeValueDays(1);
+        ClusterState state = createClusterState(true);
+        try (
+            MlDailyMaintenanceService service = new MlDailyMaintenanceService(
+                Settings.EMPTY,
+                taskQueue.getThreadPool(),
+                client,
+                clusterService,
+                auditor,
+                mlAssignmentNotifier,
+                () -> interval,
+                TestIndexNameExpressionResolver.newInstance(),
+                true,
+                true,
+                true,
+                true
+            )
+        ) {
+            when(clusterService.state()).thenAnswer(invocation -> {
+                // Stop the service before the first maintenance run returns.
+                service.stop();
+                if (restartDuringMaintenance) {
+                    service.start();
+                }
+                return state;
+            }).thenReturn(state);
+
+            service.start();
+            taskQueue.runTasksUpToTimeInOrder(interval.millis());
+            verify(clusterService).state();
+            if (restartDuringMaintenance == false) {
+                service.start();
+            }
+
+            taskQueue.runTasksUpToTimeInOrder(2 * interval.millis());
+            verify(clusterService, times(2)).state();
+
+            service.stop();
+            taskQueue.runTasksUpToTimeInOrder(3 * interval.millis());
+            verify(clusterService, times(2)).state();
+        }
     }
 
     public void testBothTasksAreTriggered_BothTasksSucceed() throws InterruptedException {

@@ -53,7 +53,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.EmptyAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
@@ -149,6 +149,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToUnsignedLong;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCount;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
@@ -319,6 +320,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     public static final List<Attribute> NO_FIELDS = List.of(
         new ReferenceAttribute(Source.EMPTY, null, NO_FIELDS_NAME, NULL, Nullability.TRUE, null, true)
     );
+
+    /**
+     * Whether {@code attr} is the {@link #NO_FIELDS} placeholder. Matched by name, not identity: deserialization, as on the data
+     * node, makes a new instance with a new name id.
+     */
+    public static boolean isNoFieldsPlaceholder(Attribute attr) {
+        return attr instanceof ReferenceAttribute && attr.synthetic() && NO_FIELDS_NAME.equals(attr.name());
+    }
 
     @Override
     protected List<Batch<LogicalPlan>> batches() {
@@ -798,7 +807,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * The attribute a query plans with for one dataset column: the single-field form of {@link #datasetFieldsAsAttributes}.
      */
     public static ReferenceAttribute datasetFieldAsAttribute(Source source, DatasetField field) {
-        return DatasetFieldAttribute.column(source, field);
+        return DatasetNestedAttribute.column(source, field);
     }
 
     /**
@@ -1028,7 +1037,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     private static class HideNestedScopeFields extends Rule<LogicalPlan, LogicalPlan> {
         @Override
         public LogicalPlan apply(LogicalPlan plan) {
-            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false && plan.anyMatch(NestedPredicate::usedBy) == false) {
+            if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
+                && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2010,7 +2020,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             String name = target.name();
             for (Attribute attribute : childrenOutput) {
-                if (attribute instanceof DatasetFieldAttribute column && column.name().equals(name)) {
+                if (attribute instanceof DatasetNestedAttribute column && column.name().equals(name)) {
                     return expandDatasetColumn(expand, column);
                 }
             }
@@ -2140,7 +2150,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     .filter(a -> a.name().equals(name))
                     .toList();
                 // A column renamed since is only known by its type
-                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetFieldAttribute.class::isInstance);
+                return inBranches.isEmpty() ? unsupported : inBranches.stream().anyMatch(DatasetNestedAttribute.class::isInstance);
             });
         }
 
@@ -2150,15 +2160,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /** Binds {@code NESTED_EXPAND} to a dataset's list column, whose field describes the elements. */
-        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetFieldAttribute column) {
+        private static LogicalPlan expandDatasetColumn(NestedExpand expand, DatasetNestedAttribute column) {
             if (column.isExpandable() == false) {
                 throw notAListOfStructs(expand, "");
             }
-            // The same instance, as a rename leaves the field alone and two lists can have equal fields
+            // The same field in the same place, both of which a rename keeps: one source may describe two lists with one
+            // field, and a top-level list may be named like the path of a list inside another column
             if (expand.child()
                 .anyMatch(
                     p -> p instanceof DatasetNestedExpand outer
-                        && outer.expanded().stream().anyMatch(a -> a instanceof DatasetFieldAttribute d && d.field() == column.field())
+                        && outer.expanded()
+                            .stream()
+                            .anyMatch(
+                                a -> a instanceof DatasetNestedAttribute d
+                                    && d.field() == column.field()
+                                    && d.fieldPath().equals(column.fieldPath())
+                            )
                 )) {
                 throw nestedExpandError(expand.target(), "NESTED_EXPAND supports one nesting level");
             }

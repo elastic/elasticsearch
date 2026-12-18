@@ -34,6 +34,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.fielddata.ScriptDocValues;
+import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.IpFieldMapper;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -67,6 +68,7 @@ import java.net.InetAddress;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -189,6 +191,106 @@ public class CardinalityAggregatorTests extends AggregatorTestCase {
             assertEquals(3.0, card.getValue(), 0);
             assertTrue(AggregationInspectionHelper.hasValue(card));
         }, fieldType);
+    }
+
+    public void testLongRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(RangeType.LONG, 1L, 5L, 10L, 20L);
+    }
+
+    public void testIntegerRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(RangeType.INTEGER, 1, 5, 10, 20);
+    }
+
+    public void testFloatRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(RangeType.FLOAT, 1.5f, 5f, 10f, 20.5f);
+    }
+
+    public void testDoubleRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(RangeType.DOUBLE, 1.5d, 5d, 10d, 20.5d);
+    }
+
+    public void testDateRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(RangeType.DATE, 1_000L, 5_000L, 10_000L, 20_000L);
+    }
+
+    public void testIpRangeCardinalityIgnoresArrayOrder() throws IOException {
+        assertRangeCardinalityIgnoresArrayOrder(
+            RangeType.IP,
+            InetAddresses.forString("192.168.0.1"),
+            InetAddresses.forString("192.168.0.5"),
+            InetAddresses.forString("10.0.0.1"),
+            InetAddresses.forString("10.0.0.20")
+        );
+    }
+
+    /**
+     * Indices that sort and deduplicate ranges still store {@code ip_range} ranges in hash set order, which can differ between
+     * documents, and between indices, holding the same ranges.
+     */
+    public void testIpRangeCardinalityIgnoresHashSetOrder() throws IOException {
+        final String fieldName = "rangeField";
+        RangeType rangeType = RangeType.IP;
+        RangeFieldMapper.Range a = new RangeFieldMapper.Range(
+            rangeType,
+            InetAddresses.forString("192.168.0.1"),
+            InetAddresses.forString("192.168.0.5"),
+            true,
+            true
+        );
+        RangeFieldMapper.Range b = new RangeFieldMapper.Range(
+            rangeType,
+            InetAddresses.forString("10.0.0.1"),
+            InetAddresses.forString("10.0.0.20"),
+            true,
+            true
+        );
+        CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field(fieldName);
+        testAggregation(aggregationBuilder, Queries.ALL_DOCS_INSTANCE, iw -> {
+            iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRangesInOrder(List.of(a, b)))));
+            iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRangesInOrder(List.of(b, a)))));
+        }, card -> assertEquals(1.0, card.getValue(), 0), rangeFieldType(fieldName, rangeType, false));
+    }
+
+    /**
+     * A strict columnar index stores each document's ranges in source order with duplicates, and other indices sort and deduplicate
+     * them. {@code [a, b]}, {@code [b, a]}, {@code [a, a]} and {@code [a]} hold two distinct sets of ranges either way.
+     */
+    private void assertRangeCardinalityIgnoresArrayOrder(RangeType rangeType, Object aFrom, Object aTo, Object bFrom, Object bTo)
+        throws IOException {
+        final String fieldName = "rangeField";
+        RangeFieldMapper.Range a = new RangeFieldMapper.Range(rangeType, aFrom, aTo, true, true);
+        RangeFieldMapper.Range b = new RangeFieldMapper.Range(rangeType, bFrom, bTo, true, true);
+        List<List<RangeFieldMapper.Range>> docs = List.of(List.of(a, b), List.of(b, a), List.of(a, a), List.of(a));
+        CardinalityAggregationBuilder aggregationBuilder = new CardinalityAggregationBuilder("_name").field(fieldName);
+
+        // An index created before strict columnar indices kept array order.
+        testAggregation(aggregationBuilder, Queries.ALL_DOCS_INSTANCE, iw -> {
+            for (List<RangeFieldMapper.Range> doc : docs) {
+                iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRanges(new HashSet<>(doc)))));
+            }
+        }, card -> assertEquals(2.0, card.getValue(), 0), rangeFieldType(fieldName, rangeType, false));
+
+        testAggregation(aggregationBuilder, Queries.ALL_DOCS_INSTANCE, iw -> {
+            for (List<RangeFieldMapper.Range> doc : docs) {
+                iw.addDocument(singleton(new BinaryDocValuesField(fieldName, rangeType.encodeRangesInOrder(doc))));
+            }
+        }, card -> assertEquals(2.0, card.getValue(), 0), rangeFieldType(fieldName, rangeType, true));
+    }
+
+    private static MappedFieldType rangeFieldType(String fieldName, RangeType rangeType, boolean keepArrayOrder) {
+        IndexType indexType = IndexType.points(true, true);
+        if (rangeType == RangeType.DATE) {
+            return new RangeFieldMapper.RangeFieldType(
+                fieldName,
+                indexType,
+                false,
+                RangeFieldMapper.Defaults.DATE_FORMATTER,
+                false,
+                keepArrayOrder,
+                Map.of()
+            );
+        }
+        return new RangeFieldMapper.RangeFieldType(fieldName, rangeType, indexType, false, false, keepArrayOrder, Map.of());
     }
 
     public void testNoMatchingField() throws IOException {

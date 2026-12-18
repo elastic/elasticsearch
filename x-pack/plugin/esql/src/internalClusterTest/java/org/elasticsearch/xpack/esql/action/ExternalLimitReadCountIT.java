@@ -212,6 +212,38 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * A filtered {@code LIMIT} needle in the last of {@link #FILES} files, with {@code task_concurrency} 2 so that file
+     * lies past the coordinator's first footer-planning wave: the row must come back cold and warm. Correctness only:
+     * it guards against cached split-range pruning past the wave dropping the needle's file. How many files a warm run
+     * may skip is pinned with that pruning, not here.
+     */
+    public void testParquetNeedlePastThePlanWaveIsFoundColdAndWarm() throws Exception {
+        Path dir = createTempDir();
+        for (int f = 0; f < FILES; f++) {
+            long base = (long) f * ROWS_PER_FILE;
+            Path file = dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f));
+            writeParquet(file, "message test { required int64 id; }", ROWS_PER_FILE, 1024 * 1024, (g, i) -> g.add("id", base + i));
+        }
+        String location = CountingStorageProvider.location(dir);
+        String dataset = registerDataset("needle_past_wave", location + "/*.parquet", Map.of("format", "parquet"));
+        String coordinator = internalCluster().getNodeNames()[0];
+        QueryPragmas pragmas = new QueryPragmas(
+            Settings.builder()
+                .put(QueryPragmas.TASK_CONCURRENCY.getKey(), 2)
+                .put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "coordinator_only")
+                .build()
+        );
+        long needle = (FILES - 1L) * ROWS_PER_FILE + 7;
+        String query = "FROM " + dataset + " | WHERE id == " + needle + " | LIMIT 1000";
+        try (EsqlQueryResponse cold = query(coordinator, query, pragmas)) {
+            assertThat("cold", getValuesList(cold), equalTo(List.of(List.of(needle))));
+        }
+        try (EsqlQueryResponse warm = query(coordinator, query, pragmas)) {
+            assertThat("warm", getValuesList(warm), equalTo(List.of(List.of(needle))));
+        }
+    }
+
+    /**
      * Cold CSV {@code LIMIT} starting from an uncached listing pays Phase-1 + Page-1 LIST on the first query;
      * an identical cold repeat reuses the prefix cache and pays zero LISTs.
      */

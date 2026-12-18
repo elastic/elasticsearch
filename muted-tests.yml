@@ -114,9 +114,6 @@ tests:
   - :server:internalClusterTest
   method: testCircuitBreakerTripCountMetric
   issue: https://github.com/elastic/elasticsearch/issues/150700
-- class: org.elasticsearch.xpack.eql.qa.ccs_rolling_upgrade.EqlCcsRollingUpgradeIT
-  method: testSequences
-  issue: https://github.com/elastic/elasticsearch/issues/150762
 - class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -235,11 +232,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testReshardWithDisruption
   issue: https://github.com/elastic/elasticsearch/issues/161494
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.search.fieldcaps.FieldCapsHasValueTests
   tasks:
   - :server:internalClusterTest
@@ -352,25 +344,10 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testPreferredNodeIdsAreUsedDuringRelocation
   issue: https://github.com/elastic/elasticsearch/issues/168942
-- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testCancelTailRequest
-  issue: https://github.com/elastic/elasticsearch/issues/153203
 - class: org.elasticsearch.repositories.hdfs.SecureHaHdfsFailoverTestSuiteIT
   tasks:
   - :plugins:repository-hdfs:javaRestTestHdfs2
   issue: https://github.com/elastic/elasticsearch/issues/169526
-- class: org.elasticsearch.repositories.blobstore.testkit.analyze.S3RepositoryAnalysisRestIT
-  tasks:
-  - :x-pack:plugin:snapshot-repo-test-kit:qa:s3:javaRestTest
-  method: testRepositoryAnalysis
-  issue: https://github.com/elastic/elasticsearch/issues/169911
-- class: org.elasticsearch.xpack.esql.CsvTestsDataLoaderTests
-  tasks:
-  - :x-pack:plugin:esql:qa:testFixtures:test
-  method: testCsvTestsDataLoaderExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169903
 - class: org.elasticsearch.xpack.test.rest.XPackRestIT
   tasks:
   - :x-pack:plugin:yamlRestTest
@@ -386,16 +363,6 @@ tests:
   - :x-pack:plugin:security:qa:security-trial:javaRestTest
   method: testBulkUpdateExpirationTimeApiKey
   issue: https://github.com/elastic/elasticsearch/issues/170055
-- class: org.elasticsearch.xpack.esql.qa.multi_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-node:javaRestTest
-  method: test {feature:METRICS}
-  issue: https://github.com/elastic/elasticsearch/issues/159827
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test {feature:METRICS}
-  issue: https://github.com/elastic/elasticsearch/issues/159827
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v8.19.27#bwcTest
@@ -427,3 +394,13 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testFlushesDeprecationsOnceTemplateAndPolicyExist
   issue: https://github.com/elastic/elasticsearch/issues/170735
+- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testRelocatingIndexShardFetchesFirstRegionOnly
+  issue: https://github.com/elastic/elasticsearch/issues/170927
+- class: org.elasticsearch.xpack.ml.integration.ClassificationIT
+  tasks:
+  - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
+  method: testStopAndRestart
+  issue: https://github.com/elastic/elasticsearch/issues/168883

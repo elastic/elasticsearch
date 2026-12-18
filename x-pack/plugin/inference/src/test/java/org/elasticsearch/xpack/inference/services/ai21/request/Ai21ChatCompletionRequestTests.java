@@ -47,12 +47,11 @@ public class Ai21ChatCompletionRequestTests extends ESTestCase {
 
         var httpPost = (HttpPost) httpRequest.httpRequestBase();
         var requestMap = entityAsMap(httpPost.getEntity().getContent());
-        assertThat(requestMap, aMapWithSize(5));
+        assertThat(requestMap, aMapWithSize(4));
 
         // We do not truncate for AI21 chat completions
         assertThat(requestMap.get("messages"), is(List.of(Map.of("role", "user", "content", input))));
         assertThat(requestMap.get("model"), is("model"));
-        assertThat(requestMap.get("n"), is(1));
         assertTrue((Boolean) requestMap.get("stream"));
         assertThat(requestMap.get("stream_options"), is(Map.of("include_usage", true)));
     }

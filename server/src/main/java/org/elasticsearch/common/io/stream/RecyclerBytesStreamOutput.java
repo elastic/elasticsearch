@@ -333,7 +333,7 @@ public class RecyclerBytesStreamOutput extends BytesStream implements Releasable
         final int charCount = str.length();
         int bytesNeededForVInt = vIntLength(charCount);
         // maximum serialized length is 3 bytes per char + n bytes for the vint
-        if (charCount * 3 + bytesNeededForVInt > maxOffset - currentOffset) {
+        if (/* beware overflow */ (long) charCount * 3 + bytesNeededForVInt > maxOffset - currentOffset) {
             // Technically no need for scratch buffer here, we can do the same thing directly on the pages just with bounds checks -- TODO
             StreamOutputHelper.writeString(str, this);
             return;

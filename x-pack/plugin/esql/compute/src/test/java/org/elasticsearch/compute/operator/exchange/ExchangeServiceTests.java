@@ -424,7 +424,8 @@ public class ExchangeServiceTests extends ESTestCase {
                     } else {
                         sinkHandler.fetchPageAsync(allSourcesFinished, listener.delegateFailure((l, r) -> {
                             Page page = r.takePage();
-                            if (page != null) {
+                            // a page fetched after all sources finished is dropped, never collected
+                            if (page != null && allSourcesFinished == false) {
                                 IntBlock block = page.getBlock(0);
                                 for (int i = 0; i < block.getPositionCount(); i++) {
                                     int v = block.getInt(i);

@@ -154,7 +154,6 @@ public class HybridDirectoryVectorMergeTests extends ESTestCase {
         });
         KnnVectorsFormat format = new ES950DiskBBQVectorsFormat(64, ES950DiskBBQVectorsFormat.DEFAULT_CENTROIDS_PER_PARENT_CLUSTER);
         IndexWriterConfig config = newConfig(new FieldKnnVectorsFormat(FIELD, format)).setUseCompoundFile(true);
-        config.getMergePolicy().setNoCFSRatio(1.0);
         try (
             Directory dir = new FsDirectoryFactory.HybridDirectory(
                 NativeFSLockFactory.INSTANCE,

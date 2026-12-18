@@ -18,6 +18,11 @@ import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestGetUsageTotalsAction;
+import org.elasticsearch.xpack.metering.usagestore.rest.RestStoreUsageAction;
+import org.elasticsearch.xpack.metering.usagestore.storage.NoopUsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.storage.UsageRecordStore;
+import org.elasticsearch.xpack.metering.usagestore.transport.GetUsageTotalsAction;
 
 import java.util.Collection;
 import java.util.List;

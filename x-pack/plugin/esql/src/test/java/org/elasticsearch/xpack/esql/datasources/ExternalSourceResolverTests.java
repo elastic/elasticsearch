@@ -3782,7 +3782,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(1, rangeTextSrc.fileList().fileCount());
         assertTrue(rangeTextSrc.fileList().isTruncated());
 
-        // Guard: footer-stats reader (Parquet) stays UNBOUNDED even with externalPagedReducers=true.
+        // Footer-stats reader (Parquet) also bounds Phase 1 when externalPagedReducers=true,
+        // and stays UNBOUNDED when externalPagedReducers=false.
         ExternalSourceResolver pqPaged = new ExternalSourceResolver(EsExecutors.DIRECT_EXECUTOR_SERVICE, module, Settings.EMPTY, null);
         ExternalSourceSpec pqSpec = new ExternalSourceSpec(
             pqGlob,
@@ -3791,8 +3792,14 @@ public class ExternalSourceResolverTests extends ESTestCase {
         PlainActionFuture<ExternalSourceResolution> pqFut = new PlainActionFuture<>();
         pqPaged.resolve(List.of(pqSpec), null, null, Set.of(pqSpec), Set.of(), null, true, pqFut);
         FileList pqList = soleResolvedSource(pqFut.actionGet(), pqGlob).fileList();
-        assertEquals(40, pqList.fileCount());
-        assertFalse(pqList.isTruncated());
+        assertEquals(1, pqList.fileCount());
+        assertTrue(pqList.isTruncated());
+
+        PlainActionFuture<ExternalSourceResolution> pqEagerFut = new PlainActionFuture<>();
+        pqPaged.resolve(List.of(pqSpec), null, null, Set.of(pqSpec), Set.of(), null, false, pqEagerFut);
+        FileList pqEagerList = soleResolvedSource(pqEagerFut.actionGet(), pqGlob).fileList();
+        assertEquals(40, pqEagerList.fileCount());
+        assertFalse(pqEagerList.isTruncated());
     }
 
     public void testThrowingFindByNameReleasesProviderLeaseAndCompletesOnce() throws Exception {

@@ -45,7 +45,6 @@ import org.elasticsearch.xpack.esql.datasources.glob.FolderRangePredicate;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.ListingExtents;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
-import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ConnectorFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
@@ -2451,10 +2450,11 @@ public class ExternalSourceResolver {
             return ListingExtents.UNBOUNDED;
         }
         // A dataset-wide aggregate folds every file, so this query needs the whole dataset listed - unless
-        // external_paged_reducers is enabled and the format reader lacks footer-stats pushdown (e.g. CSV/NDJSON/TSV),
-        // in which case Phase 2 pages the full listing instead of holding it from Phase 1. Skip the throwaway
-        // sample when partition_types or TEMPLATE partitioning is explicitly configured, since Phase 1 would
-        // re-list UNBOUNDED anyway once partitions are seen.
+        // external_paged_reducers is enabled and the format reader supports Phase 2 paging (both text/line
+        // formats and footer-stats formats such as Parquet/ORC), in which case Phase 2 pages the full
+        // listing instead of holding it from Phase 1. Skip the throwaway sample when partition_types or
+        // TEMPLATE partitioning is explicitly configured, since Phase 1 would re-list UNBOUNDED anyway once
+        // partitions are seen.
         if (demand.requiresStats()) {
             if (canPageEagerStatsInPhase2(formatName, externalPagedReducers) == false) {
                 return ListingExtents.UNBOUNDED;
@@ -2475,12 +2475,7 @@ public class ExternalSourceResolver {
         if (externalPagedReducers == false || formatName == null) {
             return false;
         }
-        FormatReader reader = dataSourceModule.formatReaderRegistry().findByName(formatName);
-        if (reader == null) {
-            return false;
-        }
-        AggregatePushdownSupport support = reader.aggregatePushdownSupport();
-        return support == AggregatePushdownSupport.UNSUPPORTED || support.appliesImplicitNullsForAbsentColumn() == false;
+        return dataSourceModule.formatReaderRegistry().findByName(formatName) != null;
     }
 
     /**

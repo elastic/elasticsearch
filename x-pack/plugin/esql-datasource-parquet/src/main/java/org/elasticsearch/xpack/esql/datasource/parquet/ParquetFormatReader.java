@@ -3512,6 +3512,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // emit both same-named ones.
                 if (projectedColumns == null
                     || projectedColumns.isEmpty()
+                    || expansion != null
                     || projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)
                     || (pushedExpressions != null && pushedExpressions.evaluatedOnlyHere())) {
                     throw new IllegalArgumentException(
@@ -3556,7 +3557,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             List<DatasetField> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
                 : convertParquetSchemaToAttributes(parquetSchema);
-            List<DatasetField> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
+            List<DatasetField> projectedAttributes = buildProjectedAttributes(
+                projectedColumns,
+                attributes,
+                parquetSchema,
+                resolvedAttributes == null || resolvedAttributes.isEmpty()
+            );
             MessageType projectedSchema = null;
             ColumnInfo[] columnInfos = null;
             FilterPredicate pruningPredicate = null;
@@ -4909,7 +4915,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return columnInfos;
     }
 
-    private List<DatasetField> buildProjectedAttributes(List<String> projectedColumns, List<DatasetField> fileAttributes) {
+    private List<DatasetField> buildProjectedAttributes(
+        List<String> projectedColumns,
+        List<DatasetField> fileAttributes,
+        MessageType fileSchema,
+        boolean inferredAttributes
+    ) {
         // Without columns an expanding read still gives rows, so it reads none rather than all.
         if (projectedColumns == null || (projectedColumns.isEmpty() && expansion == null)) {
             return fileAttributes;
@@ -4925,6 +4936,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         Set<String> included = new HashSet<>(projectedColumns);
         for (String columnName : projectedColumns) {
             DatasetField attr = attributeMap.get(columnName);
+            if (inferredAttributes) {
+                DatasetField resolved = resolveInferredAttribute(fileSchema, columnName);
+                if (resolved != null) {
+                    attr = resolved;
+                }
+            }
             if (attr == null) {
                 // The deferred-extraction synthetic column has no presence in the file's schema;
                 // the iterator materialises it. We must give it a real {@link DataType#LONG} so
@@ -5120,6 +5137,34 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private static Type resolveFieldType(MessageType fullSchema, String name) {
         String[] path = ExpansionPlan.findColumn(fullSchema, name);
         return path == null ? null : fullSchema.getType(path);
+    }
+
+    /**
+     * The inferred projected attribute for {@code name}, resolved through {@link ExpansionPlan#findColumn} so
+     * collisions like {@code "x.y"} vs {@code x -> y} use the same winning path for both binding and type.
+     */
+    @Nullable
+    private static DatasetField resolveInferredAttribute(MessageType fullSchema, String name) {
+        String[] path = ExpansionPlan.findColumn(fullSchema, name);
+        if (path == null) {
+            return null;
+        }
+        return DatasetField.value(name, convertParquetTypeToEsql(fullSchema.getType(path)), isNullablePath(fullSchema, path));
+    }
+
+    /** Nullable iff any field on {@code path} is not REQUIRED. */
+    private static boolean isNullablePath(MessageType schema, String[] path) {
+        GroupType current = schema;
+        for (String segment : path) {
+            Type child = current.getType(segment);
+            if (child.isRepetition(Type.Repetition.REQUIRED) == false) {
+                return true;
+            }
+            if (child.isPrimitive() == false) {
+                current = child.asGroupType();
+            }
+        }
+        return false;
     }
 
     /**

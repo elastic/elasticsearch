@@ -26,6 +26,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
@@ -56,6 +58,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
@@ -231,6 +234,45 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
         }
     }
 
+    public void testAmbiguousPathWithExpansionIsRefusedAsDuplicatePath() throws IOException {
+        Type literal = Types.required(INT32).named("x.y");
+        Type nested = Types.requiredGroup().required(INT32).named("y").named("x");
+        MessageType schema = new MessageType("m", new GroupType(Type.Repetition.REQUIRED, "s", List.of(literal, nested)));
+        byte[] data = writeInts(schema, (row, i) -> {
+            Group s = row.addGroup("s");
+            s.addGroup("x").append("y", ROWS_PER_GROUP + i);
+            s.append("x.y", i);
+        });
+        DatasetField expansion = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("element", true, Map.of("k", DatasetField.value("k", DataType.INTEGER, true)))
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withExpansion(List.of(expansion));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> readInts(reader, data, List.of("s.x.y", "items.k"), 0)
+        );
+        assertThat(e.getMessage(), containsString("the file has two columns with that path"));
+    }
+
+    public void testInferredProjectionUsesWinningPathType() throws IOException {
+        Type literal = Types.required(INT64).named("x.y");
+        Type nested = Types.requiredGroup().required(INT32).named("y").named("x");
+        MessageType schema = new MessageType("m", new GroupType(Type.Repetition.REQUIRED, "s", List.of(literal, nested)));
+        long from = 4_000_000_000L;
+        byte[] data = writeInts(schema, (row, i) -> {
+            Group s = row.addGroup("s");
+            s.append("x.y", from + i);
+            s.addGroup("x").append("y", i);
+        });
+        List<Long> expected = LongStream.range(from, from + ROWS_PER_GROUP).boxed().toList();
+        for (boolean optimized : new boolean[] { true, false }) {
+            ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
+            assertEquals(expected, readLongs(reader, data, "s.x.y"));
+        }
+    }
+
     private static void assertRefused(ThrowingRunnable read) {
         expectThrows(IllegalArgumentException.class, containsString("the file has two columns with that path"), read);
     }
@@ -337,6 +379,10 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
         return readInts(reader, data, List.of(name), 0);
     }
 
+    private List<Long> readLongs(ParquetFormatReader reader, byte[] data, String name) throws IOException {
+        return readLongs(reader, data, List.of(name), 0);
+    }
+
     private List<Integer> readInts(ParquetFormatReader reader, byte[] data, List<String> projection, int block) throws IOException {
         List<Integer> values = new ArrayList<>();
         try (
@@ -351,6 +397,30 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
                     IntBlock ints = page.getBlock(block);
                     for (int p = 0; p < page.getPositionCount(); p++) {
                         values.add(ints.getInt(p));
+                    }
+                } finally {
+                    page.releaseBlocks();
+                }
+            }
+        }
+        return values;
+    }
+
+    private List<Long> readLongs(ParquetFormatReader reader, byte[] data, List<String> projection, int block) throws IOException {
+        List<Long> values = new ArrayList<>();
+        try (
+            CloseableIterator<Page> it = reader.read(
+                ExpansionPlanTests.storageObject(data),
+                FormatReadContext.builder().projectedColumns(projection).batchSize(1024).build()
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                try {
+                    LongBlock longs = page.getBlock(block);
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        assertFalse(longs.isNull(p));
+                        values.add(longs.getLong(p));
                     }
                 } finally {
                     page.releaseBlocks();

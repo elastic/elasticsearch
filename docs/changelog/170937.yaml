@@ -1,0 +1,6 @@
+area: Search
+issues:
+ - 170936
+pr: 170937
+summary: Let index plugins supply shard top hits
+type: enhancement

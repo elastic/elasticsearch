@@ -62,6 +62,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
+import org.elasticsearch.xpack.esql.plugin.ClusterComputeTestUtils;
 import org.elasticsearch.xpack.ql.InvalidArgumentException;
 import org.elasticsearch.xpack.ql.ParsingException;
 import org.elasticsearch.xpack.ql.common.Failure;
@@ -1592,6 +1593,40 @@ public class EqlSourceOperatorTests extends AnyOperatorTestCase {
         );
         pullEventPage(executionInfo, eqlRequestOn("logs"), 5L, List.of(new EqlClusterShards(LOCAL, 1, 1, 0, 0)));
         assertThat(executionInfo.getCluster(LOCAL).getTook(), equalTo(TimeValue.timeValueMillis(5)));
+    }
+
+    public void testEqlAndComputeTookAccumulateInEitherOrder() {
+        String remote = "remote1";
+        for (boolean computeFirst : new boolean[] { true, false }) {
+            EsqlExecutionInfo executionInfo = executionInfo(remote);
+            executionInfo.queryProfile().planning().start();
+            executionInfo.queryProfile().planning().stop();
+            long planningNanos = executionInfo.queryProfile().planning().timeTook().nanos();
+            TimeValue computeTook = TimeValue.timeValueMillis(7);
+
+            // An older peer may initially supply only a coordinator-derived estimate.
+            ClusterComputeTestUtils.applyResponse(executionInfo, remote, null);
+            assertNotNull(executionInfo.getCluster(remote).getTook());
+            assertFalse(executionInfo.clusterReportsSearchTook(remote));
+            if (computeFirst) {
+                ClusterComputeTestUtils.applyResponse(executionInfo, remote, computeTook);
+            }
+            pullEventPage(executionInfo, eqlRequestOn("remote1:logs"), 5L, List.of(new EqlClusterShards(remote, 1, 1, 0, 0)));
+            if (computeFirst == false) {
+                ClusterComputeTestUtils.applyResponse(executionInfo, remote, computeTook);
+            }
+            TimeValue expected = TimeValue.timeValueNanos(planningNanos + TimeValue.timeValueMillis(12).nanos());
+            assertThat(executionInfo.getCluster(remote).getTook(), equalTo(expected));
+
+            ClusterComputeTestUtils.applyResponse(executionInfo, remote, null);
+            assertThat(executionInfo.getCluster(remote).getTook(), equalTo(expected));
+
+            ClusterComputeTestUtils.applyResponse(executionInfo, remote, computeTook);
+            assertThat(
+                executionInfo.getCluster(remote).getTook(),
+                equalTo(TimeValue.timeValueNanos(expected.nanos() + computeTook.nanos()))
+            );
+        }
     }
 
     public void testAllZeroShardReportLeavesCountsAndTookUnset() {

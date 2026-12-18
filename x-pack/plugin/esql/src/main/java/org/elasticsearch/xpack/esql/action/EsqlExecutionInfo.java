@@ -186,6 +186,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
 
     private final transient Set<String> clustersWithSearchTook = ConcurrentHashMap.newKeySet();
+    private final transient Set<String> clustersWithPlanningTook = ConcurrentHashMap.newKeySet();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -580,6 +581,27 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
 
     public boolean clusterReportsSearchTook(String clusterAlias) {
         return clustersWithSearchTook.contains(clusterAlias);
+    }
+
+    /**
+     * Combines a branch's measured search time with the previous measured time for this cluster.
+     * Call from within {@link #swapCluster} so its bookkeeping has the same ordering as the cluster updates.
+     * A compute response supplies planning time; an EQL response does not.
+     */
+    public TimeValue accumulateClusterSearchTook(
+        String alias,
+        @Nullable TimeValue previous,
+        TimeValue took,
+        @Nullable TimeValue planningTook
+    ) {
+        long nanos = took.nanos();
+        if (clustersWithSearchTook.add(alias) == false && previous != null) {
+            nanos += previous.nanos();
+        }
+        if (planningTook != null && clustersWithPlanningTook.add(alias)) {
+            nanos += planningTook.nanos();
+        }
+        return TimeValue.timeValueNanos(nanos);
     }
 
     /**

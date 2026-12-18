@@ -245,6 +245,23 @@ public class Store extends AbstractIndexShardComponent implements Closeable, Ref
     }
 
     /**
+     * Releases what the codecs hold for the shard while it is written to, as it goes inactive, see
+     * {@link ShardCodecState#releaseTransientState}. A no-op once the store is closed, which releases it too.
+     */
+    public void releaseTransientCodecState() {
+        if (tryIncRef()) {
+            try {
+                ShardCodecStateDirectory codecState = DelegatingByteSizeDirectory.unwrap(directory, ShardCodecStateDirectory.class);
+                if (codecState != null) {
+                    codecState.releaseTransientState();
+                }
+            } finally {
+                decRef();
+            }
+        }
+    }
+
+    /**
      * Returns the last committed segments info for this store
      *
      * @throws IOException if the index is corrupted or the segments file is not present

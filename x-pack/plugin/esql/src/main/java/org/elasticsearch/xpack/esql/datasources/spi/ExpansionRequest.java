@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import java.util.Collection;
 import java.util.Collections;
 import java.util.SortedMap;
 import java.util.TreeMap;
@@ -46,6 +47,22 @@ public final class ExpansionRequest {
         return new ExpansionRequest(list.name(), children);
     }
 
+    /**
+     * This request with only the children that {@code names} has: what a read of those columns decodes. The list is still
+     * expanded when none is left.
+     */
+    public ExpansionRequest reading(Collection<String> names) {
+        // By name and not by retaining: names may be a list, and a list is searched for each child.
+        SortedMap<String, DatasetField> read = new TreeMap<>();
+        for (String name : names) {
+            DatasetField child = children.get(name);
+            if (child != null) {
+                read.put(name, child);
+            }
+        }
+        return new ExpansionRequest(column, read);
+    }
+
     /** The list's name. */
     public String column() {
         return column;
@@ -56,8 +73,20 @@ public final class ExpansionRequest {
         return children;
     }
 
-    /** Whether {@code name} is the list or a child to read, which only an expanding read can produce. */
+    /**
+     * Whether {@code name} is the list or a child to read, which only an expanding read can produce. Narrower than
+     * {@link #covers}: a name that one covers and this does not produce is a field of an element that was not asked for, which
+     * a read refuses.
+     */
     public boolean produces(String name) {
         return name.equals(column) || children.containsKey(name);
+    }
+
+    /**
+     * Whether {@code name} is the list or a name below it, read or not. A name below the list means a field of an element,
+     * so nothing outside the expanding read can answer for it, not even a column of the file that has that name.
+     */
+    public boolean covers(String name) {
+        return name.equals(column) || name.startsWith(column + ".");
     }
 }

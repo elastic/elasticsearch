@@ -37,7 +37,7 @@ final class EscfUnionColumn extends EscfColumn {
     private final BytesReference data;
 
     EscfUnionColumn(int docCount, FixedBitSet validity, BytesRef typeVec, IntsRef offsets, BytesReference data) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.NONE);
         this.typeVec = typeVec;
         this.offsets = offsets;
         this.data = data;
@@ -106,6 +106,126 @@ final class EscfUnionColumn extends EscfColumn {
     @Override
     public BytesRef getBinaryValue(int row) {
         return value(row);
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new UnionCursor(this);
+    }
+
+    /** The cursor of a UNION column, which reads the type byte and payload of the row it is on. */
+    private static final class UnionCursor extends EscfColumnCursor {
+
+        UnionCursor(EscfUnionColumn column) {
+            super(column);
+        }
+
+        private UnionCursor(UnionCursor other) {
+            super(other);
+        }
+
+        private EscfUnionColumn column() {
+            return (EscfUnionColumn) column;
+        }
+
+        @Override
+        public UnionCursor copy() {
+            return new UnionCursor(this);
+        }
+
+        /** The offset of the current row's payload in the column's data. */
+        private int payloadOffset() {
+            return intAt(column().offsets, current());
+        }
+
+        @Override
+        byte typeByteForPresent() {
+            return byteAt(column().typeVec, current());
+        }
+
+        @Override
+        public boolean booleanValue() {
+            final byte t = typeByteForPresent();
+            if (t == SourceValueType.TRUE) {
+                return true;
+            }
+            if (t == SourceValueType.FALSE) {
+                return false;
+            }
+            throw new IllegalStateException("Doc " + current() + " is not boolean, type=" + SourceValueType.name(t));
+        }
+
+        @Override
+        public int intValue() {
+            // INT values are stored as 4 bytes in the UNION column, so this reads them directly rather than
+            // narrowing longValue(). Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.INT : notOfType(SourceValueType.INT);
+            return column().data.getIntLE(payloadOffset());
+        }
+
+        @Override
+        public float floatValue() {
+            // FLOAT values are stored as 4 raw bytes (bit-identical IEEE 754), not as a narrowed double.
+            // Caller must have checked typeByte.
+            assert typeByteForPresent() == SourceValueType.FLOAT : notOfType(SourceValueType.FLOAT);
+            return Float.intBitsToFloat(column().data.getIntLE(payloadOffset()));
+        }
+
+        @Override
+        public long longValue() {
+            assert typeByteForPresent() == SourceValueType.LONG : notOfType(SourceValueType.LONG);
+            return column().data.getLongLE(payloadOffset());
+        }
+
+        @Override
+        public double doubleValue() {
+            assert typeByteForPresent() == SourceValueType.DOUBLE : notOfType(SourceValueType.DOUBLE);
+            return Double.longBitsToDouble(column().data.getLongLE(payloadOffset()));
+        }
+
+        private String notOfType(byte expected) {
+            return "row " + current() + " is " + SourceValueType.name(typeByteForPresent()) + ", not " + SourceValueType.name(expected);
+        }
+
+        @Override
+        public Text stringValue() {
+            // A numeric row's payload is the raw value, not text: render it canonically for numerics
+            final byte type = typeByteForPresent();
+            if (type == SourceValueType.LONG) {
+                return new Text(Long.toString(longValue()));
+            }
+            if (type == SourceValueType.DOUBLE) {
+                return new Text(Double.toString(doubleValue()));
+            }
+            final BytesRef ref = column().value(current());
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
+        }
+
+        @Override
+        public BytesRef binaryValue(BytesRef scratch) {
+            // TODO: return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
+            return column().value(current());
+        }
+
+        @Override
+        public ArrayReader arrayValue() {
+            final boolean fixed = typeByteForPresent() == SourceValueType.FIXED_ARRAY;
+            // InlineArrayReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
+            final BytesRef ref = column().value(current());
+            return new InlineArrayReader(ref.bytes, ref.offset, ref.length, fixed);
+        }
+
+        @Override
+        public KeyValueReader keyValue() {
+            // KeyValueReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
+            final BytesRef ref = column().value(current());
+            return new KeyValueReader(ref.bytes, ref.offset, ref.length);
+        }
+
+        @Override
+        int sizeOfPresent() {
+            return column().sizeOfPresent(current());
+        }
     }
 
     /**

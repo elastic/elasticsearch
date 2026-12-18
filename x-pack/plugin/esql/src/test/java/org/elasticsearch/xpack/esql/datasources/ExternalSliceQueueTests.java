@@ -1865,6 +1865,57 @@ public class ExternalSliceQueueTests extends ESTestCase {
         queue.close();
     }
 
+    public void testForRemotePullCloseSetsLoaderCancellationSupplier() throws Exception {
+        AtomicReference<BooleanSupplier> loaderCancel = new AtomicReference<>();
+        AtomicReference<ActionListener<ExternalSliceQueue.RemoteBatch>> pending = new AtomicReference<>();
+        ExternalSliceQueue queue = ExternalSliceQueue.forRemotePull(List.of(), (cancelled, listener) -> {
+            loaderCancel.set(cancelled);
+            pending.set(listener);
+        }, 0);
+
+        PlainActionFuture<Void> refillFuture = new PlainActionFuture<>();
+        queue.refill(() -> false).addListener(refillFuture);
+        assertNotNull(loaderCancel.get());
+        assertFalse(loaderCancel.get().getAsBoolean());
+
+        queue.close();
+        assertTrue(
+            "closing a remote-pull queue must mark loader cancellation supplier true even when caller isCancelled is false",
+            loaderCancel.get().getAsBoolean()
+        );
+        pending.get().onFailure(new TaskCancelledException("closed"));
+        refillFuture.actionGet(5, TimeUnit.SECONDS);
+    }
+
+    public void testNextSplitsForBrokerDoesNotRegisterLocalClaims() {
+        FileSplit s1 = fileSplit("s3://bucket/s1.parquet");
+        FileSplit s2 = fileSplit("s3://bucket/s2.parquet");
+        AtomicInteger p1Released = new AtomicInteger();
+        AtomicInteger p2Released = new AtomicInteger();
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1", null, p1Released::incrementAndGet), 0, 1);
+        assertEquals(1, p1Released.get());
+
+        queue.appendPageForTest(
+            new SplitDiscoveryResult(List.of(s1, s2), 2, false, 0L, null, null, List.of()).withPlanningReservation(
+                p2Released::incrementAndGet
+            )
+        );
+        assertEquals(2, queue.residentFiles());
+
+        assertEquals(List.of(s1), queue.nextSplitsForBroker(1));
+        assertEquals(0, queue.claimed());
+        assertTrue(queue.waitForNoClaimed().isDone());
+        assertEquals(1, queue.residentFiles());
+        assertEquals(0, p2Released.get());
+
+        assertEquals(List.of(s2), queue.nextSplitsForBroker(1));
+        assertEquals(0, queue.claimed());
+        assertTrue(queue.waitForNoClaimed().isDone());
+        assertEquals(0, queue.residentFiles());
+        assertEquals(1, p2Released.get());
+        queue.close();
+    }
+
     public void testEmptyInitialQueueReleasesPageOneLeaseAndNextSplitsBoundsResidentFiles() {
         FileSplit s1 = fileSplit("s3://bucket/s1.parquet");
         FileSplit s2 = fileSplit("s3://bucket/s2.parquet");

@@ -281,14 +281,19 @@ public class ExternalSplitBrokerTests extends ESTestCase {
 
         try (ExternalSplitBroker broker = new ExternalSplitBroker(queue, 1, () -> false)) {
             assertThat(pull(broker, 1).splits(), contains(p2a));
+            assertEquals("broker pulls must not register coordinator-side local claims", 0, queue.claimed());
+            assertTrue(queue.waitForNoClaimed().isDone());
             assertEquals(0, p2Released.get());
             assertEquals("lowWater=1 prefetches page 3 while keeping page 2 + page 3 bounded", 3, queue.residentFiles());
 
             assertThat(pull(broker, 1).splits(), contains(p2b));
+            assertEquals(0, queue.claimed());
             assertEquals("draining page 2 must immediately release its lease", 1, p2Released.get());
             assertEquals(2, queue.residentFiles());
 
             assertThat(pull(broker, 2).splits(), contains(p3a, p3b));
+            assertEquals(0, queue.claimed());
+            assertTrue(queue.waitForNoClaimed().isDone());
             assertEquals("draining page 3 must immediately release its lease", 1, p3Released.get());
             assertEquals(0, queue.residentFiles());
 

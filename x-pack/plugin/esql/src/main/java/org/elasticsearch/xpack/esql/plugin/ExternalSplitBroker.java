@@ -85,7 +85,7 @@ final class ExternalSplitBroker implements Releasable {
                     ExternalSliceQueue.ListingState state = queue.listingState();
                     if (state.remaining() > 0) {
                         int batch = computeBatchSize(state.remaining(), maxSplits, workerCount);
-                        List<ExternalSplit> taken = queue.nextSplits(batch);
+                        List<ExternalSplit> taken = queue.nextSplitsForBroker(batch);
                         if (taken.isEmpty() == false) {
                             immediateResponse = new NextExternalSplitsResponse(taken, false, queue.takePageWarnings());
                             immediateFailure = null;

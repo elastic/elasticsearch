@@ -1233,10 +1233,25 @@ public final class ExternalSliceQueue {
             failRefill(listener, new TaskCancelledException("cancelled"));
             return;
         }
+        if (closed) {
+            settleClosed(listener);
+            return;
+        }
+        BooleanSupplier boundCancelled = () -> closed || isCancelled.getAsBoolean();
         try {
-            loader.load(isCancelled, ActionListener.wrap(batch -> finishRemoteAppend(batch, listener), e -> failRefill(listener, e)));
+            loader.load(boundCancelled, ActionListener.wrap(batch -> finishRemoteAppend(batch, listener), e -> {
+                if (isCloseOnlyCancellation(e, isCancelled)) {
+                    succeedRefill(listener);
+                } else {
+                    failRefill(listener, e);
+                }
+            }));
         } catch (Exception e) {
-            failRefill(listener, e);
+            if (isCloseOnlyCancellation(e, isCancelled)) {
+                succeedRefill(listener);
+            } else {
+                failRefill(listener, e);
+            }
         }
     }
 
@@ -1723,6 +1738,20 @@ public final class ExternalSliceQueue {
      * fewer splits remain.
      */
     public List<ExternalSplit> nextSplits(int max) {
+        return nextSplits(max, true);
+    }
+
+    /**
+     * Dequeues up to {@code max} consecutive splits for a coordinator broker without registering
+     * local claims, because remote workers never call coordinator-side {@link #releaseClaims(int)}.
+     * Page leases, {@link #residentFiles()}, and low-water refills still update identically to
+     * {@link #nextSplits(int)}.
+     */
+    public List<ExternalSplit> nextSplitsForBroker(int max) {
+        return nextSplits(max, false);
+    }
+
+    private List<ExternalSplit> nextSplits(int max, boolean registerLocalClaim) {
         if (max <= 0) {
             return List.of();
         }
@@ -1756,7 +1785,9 @@ public final class ExternalSliceQueue {
                         list.add(split);
                     }
                 }
-                claimed += list.size();
+                if (registerLocalClaim) {
+                    claimed += list.size();
+                }
                 taken = List.copyOf(list);
                 kick = shouldKickLowWaterLocked();
             }

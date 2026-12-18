@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules;
+import org.elasticsearch.xpack.esql.analysis.ChildReads;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -101,6 +102,8 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
+ * A name that may still turn out to be the child of a map-like column is left to ResolveRefs, see {@link #mayBeChild}.
+ * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
  * the left side only, so the walks for it skip the subquery (see {@link #isOtherScope}). A subquery source that also received the
@@ -158,8 +161,13 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         };
         return switch (resolution) {
             case UnmappedResolution.DEFAULT -> withInnerScopes;
-            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill);
-            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(withInnerScopes, true, onViewNullFill);
+            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill, context);
+            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(
+                withInnerScopes,
+                true,
+                onViewNullFill,
+                context
+            );
         };
     }
 
@@ -202,8 +210,13 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@link AnalyzerRules.ParameterizedAnalyzerRule} would, except that view
      * bodies are skipped entirely: the rule never fires on a node inside one.
      */
-    private static LogicalPlan resolveOutsideViews(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
+    private static LogicalPlan resolveOutsideViews(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
+        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill, context));
     }
 
     /**
@@ -221,7 +234,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return plan.transformUpSkipBranch(ResolveUnmapped::isOtherScope, rule);
     }
 
-    private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
+    private static LogicalPlan resolve(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
         if (plan.childrenResolved() == false) {
             return plan;
         }
@@ -236,14 +254,37 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         // All UAs (multiple per name) for refreshPlan (which needs to refresh every occurrence in the plan).
         Set<UnresolvedAttribute> allUnresolved = new HashSet<>();
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
-            unresolved.add(uas.getFirst());
-            allUnresolved.addAll(uas);
+            List<UnresolvedAttribute> unmapped = uas.stream().filter(ua -> mayBeChild(plan, ua, context) == false).toList();
+            if (unmapped.isEmpty() == false) {
+                unresolved.add(unmapped.getFirst());
+                allUnresolved.addAll(unmapped);
+            }
+        }
+        if (unresolved.isEmpty()) {
+            return plan;
         }
 
         var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill)) : nullify(plan, unresolved);
         // A field added to a merge branch surfaces through the merge once ResolveRefs adds it to the merge's output, which it
         // does as soon as the branch's output has the field (see MergePlan#expressionsResolved).
         return transformed == plan ? plan : refreshPlan(transformed, allUnresolved);
+    }
+
+    /**
+     * Whether {@code name} may still turn out to be the child of a map-like column of the input of {@code plan}, see
+     * {@link ChildReads}: it is under one, and ResolveRefs has not been at {@code plan} since its input resolved. Only a name
+     * that ResolveRefs found no column and no child for is unmapped.
+     */
+    private static boolean mayBeChild(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+        if (ChildReads.enabled(context) == false) {
+            return false;
+        }
+        for (LogicalPlan child : plan.children()) {
+            if (ChildReads.mapColumn(name, child.output()) != null) {
+                return Analyzer.ResolveRefs.resolves(plan, context);
+            }
+        }
+        return false;
     }
 
     /**

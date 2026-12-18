@@ -874,7 +874,7 @@ public class QuerySchedulerTests extends ESTestCase {
         QueryScheduler tracked = new QueryScheduler(System::nanoTime);
         try (QueryAdmissionMetrics metrics = QueryAdmissionMetrics.create(registry, tracked)) {
             assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 0);
-            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_TOTAL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, 0);
             assertThat(recordedPeaks(registry), empty());
 
             QueryScheduler.QueryPart coordination = tracked.admit(queryId("q"), searchTask(1));
@@ -882,20 +882,20 @@ public class QuerySchedulerTests extends ESTestCase {
             coordination.breaker().addWithoutBreaking(50);
             coordination.breaker().addWithoutBreaking(-40);
             assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 1);
-            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_TOTAL, 40);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, 40);
             assertThat(recordedPeaks(registry), empty());
 
             coordination.close();
             coordination.breaker().addWithoutBreaking(-40);
             assertThat(recordedPeaks(registry), contains(80L));
             assertGauge(registry, QueryAdmissionMetrics.COORDINATING_QUERIES_CURRENT, 0);
-            assertGauge(registry, QueryAdmissionMetrics.QUERY_MEMORY_TOTAL, 0);
+            assertGauge(registry, QueryAdmissionMetrics.MEMORY_USAGE, 0);
         }
     }
 
     private static List<Long> recordedPeaks(RecordingMeterRegistry registry) {
         return registry.getRecorder()
-            .getMeasurements(InstrumentType.LONG_HISTOGRAM, QueryAdmissionMetrics.QUERY_PEAK_MEMORY)
+            .getMeasurements(InstrumentType.LONG_HISTOGRAM, QueryAdmissionMetrics.MEMORY_PEAK_HISTOGRAM)
             .stream()
             .map(Measurement::getLong)
             .toList();

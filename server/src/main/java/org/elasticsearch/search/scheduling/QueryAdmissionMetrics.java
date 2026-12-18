@@ -33,16 +33,16 @@ public final class QueryAdmissionMetrics implements Releasable {
         IntStream.rangeClosed(10, 42).mapToObj(exponent -> 1L << exponent)
     ).toList();
 
-    public static final String COORDINATING_QUERIES_CURRENT = "es.search.admission.coordinating_queries.current";
-    public static final String QUERY_MEMORY_TOTAL = "es.search.admission.query_memory.total";
-    public static final String QUERY_PEAK_MEMORY = "es.search.admission.query_peak_memory";
+    public static final String COORDINATING_QUERIES_CURRENT = "es.query.admission.coordinating_queries.current";
+    public static final String MEMORY_USAGE = "es.query.admission.memory.usage";
+    public static final String MEMORY_PEAK_HISTOGRAM = "es.query.admission.memory.peak.histogram";
 
     private final LongAsyncGauge coordinatingQueriesCurrent;
-    private final LongAsyncGauge queryMemoryTotal;
+    private final LongAsyncGauge memoryUsage;
 
-    private QueryAdmissionMetrics(LongAsyncGauge coordinatingQueriesCurrent, LongAsyncGauge queryMemoryTotal) {
+    private QueryAdmissionMetrics(LongAsyncGauge coordinatingQueriesCurrent, LongAsyncGauge memoryUsage) {
         this.coordinatingQueriesCurrent = coordinatingQueriesCurrent;
-        this.queryMemoryTotal = queryMemoryTotal;
+        this.memoryUsage = memoryUsage;
     }
 
     /**
@@ -51,7 +51,7 @@ public final class QueryAdmissionMetrics implements Releasable {
      */
     public static QueryAdmissionMetrics create(MeterRegistry meterRegistry, QueryScheduler scheduler) {
         LongHistogram queryPeakMemory = meterRegistry.registerLongHistogram(
-            QUERY_PEAK_MEMORY,
+            MEMORY_PEAK_HISTOGRAM,
             "The most bytes one query held at once through its query circuit breaker, recorded when the query is forgotten",
             "By",
             QUERY_PEAK_MEMORY_BUCKETS
@@ -65,7 +65,7 @@ public final class QueryAdmissionMetrics implements Releasable {
                 () -> scheduler.coordinatingQueries()
             ),
             meterRegistry.registerLongAsyncGauge(
-                QUERY_MEMORY_TOTAL,
+                MEMORY_USAGE,
                 "Total bytes all queries on this node hold through their query circuit breakers",
                 "By",
                 () -> scheduler.memoryBytes()
@@ -75,6 +75,6 @@ public final class QueryAdmissionMetrics implements Releasable {
 
     @Override
     public void close() {
-        Releasables.close(coordinatingQueriesCurrent::close, queryMemoryTotal::close);
+        Releasables.close(coordinatingQueriesCurrent::close, memoryUsage::close);
     }
 }

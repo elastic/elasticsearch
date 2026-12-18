@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.transform.utils;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.search.SearchContextMissingNodesException;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.SearchContextMissingException;
@@ -97,6 +98,11 @@ public final class ExceptionRootCauseFinder {
             }
             // We can safely retry SearchContextMissingException instead of failing the transform.
             if (elasticsearchException instanceof SearchContextMissingException) {
+                return false;
+            }
+            // We can safely retry SearchContextMissingNodesException, the PIT references nodes that left the cluster,
+            // e.g. during a rolling restart, and the search is retried without it.
+            if (elasticsearchException instanceof SearchContextMissingNodesException) {
                 return false;
             }
             // Authentication/authorization failures can be transient in serverless: during cluster-membership

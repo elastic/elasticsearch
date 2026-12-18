@@ -1,0 +1,6 @@
+area: Transform
+issues:
+ - 149798
+pr: 169807
+summary: Retry transform searches without PIT when the PIT references nodes that left the cluster
+type: bug

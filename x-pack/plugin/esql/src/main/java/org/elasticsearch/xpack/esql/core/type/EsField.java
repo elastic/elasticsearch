@@ -383,6 +383,12 @@ public class EsField implements Writeable, SchemaField<EsField> {
         );
     }
 
+    /** The parent of an index's nested objects, which has the {@link DataType#NESTED} type. */
+    @Override
+    public boolean isCollection() {
+        return getDataType() == DataType.NESTED;
+    }
+
     /**
      * This field is an alias to another field
      */

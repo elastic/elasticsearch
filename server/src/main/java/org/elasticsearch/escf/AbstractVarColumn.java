@@ -20,6 +20,9 @@ import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.plugins.internal.MeteringModel;
+import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.xcontent.Text;
+import org.elasticsearch.xcontent.XContentString;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -34,8 +37,8 @@ abstract class AbstractVarColumn extends EscfColumn {
     final BytesReference data;
     final IntsRef offsets;
 
-    AbstractVarColumn(int docCount, FixedBitSet validity, BytesReference data, IntsRef offsets) {
-        super(docCount, validity);
+    AbstractVarColumn(int docCount, FixedBitSet validity, BytesReference data, IntsRef offsets, byte constantTypeByte) {
+        super(docCount, validity, constantTypeByte);
         // We do not handle lifecycle here. Unwrap to reduce indirection.
         this.data = ReleasableBytesReference.unwrap(data);
         this.offsets = offsets;
@@ -81,6 +84,64 @@ abstract class AbstractVarColumn extends EscfColumn {
     public final BytesRef getBinaryValue(int row) {
         int off = intAt(offsets, row);
         return data.slice(off, intAt(offsets, row + 1) - off).toBytesRef();
+    }
+
+    @Override
+    public final EscfColumnCursor cursor() {
+        return new VarCursor(this);
+    }
+
+    /** The cursor of a STRING or BINARY column, which reads the payload of the row it is on between its offset fence posts. */
+    static final class VarCursor extends EscfColumnCursor {
+
+        VarCursor(AbstractVarColumn column) {
+            super(column);
+        }
+
+        private VarCursor(VarCursor other) {
+            super(other);
+        }
+
+        private AbstractVarColumn column() {
+            return (AbstractVarColumn) column;
+        }
+
+        @Override
+        public VarCursor copy() {
+            return new VarCursor(this);
+        }
+
+        @Override
+        public BytesRef binaryValue(BytesRef scratch) {
+            final int row = current();
+            final AbstractVarColumn column = column();
+            final int off = intAt(column.offsets, row);
+            // TODO: benchmark and potentially optimize this:
+            // * we should return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
+            // * we should consider adding a cursor over BytesReference to more efficiently traverse the pages as we do it only ascending
+            // here
+            return column.data.slice(off, intAt(column.offsets, row + 1) - off).toBytesRef();
+        }
+
+        @Override
+        public Text stringValue() {
+            if (column.constantTypeByte != SourceValueType.STRING) {
+                throw notA("string");
+            }
+            // The new BytesRef() here shouldn't matter as after inlining it won't escape and will be scalar replaced
+            final BytesRef ref = binaryValue(new BytesRef());
+            return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
+        }
+
+        @Override
+        public int valueLength() {
+            return column().valueLength(current());
+        }
+
+        @Override
+        int sizeOfPresent() {
+            return valueLength();
+        }
     }
 
     /** The payload length of document {@code row}'s value, read from the offset fence posts alone. */

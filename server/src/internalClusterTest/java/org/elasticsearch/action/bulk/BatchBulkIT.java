@@ -1291,21 +1291,34 @@ public class BatchBulkIT extends ESIntegTestCase {
         );
         assertThat(pipelineRejection.getMessage(), containsString("cannot run ingest pipelines"));
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+    }
 
-        BulkRequest batchIndexingOff = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
+    /**
+     * A bulk whose batch was built while {@code indices.batch_indexing} was on is not failed when the setting is turned off before the
+     * bulk is routed: the shards index its rows one document at a time, and the pages of the batch are released.
+     */
+    public void testPreBuiltBatchIsIndexedWhenSettingIsTurnedOffAfterItWasBuilt() throws Exception {
+        String index = randomIndexName();
+        createBatchIndex(index, randomIntBetween(1, 3), 0);
+        String coordinatingNode = findCoordinatingNode();
+        CircuitBreaker requestBreaker = awaitRequestBreakerIdle(coordinatingNode);
+        int numDocs = randomIntBetween(10, 40);
+
+        BulkRequest bulkRequest = preBuiltBatchBulkRequestFromNodeRecycler(coordinatingNode, index, numDocs, null);
         assertThat(requestBreaker.getUsed(), greaterThan(0L));
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
         try {
-            var routerRejection = safeAwaitFailure(
-                IllegalStateException.class,
-                BulkResponse.class,
-                l -> client(coordinatingNode).bulk(batchIndexingOff, l)
-            );
-            assertThat(routerRejection.getMessage(), containsString("batch indexing is not supported"));
+            assertNoFailures(safeGet(client(coordinatingNode).bulk(bulkRequest)));
         } finally {
             updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
         }
         assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+
+        refresh(index);
+        assertResponse(prepareSearch(index).setTrackTotalHits(true), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) numDocs));
+        });
     }
 
     private CircuitBreaker awaitRequestBreakerIdle(String node) throws Exception {

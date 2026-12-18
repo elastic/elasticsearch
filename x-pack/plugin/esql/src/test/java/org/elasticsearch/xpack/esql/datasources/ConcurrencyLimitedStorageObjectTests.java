@@ -18,8 +18,10 @@ import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalException.Condition;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -32,10 +34,14 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -424,5 +430,103 @@ public class ConcurrencyLimitedStorageObjectTests extends ESTestCase {
         assertThat(error.get(), instanceOf(TaskCancelledException.class));
         assertEquals(1, limiter.availablePermits());
         verify(delegate, never()).startReadBytesAsync(anyLong(), anyLong(), any(), any(), any());
+    }
+
+    public void testInlineRetryThrowingCallbackReleasesLimiterPermitOnce() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false));
+        limiter.acquire();
+        assertEquals(1, limiter.availablePermits());
+
+        byte[] data = "data".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger attempts = new AtomicInteger();
+        StorageObject leaf = new AbstractTestStorageObject() {
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("s3://bucket/key");
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer target) {
+                int toCopy = Math.min(target.remaining(), data.length - (int) position);
+                target.put(data, (int) position, toCopy);
+                return toCopy;
+            }
+
+            @Override
+            public Releasable startReadBytesAsync(
+                long position,
+                long length,
+                DirectBufferFactory factory,
+                Executor executor,
+                ActionListener<DirectReadBuffer> listener
+            ) {
+                if (attempts.getAndIncrement() == 0) {
+                    listener.onFailure(new ExternalUnavailableException(Condition.STORE_UNAVAILABLE, path(), "transient", "", false, 0L));
+                    return () -> {};
+                }
+                return super.startReadBytesAsync(position, length, factory, executor, listener);
+            }
+        };
+
+        List<Runnable> scheduled = new ArrayList<>();
+        RetryableStorageObject obj = new RetryableStorageObject(
+            new ConcurrencyLimitedStorageObject(leaf, limiter),
+            new RetryPolicy(3, 5, 50),
+            (command, delayMillis, executor) -> scheduled.add(command)
+        );
+
+        AtomicInteger closeCount = new AtomicInteger();
+        DirectBufferFactory countingFactory = len -> new DirectReadBuffer(ByteBuffer.allocate(len), closeCount::incrementAndGet);
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+
+        obj.startReadBytesAsync(0, 4, countingFactory, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+
+        assertEquals(1, attempts.get());
+        assertEquals(1, scheduled.size());
+        assertEquals(1, limiter.availablePermits());
+
+        IllegalStateException thrown = expectThrows(IllegalStateException.class, () -> scheduled.remove(0).run());
+        assertEquals("boom", thrown.getMessage());
+        assertEquals(2, attempts.get());
+        assertEquals("throwing success callback must not schedule another retry", 0, scheduled.size());
+        assertEquals("sibling permit must remain held (no double release)", 1, limiter.availablePermits());
+        assertEquals(1, closeCount.get());
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+
+        limiter.release();
+        assertEquals(2, limiter.availablePermits());
     }
 }

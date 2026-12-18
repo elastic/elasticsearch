@@ -151,6 +151,31 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate.list(), equalTo(parts));
     }
 
+    /** The list is the dataset's own field: expanding the column that holds it does not make it nullable here. */
+    public void testListBelowAnElementKeepsTheNullabilityTheDatasetGivesIt() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        DatasetField parts = DatasetField.list(
+            "parts",
+            false,
+            DatasetField.struct("p", false, Map.of("pn", DatasetField.value("pn", KEYWORD, false)))
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", KEYWORD, true), "parts", parts))
+        );
+        List<DatasetField> columns = List.of(DatasetField.value("question", KEYWORD, true), items);
+
+        DatasetNestedPredicate predicate = datasetPredicate(
+            bind(columns, "FROM dns | NESTED_EXPAND items | WHERE NESTED_ANY(items.parts.pn == \"x\")", TransportVersion.current())
+        );
+        assertThat(predicate.path(), equalTo("items.parts"));
+        assertThat(predicate.list(), equalTo(parts));
+        assertFalse(predicate.list().nullable());
+        assertFalse(predicate.list().element().nullable());
+        assertFalse(predicate.list().element().children().get("pn").nullable());
+    }
+
     public void testWhereBindsToANestedPredicate() {
         LogicalPlan plan = bind("FROM dns | WHERE NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question");
         AbstractNestedPredicate predicate = predicate(plan);

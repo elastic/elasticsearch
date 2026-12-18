@@ -1026,10 +1026,7 @@ public final class FlattenedFieldMapper extends FieldMapper implements PassThrou
         public Query termQueryCaseInsensitive(Object value, SearchExecutionContext context) {
             failIfNotSearchable();
             String text = BytesRefs.toString(value);
-            // concatenating no automata accepts nothing, not the empty string
-            Automaton automaton = text.isEmpty()
-                ? Automata.makeEmptyString()
-                : Operations.concatenate(text.codePoints().mapToObj(Automata::makeCaseInsensitiveChar).toList());
+            Automaton automaton = Automata.makeCaseInsensitiveString(text);
             return keyedQuery(text, automaton, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, null);
         }
 

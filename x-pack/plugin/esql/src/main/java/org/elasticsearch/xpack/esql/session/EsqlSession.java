@@ -176,6 +176,7 @@ import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedEqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedIpLocation;
@@ -894,9 +895,9 @@ public class EsqlSession {
         // For EXPLAIN (detected and unwrapped right after parsing), enable profile to capture plans from all nodes
         final Configuration finalConfiguration = explainContext != null ? configuration.withExplainOnly() : configuration;
         final FoldContext foldContext = finalConfiguration.newFoldContext();
-        // A query with DESCRIBE reads no data, so the optimizer doesn't approximate it.
+        // A query whose result is a DESCRIBE reads no data, so the optimizer doesn't approximate it.
         // DESCRIBE checks approximation on the query it describes.
-        final Configuration optimizerConfiguration = plan.anyMatch(Describe.class::isInstance)
+        final Configuration optimizerConfiguration = isDescribe(plan)
             ? finalConfiguration.withSetting(QuerySettings.APPROXIMATION, ApproximationSettings.EXPLICIT_NULL)
             : finalConfiguration;
         // Extract timestamp bounds eagerly from the request filter so they can be threaded through to the analyzer
@@ -4010,6 +4011,17 @@ public class EsqlSession {
         // physical plan we built.
         planSnapshot = planSnapshot.withPhysical(physicalPlan);
         return physicalPlan;
+    }
+
+    /**
+     * Whether the result of {@code plan} is a {@code DESCRIBE}, possibly followed by commands on its rows.
+     */
+    private static boolean isDescribe(LogicalPlan plan) {
+        LogicalPlan p = plan;
+        while (p instanceof UnaryPlan unary && p instanceof Describe == false) {
+            p = unary.child();
+        }
+        return p instanceof Describe;
     }
 
     private LogicalPlan analyzedPlan(

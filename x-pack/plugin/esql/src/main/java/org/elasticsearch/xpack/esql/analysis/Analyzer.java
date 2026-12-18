@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
+import org.elasticsearch.xpack.esql.approximation.ApproximationColumns;
 import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
@@ -455,18 +456,45 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     /**
      * Replaces every {@code DESCRIBE} with the table that describes its input. The input stays in the plan
-     * until then, so verification checks it as it would without {@code DESCRIBE}.
+     * until then, so verification checks it as it would without {@code DESCRIBE}. Rules after
+     * {@link ResolveDescribe} can add columns to the input, such as the {@code _timeseries} of a time series
+     * aggregation without grouping; these are described from the final input. The implicit limit of a query
+     * that ends with {@code DESCRIBE} becomes the number of rows of its table, see {@link AddImplicitLimit}.
      */
     private LogicalPlan replaceDescribe(LogicalPlan plan) {
-        return plan.transformUp(
-            Describe.class,
-            describe -> describe.descriptions() == null ? describe : describe.table(approximationColumns(describe.child()))
-        );
+        Describe bounding = plan instanceof Limit limit ? boundingDescribe(limit.child()) : null;
+        Holder<Integer> rows = new Holder<>();
+        LogicalPlan replaced = plan.transformUp(Describe.class, describe -> {
+            if (describe.descriptions() == null) {
+                return describe;
+            }
+            Map<NameId, ColumnDescription> descriptions = new HashMap<>(describeColumns(describe.child(), context()));
+            descriptions.putAll(describe.descriptions());
+            LocalRelation table = describe.withDescriptions(descriptions).table(approximationColumns(describe.child()));
+            if (bounding != null && describe.output().equals(bounding.output())) {
+                rows.set(table.supplier().get().getPositionCount());
+            }
+            return table;
+        });
+        if (rows.get() == null) {
+            return replaced;
+        }
+        Limit limit = (Limit) replaced;
+        return limit.withLimit(new Literal(limit.source(), rows.get(), DataType.INTEGER));
     }
 
     /**
-     * The columns that approximation adds to the output of {@code query}, if it is on. The optimizer's substitutions
-     * keep the columns of {@code query}, so the columns they add are approximation's.
+     * The description of each column of {@code plan}, from the index and lookup resolutions of {@code context}.
+     */
+    private static Map<NameId, ColumnDescription> describeColumns(LogicalPlan plan, AnalyzerContext context) {
+        List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
+        resolutions.addAll(context.lookupResolution().values());
+        return ColumnDescription.collect(plan, resolutions, context.configuration().newFoldContext());
+    }
+
+    /**
+     * The columns that approximation adds to the output of {@code query}, if it is on: the columns that the optimizer's
+     * substitutions add and that approximation reports on.
      */
     private List<Attribute> approximationColumns(LogicalPlan query) {
         Configuration configuration = context().configuration();
@@ -483,7 +511,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         return LogicalPlanOptimizer.substitute(query, optimizerContext)
             .output()
             .stream()
-            .filter(a -> columns.contains(a) == false)
+            .filter(a -> columns.contains(a) == false && ApproximationColumns.approximation(a) != null)
             .toList();
     }
 
@@ -691,11 +719,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 || describe.child().anyMatch(Into.class::isInstance)) {
                 return describe;
             }
-            List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
-            resolutions.addAll(context.lookupResolution().values());
-            return describe.withDescriptions(
-                ColumnDescription.collect(describe.child(), resolutions, context.configuration().newFoldContext())
-            );
+            return describe.withDescriptions(describeColumns(describe.child(), context));
         }
 
         @Override
@@ -4412,14 +4436,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             Describe describe = boundingDescribe(logicalPlan);
             if (describe != null) {
-                // DESCRIBE returns one row per column, so a lower limit would only drop columns.
-                // Approximation adds at most two columns per column.
-                int columns = describe.child().output().size();
-                if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings()))) {
-                    columns *= 3;
-                }
+                // DESCRIBE returns one row per column, so a lower limit would only drop columns. Once the table is known,
+                // replaceDescribe sets the limit to its number of rows.
                 var source = logicalPlan.source();
-                return new Limit(source, new Literal(source, columns, DataType.INTEGER), logicalPlan);
+                return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
             }
             if (context.configuration().unlimitedResults()) {
                 // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and

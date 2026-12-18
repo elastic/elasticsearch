@@ -140,12 +140,12 @@ public class Describe extends UnaryPlan implements TelemetryAware {
             rows.add(row);
         }
         for (Attribute column : approximation) {
-            Map<String, Object> metadata = ApproximationColumns.createColumnMetadata(column);
-            Map<?, ?> meta = metadata == null ? Map.of() : (Map<?, ?>) metadata.get("approximation");
+            ApproximationColumns.Approximation reports = ApproximationColumns.approximation(column);
+            assert reports != null : column;
             Object[] row = row(column);
             row[index("origin")] = "approximation";
-            row[index("approximation")] = meta.get("type");
-            row[index("approximates")] = meta.get("column");
+            row[index("approximation")] = reports.type();
+            row[index("approximates")] = reports.column();
             rows.add(row);
         }
         ElementType[] elementTypes = new ElementType[COLUMNS.size()];

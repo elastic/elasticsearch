@@ -1815,3 +1815,38 @@ warning:line 3:13: approximation not supported: aggregation function [MAX(sv)] c
 name:keyword | origin:keyword
 max          | computed
 ;
+
+Describe approximation columns after FILLNULL
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| STATS count=COUNT() BY parity=sv % 2
+| FILLNULL 0 ON count
+| DESCRIBE
+| KEEP name, origin, approximates
+;
+
+name:keyword                              | origin:keyword | approximates:keyword
+count                                     | computed       | null
+parity                                    | computed       | null
+_approximation_confidence_interval(count) | approximation  | count
+_approximation_certified(count)           | approximation  | count
+;
+
+FORK with a DESCRIBE branch is approximated
+required_capability: approximation_v7
+required_capability: describe_approximation_columns
+request_stored: skip
+
+SET approximation={"rows":10000}\;
+FROM many_numbers
+| FORK (STATS count=COUNT()) (DESCRIBE | KEEP name)
+| LIMIT 0
+;
+warning:line 2:1: approximation not supported: query must have [STATS] with aggregation function(s) that can be approximated
+
+count:long | _fork:keyword | name:keyword | _approximation_confidence_interval(count):long | _approximation_certified(count):boolean
+;

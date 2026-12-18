@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.AnalyzedTextExpression;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -154,6 +155,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 import org.elasticsearch.xpack.esql.session.ExemplarsSettings;
@@ -1504,6 +1506,17 @@ public class AnalyzerTests extends AnalyzerTestCase {
             var limit = as(basic().query(query), Limit.class);
             assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
         }
+    }
+
+    public void testImplicitLimitOnDescribeWithApproximation() {
+        String query = "from test | stats c = count() | describe";
+        var analyzer = basic().configuration(
+            configuration(query).withSetting(QuerySettings.APPROXIMATION, new ApproximationSettings(10000, 0.9))
+        );
+        var limit = as(analyzer.query(query), Limit.class);
+        // c, its confidence interval and whether it is certified
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(3));
+        assertThat(as(limit.child(), LocalRelation.class).supplier().get().getPositionCount(), equalTo(3));
     }
 
     public void testImplicitLimitAfterDescribeAddingRows() {

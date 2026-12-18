@@ -57,6 +57,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -433,7 +434,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         String destination = createDynamicDestination();
         Written written = write(query + " | INTO " + destination);
         assertThat(written.approximationApplied, equalTo(true));
-        assertThat(written.warnings, not(hasItem(containsString("approximation not supported"))));
+        assertThat(written.approximationWarnings(), empty());
         assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
         assertEstimatesWritten(destination);
         try (EsqlQueryResponse readBack = run("FROM " + destination)) {
@@ -453,6 +454,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         try {
             Written written = write(LARGE_SUMS + " | INTO " + destination);
             assertThat(written.approximationApplied, equalTo(true));
+            assertThat(written.approximationWarnings(), empty());
             assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
             assertEstimatesWritten(destination);
         } finally {
@@ -461,27 +463,64 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * The destination is checked against the columns of the query, and the confidence intervals are added to them after that. So a
-     * destination that only maps the columns of the query, and is strict, takes the estimates of a query without confidence
-     * intervals, and refuses the rows of one with them when they are written.
+     * The confidence intervals are columns that INTO writes like those of the query, so a strict destination that does not map
+     * them is refused when the query is planned, before any row is written, as for any column that it does not map. That is not
+     * a row that the destination refuses, so {@code keep_going} does not let it through.
      */
     public void testConfidenceIntervalsAndAStrictDestination() {
         assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
         createLargeSource();
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> run("SET approximation={" + SAMPLE_ROWS + "}; " + LARGE_SUMS + " | INTO " + DESTINATION).close()
-        );
-        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), containsString("dynamic introduction of [_approximation_confidence_interval(l)]"));
+        String query = "SET approximation={" + SAMPLE_ROWS + "}; " + LARGE_SUMS + " | INTO " + DESTINATION;
+        for (String options : List.of("", " WITH {\"keep_going\": true}")) {
+            VerificationException e = expectThrows(VerificationException.class, () -> run(query + options).close());
+            assertThat(
+                e.getMessage(),
+                containsString(
+                    "INTO cannot write column [_approximation_confidence_interval(l)]: ["
+                        + DESTINATION
+                        + "] does not map it and its root object is [dynamic: strict]"
+                )
+            );
+        }
         assertReadBack(List.of());
 
+        // Without confidence intervals, the query only has the columns that the destination maps
         Written written = write(
             "SET approximation={" + SAMPLE_ROWS + ", \"confidence_level\": null}; " + LARGE_SUMS + " | INTO " + DESTINATION
         );
         assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.approximationWarnings(), empty());
         assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
         assertEstimatesWritten(DESTINATION);
+    }
+
+    /** A strict destination that maps the confidence intervals takes them. */
+    public void testConfidenceIntervalsIntoAStrictDestinationThatMapsThem() {
+        assumeTrue("requires SET approximation", EsqlCapabilities.Cap.APPROXIMATION_V7.isEnabled());
+        createLargeSource();
+        String destination = "dest-into-intervals";
+        assertAcked(indicesAdmin().prepareCreate(destination).setSettings(destinationSettings()).setMapping("""
+            {
+              "dynamic": "strict",
+              "properties": {
+                "k": { "type": "keyword" },
+                "l": { "type": "long" },
+                "_approximation_confidence_interval(l)": { "type": "long" },
+                "_approximation_certified(l)": { "type": "boolean" }
+              }
+            }"""));
+        Written written = write("SET approximation={" + SAMPLE_ROWS + "}; " + LARGE_SUMS + " | INTO " + destination);
+        assertThat(written.approximationApplied, equalTo(true));
+        assertThat(written.approximationWarnings(), empty());
+        assertThat(written.stats, equalTo(List.of((long) LARGE_GROUPS, (long) LARGE_GROUPS, 0L, 0L, 0L)));
+        assertEstimatesWritten(destination);
+        try (
+            EsqlQueryResponse intervals = run(
+                "FROM " + destination + " | EVAL bounds = MV_COUNT(`_approximation_confidence_interval(l)`) | KEEP bounds"
+            )
+        ) {
+            assertThat(getValuesList(intervals), equalTo(Collections.nCopies(LARGE_GROUPS, List.of(2))));
+        }
     }
 
     /** A query that cannot be approximated runs on every row, with a warning that says why, and its rows are written. */
@@ -500,11 +539,19 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createSource();
         Written written = write("FROM " + SOURCE + " | KEEP k, l | INTO " + DESTINATION);
         assertNull(written.approximationApplied);
-        assertThat(written.warnings, not(hasItem(containsString("approximation"))));
+        assertThat(written.approximationWarnings(), empty());
     }
 
     /** What a query with INTO answered: its warnings, whether it was approximated, and the counts of its statistics row. */
-    private record Written(List<String> warnings, Boolean approximationApplied, List<Object> stats) {}
+    private record Written(List<String> warnings, Boolean approximationApplied, List<Object> stats) {
+        /**
+         * The warnings about approximation, however they are worded. Not every warning: the response headers of a node also
+         * carry the warnings of the queries that other tests of this suite ran before.
+         */
+        List<String> approximationWarnings() {
+            return warnings.stream().filter(warning -> warning.toLowerCase(Locale.ROOT).contains("approximat")).toList();
+        }
+    }
 
     private Written write(String query) {
         AtomicReference<Boolean> approximationApplied = new AtomicReference<>();

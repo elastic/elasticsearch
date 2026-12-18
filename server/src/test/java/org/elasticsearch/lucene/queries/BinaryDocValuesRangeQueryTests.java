@@ -16,11 +16,13 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.index.mapper.RangeFieldMapper;
 import org.elasticsearch.index.mapper.RangeType;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
+import java.util.List;
 
 import static java.util.Collections.singleton;
 import static org.elasticsearch.lucene.queries.BinaryDocValuesRangeQuery.QueryType.CONTAINS;
@@ -148,6 +150,54 @@ public class BinaryDocValuesRangeQueryTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    /**
+     * Strict columnar indices store a document's ranges in source order. A document matches whichever of its ranges matches, even
+     * when that range is stored last and sorts before the first.
+     */
+    public void testMultipleRangesInSourceOrder() throws IOException {
+        for (RangeType rangeType : RangeType.values()) {
+            String fieldName = "field";
+            try (Directory dir = newDirectory(); RandomIndexWriter writer = new RandomIndexWriter(random(), dir)) {
+                Document document = new Document();
+                BytesRef encoded = rangeType.encodeRangesInOrder(
+                    List.of(range(rangeType, 20, 30), range(rangeType, 40, 50), range(rangeType, 1, 5))
+                );
+                document.add(new BinaryDocValuesField(fieldName, encoded));
+                writer.addDocument(document);
+
+                document = new Document();
+                encoded = rangeType.encodeRangesInOrder(List.of(range(rangeType, 100, 110), range(rangeType, 60, 70)));
+                document.add(new BinaryDocValuesField(fieldName, encoded));
+                writer.addDocument(document);
+
+                try (IndexReader reader = writer.getReader()) {
+                    IndexSearcher searcher = newSearcher(reader);
+                    Object zero = value(rangeType, 0);
+                    Object six = value(rangeType, 6);
+                    assertEquals(rangeType.name, 1, searcher.count(rangeType.dvRangeQuery(fieldName, INTERSECTS, zero, six, true, true)));
+                    assertEquals(rangeType.name, 1, searcher.count(rangeType.dvRangeQuery(fieldName, WITHIN, zero, six, true, true)));
+                    Object two = value(rangeType, 2);
+                    Object four = value(rangeType, 4);
+                    assertEquals(rangeType.name, 1, searcher.count(rangeType.dvRangeQuery(fieldName, CONTAINS, two, four, true, true)));
+                }
+            }
+        }
+    }
+
+    private static RangeFieldMapper.Range range(RangeType rangeType, int from, int to) {
+        return new RangeFieldMapper.Range(rangeType, value(rangeType, from), value(rangeType, to), true, true);
+    }
+
+    private static Object value(RangeType rangeType, int value) {
+        return switch (rangeType) {
+            case LONG, DATE -> (long) value;
+            case INTEGER -> value;
+            case DOUBLE -> (double) value;
+            case FLOAT -> (float) value;
+            case IP -> InetAddresses.forString("10.0.0." + value);
+        };
     }
 
     /**

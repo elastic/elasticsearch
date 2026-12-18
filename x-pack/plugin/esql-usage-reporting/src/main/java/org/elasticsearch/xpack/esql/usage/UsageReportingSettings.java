@@ -64,8 +64,8 @@ public record UsageReportingSettings(
 
     /**
      * The reporting interval: the reporter drains at every wall-clock multiple of it, so it must divide an hour exactly. The
-     * {@code period_seconds} of a record is the window that its drain really covers, which is this interval only when every cycle runs
-     * on time: the first, a delayed and the final drain cover a shorter or longer window.
+     * {@code period_seconds} of every record is this interval, as on Serverless; the first, a delayed and the final drain cover a
+     * shorter or longer window, which the record keeps in its metadata ({@code period_start}, {@code window_seconds}).
      */
     public static final Setting<TimeValue> PERIOD = Setting.timeSetting(
         PREFIX + "period",

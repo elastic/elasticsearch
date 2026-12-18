@@ -174,7 +174,7 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         );
     }
 
-    public void testExhaustedRetriesShardsMetrics() {
+    public void testShardsWithExhaustedRetriesMetrics() {
         final var meterRegistry = new RecordingMeterRegistry();
         final var nowMillis = new AtomicLong(randomLongBetween(0, Long.MAX_VALUE / 2));
         final var metrics = new DesiredBalanceMetrics(meterRegistry, nowMillis::get);
@@ -199,12 +199,12 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         meterRegistry.getRecorder().collect();
         assertThat(
             meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_METRIC_NAME),
+                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_METRIC_NAME),
             empty()
         );
         assertThat(
             meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_MAX_AGE_METRIC_NAME),
+                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME),
             empty()
         );
 
@@ -214,11 +214,11 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         nowMillis.addAndGet(elapsedMillis);
         meterRegistry.getRecorder().collect();
         assertThat(
-            valuesByRole(meterRegistry, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_METRIC_NAME),
+            valuesByRole(meterRegistry, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_METRIC_NAME),
             equalTo(Map.of(ShardRouting.Role.INDEX_ONLY.name(), 0L, ShardRouting.Role.SEARCH_ONLY.name(), searchShards))
         );
         assertThat(
-            valuesByRole(meterRegistry, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_MAX_AGE_METRIC_NAME),
+            valuesByRole(meterRegistry, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME),
             equalTo(Map.of(ShardRouting.Role.SEARCH_ONLY.name(), nowMillis.get() - oldestUnassignedTimeMillis))
         );
 
@@ -227,17 +227,17 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         meterRegistry.getRecorder().collect();
         assertThat(
             meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_METRIC_NAME),
+                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_METRIC_NAME),
             empty()
         );
         assertThat(
             meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_MAX_AGE_METRIC_NAME),
+                .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME),
             empty()
         );
     }
 
-    public void testExhaustedRetriesShardsMaxAgeIsCappedAtZero() {
+    public void testShardsWithExhaustedRetriesMaxAgeIsCappedAtZero() {
         final var meterRegistry = new RecordingMeterRegistry();
         final long nowMillis = randomLongBetween(0, Long.MAX_VALUE / 2);
         final var metrics = new DesiredBalanceMetrics(meterRegistry, () -> nowMillis);
@@ -255,7 +255,7 @@ public class DesiredBalanceMetricsTests extends ESTestCase {
         metrics.setNodeIsMaster(true);
         meterRegistry.getRecorder().collect();
         assertThat(
-            valuesByRole(meterRegistry, DesiredBalanceMetrics.RETRIES_EXHAUSTED_SHARDS_MAX_AGE_METRIC_NAME),
+            valuesByRole(meterRegistry, DesiredBalanceMetrics.SHARDS_WITH_EXHAUSTED_RETRIES_MAX_AGE_METRIC_NAME),
             equalTo(Map.of(ShardRouting.Role.DEFAULT.name(), 0L))
         );
     }

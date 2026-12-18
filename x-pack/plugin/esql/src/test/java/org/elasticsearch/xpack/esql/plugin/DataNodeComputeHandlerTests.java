@@ -112,9 +112,11 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1481,6 +1483,144 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         }
     }
 
+    /**
+     * When a dynamic dispatch includes an empty-seed sibling whose exchange open is delayed, the
+     * nonempty sibling sending its splits and refunding {@code initialSplitsHold} must leave no
+     * coordinator reference to page-1 splits on the delayed empty-seed sibling's route or open
+     * callback.
+     */
+    public void testDelayedEmptySeedSiblingDoesNotRetainPageOneSplitsAfterHoldRefund() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord-sib", threadPool);
+        MockTransportService workerNonEmpty = startExternalTransport("worker-nonempty", threadPool);
+        MockTransportService workerEmpty = startExternalTransport("worker-empty", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, workerNonEmpty.getLocalNode());
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, workerEmpty.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(
+            threadPool,
+            coordinator.getLocalNode(),
+            workerNonEmpty.getLocalNode(),
+            workerEmpty.getLocalNode()
+        );
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService nonEmptyExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService emptyExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            nonEmptyExchange.registerTransportHandler(workerNonEmpty);
+            emptyExchange.registerTransportHandler(workerEmpty);
+            workerNonEmpty.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()))
+            );
+            workerEmpty.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()))
+            );
+            CountDownLatch emptyOpenSeen = new CountDownLatch(1);
+            AtomicReference<Runnable> releaseEmptyOpen = new AtomicReference<>();
+            workerEmpty.addRequestHandlingBehavior(ExchangeService.OPEN_EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                releaseEmptyOpen.set(() -> threadPool.executor(ThreadPool.Names.SEARCH).execute(() -> {
+                    try {
+                        handler.messageReceived(request, channel, task);
+                    } catch (Exception e) {
+                        channel.sendResponse(e);
+                    }
+                }));
+                emptyOpenSeen.countDown();
+            });
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+
+            CancellableTask parentTask = registerParentTask(coordinator);
+            ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+            var localExchangeSource = exchangeSource.createExchangeSource();
+            parentTask.addListener(localExchangeSource::finish);
+            CountDownLatch holdClosed = new CountDownLatch(1);
+            CountDownLatch computeDone = new CountDownLatch(1);
+            try {
+                WeakReference<ExternalSplit> pageOneSplitRef = dispatchWithDelayedEmptySibling(
+                    computeService.dataNodeComputeHandler(),
+                    coordinator.getLocalNode().getId(),
+                    workerNonEmpty.getLocalNode().getId(),
+                    workerEmpty.getLocalNode().getId(),
+                    parentTask,
+                    exchangeSource,
+                    holdClosed::countDown,
+                    computeDone::countDown
+                );
+                assertTrue("empty-seed sibling open must be parked", emptyOpenSeen.await(10, TimeUnit.SECONDS));
+                assertTrue("nonempty sibling must send and refund initialSplitsHold", holdClosed.await(10, TimeUnit.SECONDS));
+                assertBusy(() -> {
+                    System.gc();
+                    assertNull("delayed empty-seed sibling must not retain page-1 splits after hold refund", pageOneSplitRef.get());
+                });
+            } finally {
+                Runnable release = releaseEmptyOpen.get();
+                if (release != null) {
+                    release.run();
+                }
+                localExchangeSource.finish();
+                assertTrue(computeDone.await(10, TimeUnit.SECONDS));
+                coordinator.getTaskManager().unregister(parentTask);
+            }
+        } finally {
+            IOUtils.close(clusterService, coordinator, workerNonEmpty, workerEmpty);
+            terminate(threadPool);
+        }
+    }
+
+    private static WeakReference<ExternalSplit> dispatchWithDelayedEmptySibling(
+        DataNodeComputeHandler handler,
+        String coordinatorNodeId,
+        String nonEmptyWorkerId,
+        String emptyWorkerId,
+        CancellableTask parentTask,
+        ExchangeSourceHandler exchangeSource,
+        Releasable initialSplitsReservation,
+        Runnable onComputeDone
+    ) {
+        ExternalSplit pageOneSplit = testExternalSplit();
+        Map<String, List<ExternalSplit>> assignments = new LinkedHashMap<>();
+        assignments.put(nonEmptyWorkerId, List.of(pageOneSplit));
+        assignments.put(emptyWorkerId, List.of());
+        try (
+            var computeListener = new ComputeListener(
+                () -> {},
+                ActionListener.wrap(ignored -> onComputeDone.run(), e -> onComputeDone.run()),
+                ignored -> {}
+            )
+        ) {
+            handler.startExternalComputeOnDataNodes(
+                "sess-delayed-empty-sibling",
+                parentTask,
+                EsqlFlags.DEFAULTS,
+                EsqlTestUtils.TEST_CFG,
+                externalSinkPlan(),
+                new ExternalDistributionPlan(assignments, true),
+                TransportVersion.current(),
+                exchangeSource,
+                () -> {},
+                computeListener,
+                new DynamicSplitSourceRef("sess-delayed-empty-sibling", coordinatorNodeId, 1),
+                initialSplitsReservation
+            );
+        }
+        return new WeakReference<>(pageOneSplit);
+    }
+
     private void verifyAllowPartialResultsGroupTaskDescription(TestThreadPool threadPool) throws Exception {
         MockTransportService coordinator = startExternalTransport("coord-desc", threadPool);
         MockTransportService worker = startExternalTransport("worker-desc", threadPool);
@@ -1600,14 +1740,10 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         parentTask.addListener(localExchangeSource::finish);
         Transport.Connection conn = coordinator.getConnection(worker.getLocalNode());
         List<ExternalSplit> seedSplits = List.of(testExternalSplit());
-        var resolvedNode = new DataNodeComputeHandler.ExternalDispatchResolution.ResolvedExternalNode(
-            worker.getLocalNode(),
-            conn,
-            seedSplits
-        );
+        var workerTarget = new DataNodeComputeHandler.ExternalWorkerTarget(worker.getLocalNode(), conn);
         DataNodeComputeHandler.ExternalWalkSeed seed = new DataNodeComputeHandler.ExternalWalkSeed(
             seedSplits,
-            List.of(resolvedNode),
+            List.of(workerTarget),
             0,
             null
         );
@@ -1713,14 +1849,17 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         return transport;
     }
 
-    private static ClusterService createExternalClusterService(ThreadPool threadPool, DiscoveryNode local, DiscoveryNode worker) {
+    private static ClusterService createExternalClusterService(ThreadPool threadPool, DiscoveryNode local, DiscoveryNode... workers) {
         Set<Setting<?>> registered = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         registered.add(EsqlPlugin.GROK_WATCHDOG_MAX_EXECUTION_TIME);
         registered.add(EsqlPlugin.SHARD_ROUTING_WAIT_TIMEOUT);
         ClusterSettings clusterSettings = new ClusterSettings(Settings.EMPTY, registered);
         ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool, local, clusterSettings);
-        DiscoveryNodes nodes = DiscoveryNodes.builder().add(local).add(worker).localNodeId(local.getId()).build();
-        ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes));
+        DiscoveryNodes.Builder nodes = DiscoveryNodes.builder().add(local).localNodeId(local.getId());
+        for (DiscoveryNode worker : workers) {
+            nodes.add(worker);
+        }
+        ClusterServiceUtils.setState(clusterService, ClusterState.builder(clusterService.state()).nodes(nodes.build()));
         return clusterService;
     }
 

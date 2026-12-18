@@ -38,6 +38,9 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     private EscfColumnBuilder[] columns = new EscfColumnBuilder[4];
     /** The field of each column, to tell the fields of two field types apart. Only kept when assertions are enabled. */
     private ObjectField[] fields = new ObjectField[4];
+    /** The objects within the object that were started and not ended, outermost first, by their index in the batch. */
+    private int[] open = new int[2];
+    private int depth;
     @Nullable
     private EscfColumnBuilder whole;
 
@@ -49,6 +52,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
     /** Sets the row of the batch that the next fields are written for. Rows are written in order. */
     public void row(int row) {
         assert row >= this.row : "row [" + row + "] is before row [" + this.row + "]";
+        assert depth == 0 : "row set within an object that is not ended";
         this.row = row;
     }
 
@@ -74,7 +78,7 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         }
         EscfColumnBuilder column = columns[id];
         if (column == null) {
-            column = batch.sparseColumn(object(), field.name());
+            column = batch.sparseColumn(depth == 0 ? object() : open[depth - 1], field.name());
             columns[id] = column;
             fields[id] = field;
         }
@@ -105,6 +109,25 @@ public final class EscfObjectColumns implements ObjectFieldSink {
         assert missing >= 0 : "row [" + row + "] is written twice";
         column.addAbsents(missing);
         return column;
+    }
+
+    /**
+     * Starts an object within the object. It is added to the batch with its first field, so one without fields is absent.
+     */
+    @Override
+    public void startObject(ObjectField field) {
+        if (depth == open.length) {
+            open = ArrayUtil.grow(open, depth + 1);
+        }
+        // The index of an object is looked up by its name, which is once for each of the few objects of a value
+        open[depth] = batch.object(depth == 0 ? object() : open[depth - 1], field.name());
+        depth++;
+    }
+
+    @Override
+    public void endObject() {
+        assert depth > 0 : "no object to end";
+        depth--;
     }
 
     @Override

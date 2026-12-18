@@ -83,6 +83,26 @@ public class TDigestFieldMapperTests extends MapperTestCase {
         assertThat(doc.rootDoc().getField("field"), notNullValue());
     }
 
+    /** What {@link TDigestEscfSchema} writes is a digest for this mapper, wherever it was written to, with or without its optional fields. */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // The arrays are longer than the digest
+        long[] meanBits = { Double.doubleToRawLongBits(2), Double.doubleToRawLongBits(3.5), 99 };
+        long[] counts = { 1, 4, 99 };
+        boolean optional = randomBoolean();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> {
+            if (optional) {
+                TDigestEscfSchema.writeMin(sink, 2);
+                TDigestEscfSchema.writeMax(sink, 3.5);
+                TDigestEscfSchema.writeSum(sink, 16);
+            }
+            TDigestEscfSchema.write(sink, meanBits, counts, 2);
+        })) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
+    }
+
     /** {@link TDigestEscfSchema} writes digests without this mapper, so its fields must be the ones this mapper parses. */
     public void testParseEscfSchemaFieldNames() throws Exception {
         SourceSchema schema = new SourceSchema();

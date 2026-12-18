@@ -19,11 +19,15 @@ import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleRangeBlock;
+import org.elasticsearch.compute.data.ExponentialHistogramBlock;
+import org.elasticsearch.compute.data.ExponentialHistogramScratch;
 import org.elasticsearch.compute.data.FloatBlock;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.LongRangeBlock;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.data.TDigestBlock;
+import org.elasticsearch.compute.data.TDigestHolder;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfColumnBatchBuilder;
 import org.elasticsearch.escf.EscfColumnBuilder;
@@ -36,12 +40,15 @@ import org.elasticsearch.sourcebatch.ObjectField;
 import org.elasticsearch.sourcebatch.ObjectFieldSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.tdigest.Centroid;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.aggregatemetric.AggregateMetricDoubleEscfSchema;
 import org.elasticsearch.xpack.core.analytics.mapper.HistogramEscfSchema;
+import org.elasticsearch.xpack.core.analytics.mapper.TDigestEscfSchema;
+import org.elasticsearch.xpack.core.exponentialhistogram.ExponentialHistogramEscfSchema;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.action.ResponseValueUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -118,6 +125,12 @@ final class PageToEscfBatch {
         long[] moreNumeric = new long[8];
         @Nullable
         KeyValueWriter element;
+        @Nullable
+        ExponentialHistogramScratch histogram;
+        @Nullable
+        ExponentialHistogramEscfSchema.Writer histogramWriter;
+        @Nullable
+        TDigestHolder digest;
 
         long[] numeric(int count) {
             if (numeric.length < count) {
@@ -204,7 +217,25 @@ final class PageToEscfBatch {
                 firstRow
             );
             case HISTOGRAM -> appendHistograms(batch.objectColumns(name), (BytesRefBlock) block, rows, count, firstRow, scratch);
-            case JSON_OBJECT -> appendJsonObjects(batch.objectColumns(name), type, block, rows, count, firstRow, scratch);
+            case EXPONENTIAL_HISTOGRAM -> appendObjects(
+                batch.objectColumns(name),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch,
+                exponentialHistograms((ExponentialHistogramBlock) block, scratch)
+            );
+            case TDIGEST -> appendObjects(
+                batch.objectColumns(name),
+                block,
+                rows,
+                count,
+                firstRow,
+                scratch,
+                tDigests((TDigestBlock) block, scratch)
+            );
+            case FLATTENED -> appendFlattened(batch.objectColumns(name), (BytesRefBlock) block, rows, count, firstRow, scratch);
         }
     }
 
@@ -429,6 +460,14 @@ final class PageToEscfBatch {
     @FunctionalInterface
     private interface ObjectWriter {
         void write(int index, ObjectFieldSink sink);
+
+        /**
+         * Whether the value at {@code index} can go to a column for each of its fields. One that cannot, such as a value whose
+         * arrays are empty, which a column cannot tell the type of, is written whole.
+         */
+        default boolean hasColumnForm(int index) {
+            return true;
+        }
     }
 
     /**
@@ -453,7 +492,13 @@ final class PageToEscfBatch {
             int start = block.getFirstValueIndex(position);
             int values = block.getValueCount(position);
             if (values == 1) {
-                writer.write(start, fields);
+                if (writer.hasColumnForm(start)) {
+                    writer.write(start, fields);
+                } else {
+                    KeyValueWriter whole = scratch.element();
+                    writer.write(start, whole);
+                    fields.whole().addKeyValue(whole.toBytes());
+                }
                 continue;
             }
             Object[] objects = new Object[values];
@@ -464,6 +509,54 @@ final class PageToEscfBatch {
             }
             addObjects(fields.whole(), objects);
         }
+    }
+
+    private static ObjectWriter exponentialHistograms(ExponentialHistogramBlock block, Scratch scratch) {
+        if (scratch.histogram == null) {
+            scratch.histogram = new ExponentialHistogramScratch();
+            scratch.histogramWriter = new ExponentialHistogramEscfSchema.Writer();
+        }
+        ExponentialHistogramScratch histogram = scratch.histogram;
+        ExponentialHistogramEscfSchema.Writer writer = scratch.histogramWriter;
+        return (index, sink) -> writer.write(sink, block.getExponentialHistogram(index, histogram));
+    }
+
+    // The minimum, the maximum and the sum of a digest are written when it has them, as TDigestHolder#toString shows them
+    private static ObjectWriter tDigests(TDigestBlock block, Scratch scratch) {
+        if (scratch.digest == null) {
+            scratch.digest = new TDigestHolder();
+        }
+        TDigestHolder holder = scratch.digest;
+        return new ObjectWriter() {
+            @Override
+            public void write(int index, ObjectFieldSink sink) {
+                TDigestHolder digest = block.getTDigestHolder(index, holder);
+                if (Double.isNaN(digest.getMin()) == false) {
+                    TDigestEscfSchema.writeMin(sink, digest.getMin());
+                }
+                if (Double.isNaN(digest.getMax()) == false) {
+                    TDigestEscfSchema.writeMax(sink, digest.getMax());
+                }
+                if (Double.isNaN(digest.getSum()) == false) {
+                    TDigestEscfSchema.writeSum(sink, digest.getSum());
+                }
+                int centroids = digest.centroidCount();
+                long[] meanBits = scratch.numeric(centroids);
+                long[] counts = scratch.moreNumeric(centroids);
+                int c = 0;
+                for (Centroid centroid : digest.centroids()) {
+                    meanBits[c] = Double.doubleToRawLongBits(centroid.mean());
+                    counts[c] = centroid.count();
+                    c++;
+                }
+                TDigestEscfSchema.write(sink, meanBits, counts, centroids);
+            }
+
+            @Override
+            public boolean hasColumnForm(int index) {
+                return block.getTDigestHolder(index, holder).centroidCount() > 0;
+            }
+        };
     }
 
     // The mapper of a geo_point reads the batch path from lat and lon columns, and not from the WKT text that ES|QL shows.
@@ -610,21 +703,17 @@ final class PageToEscfBatch {
     }
 
     /**
-     * Writes values that are JSON objects: a flattened value is JSON already, and any other value of this kind is rendered as JSON
-     * by ES|QL. An object goes as a column for each of its fields, or, when it has no such form, whole.
+     * Writes flattened values, which are JSON objects whose fields are not known up front. An object goes as a column for each
+     * of its fields, or, when it has no such form, whole.
      */
-    private static void appendJsonObjects(
+    private static void appendFlattened(
         EscfObjectColumns fields,
-        DataType type,
-        Block block,
+        BytesRefBlock block,
         @Nullable int[] rows,
         int count,
         int firstRow,
         Scratch scratch
     ) {
-        ResponseValueUtils.BlockValueExtractor extractor = block instanceof BytesRefBlock
-            ? null
-            : ResponseValueUtils.valueExtractorFor(type, ZoneOffset.UTC);
         for (int i = 0; i < count; i++) {
             int position = rows == null ? i : rows[i];
             if (block.isNull(position)) {
@@ -637,26 +726,19 @@ final class PageToEscfBatch {
                 // An array of objects, as for the other types whose values are objects
                 Object[] objects = new Object[values];
                 for (int v = 0; v < values; v++) {
-                    objects[v] = packObject(type, json(block, index + v, extractor, scratch));
+                    objects[v] = packObject(DataType.FLATTENED, block.getBytesRef(index + v, scratch.bytes));
                 }
                 addObjects(fields.whole(), objects);
                 continue;
             }
-            BytesRef json = json(block, index, extractor, scratch);
+            BytesRef json = block.getBytesRef(index, scratch.bytes);
             Map<String, Object> object = parseObject(json);
             if (object.isEmpty() || hasFields(object) == false) {
-                addWholeObject(fields.whole(), type, json);
+                addWholeObject(fields.whole(), DataType.FLATTENED, json);
             } else {
                 addFields(fields, fields.object(), object);
             }
         }
-    }
-
-    /** The JSON of the value at {@code index}: the value itself if it is JSON already, and how ES|QL renders it otherwise. */
-    private static BytesRef json(Block block, int index, @Nullable ResponseValueUtils.BlockValueExtractor extractor, Scratch scratch) {
-        return extractor == null
-            ? ((BytesRefBlock) block).getBytesRef(index, scratch.bytes)
-            : new BytesRef(extractor.extract(block, index, scratch.bytes).toString());
     }
 
     private static void addWholeObject(EscfColumnBuilder column, DataType type, BytesRef json) {
@@ -817,7 +899,9 @@ final class PageToEscfBatch {
         DOUBLE_RANGE,
         AGGREGATE_METRIC_DOUBLE,
         HISTOGRAM,
-        JSON_OBJECT
+        EXPONENTIAL_HISTOGRAM,
+        TDIGEST,
+        FLATTENED
     }
 
     /**
@@ -826,7 +910,8 @@ final class PageToEscfBatch {
      */
     static boolean writesObjects(DataType type) {
         return switch (toKind(type)) {
-            case SOURCE, GEO_POINT, DATE_RANGE, DOUBLE_RANGE, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, JSON_OBJECT -> true;
+            case SOURCE, GEO_POINT, DATE_RANGE, DOUBLE_RANGE, AGGREGATE_METRIC_DOUBLE, HISTOGRAM, EXPONENTIAL_HISTOGRAM, TDIGEST,
+                FLATTENED -> true;
             case LONG, INT, DOUBLE, DENSE_VECTOR, BOOLEAN, UNSIGNED_LONG, KEYWORD, STRINGIFIED -> false;
         };
     }
@@ -848,7 +933,9 @@ final class PageToEscfBatch {
             case DOUBLE_RANGE -> Kind.DOUBLE_RANGE;
             case AGGREGATE_METRIC_DOUBLE -> Kind.AGGREGATE_METRIC_DOUBLE;
             case HISTOGRAM -> Kind.HISTOGRAM;
-            case EXPONENTIAL_HISTOGRAM, FLATTENED, TDIGEST -> Kind.JSON_OBJECT;
+            case EXPONENTIAL_HISTOGRAM -> Kind.EXPONENTIAL_HISTOGRAM;
+            case TDIGEST -> Kind.TDIGEST;
+            case FLATTENED -> Kind.FLATTENED;
             default -> throw EsqlIllegalArgumentException.illegalDataType(type);
         };
     }

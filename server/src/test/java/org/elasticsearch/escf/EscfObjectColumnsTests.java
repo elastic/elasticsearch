@@ -44,6 +44,7 @@ public class EscfObjectColumnsTests extends ESTestCase {
     private static final ObjectField DS = new ObjectField("ds", 5);
     private static final ObjectField A = new ObjectField("a", 0);
     private static final ObjectField B = new ObjectField("b", 1);
+    private static final ObjectField A_AFTER = new ObjectField("a", 1);
 
     /** Every kind of field, written to a column each and into the payload of one object, reads back as the same object. */
     public void testFieldsReadBackTheSameFromColumnsAndFromAnObjectPayload() throws IOException {
@@ -197,6 +198,67 @@ public class EscfObjectColumnsTests extends ESTestCase {
                 assertThat(leafs(batch), equalTo(List.of("o.z", "o.b", "o.a")));
                 assertThat(reconstruct(batch, 0), equalTo(asMap("{\"o\": {\"z\": 1, \"b\": 2}}")));
                 assertThat(reconstruct(batch, 1), equalTo(asMap("{\"o\": {\"z\": 4, \"a\": 3}}")));
+            }
+        }
+    }
+
+    /**
+     * An object within the object is written the same to columns and into an object payload. Two of its fields with the same
+     * name, each in its own object, are two fields.
+     */
+    public void testObjectsWithinTheObject() throws IOException {
+        ObjectField top = new ObjectField("top", 0);
+        ObjectField first = new ObjectField("first", 1);
+        ObjectField firstValue = new ObjectField("value", 2);
+        ObjectField inner = new ObjectField("inner", 3);
+        ObjectField innerValue = new ObjectField("value", 4);
+        ObjectField second = new ObjectField("second", 5);
+        ObjectField secondValue = new ObjectField("value", 6);
+        ObjectField last = new ObjectField("last", 7);
+        Map<String, Object> expected = asMap("""
+            {"top": 1, "first": {"value": 2, "inner": {"value": 3}}, "second": {"value": 4}, "last": 5}""");
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns("o");
+            KeyValueWriter payload = KeyValueWriter.forObjectPayload();
+            columns.row(0);
+            for (ObjectFieldSink sink : List.of(columns, payload)) {
+                sink.longField(top, 1);
+                sink.startObject(first);
+                sink.longField(firstValue, 2);
+                sink.startObject(inner);
+                sink.longField(innerValue, 3);
+                sink.endObject();
+                sink.endObject();
+                sink.startObject(second);
+                sink.longField(secondValue, 4);
+                sink.endObject();
+                sink.longField(last, 5);
+            }
+            builder.column("p").addKeyValue(payload.toBytes());
+            builder.commitRows(1);
+            try (EscfBatch batch = builder.build()) {
+                assertThat(
+                    leafs(batch),
+                    equalTo(List.of("o.top", "o.first.value", "o.first.inner.value", "o.second.value", "o.last", "p"))
+                );
+                assertThat(reconstruct(batch, 0), equalTo(Map.of("o", expected, "p", expected)));
+            }
+        }
+    }
+
+    /** An object that is started and gets no field has no column, so it is absent, as a field that is not written is. */
+    public void testObjectWithinTheObjectWithoutAFieldIsAbsent() throws IOException {
+        ObjectField empty = new ObjectField("empty", 0);
+        try (EscfColumnBatchBuilder builder = newBuilder()) {
+            EscfObjectColumns columns = builder.objectColumns("o");
+            columns.row(0);
+            columns.startObject(empty);
+            columns.endObject();
+            columns.longField(A_AFTER, 1);
+            builder.commitRows(1);
+            try (EscfBatch batch = builder.build()) {
+                assertThat(leafs(batch), equalTo(List.of("o.a")));
+                assertThat(reconstruct(batch, 0), equalTo(asMap("{\"o\": {\"a\": 1}}")));
             }
         }
     }

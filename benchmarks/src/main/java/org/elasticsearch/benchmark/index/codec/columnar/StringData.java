@@ -437,6 +437,34 @@ public enum StringData {
         }
     },
 
+    /**
+     * The secondary field of an index sort whose primary groups hold 2,048 documents, an eighth of the 16,384 values of a
+     * default chunk. Each group repeats 64 hosts of its own in order, so a chunk spans several groups and the range of its
+     * values is wide.
+     */
+    SECONDARY_SORT_SMALL_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 2_048);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 16,384 documents, the values of a default chunk. */
+    SECONDARY_SORT_CHUNK_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 16_384);
+        }
+    },
+
+    /** {@link #SECONDARY_SORT_SMALL_GROUPS} with groups of 131,072 documents, eight default chunks. */
+    SECONDARY_SORT_LARGE_GROUPS {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            return secondarySort(count, random, 131_072);
+        }
+    },
+
     /** Runs of 64 equal values, each run a term chosen uniformly from the whole vocabulary: few value changes, no pruning. */
     RUNS_UNRELATED_POD_NAME {
         @Override
@@ -453,6 +481,24 @@ public enum StringData {
             return values;
         }
     };
+
+    private static BytesRef[] secondarySort(int count, Random random, int groupSize) {
+        final String[] vocabulary = podVocabulary();
+        final int hostsPerGroup = 64;
+        final BytesRef[] values = new BytesRef[count];
+        for (int from = 0; from < count; from += groupSize) {
+            final int to = Math.min(count, from + groupSize);
+            final String[] hosts = new String[hostsPerGroup];
+            for (int i = 0; i < hostsPerGroup; i++) {
+                hosts[i] = vocabulary[random.nextInt(vocabulary.length)];
+            }
+            java.util.Arrays.sort(hosts);
+            for (int i = from; i < to; i++) {
+                values[i] = bytes(hosts[(int) ((long) (i - from) * hostsPerGroup / (to - from))]);
+            }
+        }
+        return values;
+    }
 
     private static String[] podVocabulary() {
         final String[] vocabulary = new String[50_000];

@@ -51,7 +51,7 @@ public class ColumnarPlainSkipWriteBenchmark {
     @Param({ "false", "true" })
     boolean bounds;
 
-    @Param({ "RANDOM", "CLUSTERED", "SORTED_BATCHES", "OVERLAPPING", "LONG_PREFIX" })
+    @Param({ "RANDOM", "CLUSTERED", "OVERLAPPING", "LONG_PREFIX" })
     PlainSkipValues values;
 
     @Param({ "SMALL_32K_128", "DEFAULT_512K_16384" })

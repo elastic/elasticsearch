@@ -74,7 +74,7 @@ public class ColumnarStringIngestBenchmark {
     )
     private StringData data;
 
-    @Param({ "COLUMNAR", "LUCENE_SORTED", "ES819_SORTED", "ES95_SORTED", "ES819_BINARY" })
+    @Param({ "COLUMNAR", "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_ADAPTIVE", "LUCENE_SORTED", "ES819_SORTED", "ES95_SORTED", "ES819_BINARY" })
     private StringFormat format;
 
     @Param({ "1000000" })

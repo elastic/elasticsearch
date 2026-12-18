@@ -15,6 +15,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -183,6 +184,24 @@ public class NestedScopeFieldTests extends ESTestCase {
         assertThat(items.conflict(), equalTo(conflict));
         assertThat(scoped(items, "sku").conflict(), equalTo(conflict));
         assertThat(scoped(items, "qty").conflict(), equalTo(conflict));
+    }
+
+    /**
+     * A field under a nested scope that is nested in one index and a value in another is an unsupported value. Its leaf has every
+     * type, so it is a type conflict and not the parent of nested objects where a node does not know the nested type.
+     */
+    public void testNestedInOneIndexAndValueInAnotherIsNotACollection() {
+        EsField root = NestedScopeField.namespace(
+            List.of(
+                index("a", field("p", "nested"), field("p.q", "nested"), field("p.q.v", "keyword")),
+                index("b", field("p", "nested"), field("p.q", "keyword"))
+            ),
+            FIRST_OCCURRENCE
+        );
+        NestedScopeField q = scoped(scoped(root, "p"), "q");
+        assertThat(q.kind(), equalTo(NestedScopeField.Kind.VALUE));
+        assertThat(((UnsupportedEsField) q.leaf()).getOriginalTypes(), equalTo(List.of("keyword", "nested")));
+        assertThat(q.leaf().isCollection(), equalTo(false));
     }
 
     public void testObjectIsReportedFromTheFirstIndexByName() {

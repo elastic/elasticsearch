@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
@@ -77,11 +76,6 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
 
     /** The coordinator's optimization, without the verification that refuses every dataset expansion for now. */
     private LogicalPlan optimize(String query) {
-        LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version());
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        return optimizeWithoutVerification(logicalOptimizerCtx, AnalyzerNestedExpandDatasetTests.analyze(query, version()));
     }
 }

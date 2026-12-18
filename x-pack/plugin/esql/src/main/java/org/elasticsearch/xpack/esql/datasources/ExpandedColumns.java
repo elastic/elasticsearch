@@ -50,7 +50,7 @@ public final class ExpandedColumns {
         }
         String nameInFile = PhysicalNames.translate(columnName, renames);
         for (DatasetField expanded : expandedColumns) {
-            if (nameInFile.equals(expanded.name()) || isBelow(expanded, nameInFile)) {
+            if (ExpansionRequest.covers(expanded.name(), nameInFile)) {
                 return true;
             }
         }

@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
@@ -44,7 +45,6 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
@@ -82,7 +82,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         + "use NESTED_EXPAND there instead";
     private static final String PATH = "s3://bucket/ds.parquet";
     private static final DatasetField PARTS = parts();
-    private static final DatasetField ITEMS = DatasetField.list(
+    private static final ListDatasetField ITEMS = DatasetField.list(
         "items",
         true,
         struct(
@@ -338,7 +338,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     public void testListInsideTheElement() {
         Attribute parts = expand(analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i")).expanded().get(1);
         assertThat(parts.name(), equalTo("i.parts"));
-        assertThat(((DatasetNestedAttribute) parts).field(), sameInstance(elementOf(ITEMS).children().get("parts")));
+        assertThat(((DatasetNestedAttribute) parts).field(), sameInstance(ITEMS.element().children().get("parts")));
 
         assertError("FROM ds | NESTED_EXPAND items | NESTED_EXPAND items.parts", equalTo("1:47: NESTED_EXPAND supports one nesting level"));
         assertError(

@@ -315,7 +315,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
 
     /** A list holds its element itself, without a map, so over a value of its name it costs its element and what its record adds. */
     public void testChildrenAreWeighed() {
-        ListDatasetField items = (ListDatasetField) withChildren("items");
+        ListDatasetField items = withChildren("items");
         SchemaCacheEntry withChildren = entry(List.of(items));
         SchemaCacheEntry without = entry(List.of(DatasetField.value("items", DataType.UNSUPPORTED, true)));
         long childBytes = HeapEstimates.fieldBytes(items.element()) + RamUsageEstimator.shallowSizeOfInstance(ListDatasetField.class)
@@ -359,7 +359,7 @@ public class SchemaCacheEntryTests extends ESTestCase {
         return SchemaCacheEntry.from(schema, "parquet", "p", Map.of(), Map.of());
     }
 
-    private static DatasetField withChildren(String name) {
+    private static ListDatasetField withChildren(String name) {
         return DatasetField.list(
             name,
             true,

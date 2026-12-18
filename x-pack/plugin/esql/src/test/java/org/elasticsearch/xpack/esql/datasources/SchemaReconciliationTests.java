@@ -2002,30 +2002,33 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /**
      * A field that the files describe as a list, a struct and a list again is unsupported from the second file on. It keeps
-     * what the merge knew before the second file: it is in all three files and required in each, so it stays required, and
-     * it becomes nullable as soon as one file has it nullable. A field that one file lacks is nullable.
+     * what the merge knew before the second file. It is in all three files, so it is required when each file has it
+     * required, and nullable when the first file or the second has it nullable. A field that one file lacks is nullable.
      */
     public void testUnionKeepsCountAndNullabilityWhenAFieldTurnsUnsupported() {
-        for (boolean nullableInTheMiddle : new boolean[] { false, true }) {
-            DatasetField asList = DatasetField.list("a", false, below("e", DataType.LONG));
-            DatasetField asStruct = DatasetField.struct("a", nullableInTheMiddle, Map.of("n", below("n", DataType.LONG)));
-            DatasetField b = DatasetField.value("b", DataType.LONG, false);
-            Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
-            metadata.put(path("s3://b/a.parquet"), meta(List.of(listOfStructs("x", asList, b))));
-            metadata.put(path("s3://b/b.parquet"), meta(List.of(listOfStructs("x", asStruct, b))));
-            metadata.put(path("s3://b/c.parquet"), meta(List.of(listOfStructs("x", asList))));
-            assertEquals(
-                new ExternalSchema(
-                    List.of(
-                        listOfStructs(
-                            "x",
-                            DatasetField.value("a", DataType.UNSUPPORTED, nullableInTheMiddle),
-                            DatasetField.value("b", DataType.LONG, true)
+        for (boolean nullableFirst : new boolean[] { false, true }) {
+            for (boolean nullableSecond : new boolean[] { false, true }) {
+                DatasetField first = DatasetField.list("a", nullableFirst, below("e", DataType.LONG));
+                DatasetField second = DatasetField.struct("a", nullableSecond, Map.of("n", below("n", DataType.LONG)));
+                DatasetField third = DatasetField.list("a", false, below("e", DataType.LONG));
+                DatasetField b = DatasetField.value("b", DataType.LONG, false);
+                Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+                metadata.put(path("s3://b/a.parquet"), meta(List.of(listOfStructs("x", first, b))));
+                metadata.put(path("s3://b/b.parquet"), meta(List.of(listOfStructs("x", second, b))));
+                metadata.put(path("s3://b/c.parquet"), meta(List.of(listOfStructs("x", third))));
+                assertEquals(
+                    new ExternalSchema(
+                        List.of(
+                            listOfStructs(
+                                "x",
+                                DatasetField.value("a", DataType.UNSUPPORTED, nullableFirst || nullableSecond),
+                                DatasetField.value("b", DataType.LONG, true)
+                            )
                         )
-                    )
-                ),
-                SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema()
-            );
+                    ),
+                    SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema()
+                );
+            }
         }
     }
 

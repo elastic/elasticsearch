@@ -840,8 +840,8 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);
     }
 
-    /** Counts the entries of dropped rows: whole rows and a row that goes on. */
-    public void testRemovedEntries() {
+    /** The entries of rows that are not kept give no rows: whole rows and a row that goes on. */
+    public void testEntriesOfRowsThatAreNotKept() {
         int[] reps = reps(0, 1, 1, 0, 0);
         int[] defs = defs(VALUE, NULL_ELEMENT, VALUE, VALUE, NULL_ELEMENT);
         Map<String, PageReader> pages = Map.of(
@@ -858,12 +858,12 @@ public class ListExpanderTests extends ListReadTestCase {
                 int from = firstRow;
                 int[] kept = IntStream.range(0, expander.rows()).filter(r -> from + r >= 2).toArray();
                 try (Expanded expanded = expander.read(kept, kept.length, blockFactory)) {
-                    batches.add(expanded.rows().length + " out, " + expanded.removedEntries() + " removed");
+                    batches.add(expanded.rows().length + " out");
                 }
                 firstRow += expander.rows();
             }
         }
-        assertEquals(List.of("0 out, 2 removed", "0 out, 1 removed", "1 out, 1 removed", "1 out, 0 removed"), batches);
+        assertEquals(List.of("0 out", "0 out", "1 out", "1 out"), batches);
     }
 
     /** A null element is a row of nulls, wherever it is in its list, and nothing warns. */
@@ -1400,7 +1400,13 @@ public class ListExpanderTests extends ListReadTestCase {
                     file,
                     blockFactory,
                     List.of(read),
-                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, batch -> failed[0] += batch.failedElements())
+                    expander -> drain(
+                        expander,
+                        maxEntries,
+                        r -> r != without,
+                        blockFactory,
+                        batch -> failed[0] += batch.rowsLosingElements()
+                    )
                 );
                 assertEquals("batches of " + maxEntries + " without " + without, expected, actual);
                 assertEquals(without == -1 ? 4 : 3, failed[0]);
@@ -1458,7 +1464,10 @@ public class ListExpanderTests extends ListReadTestCase {
             BytesInput.concat(BytesInput.fromInt((int) reps.size()), reps, BytesInput.fromInt((int) defs.size()), defs)
         );
         DataPage cut = new DataPageV1(bytes, 1, (int) bytes.size(), statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
-        Exception e = expectThrows(IllegalArgumentException.class, () -> expand(plan, name -> pages(cut), 1, 0, 64, blockFactory));
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan, name -> pages(cut), 1, 0, 64, row -> true, blockFactory)
+        );
         assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.ok] in file [" + FILE + "]"));
     }
 

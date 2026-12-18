@@ -136,6 +136,8 @@ final class RowExpansion implements RowEmitter {
         private Block[] heldRow;
         /** Whether the last row of the last batch that started one was dropped for an error. A row that goes on stays as it was. */
         private boolean lastRowFailed;
+        /** Whether that row is already an error of the read: it was dropped, or one of its elements was in a batch before. */
+        private boolean lastRowIsError;
 
         ExpandedRows(int rowGroupOrdinal, ListExpander expander) {
             this.rowGroupOrdinal = rowGroupOrdinal;
@@ -187,13 +189,14 @@ final class RowExpansion implements RowEmitter {
             }
         }
 
-        // An error is an element whose value cannot be converted, or an entry of a row that the read without the expansion
-        // counts as one, in this batch and in those the row goes on in. An entry of a row that only a filter rejected is none.
+        // The read counts rows of the file, as it does without an expansion: a batch that starts rows has read that many, and a
+        // row is one error when it is dropped or loses an element, however many elements and whichever batch they are in.
         @Override
         public Emitted emit(Block[] blocks, ReadRows rows) {
-            int failedEntries = rows.failed() == 0 ? 0 : entriesOfFailedRows(rows);
-            if (expander.continuesRow() == false) {
+            boolean continues = expander.continuesRow();
+            if (continues == false) {
                 lastRowFailed = rows.failed() > 0 && rows.failedRow().test(rows.read() - 1);
+                lastRowIsError = false;
             }
             try (ListExpander.Expanded expanded = readChildren(rows)) {
                 releaseHeldRow();
@@ -213,17 +216,12 @@ final class RowExpansion implements RowEmitter {
                         row.close();
                     }
                 }
-                int emitted = expanded.rows().length;
-                int errors = expanded.failedElements() + failedEntries;
-                return new Emitted(new Page(emitted, blocks), emitted + expanded.removedEntries() + expanded.failedElements(), errors);
-            }
-        }
-
-        private int entriesOfFailedRows(ReadRows rows) {
-            try {
-                return expander.entriesOfRows(rows.failedRow());
-            } catch (RuntimeException e) {
-                throw failure(e);
+                // A batch that continues a row has that row only, which may be an error already.
+                int errors = continues
+                    ? (lastRowIsError ? 0 : expanded.rowsLosingElements())
+                    : rows.failed() + expanded.rowsLosingElements();
+                lastRowIsError = (continues ? lastRowIsError : lastRowFailed) || expanded.lastRowLosesElements();
+                return new Emitted(new Page(expanded.rows().length, blocks), continues ? 0 : rows.read(), errors);
             }
         }
 

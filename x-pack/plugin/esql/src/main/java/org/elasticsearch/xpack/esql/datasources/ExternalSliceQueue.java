@@ -55,8 +55,10 @@ import java.util.function.Predicate;
  * On the live single-prefix paged path, for FIFO queues when {@code lowWater <= splitsPerPage}
  * (such as {@code LIMIT} with {@code lowWater = 0} or standard 1,000-file pages), the queue holds
  * {@code <= 3} pages (at most 2 planned pages plus 1 unplanned prefetch), bounding reservation to
- * {@code <= 2 * (pageFiles * 700 + Phase2Reservation(pageFiles)) + 1 * (pageFiles * 700)}. Warm-cache
- * single-prefix scans ({@code FileSplitProvider.openWarmPageOne} / {@code CachedListingPager}) also
+ * {@code <= 2 * (pageListedEntries * 700 + Phase2Reservation(pageKeptFiles)) + 1 * (pageListedEntries * 700)},
+ * where {@code pageListedEntries} counts raw listing entries (including retained partition/folder
+ * rejects reserved by {@code filterListingEntries}) and {@code pageKeptFiles} counts kept files
+ * passed to {@code Phase2Reservation}. Warm-cache single-prefix scans ({@code FileSplitProvider.openWarmPageOne} / {@code CachedListingPager}) also
  * retain the cached listing snapshot reservation until close. When {@code lowWater > splitsPerPage},
  * or when ranked/best-first polling retains partially-drained pages across refills, additional
  * planned pages can overlap until pending splits exceed {@code lowWater} or retained pages drain.

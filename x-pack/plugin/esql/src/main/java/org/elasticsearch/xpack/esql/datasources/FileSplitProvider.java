@@ -2050,10 +2050,12 @@ public class FileSplitProvider implements SplitProvider {
      * otherwise {@code min(MAX_PARALLEL_SPLIT_DISCOVERY = 16, blobStoreConcurrency) <= 16}. For
      * FIFO queues when {@code lowWater <= splitsPerPage}, this bounds coordinator + queue memory to
      * {@code <= C + 3} pages (up to 2 planned plus {@code C + 1} unplanned) and
-     * {@code slots * 700 + 2 * (pageFiles * 700 + Phase2Reservation(pageFiles)) + (C + 1) * (pageFiles * 700)}
-     * bytes; when {@code lowWater > splitsPerPage}, or when ranked/best-first polling retains
-     * partially-drained pages across refills, additional planned pages can overlap until pending
-     * splits exceed {@code lowWater} or retained pages drain.
+     * {@code slots * 700 + 2 * (pageListedEntries * 700 + Phase2Reservation(pageKeptFiles)) + (C + 1) * (pageListedEntries * 700)}
+     * bytes, where {@code pageListedEntries} includes retained partition/folder rejects reserved by
+     * {@code filterListingEntries} and {@code pageKeptFiles} is kept files passed to
+     * {@code Phase2Reservation}; when {@code lowWater > splitsPerPage}, or when ranked/best-first
+     * polling retains partially-drained pages across refills, additional planned pages can overlap
+     * until pending splits exceed {@code lowWater} or retained pages drain.
      */
     static final class SlotListingCoordinator implements Releasable {
         private static final int FILE_SLOT_BATCH_SIZE = 1000;

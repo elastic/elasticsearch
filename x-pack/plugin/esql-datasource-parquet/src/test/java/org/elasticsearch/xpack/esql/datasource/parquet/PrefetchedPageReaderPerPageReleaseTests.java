@@ -94,34 +94,48 @@ public class PrefetchedPageReaderPerPageReleaseTests extends ESTestCase {
         assertEquals(0L, breaker.getUsed());
     }
 
-    /** A kept page is released once: by itself when its turn comes, or with the rest when the reader is closed first. */
+    /**
+     * A kept page is released once: by itself when its turn comes, or with the rest when the reader is closed first. For
+     * each way a page is decompressed, and for pages that are not compressed, which charge nothing.
+     */
     public void testKeptPagesAreReleasedOnceAroundClose() throws IOException {
-        PagesFixture fixture = buildGzipV1Pages();
-        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
-        PrefetchedPageReader reader = new PrefetchedPageReader(
-            fixture.codecFactory.getDecompressor(fixture.codec),
-            breaker,
-            fixture.pages,
-            null,
-            (long) PAGE_PAYLOAD_BYTES * PAGES
-        );
-        try {
+        for (PagesFixture fixture : List.of(
+            buildZstdV2Pages(),
+            buildV1Pages(CompressionCodecName.GZIP),
+            buildV1Pages(CompressionCodecName.UNCOMPRESSED)
+        )) {
+            long page = fixture.codec == CompressionCodecName.UNCOMPRESSED ? 0 : PAGE_PAYLOAD_BYTES;
+            LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
+            PrefetchedPageReader reader = new PrefetchedPageReader(
+                fixture.codecFactory.getDecompressor(fixture.codec),
+                breaker,
+                fixture.pages,
+                null,
+                (long) PAGE_PAYLOAD_BYTES * PAGES
+            );
             try {
-                assertNotNull(reader.readPage());
-                assertNotNull(reader.readPageKeepingEarlier());
-                assertNotNull(reader.readPageKeepingEarlier());
-                assertEquals(3L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+                try {
+                    assertNotNull(reader.readPage());
+                    assertNotNull(reader.readPageKeepingEarlier());
+                    assertNotNull(reader.readPageKeepingEarlier());
+                    assertEquals(fixture.codec.name(), 3 * page, breaker.getUsed());
+                    reader.releaseEarliest();
+                    assertEquals(fixture.codec.name(), 2 * page, breaker.getUsed());
+                    reader.releaseEarliest();
+                    assertEquals(fixture.codec.name(), page, breaker.getUsed());
+                    assertNotNull(reader.readPageKeepingEarlier());
+                    assertEquals(fixture.codec.name(), 2 * page, breaker.getUsed());
+                } finally {
+                    reader.close();
+                }
+                assertEquals(fixture.codec.name(), 0L, breaker.getUsed());
+                // The close released the pages still kept, so their own release has nothing left to give back.
                 reader.releaseEarliest();
-                assertEquals(2L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+                reader.releaseEarliest();
+                assertEquals(fixture.codec.name(), 0L, breaker.getUsed());
             } finally {
-                reader.close();
+                fixture.codecFactory.release();
             }
-            // The close released the page still kept, so its own release has nothing left to give back.
-            reader.releaseEarliest();
-            reader.releaseEarliest();
-            assertEquals(0L, breaker.getUsed());
-        } finally {
-            fixture.codecFactory.release();
         }
     }
 
@@ -365,8 +379,12 @@ public class PrefetchedPageReaderPerPageReleaseTests extends ESTestCase {
     }
 
     private PagesFixture buildGzipV1Pages() throws IOException {
+        return buildV1Pages(CompressionCodecName.GZIP);
+    }
+
+    private PagesFixture buildV1Pages(CompressionCodecName codec) throws IOException {
         PlainCompressionCodecFactory codecFactory = new PlainCompressionCodecFactory();
-        BytesInputCompressor compressor = codecFactory.getCompressor(CompressionCodecName.GZIP);
+        BytesInputCompressor compressor = codecFactory.getCompressor(codec);
         List<PrefetchedPageReader.CompressedPage> pages = new ArrayList<>(PAGES);
         List<byte[]> payloads = new ArrayList<>(PAGES);
         for (int p = 0; p < PAGES; p++) {
@@ -384,7 +402,7 @@ public class PrefetchedPageReaderPerPageReleaseTests extends ESTestCase {
             );
             pages.add(new PrefetchedPageReader.CompressedPage(v1, -1L));
         }
-        return new PagesFixture(codecFactory, CompressionCodecName.GZIP, pages, payloads);
+        return new PagesFixture(codecFactory, codec, pages, payloads);
     }
 
     private static int[] filledSizes(int size) {

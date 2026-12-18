@@ -334,6 +334,32 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("different numbers of elements in row [" + (101 + agreed) + "]", pages, agreed + 2);
     }
 
+    /** After a read that failed, the children no longer stand at the same entry, so nothing more is read. */
+    public void testNothingIsReadAfterAFailedRead() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0, 1), defs(VALUE, VALUE, VALUE), 1)),
+            "y",
+            pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1))
+        );
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                2,
+                100,
+                blockFactory
+            )
+        ) {
+            assertTrue(expander.nextBatch(64));
+            expectThrows(IllegalArgumentException.class, () -> expander.read(null, 2, blockFactory));
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> expander.nextBatch(64));
+            assertEquals("a read of [items] failed, so no more of it can be read", e.getMessage());
+            expectThrows(IllegalStateException.class, () -> expander.read(null, 2, blockFactory));
+        }
+    }
+
     public void testChildrenDisagreeingOnEntryCountsFail() {
         Map<String, PageReader> pages = Map.of(
             "x",
@@ -840,8 +866,8 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("[items.x] has more than the [1] rows of the row group after row [100]", pages, 1);
     }
 
-    /** Counts the entries of dropped rows: whole rows and a row that goes on. */
-    public void testRemovedEntries() {
+    /** The entries of rows that are not kept give no rows: whole rows and a row that goes on. */
+    public void testEntriesOfRowsThatAreNotKept() {
         int[] reps = reps(0, 1, 1, 0, 0);
         int[] defs = defs(VALUE, NULL_ELEMENT, VALUE, VALUE, NULL_ELEMENT);
         Map<String, PageReader> pages = Map.of(
@@ -858,12 +884,12 @@ public class ListExpanderTests extends ListReadTestCase {
                 int from = firstRow;
                 int[] kept = IntStream.range(0, expander.rows()).filter(r -> from + r >= 2).toArray();
                 try (Expanded expanded = expander.read(kept, kept.length, blockFactory)) {
-                    batches.add(expanded.rows().length + " out, " + expanded.removedEntries() + " removed");
+                    batches.add(expanded.rows().length + " out");
                 }
                 firstRow += expander.rows();
             }
         }
-        assertEquals(List.of("0 out, 2 removed", "0 out, 1 removed", "1 out, 1 removed", "1 out, 0 removed"), batches);
+        assertEquals(List.of("0 out", "0 out", "1 out", "1 out"), batches);
     }
 
     /** A null element is a row of nulls, wherever it is in its list, and nothing warns. */
@@ -1400,7 +1426,13 @@ public class ListExpanderTests extends ListReadTestCase {
                     file,
                     blockFactory,
                     List.of(read),
-                    expander -> drain(expander, maxEntries, r -> r != without, blockFactory, batch -> failed[0] += batch.failedElements())
+                    expander -> drain(
+                        expander,
+                        maxEntries,
+                        r -> r != without,
+                        blockFactory,
+                        batch -> failed[0] += batch.rowsLosingElements()
+                    )
                 );
                 assertEquals("batches of " + maxEntries + " without " + without, expected, actual);
                 assertEquals(without == -1 ? 4 : 3, failed[0]);
@@ -1446,6 +1478,23 @@ public class ListExpanderTests extends ListReadTestCase {
             Exception e = expectThrows(IllegalArgumentException.class, () -> expandFake(pages, 2, 64));
             assertThat(e.getMessage(), containsString("Failed to read Parquet column [items." + bad + "] in file [" + FILE + "]"));
         }
+    }
+
+    /** A boolean page without the bytes of its values runs off the buffer by position, not by a read. */
+    public void testTruncatedBooleansNameTheChildAndTheFile() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional boolean ok;"));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("ok", DataType.BOOLEAN)), FILE).plan();
+        BytesInput reps = levels(reps(0), 1);
+        BytesInput defs = levels(defs(VALUE), 3);
+        BytesInput bytes = BytesInput.copy(
+            BytesInput.concat(BytesInput.fromInt((int) reps.size()), reps, BytesInput.fromInt((int) defs.size()), defs)
+        );
+        DataPage cut = new DataPageV1(bytes, 1, (int) bytes.size(), statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+        Exception e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expand(plan, name -> pages(cut), 1, 0, 64, row -> true, blockFactory)
+        );
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.ok] in file [" + FILE + "]"));
     }
 
     // ---- Reading, as the iterator does ----

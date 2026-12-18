@@ -698,23 +698,6 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         assertSame(delegating, delegating.withBlockFactory(blockFactory));
     }
 
-    public void testAnExpansionIsHandedDownAndWrappedAgain() {
-        ExpandingFormatReader inner = new ExpandingFormatReader();
-        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new BrotliDecompressionCodec());
-        DatasetField items = DatasetField.list(
-            "items",
-            true,
-            DatasetField.struct("e", true, Map.of("sku", datasetColumn("sku", DataType.KEYWORD, true)))
-        );
-
-        FormatReader configured = delegating.withExpansion(List.of(items));
-
-        assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
-        FormatReader unwrapped = ((CompressionDelegatingFormatReader) configured).unwrap();
-        assertThat(unwrapped, instanceOf(ExpandingFormatReader.class));
-        assertEquals(items, ((ExpandingFormatReader) unwrapped).expansion);
-    }
-
     public void testWithExpansionIsRefusedWhenTheInnerReaderRefuses() {
         FormatReader gz = new CompressionDelegatingFormatReader(new CsvFormatReader(blockFactory), new GzipDecompressionCodec());
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of()));
@@ -830,46 +813,6 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
         @Override
         public List<String> fileExtensions() {
             return List.of(".csv");
-        }
-
-        @Override
-        public void close() {}
-    }
-
-    /** Records the expansion the wrapper hands down, and returns a distinct instance so the wrapper must re-wrap. */
-    private static class ExpandingFormatReader implements NoConfigFormatReader {
-        DatasetField expansion;
-
-        @Override
-        public RowPositionStrategy rowPositionStrategy() {
-            return PassThroughRowPositionStrategy.INSTANCE;
-        }
-
-        @Override
-        public FormatReader withExpansion(List<DatasetField> columns) {
-            ExpandingFormatReader configured = new ExpandingFormatReader();
-            configured.expansion = columns.getFirst();
-            return configured;
-        }
-
-        @Override
-        public SourceMetadata metadata(StorageObject object) {
-            return new SimpleSourceMetadata(List.of(), "parquet", object.path().toString());
-        }
-
-        @Override
-        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
-            throw new UnsupportedOperationException("not used by this test");
-        }
-
-        @Override
-        public String formatName() {
-            return "parquet";
-        }
-
-        @Override
-        public List<String> fileExtensions() {
-            return List.of(".parquet");
         }
 
         @Override

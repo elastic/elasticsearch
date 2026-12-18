@@ -350,17 +350,27 @@ final class DefinitionLevelDecoder {
         }
     }
 
+    private static boolean ascending(int[] thresholds) {
+        for (int t = 1; t < thresholds.length; t++) {
+            if (thresholds[t] <= thresholds[t - 1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * Decodes the next {@code count} levels and sets, in {@code below[i]}, the positions whose level is below
      * {@code thresholds[i]}. A level above the maximum fails the read: only a damaged file has one. Not to be mixed with
      * {@link #readBatch} and {@link #skip} on the same page.
      *
-     * @param thresholds each from 1 to the maximum level
+     * @param thresholds each from 1 to the maximum level, ascending
      */
     void readBelow(int count, int[] thresholds, WordMask[] below) {
         if (nonNullable) {
             return;
         }
+        assert ascending(thresholds) : "a level is compared with the highest threshold first";
         int produced = 0;
         while (produced < count) {
             if (rleMode) {
@@ -370,10 +380,8 @@ final class DefinitionLevelDecoder {
                 }
                 int take = Math.min(rleLeft, count - produced);
                 checkLevel(rleValue);
-                for (int t = 0; t < thresholds.length; t++) {
-                    if (rleValue < thresholds[t]) {
-                        below[t].setRange(produced, produced + take);
-                    }
+                for (int t = thresholds.length - 1; t >= 0 && rleValue < thresholds[t]; t--) {
+                    below[t].setRange(produced, produced + take);
                 }
                 produced += take;
                 rleLeft -= take;
@@ -389,10 +397,8 @@ final class DefinitionLevelDecoder {
                     }
                     int level = groupValues[groupNext++];
                     checkLevel(level);
-                    for (int t = 0; t < thresholds.length; t++) {
-                        if (level < thresholds[t]) {
-                            below[t].set(produced);
-                        }
+                    for (int t = thresholds.length - 1; t >= 0 && level < thresholds[t]; t--) {
+                        below[t].set(produced);
                     }
                 }
                 packedRemaining -= take;

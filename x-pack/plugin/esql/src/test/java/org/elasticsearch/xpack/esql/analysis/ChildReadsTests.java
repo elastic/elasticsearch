@@ -62,6 +62,7 @@ import static org.hamcrest.Matchers.not;
  */
 public class ChildReadsTests extends ESTestCase {
 
+    private static final List<String> UNMAPPED_MODES = List.of("nullify", "load", "load_all");
     private static final List<String> MODES = List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ");
 
     /** The queries have no {@code LIMIT}, and the warning about the default one is not what these tests are about. */
@@ -175,11 +176,67 @@ public class ChildReadsTests extends ESTestCase {
             "FROM flat | EVAL x = nope, h = attrs.host",
             allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
         );
-        // Nor does a field of the name of the map that does not resolve: it hides nothing, as for a column of the input
+    }
+
+    /**
+     * A field of an {@code EVAL} that is not resolved yet is in the scope of the fields after it all the same, under its name: it
+     * hides the map of that name, and it is the column of that name.
+     * <ol>
+     * <li>{@code attrs = nope} does not resolve at first, and {@code attrs.host} waits: what is under {@code attrs} is not known.</li>
+     * <li>{@code nope} is nullified or loaded, so {@code attrs} is a column that is no map.</li>
+     * <li>{@code attrs.host} is under no map and no column: it is unmapped.</li>
+     * </ol>
+     */
+    public void testAnEvalFieldThatIsNotResolvedYetHidesTheMap() {
+        for (String mode : UNMAPPED_MODES) {
+            String set = "SET unmapped_fields=\"" + mode + "\"; ";
+            LogicalPlan plan = flat().statement(set + "FROM flat | EVAL attrs = nope, h = attrs.host | KEEP h");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, relationFields(plan, "flat"), hasItem("attrs.host"));
+
+            // The field has the very name: a column comes first
+            plan = flat().statement(set + "FROM flat | EVAL attrs.host = nope, h = attrs.host | KEEP h");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, relationFields(plan, "flat"), not(hasItem("attrs.host")));
+
+            // A more specific map that is in scope still answers
+            plan = flat().statement(set + "FROM flat | EVAL a.b = attrs, a = nope, h = a.b.host | KEEP h");
+            assertThat(mode, mapOf(singleRead(plan)).name(), equalTo("a.b"));
+        }
         flat().error(
             "FROM flat | EVAL attrs = nope, h = attrs.host",
-            allOf(containsString("Unknown column [nope]"), not(containsString("Unknown column [attrs.host]")))
+            allOf(containsString("Unknown column [nope]"), containsString("Unknown column [attrs.host]"))
         );
+    }
+
+    /**
+     * A name is resolved where it is written. Once its map is gone the same name is unmapped, and the earlier use still reads the
+     * map, although the unmapped name is a field of the index then.
+     */
+    public void testANameIsAChildOnlyWhereItsMapIsInScope() {
+        for (String mode : UNMAPPED_MODES) {
+            LogicalPlan plan = flat().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME attrs AS a | EVAL h = a.host | DROP a | EVAL g = a.host"
+            );
+            assertThat(mode, mapOf(singleRead(plan)).name(), equalTo("a"));
+            assertThat(mode, relationFields(plan, "flat"), hasItem("a.host"));
+        }
+    }
+
+    /**
+     * A renaming of a name that an earlier renaming made out of an unmapped one.
+     */
+    public void testRenamingAnUnmappedNameTwice() {
+        for (String mode : UNMAPPED_MODES) {
+            String set = "SET unmapped_fields=\"" + mode + "\"; ";
+            LogicalPlan plan = flat().statement(set + "FROM flat | RENAME missing AS b, b AS c, c AS d | KEEP d");
+            assertThat(mode, Expressions.names(plan.output()), contains("d"));
+            assertThat(mode, relationFields(plan, "flat"), hasItem("missing"));
+            // [c] is no map, so [c.host] is unmapped
+            plan = flat().statement(set + "FROM flat | RENAME missing AS b, b AS c, c.host AS d | KEEP d");
+            assertThat(mode, reads(plan), empty());
+            assertThat(mode, relationFields(plan, "flat"), hasItem("c.host"));
+        }
     }
 
     public void testStatsNamesAGroupingByItsText() {

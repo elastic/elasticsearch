@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.datasources.PhysicalNames;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport.Pushability;
@@ -88,8 +89,9 @@ public class PushNestedAnyToExternalSource extends PhysicalOptimizerRules.Parame
      * instead, and nothing above the scan would apply the predicate there.
      */
     private static boolean isOverAFileList(ExternalSourceExec scan, DatasetNestedPredicate predicate) {
+        String nameInFile = PhysicalNames.translate(predicate.path(), scan.declaredReadSpec().renames());
         return scan.isBelowExpandedColumns(predicate.path()) == false
-            && scan.expandedColumns().stream().noneMatch(column -> column.name().equals(predicate.path()));
+            && scan.expandedColumns().stream().noneMatch(column -> column.name().equals(nameInFile));
     }
 
     @Nullable

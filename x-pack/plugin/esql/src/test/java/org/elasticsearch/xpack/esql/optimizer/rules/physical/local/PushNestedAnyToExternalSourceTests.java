@@ -216,6 +216,28 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
     }
 
+    public void testPredicateOverTheExpandedColumnStaysInTheFilterWhenTheColumnIsRenamed() {
+        Attribute purchasesQty = new FieldAttribute(
+            SRC,
+            "purchases.qty",
+            new EsField("purchases.qty", DataType.LONG, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        ExternalSourceExec renamed = externalSource().withAttributes(List.of(purchasesQty))
+            .withDeclaredReadSpec(DeclaredReadSpec.of(Map.of("purchases", "items", "purchases.qty", "items.qty")))
+            .withExpandedColumns(List.of(itemsWithQty(DataType.LONG)));
+        DatasetNestedPredicate purchases = DatasetNestedPredicates.of(
+            SRC,
+            "purchases",
+            new Equals(SRC, QTY, new Literal(SRC, 1L, DataType.LONG)),
+            List.of(QTY),
+            List.of("qty"),
+            EsqlTestUtils.TEST_CFG
+        );
+        FilterExec filter = new FilterExec(SRC, renamed, purchases);
+
+        assertThat(applyRule(filter, registry(Pushability.YES)), sameInstance(filter));
+    }
+
     public void testPredicateOverAnotherListMovesBesideAnExpandedColumn() {
         DatasetNestedPredicate tags = tagsPredicate();
 

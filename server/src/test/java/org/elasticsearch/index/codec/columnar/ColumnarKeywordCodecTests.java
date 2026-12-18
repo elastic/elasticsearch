@@ -407,13 +407,13 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
                 settings.put("index.sort.field", "kw").put("index.sort.order", descending ? "desc" : "asc");
             }
             // An indexed field gets neither filters nor the bounds of its chunks, which is what this test leaves out.
-            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping("""
+            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping(Strings.format("""
                 {
                   "properties": {
                     "@timestamp": { "type": "date" },
                     "kw": { "type": "keyword", "index": %s, "doc_values": { "multi_value": false } }
                   }
-                }""".formatted(secondary)).get();
+                }""", secondary)).get();
 
             final List<Integer> order = new ArrayList<>();
             for (int i = 0; i < numDocs; i++) {

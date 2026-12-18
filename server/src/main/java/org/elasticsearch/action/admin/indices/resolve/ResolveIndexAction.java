@@ -67,7 +67,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -91,6 +90,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
 
     private static final TransportVersion RESOLVE_INDEX_MODE_ADDED = TransportVersion.fromName("resolve_index_mode_added");
     private static final TransportVersion RESOLVE_INDEX_MODE_FILTER = TransportVersion.fromName("resolve_index_mode_filter");
+    private static final TransportVersion RESOLVE_INDEX_SKIPPED_CLUSTERS = TransportVersion.fromName("resolve_index_skipped_clusters");
 
     private ResolveIndexAction() {
         super(NAME);
@@ -515,27 +515,31 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
         static final ParseField INDICES_FIELD = new ParseField("indices");
         static final ParseField ALIASES_FIELD = new ParseField("aliases");
         static final ParseField DATA_STREAMS_FIELD = new ParseField("data_streams");
+        static final ParseField SKIPPED_CLUSTERS_FIELD = new ParseField("skipped_clusters");
 
         private final List<ResolvedIndex> indices;
         private final List<ResolvedAlias> aliases;
         private final List<ResolvedDataStream> dataStreams;
         @Nullable
         private final ResolvedIndexExpressions resolvedIndexExpressions;
+        private final List<String> skippedClusters;
 
         public Response(List<ResolvedIndex> indices, List<ResolvedAlias> aliases, List<ResolvedDataStream> dataStreams) {
-            this(indices, aliases, dataStreams, null);
+            this(indices, aliases, dataStreams, null, List.of());
         }
 
         public Response(
             List<ResolvedIndex> indices,
             List<ResolvedAlias> aliases,
             List<ResolvedDataStream> dataStreams,
-            ResolvedIndexExpressions resolvedIndexExpressions
+            ResolvedIndexExpressions resolvedIndexExpressions,
+            List<String> skippedClusters
         ) {
             this.indices = indices;
             this.aliases = aliases;
             this.dataStreams = dataStreams;
             this.resolvedIndexExpressions = resolvedIndexExpressions;
+            this.skippedClusters = skippedClusters;
         }
 
         public Response(StreamInput in) throws IOException {
@@ -547,6 +551,9 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             } else {
                 this.resolvedIndexExpressions = null;
             }
+            this.skippedClusters = in.getTransportVersion().supports(RESOLVE_INDEX_SKIPPED_CLUSTERS)
+                ? in.readStringCollectionAsList()
+                : List.of();
         }
 
         public List<ResolvedIndex> getIndices() {
@@ -561,6 +568,13 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             return dataStreams;
         }
 
+        /**
+         * Remote clusters that were left out of the results because they cannot filter by index mode.
+         */
+        public List<String> getSkippedClusters() {
+            return skippedClusters;
+        }
+
         @Override
         public void writeTo(StreamOutput out) throws IOException {
             out.writeCollection(indices);
@@ -568,6 +582,9 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             out.writeCollection(dataStreams);
             if (out.getTransportVersion().supports(ResolvedIndexExpressions.RESOLVED_INDEX_EXPRESSIONS)) {
                 out.writeOptionalWriteable(resolvedIndexExpressions);
+            }
+            if (out.getTransportVersion().supports(RESOLVE_INDEX_SKIPPED_CLUSTERS)) {
+                out.writeStringCollection(skippedClusters);
             }
         }
 
@@ -577,6 +594,9 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             builder.xContentList(INDICES_FIELD.getPreferredName(), indices);
             builder.xContentList(ALIASES_FIELD.getPreferredName(), aliases);
             builder.xContentList(DATA_STREAMS_FIELD.getPreferredName(), dataStreams);
+            if (skippedClusters.isEmpty() == false) {
+                builder.stringListField(SKIPPED_CLUSTERS_FIELD.getPreferredName(), skippedClusters);
+            }
             builder.endObject();
             return builder;
         }
@@ -586,12 +606,15 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Response response = (Response) o;
-            return indices.equals(response.indices) && aliases.equals(response.aliases) && dataStreams.equals(response.dataStreams);
+            return indices.equals(response.indices)
+                && aliases.equals(response.aliases)
+                && dataStreams.equals(response.dataStreams)
+                && skippedClusters.equals(response.skippedClusters);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(indices, aliases, dataStreams);
+            return Objects.hash(indices, aliases, dataStreams, skippedClusters);
         }
 
         @Nullable
@@ -667,7 +690,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                 final CountDown completionCounter = new CountDown(remoteRequests);
                 final SortedMap<String, Response> remoteResponses = Collections.synchronizedSortedMap(new TreeMap<>());
                 final Map<String, Exception> remoteExceptions = Collections.synchronizedMap(new HashMap<>());
-                final Set<String> clustersWithoutModeFilter = ConcurrentCollections.newConcurrentSet();
+                final Set<String> skippedClusters = ConcurrentCollections.newConcurrentSet();
                 final Runnable terminalHandler = () -> {
                     if (completionCounter.countDown()) {
                         if (resolveCrossProject) {
@@ -683,16 +706,8 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                                 return;
                             }
                         }
-                        mergeResults(
-                            remoteResponses,
-                            indices,
-                            aliases,
-                            dataStreams,
-                            request.indexModes,
-                            clustersWithoutModeFilter,
-                            originalIndicesOptions.expandWildcardsHidden()
-                        );
-                        listener.onResponse(new Response(indices, aliases, dataStreams));
+                        mergeResults(remoteResponses, indices, aliases, dataStreams);
+                        listener.onResponse(new Response(indices, aliases, dataStreams, null, skippedClusters.stream().sorted().toList()));
                     }
                 };
 
@@ -705,6 +720,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                         searchCoordinationExecutor,
                         RemoteClusterService.DisconnectedStrategy.RECONNECT_UNLESS_SKIP_UNAVAILABLE
                     );
+                    Request remoteRequest = new Request(originalIndices.indices(), originalIndices.indicesOptions(), request.indexModes);
                     final ActionListener<Response> remoteListener = ActionListener.wrap(response -> {
                         remoteResponses.put(clusterAlias, response);
                         terminalHandler.run();
@@ -713,39 +729,15 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                         remoteExceptions.put(clusterAlias, failure);
                         terminalHandler.run();
                     });
-                    if (request.indexModes.isEmpty()) {
-                        remoteClusterClient.execute(
-                            ResolveIndexAction.REMOTE_TYPE,
-                            new Request(originalIndices.indices(), originalIndices.indicesOptions()),
-                            remoteListener
-                        );
-                        continue;
-                    }
-                    remoteClusterService.maybeEnsureConnectedAndGetConnection(
-                        clusterAlias,
-                        true,
-                        remoteListener.delegateFailureAndWrap((l, connection) -> {
-                            final boolean remoteFilters = connection.getTransportVersion().supports(RESOLVE_INDEX_MODE_FILTER);
-                            final IndicesOptions remoteOptions;
-                            if (remoteFilters) {
-                                remoteOptions = originalIndices.indicesOptions();
-                            } else {
-                                // an old remote cannot filter by mode, and its backing indices are hidden, so we need to see them
-                                clustersWithoutModeFilter.add(clusterAlias);
-                                remoteOptions = IndicesOptions.builder(originalIndices.indicesOptions())
-                                    .wildcardOptions(
-                                        IndicesOptions.WildcardOptions.builder(originalIndices.indicesOptions().wildcardOptions())
-                                            .includeHidden(true)
-                                    )
-                                    .build();
-                            }
-                            remoteClusterClient.execute(
-                                ResolveIndexAction.REMOTE_TYPE,
-                                new Request(originalIndices.indices(), remoteOptions, remoteFilters ? request.indexModes : null),
-                                l
-                            );
-                        })
-                    );
+                    remoteClusterClient.getConnection(remoteRequest, remoteListener.delegateFailureAndWrap((l, connection) -> {
+                        if (request.indexModes.isEmpty() == false
+                            && connection.getTransportVersion().supports(RESOLVE_INDEX_MODE_FILTER) == false) {
+                            skippedClusters.add(clusterAlias);
+                            terminalHandler.run();
+                            return;
+                        }
+                        remoteClusterClient.execute(connection, ResolveIndexAction.REMOTE_TYPE, remoteRequest, l);
+                    }));
                 }
             } else {
                 if (resolveCrossProject) {
@@ -763,7 +755,7 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
                         return;
                     }
                 }
-                listener.onResponse(new Response(indices, aliases, dataStreams, localResolvedIndexExpressions));
+                listener.onResponse(new Response(indices, aliases, dataStreams, localResolvedIndexExpressions, List.of()));
             }
         }
 
@@ -865,73 +857,26 @@ public class ResolveIndexAction extends ActionType<ResolveIndexAction.Response> 
 
         /**
          * Merge the results from remote clusters into the local results lists.
-         * Remote clusters that support index mode filtering have already filtered their aliases and
-         * data streams. For the others (listed in clustersWithoutModeFilter) we filter here, using
-         * the hidden backing indices we asked them to return, and then remove the hidden indices
-         * again unless the caller asked for them.
+         * Any index mode filtering has already been applied by the remote clusters.
          */
-        static void mergeResults(
+        private static void mergeResults(
             Map<String, Response> remoteResponses,
             List<ResolvedIndex> indices,
             List<ResolvedAlias> aliases,
-            List<ResolvedDataStream> dataStreams,
-            Set<IndexMode> indexModes,
-            Set<String> clustersWithoutModeFilter,
-            boolean includeHidden
+            List<ResolvedDataStream> dataStreams
         ) {
             assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.SEARCH_COORDINATION);
             for (Map.Entry<String, Response> responseEntry : remoteResponses.entrySet()) {
-                Set<String> localIndexNames = new HashSet<>();
                 String clusterAlias = responseEntry.getKey();
                 Response response = responseEntry.getValue();
-                final boolean remoteFiltered = indexModes.isEmpty() || clustersWithoutModeFilter.contains(clusterAlias) == false;
-                final boolean dropHidden = remoteFiltered == false && includeHidden == false;
                 for (ResolvedIndex index : response.indices) {
-                    // We want to filter by mode here because the linked cluster might be too old to be able to filter
-                    if (indexModes.isEmpty() == false && indexModes.contains(index.getMode()) == false) {
-                        continue;
-                    }
-                    localIndexNames.add(index.getName());
-                    if (dropHidden && Arrays.asList(index.getAttributes()).contains(Attribute.HIDDEN.name().toLowerCase(Locale.ROOT))) {
-                        continue;
-                    }
                     indices.add(index.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, index.getName())));
                 }
                 for (ResolvedAlias alias : response.aliases) {
-                    if (remoteFiltered == false) {
-                        // We filter out indices that are not included in the main index list after index mode filtering
-                        String[] filteredIndices = Arrays.stream(alias.getIndices())
-                            .filter(localIndexNames::contains)
-                            .toArray(String[]::new);
-                        if (filteredIndices.length == 0) {
-                            // If this alias points to no indices after filtering, we skip it
-                            continue;
-                        }
-                        alias = new ResolvedAlias(RemoteClusterAware.buildRemoteIndexName(clusterAlias, alias.getName()), filteredIndices);
-                    } else {
-                        alias = alias.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, alias.getName()));
-                    }
-                    aliases.add(alias);
+                    aliases.add(alias.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, alias.getName())));
                 }
                 for (ResolvedDataStream dataStream : response.dataStreams) {
-                    if (remoteFiltered == false) {
-                        // We filter out indices that are not included in the main index list after index mode filtering
-                        String[] filteredBackingIndices = Arrays.stream(dataStream.getBackingIndices())
-                            .filter(localIndexNames::contains)
-                            .toArray(String[]::new);
-                        if (filteredBackingIndices.length == 0) {
-                            // If this data stream points to no backing indices after filtering, we skip it
-                            continue;
-                        }
-                        dataStream = new ResolvedDataStream(
-                            RemoteClusterAware.buildRemoteIndexName(clusterAlias, dataStream.getName()),
-                            filteredBackingIndices,
-                            dataStream.getTimestampField()
-                        );
-                    } else {
-                        dataStream = dataStream.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, dataStream.getName()));
-                    }
-                    dataStreams.add(dataStream);
+                    dataStreams.add(dataStream.copy(RemoteClusterAware.buildRemoteIndexName(clusterAlias, dataStream.getName())));
                 }
             }
         }

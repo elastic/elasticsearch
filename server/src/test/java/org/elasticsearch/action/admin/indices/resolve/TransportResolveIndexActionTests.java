@@ -14,12 +14,14 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.ActionTestUtils;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlock;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.block.ClusterBlocks;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -35,21 +37,21 @@ import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteClusterConnectionTests;
 import org.elasticsearch.transport.TransportService;
 import org.junit.After;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.test.ClusterServiceUtils.createClusterService;
 import static org.elasticsearch.test.ClusterServiceUtils.setState;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -157,72 +159,62 @@ public class TransportResolveIndexActionTests extends ESTestCase {
         }
     }
 
-    private record Merged(
-        List<ResolveIndexAction.ResolvedIndex> indices,
-        List<ResolveIndexAction.ResolvedAlias> aliases,
-        List<ResolveIndexAction.ResolvedDataStream> dataStreams
-    ) {}
-
-    private Merged merge(ResolveIndexAction.Response remote, Set<String> clustersWithoutModeFilter, boolean includeHidden)
-        throws Exception {
-        var merged = new Merged(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
-        PlainActionFuture<Void> done = new PlainActionFuture<>();
-        threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION).execute(() -> {
-            try {
-                ResolveIndexAction.TransportAction.mergeResults(
-                    Map.of("remote", remote),
-                    merged.indices(),
-                    merged.aliases(),
-                    merged.dataStreams(),
-                    EnumSet.of(IndexMode.TIME_SERIES),
-                    clustersWithoutModeFilter,
-                    includeHidden
+    public void testModeFilterSkipsRemoteWithoutModeFilterSupport() throws Exception {
+        TransportVersion modeFilterVersion = TransportVersion.fromName("resolve_index_mode_filter");
+        TransportVersion oldRemoteVersion = randomValueOtherThanMany(
+            version -> version.supports(modeFilterVersion),
+            TransportVersionUtils::randomCompatibleVersion
+        );
+        List<DiscoveryNode> knownNodes = new CopyOnWriteArrayList<>();
+        ClusterService clusterService = createClusterService(threadPool);
+        try (
+            MockTransportService remote = RemoteClusterConnectionTests.startTransport(
+                "old_remote_node",
+                knownNodes,
+                VersionInformation.CURRENT,
+                oldRemoteVersion,
+                threadPool
+            )
+        ) {
+            knownNodes.add(remote.getLocalNode());
+            Settings settings = Settings.builder()
+                .put("cluster.remote.old_remote.seeds", remote.getLocalNode().getAddress().toString())
+                .build();
+            try (
+                MockTransportService local = MockTransportService.createNewService(
+                    settings,
+                    VersionInformation.CURRENT,
+                    TransportVersion.current(),
+                    threadPool,
+                    null
+                )
+            ) {
+                local.start();
+                local.acceptIncomingRequests();
+                ActionFilters actionFilters = mock(ActionFilters.class);
+                when(actionFilters.filters()).thenReturn(new ActionFilter[0]);
+                ResolveIndexAction.TransportAction action = new ResolveIndexAction.TransportAction(
+                    local,
+                    clusterService,
+                    actionFilters,
+                    TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+                    null,
+                    CrossProjectModeDecider.NOOP
                 );
-                done.onResponse(null);
-            } catch (Exception e) {
-                done.onFailure(e);
+                var request = new ResolveIndexAction.Request(
+                    new String[] { "old_remote:metrics-*" },
+                    IndicesOptions.lenientExpandOpen(),
+                    EnumSet.of(IndexMode.TIME_SERIES)
+                );
+                PlainActionFuture<ResolveIndexAction.Response> future = new PlainActionFuture<>();
+                ActionTestUtils.execute(action, null, request, future);
+                var response = future.get(10, TimeUnit.SECONDS);
+                assertEquals(List.of("old_remote"), response.getSkippedClusters());
+                assertThat(response.getDataStreams(), empty());
+                assertThat(response.getIndices(), empty());
             }
-        });
-        done.get(10, TimeUnit.SECONDS);
-        return merged;
-    }
-
-    private static ResolveIndexAction.ResolvedIndex hiddenBackingIndex(String name, String dataStream, IndexMode mode) {
-        return new ResolveIndexAction.ResolvedIndex(name, new String[0], new String[] { "hidden", "open" }, dataStream, mode);
-    }
-
-    public void testRemoteDataStreamKeptWhenRemoteFiltered() throws Exception {
-        // a remote that filters by mode returns the data stream without its hidden backing indices
-        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { ".ds-metrics-1-000001" }, "@timestamp");
-        var merged = merge(new ResolveIndexAction.Response(List.of(), List.of(), List.of(dataStream)), Set.of(), false);
-        assertEquals(1, merged.dataStreams().size());
-        assertEquals("remote:metrics-1", merged.dataStreams().get(0).getName());
-    }
-
-    public void testLegacyRemoteHiddenBackingIndicesDropped() throws Exception {
-        var backingIndex = hiddenBackingIndex(".ds-metrics-1-000001", "metrics-1", IndexMode.TIME_SERIES);
-        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { backingIndex.getName() }, "@timestamp");
-        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
-        var merged = merge(response, Set.of("remote"), false);
-        assertEquals(1, merged.dataStreams().size());
-        assertEquals("remote:metrics-1", merged.dataStreams().get(0).getName());
-        assertEquals(0, merged.indices().size());
-    }
-
-    public void testLegacyRemoteHiddenBackingIndicesKeptWhenRequested() throws Exception {
-        var backingIndex = hiddenBackingIndex(".ds-metrics-1-000001", "metrics-1", IndexMode.TIME_SERIES);
-        var dataStream = new ResolveIndexAction.ResolvedDataStream("metrics-1", new String[] { backingIndex.getName() }, "@timestamp");
-        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
-        var merged = merge(response, Set.of("remote"), true);
-        assertEquals(1, merged.dataStreams().size());
-        assertEquals(1, merged.indices().size());
-    }
-
-    public void testLegacyRemoteDataStreamWithOtherModeDropped() throws Exception {
-        var backingIndex = hiddenBackingIndex(".ds-logs-1-000001", "logs-1", IndexMode.STANDARD);
-        var dataStream = new ResolveIndexAction.ResolvedDataStream("logs-1", new String[] { backingIndex.getName() }, "@timestamp");
-        var response = new ResolveIndexAction.Response(List.of(backingIndex), List.of(), List.of(dataStream));
-        var merged = merge(response, Set.of("remote"), false);
-        assertEquals(0, merged.dataStreams().size());
+        } finally {
+            clusterService.close();
+        }
     }
 }

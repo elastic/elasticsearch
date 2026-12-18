@@ -413,8 +413,8 @@ final class DefinitionLevelDecoder {
     }
 
     private void loadPackedGroup() {
-        // bitWidth is always >= 1 here: init short-circuits to nonNullable=true when maxDefLevel<=0,
-        // and unpackInto / skipPackedNulls use a bitWidth==1 fast path that never enters this method.
+        // bitWidth is always >= 1 here: init short-circuits to nonNullable=true when maxDefLevel<=0. unpackInto and
+        // skipPackedNulls have a bitWidth==1 fast path that does not enter this method; readBelow enters it at any width.
         unpack8Values(packedBytes, packedByteOffset, groupValues, bitWidth);
         packedByteOffset += bitWidth;
         groupNext = 0;
@@ -466,8 +466,7 @@ final class DefinitionLevelDecoder {
 
     /**
      * Unpacks 8 def-level values from the bit-packed stream. Called only from
-     * {@link #loadPackedGroup}, which is itself only reachable for {@code bitWidth >= 2}
-     * (the {@code bitWidth == 1} fast path bypasses {@code groupValues[]} entirely).
+     * {@link #loadPackedGroup}, at any {@code bitWidth} from 1 on.
      */
     private static void unpack8Values(byte[] packed, int byteOffset, int[] out, int bitWidth) {
         switch (bitWidth) {

@@ -50,13 +50,14 @@ import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FilteredExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.AbstractConvertFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedChildSearchVerifier;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -302,7 +303,7 @@ public abstract class FullTextFunction extends Function
             });
             // The body of a NESTED_ANY searches the child documents of the parents it reads, wherever it is.
             plan.forEachExpression(
-                NestedPredicate.class,
+                AbstractNestedPredicate.class,
                 predicate -> predicate.body().forEachDown(FullTextFunction.class, scoredFTFs::add)
             );
             failFullTextFunctionsOutside(plan, failures, scoredFTFs);
@@ -345,7 +346,7 @@ public abstract class FullTextFunction extends Function
         }
         // A NESTED_ANY body searches the child documents of each row the predicate reads, so where a search of the index may
         // run, and what may wrap it, only constrains the searches outside it.
-        Expression outsideNestedAny = condition.transformDown(NestedPredicate.class, predicate -> Literal.TRUE);
+        Expression outsideNestedAny = condition.transformDown(AbstractNestedPredicate.class, predicate -> Literal.TRUE);
         // If the full text functions are used in WHERE command, defer the check to full text function's children commands to
         // post optimization plan verification, after the candidate predicates are pushed down into subqueries,
         // as the predicate can be pushed down into subqueries.
@@ -382,7 +383,10 @@ public abstract class FullTextFunction extends Function
                 FullTextFunction.class,
                 lp -> readsLuceneDocuments(lp, inlineStatsAggregates)
                     && (lp instanceof MvExpand == false)
-                    && (lp instanceof Highlight == false),
+                    && (lp instanceof Highlight == false)
+                    // A filter right above CHANGE_POINT must name it. The TopN of its surrogate plan below it would be reported as
+                    // SORT and LIMIT, which the user did not write.
+                    && (lp instanceof ChangePoint == false),
                 m -> "[" + m.functionName() + "] " + m.functionType(),
                 failures
             );
@@ -1025,7 +1029,7 @@ public abstract class FullTextFunction extends Function
      * {@code NESTED_ANY} add nothing.
      */
     public static boolean containsScoringSearch(Expression expression) {
-        if (expression instanceof NestedPredicate) {
+        if (expression instanceof AbstractNestedPredicate) {
             return false;
         }
         if (expression instanceof FullTextFunction ftf && ftf.contributesToScore()) {

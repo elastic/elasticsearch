@@ -50,7 +50,11 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.authc.AuthenticationField;
 import org.elasticsearch.xpack.core.security.authc.support.AuthenticationContextSerializer;
 import org.elasticsearch.xpack.core.security.user.User;
+import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsAction;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsRequest;
+import org.elasticsearch.xpack.esql.plugin.EsqlStatsResponse;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamGetResultsAction;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
@@ -409,18 +413,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
                 streamError.set(throwable);
             }
         };
+        long tookBefore = tookCount();
         ActionFuture<ActionResponse.Empty> future = client().execute(
             EsqlStreamQueryAction.INSTANCE,
             new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("ROW a = 1"), consumer, false)
         );
 
         safeAwait(firstPage);
-        assertBusy(
-            () -> assertThat(
-                client().admin().cluster().prepareListTasks().setActions(DriverTaskRunner.ACTION_NAME).get().getTasks(),
-                empty()
-            )
-        );
+        // The drivers end before the action sets the footer, so wait for the took metric, which the action records after the footer.
+        assertBusy(() -> assertThat(tookCount(), greaterThan(tookBefore)));
         ElasticsearchException failure = new ElasticsearchException("the consumer failed");
         subscriptionRef.get().fail(failure);
 
@@ -720,6 +721,22 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
             Runnable::run,
             BigArrays.NON_RECYCLING_INSTANCE.bytesRefRecycler()
         );
+    }
+
+    /** Counts the queries in every {@code took} bucket of every node, which is the number of queries that recorded a took time. */
+    private long tookCount() throws Exception {
+        EsqlStatsRequest request = new EsqlStatsRequest();
+        request.includeStats(true);
+        long total = 0;
+        for (EsqlStatsResponse.NodeStatsResponse node : client().execute(EsqlStatsAction.INSTANCE, request).get().getNodes()) {
+            Counters stats = node.getStats();
+            if (stats != null && stats.toNestedMap().get("took") instanceof Map<?, ?> took) {
+                for (Object count : took.values()) {
+                    total += ((Number) count).longValue();
+                }
+            }
+        }
+        return total;
     }
 
     private static Map<String, Object> parseJson(String header) {

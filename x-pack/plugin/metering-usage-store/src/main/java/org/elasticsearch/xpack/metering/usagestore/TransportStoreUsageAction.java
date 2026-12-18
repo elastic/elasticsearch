@@ -32,8 +32,7 @@ public class TransportStoreUsageAction extends TransportAction<StoreUsageAction.
 
     private static final Logger logger = LogManager.getLogger(TransportStoreUsageAction.class);
 
-    /** A type that is too long is logged by its start only. */
-    private static final int MAX_LOGGED_TYPE_LENGTH = 100;
+    private static final int MAX_LOGGED_TYPE_LENGTH = 50;
 
     private final UsageRecordStore store;
 
@@ -45,15 +44,35 @@ public class TransportStoreUsageAction extends TransportAction<StoreUsageAction.
 
     @Override
     protected void doExecute(Task task, StoreUsageAction.Request request, ActionListener<ActionResponse.Empty> listener) {
+        assert hasNoViolation(request.records());
         store.write(indexableRecords(request.records()), listener.map(ignored -> ActionResponse.Empty.INSTANCE));
     }
 
-    private static List<UsageRecord> indexableRecords(List<UsageRecord> records) {
-        List<UsageRecord> indexable = new ArrayList<>(records.size());
-        Map<String, Map<UsageRecord.Violation, Integer>> dropped = new TreeMap<>();
+    private static boolean hasNoViolation(List<UsageRecord> records) {
         for (UsageRecord record : records) {
             UsageRecord.Violation violation = record.violation();
-            assert violation == null : "usage record of type [" + loggedType(record.type()) + "]: " + violation.description();
+            if (violation != null) {
+                throw new AssertionError("usage record of type [" + loggedType(record.type()) + "]: " + violation.description());
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Drops records with a violation, logged in one WARN per batch. Such violations are a caller bugs.
+     */
+    static List<UsageRecord> indexableRecords(List<UsageRecord> records) {
+        int idx = 0;
+        while (idx < records.size() && records.get(idx).violation() == null) {
+            idx++;
+        }
+        if (idx == records.size()) {
+            return records;
+        }
+        List<UsageRecord> indexable = new ArrayList<>(records.subList(0, idx));
+        Map<String, Map<UsageRecord.Violation, Integer>> dropped = new TreeMap<>();
+        for (UsageRecord record : records.subList(idx, records.size())) {
+            UsageRecord.Violation violation = record.violation();
             if (violation == null) {
                 indexable.add(record);
             } else {

@@ -46,6 +46,7 @@ import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.compute.operator.exchange.RemoteSink;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmInfo;
@@ -107,6 +108,8 @@ import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
+import org.elasticsearch.xpack.esql.session.Configuration;
+import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -115,6 +118,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -1415,6 +1419,278 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         } finally {
             IOUtils.close(clusterService, coordinator, worker);
             terminate(threadPool);
+        }
+    }
+
+    /**
+     * On dynamic walks, coordinator seed splits and worker route references must be cleared before
+     * {@code initialSplitsHold} is closed (on both the normal post-send path and the pre-send error
+     * path), while static walks preserve them for hops. Also verifies {@code allowPartialResults}
+     * group task descriptions work without capturing the seed.
+     */
+    public void testDynamicWalkDropsSeedSplitsAndRouteBeforeReleasingHold() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord", threadPool);
+        MockTransportService worker = startExternalTransport("worker", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+            worker.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()))
+            );
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory
+            );
+            DataNodeComputeHandler handler = computeService.dataNodeComputeHandler();
+
+            // 1. Dynamic walk, normal send path: splits and route.initial cleared before hold.close() runs.
+            verifyWalkHoldReleaseOrder(
+                coordinator,
+                worker,
+                handler,
+                threadPool,
+                new DynamicSplitSourceRef("sess-dyn-ok", coordinator.getLocalNode().getId(), 1),
+                true
+            );
+
+            // 2. Static walk (dynamicSplitSourceRef == null): splits and route.initial remain intact for hops.
+            verifyWalkHoldReleaseOrder(coordinator, worker, handler, threadPool, null, false);
+
+            // 3. Dynamic walk, pre-send error path (newRemoteSink throws): cleared before hold.close() runs.
+            verifyDynamicWalkPreSendErrorHoldReleaseOrder(threadPool);
+
+            // 4. allowPartialResults=true groupTask description reports split count cleanly via startExternalComputeOnDataNodes.
+            verifyAllowPartialResultsGroupTaskDescription(threadPool);
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
+            terminate(threadPool);
+        }
+    }
+
+    private void verifyAllowPartialResultsGroupTaskDescription(TestThreadPool threadPool) throws Exception {
+        MockTransportService coordinator = startExternalTransport("coord-desc", threadPool);
+        MockTransportService worker = startExternalTransport("worker-desc", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+            worker.registerRequestHandler(
+                ComputeService.DATA_ACTION_NAME,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                DataNodeRequest::new,
+                (req, ch, t) -> ch.sendResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of()))
+            );
+            AtomicReference<String> capturedGroupDescription = new AtomicReference<>();
+            QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+            SearchService searchService = mock(SearchService.class);
+            when(searchService.queryScheduler()).thenReturn(scheduler);
+            ComputeService csWithDesc = new ComputeService(
+                new TransportActionServices(
+                    null,
+                    coordinator,
+                    searchService,
+                    coordinatorExchange,
+                    clusterService,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    null,
+                    mock(PlannerSettings.Holder.class),
+                    null,
+                    null,
+                    null
+                ),
+                null,
+                null,
+                threadPool,
+                new ComputeExecutor(EsExecutors.DIRECT_EXECUTOR_SERVICE, threadPool.getThreadContext()),
+                BigArrays.NON_RECYCLING_INSTANCE,
+                blockFactory,
+                null,
+                null,
+                null,
+                new ExternalWorkerReadiness(clusterService, null, threadPool, false),
+                null,
+                null,
+                new ReplicaSelectionStats(new ResponseCollectorService(clusterService), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            ) {
+                @Override
+                CancellableTask createGroupTask(Task parentTask, java.util.function.Supplier<String> description)
+                    throws TaskCancelledException {
+                    capturedGroupDescription.set(description.get());
+                    return super.createGroupTask(parentTask, description);
+                }
+            };
+            Configuration partialCfg = new ConfigurationBuilder(EsqlTestUtils.TEST_CFG).allowPartialResults(true).build();
+            CancellableTask parentTask = registerParentTask(coordinator);
+            ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+            var localExchangeSource = exchangeSource.createExchangeSource();
+            parentTask.addListener(localExchangeSource::finish);
+            CountDownLatch holdClosed = new CountDownLatch(1);
+            CountDownLatch computeDone = new CountDownLatch(1);
+            try {
+                try (
+                    var computeListener = new ComputeListener(
+                        () -> {},
+                        ActionListener.wrap(ignored -> computeDone.countDown(), e -> computeDone.countDown()),
+                        ignored -> {}
+                    )
+                ) {
+                    csWithDesc.dataNodeComputeHandler()
+                        .startExternalComputeOnDataNodes(
+                            "sess-group-desc",
+                            parentTask,
+                            EsqlFlags.DEFAULTS,
+                            partialCfg,
+                            externalSinkPlan(),
+                            new ExternalDistributionPlan(Map.of(worker.getLocalNode().getId(), List.of(testExternalSplit())), true),
+                            TransportVersion.current(),
+                            exchangeSource,
+                            () -> {},
+                            computeListener,
+                            new DynamicSplitSourceRef("sess-group-desc", coordinator.getLocalNode().getId(), 1),
+                            holdClosed::countDown
+                        );
+                }
+                assertTrue(holdClosed.await(10, TimeUnit.SECONDS));
+                assertThat(capturedGroupDescription.get(), containsString("splits [1]"));
+            } finally {
+                localExchangeSource.finish();
+                assertTrue(computeDone.await(10, TimeUnit.SECONDS));
+                coordinator.getTaskManager().unregister(parentTask);
+            }
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
+        }
+    }
+
+    private void verifyWalkHoldReleaseOrder(
+        MockTransportService coordinator,
+        MockTransportService worker,
+        DataNodeComputeHandler handler,
+        TestThreadPool threadPool,
+        @Nullable DynamicSplitSourceRef dynamicRef,
+        boolean expectCleared
+    ) throws Exception {
+        CancellableTask parentTask = registerParentTask(coordinator);
+        ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+        var localExchangeSource = exchangeSource.createExchangeSource();
+        parentTask.addListener(localExchangeSource::finish);
+        Transport.Connection conn = coordinator.getConnection(worker.getLocalNode());
+        List<ExternalSplit> seedSplits = List.of(testExternalSplit());
+        var resolvedNode = new DataNodeComputeHandler.ExternalDispatchResolution.ResolvedExternalNode(
+            worker.getLocalNode(),
+            conn,
+            seedSplits
+        );
+        DataNodeComputeHandler.ExternalWalkSeed seed = new DataNodeComputeHandler.ExternalWalkSeed(
+            seedSplits,
+            List.of(resolvedNode),
+            0,
+            null
+        );
+        DataNodeComputeHandler.ExternalDispatch dispatch = new DataNodeComputeHandler.ExternalDispatch(
+            dynamicRef == null ? "sess-static" : dynamicRef.sessionId(),
+            parentTask,
+            EsqlTestUtils.TEST_CFG,
+            externalSinkPlan(),
+            false,
+            1L,
+            TransportVersion.current(),
+            exchangeSource,
+            ConcurrentHashMap.newKeySet(),
+            false,
+            dynamicRef
+        );
+        CountDownLatch holdClosed = new CountDownLatch(1);
+        CountDownLatch walkDone = new CountDownLatch(1);
+        AtomicBoolean splitsEmptyOnClose = new AtomicBoolean();
+        AtomicBoolean routeInitialEmptyOnClose = new AtomicBoolean();
+        AtomicReference<DataNodeComputeHandler.ExternalSplitWalk> walkRef = new AtomicReference<>();
+        Releasable hold = () -> {
+            DataNodeComputeHandler.ExternalSplitWalk w = walkRef.get();
+            splitsEmptyOnClose.set(w.splitsForTest().isEmpty());
+            routeInitialEmptyOnClose.set(w.routeForTest().initialForTest().isEmpty());
+            holdClosed.countDown();
+        };
+        try {
+            try (
+                var computeListener = new ComputeListener(
+                    () -> {},
+                    ActionListener.wrap(ignored -> walkDone.countDown(), e -> walkDone.countDown()),
+                    ignored -> {}
+                )
+            ) {
+                DataNodeComputeHandler.ExternalSplitWalk walk = handler.new ExternalSplitWalk(
+                    dispatch, 0, seed, parentTask, computeListener, new AtomicReference<>(), hold
+                );
+                walkRef.set(walk);
+                walk.start();
+            }
+            assertTrue("initialSplitsHold must close", holdClosed.await(10, TimeUnit.SECONDS));
+            assertEquals(expectCleared, splitsEmptyOnClose.get());
+            assertEquals(expectCleared, routeInitialEmptyOnClose.get());
+        } finally {
+            localExchangeSource.finish();
+            assertTrue(walkDone.await(10, TimeUnit.SECONDS));
+            coordinator.getTaskManager().unregister(parentTask);
+        }
+    }
+
+    private void verifyDynamicWalkPreSendErrorHoldReleaseOrder(TestThreadPool threadPool) throws Exception {
+        MockTransportService coordinator = startExternalTransport("coord-err", threadPool);
+        MockTransportService worker = startExternalTransport("worker-err", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory,
+                new QueryScheduler(System::nanoTime),
+                true
+            );
+            verifyWalkHoldReleaseOrder(
+                coordinator,
+                worker,
+                computeService.dataNodeComputeHandler(),
+                threadPool,
+                new DynamicSplitSourceRef("sess-dyn-err", coordinator.getLocalNode().getId(), 1),
+                true
+            );
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
         }
     }
 

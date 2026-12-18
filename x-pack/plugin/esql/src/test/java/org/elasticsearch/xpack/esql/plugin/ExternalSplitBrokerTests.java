@@ -32,6 +32,8 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
+import org.elasticsearch.xpack.esql.datasources.StorageEntry;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
@@ -42,6 +44,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -514,6 +517,44 @@ public class ExternalSplitBrokerTests extends ESTestCase {
         );
         assertEquals(1, page1Releases.get());
         assertFalse(registry.remove("sess-setup", broker));
+    }
+
+    public void testBrokerDefersPullWhileDispatchHoldsExceedActiveCapAndServesOnRelease() throws Exception {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-3", null), 2, 0);
+        queue.enableStrictResidency();
+        Releasable hold1 = queue.holdDispatchedPage(List.of(split("p1-a.csv")), () -> {});
+        Releasable hold2 = queue.holdDispatchedPage(List.of(split("p2-a.csv")), () -> {});
+        assertNotNull(hold1);
+        assertNotNull(hold2);
+
+        AtomicInteger planCalls = new AtomicInteger();
+        queue.setPrefetch((cont, cancelled, listener) -> {
+            FileList files = GlobExpander.truncatedFileListOf(
+                List.of(new StorageEntry(StoragePath.of("s3://bucket/p3-a.csv"), 10, Instant.EPOCH)),
+                "s3://bucket/*.csv"
+            );
+            listener.onResponse(new ExternalSliceQueue.PrefetchedPage(files, null, List.of(), cont.resume(), null));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            planCalls.incrementAndGet();
+            listener.onResponse(new SplitDiscoveryResult(List.of(split("p3-a.csv")), 1, false, 0L, null, null, List.of()));
+        });
+        queue.kickPrefetch();
+
+        ExternalSplitBroker broker = new ExternalSplitBroker(queue, 2, () -> false);
+        PlainActionFuture<NextExternalSplitsResponse> pullFuture = new PlainActionFuture<>();
+        broker.nextSplits(1, null, pullFuture);
+        assertFalse("broker pull must stay parked while two dispatch-held pages are active", pullFuture.isDone());
+        assertEquals(0, planCalls.get());
+
+        // Releasing one hold drops active pages below 2, waking the broker pull to plan and serve page 3.
+        hold1.close();
+        NextExternalSplitsResponse resp = pullFuture.actionGet(5, TimeUnit.SECONDS);
+        assertEquals(1, planCalls.get());
+        assertEquals(List.of(split("p3-a.csv")), resp.splits());
+        hold2.close();
+        assertTrue(pull(broker, 1).eof());
+        broker.close();
     }
 
     private static TransportChannel responseChannel(PlainActionFuture<NextExternalSplitsResponse> future) {

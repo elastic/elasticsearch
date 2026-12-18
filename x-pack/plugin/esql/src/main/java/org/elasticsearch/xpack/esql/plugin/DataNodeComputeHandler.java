@@ -620,13 +620,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         final Runnable onGroupFailure;
         final CancellableTask groupTask;
         if (dispatch.configuration().allowPartialResults()) {
+            final int splitCount = seed.splits().size();
             try {
                 groupTask = computeService.createGroupTask(
                     dispatch.parentTask(),
                     () -> "compute group: external data-node ["
                         + Optional.ofNullable(currentNode.get()).map(DiscoveryNode::getName).orElse("unassigned")
                         + "], splits ["
-                        + seed.splits().size()
+                        + splitCount
                         + "]"
                 );
             } catch (TaskCancelledException e) {
@@ -855,7 +856,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * that list, and a walk that never runs out of it allocates nothing per worker.
      */
     static final class ExternalWorkerRoute {
-        private final List<ExternalDispatchResolution.ResolvedExternalNode> initial;
+        private List<ExternalDispatchResolution.ResolvedExternalNode> initial;
         private final int first;
         /** The workers that extensions added, after those of {@link #initial}. */
         private final List<ExternalDispatchResolution.ResolvedExternalNode> added = new ArrayList<>(0);
@@ -943,6 +944,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
         int size() {
             return initial.size() + added.size();
+        }
+
+        void clearInitial() {
+            initial = List.of();
+        }
+
+        List<ExternalDispatchResolution.ResolvedExternalNode> initialForTest() {
+            return initial;
         }
     }
 
@@ -1204,7 +1213,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * @param localOnly           whether the scan was placed on the coordinator, see {@link #assignedToLocalNodeAlone}: its route
      *                            is never extended
      */
-    private record ExternalDispatch(
+    record ExternalDispatch(
         String sessionId,
         CancellableTask parentTask,
         Configuration configuration,
@@ -1246,11 +1255,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * the data node request, the request fails to send if its parent task is banned, and {@link ComputeService#finishRemoteSinkIfNotSent}
      * closes the sink; otherwise the request is sent, and the sink ends through the exchange.
      */
-    private final class ExternalSplitWalk {
+    final class ExternalSplitWalk {
         private final ExternalDispatch dispatch;
         /** The position of the walk in its dispatch, which rotates the workers an extension adds. */
         private final int index;
-        private final List<ExternalSplit> splits;
+        private List<ExternalSplit> splits;
         @Nullable
         private final Exception initialCause;
         private final ExternalWorkerRoute route; // guarded by this
@@ -1533,7 +1542,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
         private void failThrowable(Throwable t) {
             try {
-                Releasables.closeWhileHandlingException(initialSplitsHold);
+                releaseInitialSplitsHold(true);
             } finally {
                 fail(t instanceof Exception e ? e : new RuntimeException(t));
             }
@@ -1553,8 +1562,42 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
 
         private void endWalk() {
+            dropDynamicSeedReferences();
             ended.set(true);
             walkRef.onResponse(null);
+        }
+
+        /**
+         * Drops coordinator seed split and worker route references on dynamic walks once initial
+         * splits have been handed to a worker or the walk ends; static walks keep them for hops.
+         */
+        private void dropDynamicSeedReferences() {
+            if (dispatch.dynamicSplitSourceRef() == null) {
+                return;
+            }
+            synchronized (this) {
+                splits = List.of();
+                route.clearInitial();
+            }
+        }
+
+        private void releaseInitialSplitsHold(boolean handlingException) {
+            dropDynamicSeedReferences();
+            if (handlingException) {
+                Releasables.closeWhileHandlingException(initialSplitsHold);
+            } else {
+                Releasables.closeExpectNoException(initialSplitsHold);
+            }
+        }
+
+        List<ExternalSplit> splitsForTest() {
+            synchronized (this) {
+                return splits;
+            }
+        }
+
+        ExternalWorkerRoute routeForTest() {
+            return route;
         }
 
         /**
@@ -1781,7 +1824,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                             Releasables.closeWhileHandlingException(sinkPartToClose);
                         } finally {
                             try {
-                                Releasables.closeWhileHandlingException(initialSplitsHold);
+                                releaseInitialSplitsHold(true);
                             } finally {
                                 try {
                                     fail(e);
@@ -1809,7 +1852,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         )
                     );
                 } finally {
-                    Releasables.closeExpectNoException(initialSplitsHold);
+                    releaseInitialSplitsHold(false);
                 }
                 QueryScheduler.QueryPart ownedSinkPart = sinkPart;
                 sinkPartToCloseOnError = null;
@@ -1848,7 +1891,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         failThrowable(t);
                     }
                 } finally {
-                    Releasables.closeWhileHandlingException(initialSplitsHold);
+                    releaseInitialSplitsHold(true);
                 }
                 throw t;
             }

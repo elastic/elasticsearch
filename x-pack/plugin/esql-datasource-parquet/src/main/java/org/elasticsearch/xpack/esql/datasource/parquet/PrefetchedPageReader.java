@@ -284,8 +284,9 @@ final class PrefetchedPageReader implements ReadAheadPages, Releasable {
         }
         reusableDecompBuf = null;
         long kept = dataPageCharge.getAndSet(0);
-        keptPages.add(kept);
+        // Counted as kept before the queue can fail to grow, so that close still releases it.
         keptCharge.addAndGet(kept);
+        keptPages.add(kept);
         if (closed.get()) {
             releaseCharge(keptCharge);
         }

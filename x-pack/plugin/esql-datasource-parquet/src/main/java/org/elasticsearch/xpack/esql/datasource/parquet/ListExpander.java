@@ -676,6 +676,9 @@ final class ListExpander implements Releasable {
      * where the other has none, or that the list is null where the other has an empty one or a null element.
      */
     private void checkMissingElements(Child child) {
+        if (child == reference) {
+            return;
+        }
         MissingElements expected = reference.pages.missing();
         MissingElements missing = child.pages.missing();
         int entry = missing.firstDifference(expected, entries);

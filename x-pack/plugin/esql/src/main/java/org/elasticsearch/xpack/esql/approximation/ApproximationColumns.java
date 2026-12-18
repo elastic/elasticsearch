@@ -69,7 +69,7 @@ public class ApproximationColumns {
      * Returns the {@code _meta} map for an approximation column, or {@code null}
      * if the column name does not match an approximation pattern.
      */
-    static Map<String, Object> createColumnMetadata(Attribute column) {
+    public static Map<String, Object> createColumnMetadata(Attribute column) {
         if (column.synthetic() == false) {
             return null;
         }

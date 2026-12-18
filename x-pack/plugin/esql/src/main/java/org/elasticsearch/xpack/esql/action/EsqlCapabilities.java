@@ -5179,6 +5179,12 @@ public class EsqlCapabilities {
         DESCRIBE_INTERVAL,
 
         /**
+         * With approximation on, {@code DESCRIBE} reports the columns that approximation adds, with {@code origin: approximation}
+         * and the {@code approximation} and {@code approximates} columns.
+         */
+        DESCRIBE_APPROXIMATION_COLUMNS,
+
+        /**
          * Fixes a bug in the planner where {@code TS} queries failed with an {@link IllegalStateException} when an aggregation
          * with a filter combined several aggregate functions, such as {@code max(...) - min(...) WHERE ...}.
          */

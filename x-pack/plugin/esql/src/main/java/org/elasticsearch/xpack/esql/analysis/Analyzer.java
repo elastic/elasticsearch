@@ -43,6 +43,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
+import org.elasticsearch.xpack.esql.approximation.ApproximationSettings;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
 import org.elasticsearch.xpack.esql.capabilities.TranslationAware;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -166,6 +167,8 @@ import org.elasticsearch.xpack.esql.inference.ResolvedInference;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
 import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
+import org.elasticsearch.xpack.esql.optimizer.LogicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TranslateTimeSeriesAggregate;
@@ -454,8 +457,34 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * Replaces every {@code DESCRIBE} with the table that describes its input. The input stays in the plan
      * until then, so verification checks it as it would without {@code DESCRIBE}.
      */
-    private static LogicalPlan replaceDescribe(LogicalPlan plan) {
-        return plan.transformUp(Describe.class, describe -> describe.table() == null ? describe : describe.table());
+    private LogicalPlan replaceDescribe(LogicalPlan plan) {
+        return plan.transformUp(
+            Describe.class,
+            describe -> describe.descriptions() == null ? describe : describe.table(approximationColumns(describe.child()))
+        );
+    }
+
+    /**
+     * The columns that approximation adds to the output of {@code query}, if it is on. The optimizer's substitutions
+     * keep the columns of {@code query}, so the columns they add are approximation's.
+     */
+    private List<Attribute> approximationColumns(LogicalPlan query) {
+        Configuration configuration = context().configuration();
+        if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(configuration.resolvedSettings())) == false) {
+            return List.of();
+        }
+        var optimizerContext = new LogicalOptimizerContext(
+            configuration,
+            configuration.newFoldContext(),
+            context().minimumVersion(),
+            context().flags()
+        );
+        AttributeSet columns = query.outputSet();
+        return LogicalPlanOptimizer.substitute(query, optimizerContext)
+            .output()
+            .stream()
+            .filter(a -> columns.contains(a) == false)
+            .toList();
     }
 
     /**
@@ -650,20 +679,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     /**
-     * Computes the table that describes the resolved child of {@code DESCRIBE}. Runs once resolution is done,
-     * so the child's columns, renames and computed fields are final. The table replaces {@code DESCRIBE} after
-     * verification, see {@link #replaceDescribe}.
+     * Collects the description of each column of the resolved child of {@code DESCRIBE}. Runs once resolution is
+     * done, so the child's columns, renames and computed fields are final. {@link #replaceDescribe} turns them into
+     * the table after verification.
      */
     private static class ResolveDescribe extends ParameterizedAnalyzerRule<Describe, AnalyzerContext> {
         @Override
         protected LogicalPlan rule(Describe describe, AnalyzerContext context) {
-            if (describe.table() != null || describe.child().resolved() == false || describe.child().anyMatch(Into.class::isInstance)) {
+            if (describe.descriptions() != null
+                || describe.child().resolved() == false
+                || describe.child().anyMatch(Into.class::isInstance)) {
                 return describe;
             }
             List<IndexResolution> resolutions = new ArrayList<>(context.indexResolution().values());
             resolutions.addAll(context.lookupResolution().values());
-            return describe.withTable(
-                describe.describe(ColumnDescription.collect(describe.child(), resolutions, context.configuration().newFoldContext()))
+            return describe.withDescriptions(
+                ColumnDescription.collect(describe.child(), resolutions, context.configuration().newFoldContext())
             );
         }
 
@@ -4382,8 +4413,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Describe describe = boundingDescribe(logicalPlan);
             if (describe != null) {
                 // DESCRIBE returns one row per column, so a lower limit would only drop columns.
+                // Approximation adds at most two columns per column.
+                int columns = describe.child().output().size();
+                if (ApproximationSettings.isOn(QuerySettings.APPROXIMATION.get(context.configuration().resolvedSettings()))) {
+                    columns *= 3;
+                }
                 var source = logicalPlan.source();
-                return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
+                return new Limit(source, new Literal(source, columns, DataType.INTEGER), logicalPlan);
             }
             if (context.configuration().unlimitedResults()) {
                 // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and

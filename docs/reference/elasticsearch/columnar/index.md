@@ -284,8 +284,7 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 
     Some field types are exceptions to the order guarantee:
     * `counted_keyword` fields return their values sorted, with duplicates kept, because they store a count of each value rather than its position.
-    * Range fields return their values sorted, without duplicates.
-    * {applies_to}`stack: preview 9.5-9.6` `version`, `point`, and `geo_point` fields return their values sorted. `version` fields also drop duplicates.
+    * {applies_to}`stack: preview 9.5-9.6` `version`, `point`, `geo_point`, and range fields other than `ip_range` return their values sorted. `version` and range fields, including `ip_range`, drop duplicates.
 
 **Arrays of objects lose their grouping**
 :   Auto-flattening turns an array of objects into one multi-valued leaf field per property. Which values belonged to which object is not retained and can't be recovered.

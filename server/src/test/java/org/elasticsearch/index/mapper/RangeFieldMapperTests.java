@@ -15,15 +15,23 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceProvider;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentString;
 import org.junit.AssumptionViolatedException;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -36,9 +44,11 @@ import static org.elasticsearch.index.query.RangeQueryBuilder.GTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.GT_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.LTE_FIELD;
 import static org.elasticsearch.index.query.RangeQueryBuilder.LT_FIELD;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.startsWith;
 
 public abstract class RangeFieldMapperTests extends MapperTestCase {
@@ -261,6 +271,27 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
             assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.upperField(include), bounds.v2()).endObject(), true, false);
             assertNullBounds(b -> b.startObject("field").field(RangeEscfSchema.lowerField(include), bounds.v1()).endObject(), false, true);
         }
+    }
+
+    /** The bounds written to the fields of {@link RangeEscfSchema} are a range for this mapper, wherever they were written to. */
+    public final void testParseWhatIsWrittenToTheEscfSchemaFields() throws IOException {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        // Both bounds are included, as the random bounds may be equal, which an excluded bound would make an empty range
+        Tuple<Object, Object> bounds = randomInclusiveBounds();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> {
+            sink.stringField(RangeEscfSchema.lower(true), utf8(bounds.v1()));
+            sink.stringField(RangeEscfSchema.upper(true), utf8(bounds.v2()));
+        })) {
+            assertNotNull(mapper.parse(source).rootDoc().getField("field"));
+        }
+        for (boolean include : new boolean[] { true, false }) {
+            assertThat(RangeEscfSchema.lower(include).name(), equalTo(RangeEscfSchema.lowerField(include)));
+            assertThat(RangeEscfSchema.upper(include).name(), equalTo(RangeEscfSchema.upperField(include)));
+        }
+    }
+
+    private static XContentString.UTF8Bytes utf8(Object value) {
+        return new XContentString.UTF8Bytes(value.toString().getBytes(StandardCharsets.UTF_8));
     }
 
     public final void testNullField() throws IOException {
@@ -501,6 +532,128 @@ public abstract class RangeFieldMapperTests extends MapperTestCase {
         expected.put("gte", null);
         expected.put("lte", null);
         assertThat(docValueFields(mapperService, Map.of(), null), equalTo(List.of(expected)));
+    }
+
+    /**
+     * A strict columnar index keeps the ranges of a document in source order with duplicates, in synthetic source and in
+     * {@code docvalue_fields}.
+     */
+    public final void testColumnarKeepsArrayOrder() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
+        List<Object> ranges = twoDifferentRanges(mapperService);
+        Object a = ranges.get(0);
+        Object b = ranges.get(1);
+        DocumentMapper mapper = mapperService.documentMapper();
+
+        String expected = syntheticValues(mapper, b, a, b);
+        assertThat(syntheticSource(mapper, doc -> doc.field("field", List.of(b, a, b))), equalTo("{\"field\":" + expected + "}"));
+
+        List<Object> docValues = new ArrayList<>();
+        for (Object range : List.of(b, a, b)) {
+            docValues.addAll(docValueFields(mapperService, range, null));
+        }
+        assertThat(docValueFields(mapperService, List.of(b, a, b), null), equalTo(docValues));
+    }
+
+    /**
+     * A strict columnar index created before {@link IndexVersions#COLUMNAR_RANGE_ARRAY_ORDER} keeps returning the ranges of a
+     * document as any other index does: sorted, except for {@code ip_range}, and without duplicates.
+     */
+    public final void testColumnarBeforeArrayOrderDedupsValues() throws IOException {
+        MapperService mapperService = columnarMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER),
+            fieldMapping(this::minimalMapping)
+        );
+        List<Object> ranges = twoDifferentRanges(mapperService);
+        Object a = ranges.get(0);
+        Object b = ranges.get(1);
+        DocumentMapper standard = createSytheticSourceMapperService(fieldMapping(this::minimalMapping)).documentMapper();
+
+        String actual = syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(b, a, b)));
+        assertThat(actual, equalTo(syntheticSource(standard, doc -> doc.field("field", List.of(b, a, b)))));
+        List<Object> docValues = docValueFields(mapperService, List.of(b, a, b), null);
+        assertThat(docValues, hasSize(2));
+        if (rangeType() == RangeType.IP) {
+            // ip_range ranges are kept in hash set order, which for two ranges in one bucket is the order they were added in.
+            assertThat(docValues, containsInAnyOrder(docValueFields(mapperService, List.of(a, b), null).toArray()));
+        } else {
+            assertThat(actual, equalTo(syntheticSource(mapperService.documentMapper(), doc -> doc.field("field", List.of(a, b)))));
+        }
+    }
+
+    /** A range field inside a nested object keeps its order too, although nested mapper contexts don't carry the index mode. */
+    public final void testColumnarKeepsArrayOrderInNested() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, mapping(b -> {
+            b.startObject("nested").field("type", "nested").startObject("properties").startObject("field");
+            minimalMapping(b);
+            b.endObject().endObject().endObject();
+        }));
+        List<Object> ranges = twoDifferentRanges(
+            columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping))
+        );
+        Object a = ranges.get(0);
+        Object b = ranges.get(1);
+        DocumentMapper mapper = mapperService.documentMapper();
+        String expected = syntheticValues(
+            columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping)).documentMapper(),
+            b,
+            a,
+            b
+        );
+        assertThat(
+            syntheticSource(mapper, doc -> doc.startArray("nested").startObject().field("field", List.of(b, a, b)).endObject().endArray()),
+            equalTo("{\"nested\":{\"field\":" + expected + "}}")
+        );
+    }
+
+    /**
+     * Columnar indices flatten an array of objects into one multi-valued field, which keeps the order of the ranges across the
+     * objects.
+     */
+    public final void testColumnarKeepsArrayOrderAcrossObjects() throws IOException {
+        MapperService mapperService = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, mapping(b -> {
+            b.startObject("o").startObject("properties").startObject("field");
+            minimalMapping(b);
+            b.endObject().endObject().endObject();
+        }));
+        MapperService flat = columnarMapperService(IndexVersions.COLUMNAR_RANGE_ARRAY_ORDER, fieldMapping(this::minimalMapping));
+        List<Object> ranges = twoDifferentRanges(flat);
+        Object a = ranges.get(0);
+        Object b = ranges.get(1);
+        String expected = syntheticValues(flat.documentMapper(), b, a, b);
+        assertThat(syntheticSource(mapperService.documentMapper(), doc -> {
+            doc.startArray("o");
+            for (Object range : List.of(b, a, b)) {
+                doc.startObject().field("field", range).endObject();
+            }
+            doc.endArray();
+        }), equalTo("{\"o.field\":" + expected + "}"));
+    }
+
+    protected final MapperService columnarMapperService(IndexVersion version, XContentBuilder mapping) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        return createMapperService(version, settings, mapping);
+    }
+
+    /** Two inclusive ranges that {@code docvalue_fields} tells apart, so they are different once indexed. */
+    private List<Object> twoDifferentRanges(MapperService mapperService) throws IOException {
+        Object a = generateRandomInputValue(null);
+        Object b;
+        do {
+            b = generateRandomInputValue(null);
+        } while (docValueFields(mapperService, a, null).equals(docValueFields(mapperService, b, null)));
+        return List.of(a, b);
+    }
+
+    /** The synthetic source of {@code ranges} as a JSON array, built from the synthetic source of each range on its own. */
+    private String syntheticValues(DocumentMapper mapper, Object... ranges) throws IOException {
+        List<String> values = new ArrayList<>();
+        for (Object range : ranges) {
+            String source = syntheticSource(mapper, doc -> doc.field("field", range));
+            assertThat(source, startsWith("{\"field\":"));
+            values.add(source.substring("{\"field\":".length(), source.length() - 1));
+        }
+        return "[" + String.join(",", values) + "]";
     }
 
     /**

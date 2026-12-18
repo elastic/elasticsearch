@@ -46,6 +46,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.time.DateTimeException;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -174,6 +175,11 @@ final class ParquetColumnDecoding {
     static boolean decodeCanNull(PrimitiveType primitiveType, DataType declaredType, @Nullable String declaredFormat) {
         if (declaredFormat != null) {
             return true; // a format parse can fail per value
+        }
+        if (declaredType == DataType.IP && ipDecodeFor(primitiveType) != IpDecode.STRING_CAST) {
+            // RAW_FLBA_16 (unannotated FLBA(16), UUID) and RAW_FLBA_4 (unannotated FLBA(4)) are
+            // total encodings and never null a non-null physical value.
+            return false;
         }
         if (primitiveType.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT32) {
             // Every route an INT32 takes to a temporal block is total. DatetimeDecode gives it two arms over three
@@ -374,7 +380,11 @@ final class ParquetColumnDecoding {
      */
     static void warnTimestampOutOfRange(ColumnInfo info, @Nullable Consumer<String> warningSink) {
         ColumnDescriptor descriptor = info.descriptor();
-        String column = descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath());
+        warnTimestampOutOfRange(descriptor == null ? "<unknown>" : String.join(".", descriptor.getPath()), warningSink);
+    }
+
+    /** As above, for a column whose name is not its path in the file. */
+    static void warnTimestampOutOfRange(String column, @Nullable Consumer<String> warningSink) {
         // The outcome is the same in every error_mode: no caller charges the budget or drops the row. A scalar is
         // nulled; a LIST element is dropped, and the list is null only when every element is out of range.
         String warning = "column [" + column + "]: timestamps outside the [date_nanos] range (1677-09-21 to 2262-04-11); returning null";
@@ -635,6 +645,17 @@ final class ParquetColumnDecoding {
     }
 
     /**
+     * Whether reading {@code info} can report a failed row position under {@code skip_row}: a declared-type block
+     * cast, or a string parse to {@code datetime}. Narrower than {@link #decodeCanFailOrWarn}, whose {@code MICROS}
+     * arm only warns and never drops the row.
+     */
+    static boolean decodeCanDropRow(ColumnInfo info) {
+        boolean blockCast = needsBlockCast(info.fileEsqlType(), info.esqlType(), info.dateFormatter() != null);
+        DataType decoded = blockCast ? info.fileEsqlType() : info.esqlType();
+        return blockCast || (decoded == DataType.DATETIME && datetimeDecodeFor(info) == DatetimeDecode.STRING_PARSE);
+    }
+
+    /**
      * Format-aware {@link DeclaredTypeCoercions#needsBlockCast} for Parquet: delegates coercion admissibility
      * to {@link ParquetFormatReader#supportsParquetDeclaredCoercion} so Parquet-only pairs (such as
      * {@code LONG -> IP}) trigger block casting without widening shared {@link DeclaredTypeCoercions#supports}.
@@ -707,6 +728,18 @@ final class ParquetColumnDecoding {
             return DataType.IP;
         }
         return ParquetFormatReader.convertParquetTypeToEsql(primitiveType);
+    }
+
+    /** Extracts the 4-byte IPv4 suffix when {@code ip16} is an IPv4-mapped 16-byte address, or {@code null} otherwise. */
+    @Nullable
+    static byte[] extractIpv4Bytes(byte[] ip16) {
+        if (ip16.length != InetAddressPoint.BYTES) {
+            return null;
+        }
+        if (Arrays.equals(ip16, 0, IPV4_PREFIX.length, IPV4_PREFIX, 0, IPV4_PREFIX.length) == false) {
+            return null;
+        }
+        return Arrays.copyOfRange(ip16, IPV4_PREFIX.length, InetAddressPoint.BYTES);
     }
 
     /**

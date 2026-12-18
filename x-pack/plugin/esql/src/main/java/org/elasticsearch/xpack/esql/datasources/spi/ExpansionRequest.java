@@ -28,12 +28,11 @@ public final class ExpansionRequest {
      *                                  children have the same path
      */
     public static ExpansionRequest of(DatasetField list) {
-        DatasetField element = list.element();
-        if (element == null || element.kind() != DatasetField.Kind.STRUCT) {
+        if (list.isListOfStructs() == false) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }
         SortedMap<String, DatasetField> children = new TreeMap<>();
-        element.leaves().forEach((path, fields) -> {
+        list.childFields().forEach((path, fields) -> {
             String name = list.name() + "." + path;
             if (fields.size() > 1) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");

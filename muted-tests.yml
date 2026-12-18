@@ -304,11 +304,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testCancelTailRequest
-  issue: https://github.com/elastic/elasticsearch/issues/153203
 - class: org.elasticsearch.xpack.stateless.commits.StatelessStateNotRecoveredFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -486,11 +481,6 @@ tests:
   - :server:test
   method: testRandomWithUpdatesAndGraph
   issue: https://github.com/elastic/elasticsearch/issues/160380
-- class: org.elasticsearch.action.admin.cluster.node.tasks.TasksIT
-  tasks:
-  - :server:internalClusterTest
-  method: testListTasksWaitForCompletion
-  issue: https://github.com/elastic/elasticsearch/issues/169707
 - class: org.elasticsearch.xpack.ml.integration.EsqlDatafeedJobsIT
   tasks:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
@@ -515,11 +505,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testAsyncStopWhileParkedCompletesGracefullyWithout429
-  issue: https://github.com/elastic/elasticsearch/issues/170158
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
@@ -541,6 +526,10 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
+# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
+  issue: ""
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
@@ -551,11 +540,6 @@ tests:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -586,13 +570,8 @@ tests:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
-- class: org.elasticsearch.xpack.esql.datasources.ParallelParsingCoordinatorTests
+- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
   tasks:
-  - :x-pack:plugin:esql:test
-  method: testFirstErrorAbortsHangingSiblingSegmentStreams
-  issue: https://github.com/elastic/elasticsearch/issues/170784
-- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testStartAppendPagesAndComplete
-  issue: https://github.com/elastic/elasticsearch/issues/170841
+  - :x-pack:plugin:searchable-snapshots:heapPressureTest
+  method: testHeldRequestCacheHitsDoNotKillTheDataNode
+  issue: https://github.com/elastic/elasticsearch/issues/170726

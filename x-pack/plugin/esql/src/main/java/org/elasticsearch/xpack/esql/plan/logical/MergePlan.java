@@ -19,9 +19,11 @@ import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -231,12 +233,27 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         List<? extends NamedExpression> mergedColumns,
         List<Attribute> existingOutput
     ) {
-        // Several branches may hold different nested fields under one name
-        boolean keepNestedFields = branches.size() == 1;
-        return withScoreAttributeFromChildren(
-            branches,
-            Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, keepNestedFields)
-        );
+        if (branches.size() == 1) {
+            return withScoreAttributeFromChildren(
+                branches,
+                Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput, true)
+            );
+        }
+        List<Attribute> converted = new ArrayList<>(mergedColumns.size());
+        for (NamedExpression column : mergedColumns) {
+            converted.addAll(Expressions.toReferenceAttributesPreservingIds(List.of(column), existingOutput, isIndexCollection(column)));
+        }
+        return withScoreAttributeFromChildren(branches, converted);
+    }
+
+    /**
+     * Whether a merged column is the collection of an index's nested objects, which keeps the field of the first branch that has it
+     * after a merge of several branches: {@code NESTED_EXPAND} and {@code NESTED_ANY} bind to it above the merge and then read each
+     * branch's own collection there, see {@code ReadNestedInBranches}. The list or map columns of datasets keep no field, as several
+     * branches may hold different fields under one name.
+     */
+    private static boolean isIndexCollection(NamedExpression column) {
+        return column instanceof Attribute attribute && NestedAttribute.of(attribute) instanceof IndexNestedAttribute;
     }
 
     /**

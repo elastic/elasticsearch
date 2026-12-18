@@ -32,7 +32,7 @@ public class NestedEsFieldTests extends ESTestCase {
     }
 
     private static EsField parent(Map<String, EsField> properties) {
-        return new EsField("items", DataType.UNSUPPORTED, properties, false, EsField.TimeSeriesFieldType.NONE);
+        return new EsField("items", DataType.NESTED, properties, false, EsField.TimeSeriesFieldType.NONE);
     }
 
     private static NestedEsField nested(Map<String, EsField> nestedFields) {
@@ -86,9 +86,15 @@ public class NestedEsFieldTests extends ESTestCase {
         NestedEsField field = nested(Map.of("a", value("a", DataType.LONG)));
         assertThat(field.withProperties(Map.of("x", value("x", DataType.LONG))), instanceOf(NestedEsField.class));
         assertThat(field.withProperties(Map.of()).children(), equalTo(field.children()));
-        assertThat(field.withDataType(DataType.OBJECT), instanceOf(NestedEsField.class));
-        assertThat(field.withDataType(DataType.OBJECT).children(), equalTo(field.children()));
-        assertSame(field, field.withDataType(DataType.UNSUPPORTED));
+        assertSame(field, field.withDataType(DataType.NESTED));
+        assertSame(field, field.withWidenedSmallNumeric());
+    }
+
+    public void testOnlyAFieldOfTheNestedTypeIsTheParentOfNestedObjects() {
+        for (DataType type : List.of(DataType.OBJECT, DataType.UNSUPPORTED, DataType.KEYWORD)) {
+            EsField field = new EsField("items", type, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+            expectThrows(AssertionError.class, () -> new NestedEsField(field, Map.of("qty", value("qty", DataType.LONG))));
+        }
     }
 
     public void testEqualsAndHashCode() {

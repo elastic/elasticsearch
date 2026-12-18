@@ -101,7 +101,66 @@ public class FieldNameUtils {
     public static Set<String> namedFields(LogicalPlan parsed) {
         Set<String> names = new HashSet<>();
         parsed.forEachExpressionDown(UnresolvedAttribute.class, ua -> names.add(ua.name()));
+        if (hasNestedCommand(parsed)) {
+            addNamesBehindAliases(parsed, names);
+        }
         return names;
+    }
+
+    private static boolean hasNestedCommand(LogicalPlan parsed) {
+        if (parsed.anyMatch(NestedExpand.class::isInstance)) {
+            return true;
+        }
+        Holder<Boolean> nestedAny = new Holder<>(false);
+        parsed.forEachExpressionDown(
+            UnresolvedFunction.class,
+            function -> nestedAny.set(nestedAny.get() || function.name().equalsIgnoreCase("nested_any"))
+        );
+        return nestedAny.get();
+    }
+
+    /**
+     * A key of a {@code flattened} field below a collection that an EVAL or a RENAME made a column of is named by the column, not by
+     * the collection: {@code RENAME items AS i | NESTED_EXPAND i | KEEP i.attrs.color}. Index resolution reads the names as the
+     * mapping spells them, so each name under such a column is also added under the name it copies.
+     */
+    private static void addNamesBehindAliases(LogicalPlan parsed, Set<String> names) {
+        addNamesBehindAliases(parsed, Set.of(), names);
+    }
+
+    /**
+     * Walks from the last command to the first. {@code readAfter} holds the names the commands after {@code plan} read. An assignment
+     * of {@code plan} replaces those under the column it defines by the same names under its source, which the commands before it
+     * read in turn, so a name follows only the assignments in force where it is read, and each assignment rewrites a name once.
+     */
+    private static void addNamesBehindAliases(LogicalPlan plan, Set<String> readAfter, Set<String> names) {
+        Set<String> read = new HashSet<>(readAfter);
+        List<Alias> assignments = plan instanceof Eval eval ? eval.fields() : plan instanceof Rename rename ? rename.renamings() : null;
+        if (assignments == null) {
+            plan.forEachExpression(UnresolvedAttribute.class, attribute -> read.add(attribute.name()));
+        } else {
+            // The assignments of one command apply in order, so the last one that defines a name is the one in force after it.
+            for (Alias assignment : assignments.reversed()) {
+                String column = assignment.name();
+                Set<String> under = new HashSet<>();
+                read.removeIf(name -> {
+                    if (name.startsWith(column + ".")) {
+                        under.add(name.substring(column.length()));
+                    }
+                    return name.equals(column) || name.startsWith(column + ".");
+                });
+                if (assignment.child() instanceof UnresolvedAttribute source) {
+                    for (String suffix : under) {
+                        read.add(source.name() + suffix);
+                        names.add(source.name() + suffix);
+                    }
+                }
+                assignment.child().forEachDown(UnresolvedAttribute.class, attribute -> read.add(attribute.name()));
+            }
+        }
+        for (LogicalPlan child : plan.children()) {
+            addNamesBehindAliases(child, read, names);
+        }
     }
 
     public static PreAnalysisResult resolveFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {
@@ -112,35 +171,39 @@ public class FieldNameUtils {
      * A {@code NESTED_EXPAND} needs the nested field's mapping, which field caps otherwise drops. The result's
      * {@link PreAnalysisResult#nestedScope()} tells the resolution of the main source to keep those fields in a private schema
      * instead of turning them into ordinary columns.
+     * <p>
+     * An expansion reads every field of its collection, so the collection and all the names under it are asked for. A
+     * {@code NESTED_ANY} reads only the fields it names, which are asked for with the objects that hold them. A name under a column
+     * that an EVAL or a RENAME made of a collection is also asked for under the name it copies.
      */
     private static PreAnalysisResult addNestedExpand(LogicalPlan parsed, PreAnalysisResult result) {
         Set<String> collections = new HashSet<>();
         parsed.forEachDown(NestedExpand.class, expand -> {
             if (expand.bound() == false && expand.target() != null) {
-                // TODO: When collection aliases/references are supported, resolve their owning
-                // source and mapped path here; the target name may be an alias in the query.
                 collections.add(expand.target().name());
             }
         });
-        // NESTED_ANY names child fields the same way. The marker keeps them in the private schema instead of dropping them.
+        // The names NESTED_ANY reads are fields of the nested objects even where an EVAL assigns a column of the same name
+        Set<String> children = new HashSet<>();
         parsed.forEachExpressionDown(UnresolvedFunction.class, function -> {
-            if (function.name().equalsIgnoreCase("nested_any") == false) {
-                return;
+            if (function.name().equalsIgnoreCase("nested_any")) {
+                function.forEachDown(UnresolvedAttribute.class, attribute -> children.add(attribute.name()));
             }
-            function.forEachDown(UnresolvedAttribute.class, attribute -> {
-                String name = attribute.name();
-                int dot = name.indexOf('.');
-                collections.add(dot < 0 ? name : name.substring(0, dot));
-            });
         });
-        if (collections.isEmpty()) {
+        if (collections.isEmpty() && children.isEmpty()) {
             return result;
         }
+        addAliasSources(parsed, collections);
         if (result.fieldNames().contains(WILDCARD)) {
             return new PreAnalysisResult(result.fieldNames(), result.parentPaths(), true, result.wildcardJoinIndices());
         }
         Set<String> fieldNames = new HashSet<>(result.fieldNames());
-        for (String name : result.fieldNames()) {
+        addNamesBehindAliases(parsed, children);
+        for (String name : children) {
+            fieldNames.add(name);
+            fieldNames.add(name + ".*");
+        }
+        for (String name : List.copyOf(fieldNames)) {
             fieldNames.addAll(parentPrefixes(name));
         }
         for (String collection : collections) {
@@ -149,6 +212,22 @@ public class FieldNameUtils {
             fieldNames.addAll(parentPrefixes(collection));
         }
         return new PreAnalysisResult(fieldNames, result.parentPaths(), true, result.wildcardJoinIndices());
+    }
+
+    /** Adds the source of each EVAL or RENAME assignment that defines one of {@code collections}, and so on along the chain. */
+    private static void addAliasSources(LogicalPlan parsed, Set<String> collections) {
+        List<Alias> assignments = new ArrayList<>();
+        parsed.forEachDown(Eval.class, eval -> assignments.addAll(eval.fields()));
+        parsed.forEachDown(Rename.class, rename -> assignments.addAll(rename.renamings()));
+        boolean added = true;
+        while (added) {
+            added = false;
+            for (Alias assignment : assignments) {
+                if (collections.contains(assignment.name()) && assignment.child() instanceof UnresolvedAttribute source) {
+                    added |= collections.add(source.name());
+                }
+            }
+        }
     }
 
     private static PreAnalysisResult collectFieldNames(LogicalPlan parsed, boolean hasEnriches, boolean includePrefixFields) {

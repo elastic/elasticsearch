@@ -83,8 +83,8 @@ public class SingleValueMatchQueryTests extends MapperServiceTestCase {
         List<List<Object>> build(MapperService mapperService, RandomIndexWriter iw) throws IOException;
 
         /**
-         * Whether the index is written with the codec its mapping selects, rather than a randomized Lucene test codec. Setups that
-         * build their doc values by hand need the test codec to keep them as written, and return {@code false}.
+         * Whether the index is written with the codec its mapping selects, rather than a randomized Lucene test codec. A setup returns
+         * {@code false} only to cover a reader of doc values as the mapper wrote them, which the mapped codec would store differently.
          */
         default boolean writesWithIndexCodec() {
             return true;

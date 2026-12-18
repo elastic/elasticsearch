@@ -142,7 +142,7 @@ public class UnsafeBootstrapMasterCommand extends ElasticsearchNodeCommand {
 
         if (coordinationMetadata.getLastCommittedConfiguration().getNodeIds().contains(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)
             || coordinationMetadata.getLastAcceptedConfiguration().getNodeIds().contains(GatewayMetaState.STALE_STATE_CONFIG_NODE_ID)) {
-                confirm(terminal, STALE_STATE_CONFIRMATION_MSG);
+            confirm(terminal, STALE_STATE_CONFIRMATION_MSG);
         }
 
         confirm(terminal, CONFIRMATION_MSG);

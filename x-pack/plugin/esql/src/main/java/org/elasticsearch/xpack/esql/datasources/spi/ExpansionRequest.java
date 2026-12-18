@@ -180,7 +180,12 @@ public final class ExpansionRequest {
      * a read refuses.
      */
     public boolean produces(String name) {
-        return chain().stream().anyMatch(list -> name.equals(list.column)) || allChildren.containsKey(name);
+        for (ExpansionRequest list = this; list != null; list = list.inner) {
+            if (name.equals(list.column)) {
+                return true;
+            }
+        }
+        return allChildren.containsKey(name);
     }
 
     /**

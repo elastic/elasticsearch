@@ -457,6 +457,39 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         assertEquals(5, SplitDiscoveryPhase.guardedRelations(copied).getFirst().rowLimit());
     }
 
+    /**
+     * The physical twin of {@link #testGuardedRelationsStopAtADatasetExpansion}. Neither a filter nor a limit above a dataset's
+     * expansion reaches the scan below it, in the sync walk or the async one. Without the expansion both do.
+     */
+    public void testFilterAndLimitAboveADatasetExpansionDoNotReachTheScan() {
+        ExternalSourceExec plain = createExternalSourceExec(createFileList(2), "parquet");
+        List<Attribute> output = new ArrayList<>(plain.output());
+        output.add(DatasetExpansionFixtures.itemsColumn());
+        ExternalSourceExec scan = plain.withAttributes(output);
+        Expression year = new Equals(SRC, outputAttr(scan, "year"), new Literal(SRC, 2025, DataType.INTEGER));
+        Literal five = new Literal(SRC, 5, DataType.INTEGER);
+
+        assertDiscovered(new FilterExec(SRC, scan, year), 1, FormatReader.NO_LIMIT);
+        assertDiscovered(new LimitExec(SRC, scan, five, null), 0, 5);
+
+        assertDiscovered(new FilterExec(SRC, DatasetExpansionFixtures.expandItems(scan), year), 0, FormatReader.NO_LIMIT);
+        assertDiscovered(new LimitExec(SRC, DatasetExpansionFixtures.expandItems(scan), five, null), 0, FormatReader.NO_LIMIT);
+    }
+
+    private static void assertDiscovered(PhysicalPlan plan, int filterHints, int rowLimit) {
+        RecordingSplitProvider recorder = new RecordingSplitProvider();
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(recorder));
+
+        SplitDiscoveryPhase.resolveExternalSplits(plan, factories);
+        assertEquals("sync filter hints of " + plan, filterHints, recorder.lastContext.filterHints().size());
+        assertEquals("sync row limit of " + plan, rowLimit, recorder.lastContext.rowLimit());
+
+        recorder.lastContext = null;
+        discoverAsync(plan, factories);
+        assertEquals("async filter hints of " + plan, filterHints, recorder.lastContext.filterHints().size());
+        assertEquals("async row limit of " + plan, rowLimit, recorder.lastContext.rowLimit());
+    }
+
     private static DatasetNestedExpand expand(LogicalPlan child, DatasetNestedAttribute items) {
         return new DatasetNestedExpand(SRC, child, items, List.of(), List.of());
     }

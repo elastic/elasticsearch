@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
@@ -40,7 +39,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
     }
 
-    /** The coordinator sends the expansion with the dataset in one fragment. */
+    /** The coordinator's mapper keeps the expansion in one fragment with the dataset. */
     public void testExpansionStaysInTheFragment() {
         PhysicalPlan mapped = new Mapper().map(new Versioned<>(optimize("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"), version()));
         assertThat(mapped.collect(DatasetNestedExpandExec.class), empty());
@@ -76,11 +75,6 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
 
     /** The coordinator's optimization, without its verification, so a plan it would refuse is mapped too. */
     private LogicalPlan optimize(String query) {
-        LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version());
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        return optimizeWithoutVerification(logicalOptimizerCtx, AnalyzerNestedExpandDatasetTests.analyze(query, version()));
     }
 }

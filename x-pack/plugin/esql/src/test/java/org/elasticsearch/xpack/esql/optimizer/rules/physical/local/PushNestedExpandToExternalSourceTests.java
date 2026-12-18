@@ -22,7 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
+import org.elasticsearch.xpack.esql.datasources.DatasetExpansionRefusalTests;
 import org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
@@ -80,6 +80,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests.withRenames;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -94,9 +95,8 @@ import static org.hamcrest.Matchers.not;
  * of the coordinator's optimized plan. It is mapped by {@link LocalMapper} and runs through the whole local physical
  * optimizer, whose last rule is the one under test.
  * <p>
- * Most plans the coordinator refuses are also checked on a node, with {@link #assertRefused}: the rule leaves the expansion
- * in it. That keeps the two lists of refused plans the same. A few are checked on the coordinator alone, with
- * {@link #assertCoordinatorRefuses}.
+ * {@link DatasetExpansionRefusalTests} has the plans the coordinator refuses with a reason. Most of them are also checked
+ * here, on a node that gets them anyway: the rule leaves the expansion in each.
  */
 public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -234,22 +234,26 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             "GROK id \"%{WORD:a}\"",
             GrokExec.class,
             "URI_PARTS u = id",
-            UriPartsExec.class,
-            "KEEP id, items",
-            PhysicalPlan.class,
-            "DROP events, codes",
-            PhysicalPlan.class,
-            "RENAME id AS x",
-            PhysicalPlan.class
+            UriPartsExec.class
         );
         commands.forEach((command, type) -> {
-            LogicalPlan analyzed = analyze("FROM ds | " + command + " | NESTED_EXPAND items");
-            PhysicalPlan plan = localPlan(analyzed);
-            assertMoved(plan);
+            PhysicalPlan plan = assertMovedWith(command);
             assertThat(command, plan.collect(type), not(empty()));
-            assertThat(command, plan.output(), equalTo(analyzed.output()));
-            ExpansionRequest.of(expanded(scan(plan)));
         });
+        // What a projection did shows in the output, which assertMovedWith checks
+        for (String projection : List.of("KEEP id, items", "DROP events, codes", "RENAME id AS x")) {
+            assertMovedWith(projection);
+        }
+    }
+
+    /** Moves the expansion of {@code FROM ds | <command> | NESTED_EXPAND items} into the scan, with the query's output. */
+    private PhysicalPlan assertMovedWith(String command) {
+        LogicalPlan analyzed = analyze("FROM ds | " + command + " | NESTED_EXPAND items");
+        PhysicalPlan plan = localPlan(analyzed);
+        assertMoved(plan);
+        assertThat(command, plan.output(), equalTo(analyzed.output()));
+        ExpansionRequest.of(expanded(scan(plan)));
+        return plan;
     }
 
     /**
@@ -332,6 +336,23 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         ExternalSourceExec scan = scan(plan);
         assertThat(expanded(scan).name(), equalTo("stuff"));
         assertThat(names(scan.output()), contains("id", "stuff.sku"));
+        assertThat(plan.output(), equalTo(analyzed.output()));
+    }
+
+    /**
+     * {@code ds_dots} has a column named {@code items.sku}, here {@code code} in the file, while {@code items} is {@code lst}.
+     * The element field is {@code lst.sku} in the file, so the scan reads it under that name and not the column {@code code}.
+     */
+    public void testElementColumnNamedLikeARenamedColumn() {
+        LogicalPlan analyzed = withRenames(
+            analyze("FROM ds_dots | NESTED_EXPAND items | KEEP items.sku"),
+            Map.of("items", "lst", "items.sku", "code")
+        );
+        PhysicalPlan plan = localPlan(analyzed);
+        assertMoved(plan);
+        ExternalSourceExec scan = scan(plan);
+        assertThat(expanded(scan).name(), equalTo("lst"));
+        assertThat(names(scan.output()), contains("lst.sku"));
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
@@ -516,34 +537,6 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(scan.pushedLimit(), equalTo(7));
     }
 
-    public void testLimitBeforeIsRefused() {
-        assertRefused(
-            analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items"),
-            "line 1:21: [LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"
-        );
-        assertRefused(analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5"), "[LIMIT 2] cannot run before");
-        assertRefused(analyze("FROM ds | LIMIT 10 | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 5"), "[LIMIT 10] cannot run before");
-        // The filter between the two limits can drop some of the ten rows
-        assertRefused(analyze("FROM ds | LIMIT 10 | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5"), "[LIMIT 10] cannot run before");
-        // Nothing limits the rows above the expansion, so even the largest limit before it is refused
-        assertRefused(
-            analyze("FROM ds | LIMIT 2147483647 | NESTED_EXPAND items | STATS c = COUNT(*)"),
-            "[LIMIT 2147483647] cannot run before [NESTED_EXPAND items] on a dataset"
-        );
-    }
-
-    public void testOtherCommandsBeforeAreRefused() {
-        for (String command : List.of("SAMPLE 0.5", "MV_EXPAND id")) {
-            assertRefused(
-                analyze("FROM ds | " + command + " | NESTED_EXPAND items"),
-                "[" + command + "] cannot run before [NESTED_EXPAND items]"
-            );
-        }
-        for (String command : List.of("LIMIT 2 BY id", "LOOKUP JOIN ne_lookup ON id", "SORT id | LIMIT 5")) {
-            assertCoordinatorRefuses(analyze("FROM ds | " + command + " | NESTED_EXPAND items"), "cannot run before [NESTED_EXPAND items]");
-        }
-    }
-
     /**
      * When view boundaries are not kept, the analyzer collapses a view over one dataset to the dataset. So the expansion
      * moves as it would without the view.
@@ -560,124 +553,37 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
-    /** The error names the first command the expansion cannot move below, before any column name of the dataset. */
-    public void testReasonIsTheFirstCommandTheExpansionCannotMoveBelow() {
-        // ds_dots has a column named items.sku, which would also refuse the expansion if the walk got that far
-        assertCoordinatorRefuses(
-            analyze("FROM ds_dots | SAMPLE 0.5 | NESTED_EXPAND items | KEEP items.sku"),
-            "[SAMPLE 0.5] cannot run before [NESTED_EXPAND items] on a dataset"
-        );
-        assertCoordinatorRefuses(
-            analyze("FROM ds | LOOKUP JOIN ne_lookup ON id | NESTED_EXPAND items"),
-            "[LOOKUP JOIN ne_lookup ON id] cannot run before [NESTED_EXPAND items] on a dataset"
-        );
-    }
-
-    public void testTwoColumnsInOneChainAreRefused() {
-        assertRefused(
-            analyze("FROM ds | NESTED_EXPAND items | NESTED_EXPAND events"),
-            "line 1:33: a query can expand one column of a dataset, not both [items] and [events]"
-        );
-    }
-
-    /** Expansions in separate chains are checked separately. Neither is refused because of the other. */
-    public void testExpansionsInSeparateChainsAreNotRefusedForEachOther() {
-        List<String> queries = new ArrayList<>(
-            List.of(
-                "FROM ds | FORK (NESTED_EXPAND items | KEEP id, items.sku) (NESTED_EXPAND events | KEEP id)",
-                "FROM ds | NESTED_EXPAND items | INLINE STATS c = COUNT(*) BY id | KEEP id, c, items.sku",
-                "FROM ds | NESTED_EXPAND items | LOOKUP JOIN ne_lookup ON id",
-                "FROM ds | NESTED_EXPAND items | WHERE id IN (FROM ne_orders | KEEP id)"
-            )
-        );
-        if (EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled()) {
-            queries.add("FROM ne_orders | LEFT OUTER JOIN (FROM ds | NESTED_EXPAND items | KEEP id, items.sku) ON id");
+    /** The plans {@link DatasetExpansionRefusalTests} refuses for a reason, on a node that gets them anyway. */
+    public void testRefusedPlansStayOnANode() {
+        List<LogicalPlan> plans = new ArrayList<>();
+        for (String query : List.of(
+            "FROM ds | LIMIT 2 | NESTED_EXPAND items",
+            "FROM ds | LIMIT 2 | NESTED_EXPAND items | LIMIT 5",
+            "FROM ds | LIMIT 10 | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 5",
+            "FROM ds | LIMIT 10 | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5",
+            "FROM ds | LIMIT 2147483647 | NESTED_EXPAND items | STATS c = COUNT(*)",
+            "FROM ds | SAMPLE 0.5 | NESTED_EXPAND items",
+            "FROM ds | MV_EXPAND id | NESTED_EXPAND items",
+            "FROM ds | NESTED_EXPAND items | NESTED_EXPAND events",
+            "FROM ds | WHERE items IS NOT NULL | NESTED_EXPAND items",
+            "FROM ds | WHERE items IS NOT NULL | RENAME items AS i | NESTED_EXPAND i",
+            "FROM ds_dots | WHERE items.sku > 1 | NESTED_EXPAND items | KEEP items.sku",
+            "FROM ds_dots | RENAME items AS i | NESTED_EXPAND i | KEEP i.sku",
+            "FROM ds_dots | EVAL x = items.sku + 1 | NESTED_EXPAND items | KEEP x",
+            "FROM ds | DISSECT id \"%{items.sku} %{b}\" | WHERE items.sku > b | NESTED_EXPAND items | KEEP items.sku"
+        )) {
+            plans.add(analyze(query));
         }
-        for (String query : queries) {
-            LogicalPlan optimized = coordinatorOptimize(analyze(query));
-            assertThat(query, optimized.collect(DatasetNestedExpand.class), not(empty()));
-        }
-    }
-
-    public void testColumnUsedElsewhereIsRefused() {
-        assertRefused(
-            analyze("FROM ds | WHERE items IS NOT NULL | NESTED_EXPAND items"),
-            "[WHERE items IS NOT NULL] cannot use [items], which [NESTED_EXPAND items] expands"
-        );
-    }
-
-    /**
-     * The scan finds columns by their names in the file. So a dataset column named {@code items.sku} is refused even when the
-     * query does not read it.
-     */
-    public void testDatasetColumnNamedLikeAnElementFieldIsRefused() {
-        String message = "[NESTED_EXPAND items] cannot add the column [items.sku]: its name in the dataset is [items.sku], "
-            + "which the column [items.sku] also uses";
         for (String tail : List.of("", " | KEEP items.sku", " | STATS c = COUNT(*) BY items.sku")) {
-            String expand = " | NESTED_EXPAND items" + tail;
-            assertRefused(analyze("FROM ds_dots" + expand), message);
-            // Here the column's name in the file is code, and only its name in the query, items.sku, clashes
-            assertRefused(withRenames(analyze("FROM ds_dots" + expand), Map.of("items.sku", "code")), message);
+            plans.add(analyze("FROM ds_dots | NESTED_EXPAND items" + tail));
+            plans.add(withRenames(analyze("FROM ds_dots | NESTED_EXPAND items" + tail), Map.of("items.sku", "code")));
         }
-        assertRefused(analyze("FROM ds_dots | WHERE items.sku > 1 | NESTED_EXPAND items | KEEP items.sku"), message);
-        assertRefused(
-            analyze("FROM ds_dots | RENAME items AS i | NESTED_EXPAND i | KEEP i.sku"),
-            "[NESTED_EXPAND i] cannot add the column [i.sku]: its name in the dataset is [items.sku], "
-                + "which the column [items.sku] also uses"
-        );
-        // Here the name in the file of id, items.sku, clashes
-        assertRefused(
-            withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.sku")),
-            "[NESTED_EXPAND items] cannot add the column [items.sku]: its name in the dataset is [items.sku], "
-                + "which the column [id] also uses"
-        );
-    }
-
-    /**
-     * The query cannot read a column whose name in the file is below the column to expand, such as {@code items.sku} under
-     * {@code items}. The reader would take it for an element field, or refuse it.
-     */
-    public void testColumnReadBelowTheExpandedColumnIsRefused() {
-        // The query does not read the element field sku, yet the scan would read it in place of the column items.sku
-        assertRefused(
-            analyze("FROM ds_dots | EVAL x = items.sku + 1 | NESTED_EXPAND items | KEEP x"),
-            "[NESTED_EXPAND items] cannot expand [items] while the query reads the column [items.sku]: its name in the dataset is "
-                + "[items.sku], which is below that of the expanded column"
-        );
-        // The same for a filter on id, whose name in the file is items.total: the filter would go to the reader
-        assertRefused(
-            withRenames(analyze("FROM ds | WHERE id == \"1\" | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.total")),
-            "[NESTED_EXPAND items] cannot expand [items] while the query reads the column [id]: its name in the dataset is "
-                + "[items.total], which is below that of the expanded column"
-        );
-    }
-
-    public void testDatasetColumnWithTheExpandedColumnsNameIsRefused() {
-        assertRefused(
-            withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items")),
-            "[NESTED_EXPAND items] cannot expand [items]: its name in the dataset is [items], which the column [id] also uses"
-        );
-    }
-
-    /** Between the commands a row holds one column of each name, so the query cannot make its own {@code items.sku}. */
-    public void testQueryColumnNamedLikeAnElementFieldIsRefused() {
-        assertRefused(
-            analyze("FROM ds | DISSECT id \"%{items.sku} %{b}\" | WHERE items.sku > b | NESTED_EXPAND items | KEEP items.sku"),
-            "[NESTED_EXPAND items] adds a column [items.sku], so the query cannot use another column of that name before it"
-        );
-    }
-
-    /** The coordinator accepts an expansion that can move into the scan, and keeps it for the node that reads the dataset. */
-    public void testAnExpansionThatCanMoveIsAccepted() {
-        LogicalPlan optimized = coordinatorOptimize(analyze("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"));
-        assertThat(optimized.collect(DatasetNestedExpand.class), hasSize(1));
-    }
-
-    /** The coordinator refuses the plan with {@code message}. On a node that gets the plan anyway, the expansion stays. */
-    private void assertRefused(LogicalPlan analyzed, String message) {
-        assertCoordinatorRefuses(analyzed, message);
-        PhysicalPlan plan = fragmentPlan(analyzed);
-        assertThat(message, plan.collect(DatasetNestedExpandExec.class), not(empty()));
+        plans.add(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.sku")));
+        plans.add(withRenames(analyze("FROM ds | WHERE id == \"1\" | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items.total")));
+        plans.add(withRenames(analyze("FROM ds | NESTED_EXPAND items | KEEP items.sku"), Map.of("id", "items")));
+        for (LogicalPlan plan : plans) {
+            assertThat(plan.toString(), fragmentPlan(plan).collect(DatasetNestedExpandExec.class), not(empty()));
+        }
     }
 
     private void assertCoordinatorRefuses(LogicalPlan analyzed, String message) {
@@ -728,11 +634,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     private LogicalPlan optimizeUnverified(LogicalPlan analyzed) {
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        return optimizeWithoutVerification(logicalOptimizerCtx, analyzed);
     }
 
     /**
@@ -825,23 +727,6 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             FoldContext.small(),
             TEST_SEARCH_STATS,
             new ExternalOptimizerContext(registry())
-        );
-    }
-
-    private static LogicalPlan withRenames(LogicalPlan plan, Map<String, String> renames) {
-        return plan.transformUp(
-            ExternalRelation.class,
-            r -> new ExternalRelation(
-                r.source(),
-                r.sourcePath(),
-                r.metadata(),
-                r.output(),
-                r.fileList(),
-                r.schemaMap(),
-                r.datasetName(),
-                r.metadataFields(),
-                DeclaredReadSpec.of(renames)
-            )
         );
     }
 

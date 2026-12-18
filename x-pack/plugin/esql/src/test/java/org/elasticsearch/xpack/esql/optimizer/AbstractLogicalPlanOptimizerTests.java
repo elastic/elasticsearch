@@ -124,6 +124,18 @@ public abstract class AbstractLogicalPlanOptimizerTests extends ESTestCase {
         );
     }
 
+    /**
+     * Runs the optimizer's rules on {@code plan} without the verification that follows them, so a test can see what happens
+     * after optimization to a plan the coordinator would refuse.
+     */
+    public static LogicalPlan optimizeWithoutVerification(LogicalOptimizerContext context, LogicalPlan plan) {
+        return new LogicalPlanOptimizer(context) {
+            LogicalPlan withoutVerification() {
+                return execute(plan);
+            }
+        }.withoutVerification();
+    }
+
     public static class TestSubstitutionOnlyOptimizer extends LogicalPlanOptimizer {
         // A static instance of this would break the EsqlNodeSubclassTests because its initialization requires a Random instance.
 

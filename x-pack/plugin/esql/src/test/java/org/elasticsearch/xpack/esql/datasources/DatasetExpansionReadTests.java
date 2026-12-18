@@ -51,7 +51,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
@@ -260,11 +260,10 @@ public class DatasetExpansionReadTests extends ESTestCase {
         assertTrue(version.supports(DatasetNestedExpand.VERSION));
         LogicalPlan analyzed = AnalyzerNestedExpandDatasetTests.analyze(query, version);
         // The coordinator optimizes and then checks each expansion. This runs the optimization without that check
-        LogicalPlan optimized = new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), version)) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
+        LogicalPlan optimized = AbstractLogicalPlanOptimizerTests.optimizeWithoutVerification(
+            logicalOptimizerContext(TEST_CFG, FoldContext.small(), version),
+            analyzed
+        );
         return PlannerUtils.localPlan(
             PlannerSettings.DEFAULTS,
             new EsqlFlags(true),

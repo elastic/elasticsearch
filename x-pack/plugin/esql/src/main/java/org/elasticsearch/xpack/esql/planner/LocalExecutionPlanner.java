@@ -1748,6 +1748,8 @@ public class LocalExecutionPlanner {
      *         input seen by the stateful/limiting operator.</li>
      *     <li>Exchange boundaries ({@link ExchangeExec}, {@link ExchangeSinkExec}) so the walk
      *         never crosses an in-process driver boundary.</li>
+     *     <li>A dataset's expansion ({@link DatasetNestedExpandExec}): the rows above it are elements, not the
+     *         scan's rows.</li>
      * </ul>
      *
      * <p>Streaming row-preserving {@link UnaryExec} nodes (including {@link FilterExec},
@@ -1772,7 +1774,8 @@ public class LocalExecutionPlanner {
                 || p instanceof LimitByExec
                 || p instanceof TopNByExec
                 || p instanceof DistinctByExec
-                || p instanceof MMRExec) {
+                || p instanceof MMRExec
+                || p instanceof DatasetNestedExpandExec) {
                 return null;
             }
             if (p instanceof UnaryExec u) {

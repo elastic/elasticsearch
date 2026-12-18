@@ -64,6 +64,12 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         return column;
     }
 
+    /** Only the dataset's scan reads the elements, so the expansion stays with the scan. */
+    @Override
+    public String mustRunWhere() {
+        return "where the dataset is read";
+    }
+
     @Override
     public DatasetNestedExpand with(List<Attribute> newExpanded, List<String> newPaths) {
         return new DatasetNestedExpand(source(), child(), column, newExpanded, newPaths);
@@ -94,12 +100,6 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         return attribute.semanticEquals(column);
     }
 
-    /** Only the dataset's scan reads the elements, so the expansion stays with the scan. */
-    @Override
-    public String mustRunWhere() {
-        return "where the dataset is read";
-    }
-
     /**
      * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why,
      * and each command after an expansion that no test runs over a dataset: {@code COMPLETION} and {@code RERANK}.
@@ -109,7 +109,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
      */
     public static void checkPlan(LogicalPlan plan, Failures failures) {
         if (plan instanceof DatasetNestedExpand expand) {
-            failures.add(whyNot(expand, DatasetExpansionChain.ALL_ROWS));
+            failures.add(whyNot(expand, DatasetExpansionChain.rowsNeededAbove(null)));
         }
         plan.forEachDown(parent -> {
             if (parent instanceof InferencePlan<?> inference) {
@@ -127,10 +127,7 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
             }
             for (LogicalPlan child : parent.children()) {
                 if (child instanceof DatasetNestedExpand expand) {
-                    long needed = parent instanceof Limit limit
-                        ? DatasetExpansionChain.limitRows(limit.limit())
-                        : DatasetExpansionChain.ALL_ROWS;
-                    failures.add(whyNot(expand, needed));
+                    failures.add(whyNot(expand, DatasetExpansionChain.rowsNeededAbove(DatasetExpansionChain.step(parent))));
                 }
             }
         });

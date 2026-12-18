@@ -92,6 +92,11 @@ public final class DatasetNestedAttribute extends DatasetFieldAttribute implemen
     }
 
     @Override
+    public Attribute withDataType(DataType type) {
+        throw new UnsupportedOperationException("DatasetNestedAttribute obtains its type from the contained DatasetField.");
+    }
+
+    @Override
     protected Attribute clone(
         Source source,
         String qualifier,

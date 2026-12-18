@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -181,6 +182,14 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
         return targetFields;
     }
 
+    /**
+     * Whether the attribute stands for a column read from the source, which a fill turns into a computed one: a field of an
+     * index, or a value column of a dataset.
+     */
+    private static boolean isColumnOfTheSource(Attribute attr) {
+        return attr instanceof ReferenceAttribute == false || attr.getClass() == DatasetFieldAttribute.class;
+    }
+
     @Override
     public List<Attribute> output() {
         if (lazyOutput == null) {
@@ -194,7 +203,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
                 List<Attribute> output = new ArrayList<>(childOutput.size());
                 for (Attribute attr : childOutput) {
                     output.add(
-                        filled.contains(attr.name()) && attr instanceof ReferenceAttribute == false
+                        filled.contains(attr.name()) && isColumnOfTheSource(attr)
                             ? new ReferenceAttribute(
                                 attr.source(),
                                 attr.qualifier(),

@@ -1450,6 +1450,21 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A filled value column is computed, so it is a plain reference with the column's id, as a filled field of an index is.
+     */
+    public void testFilledValueColumnIsAPlainReference() {
+        List<DatasetField> schema = List.of(DatasetField.value("id", LONG, true), DatasetField.value("name", KEYWORD, true));
+        LogicalPlan source = analyzeOverDataset(schema, "FROM sales");
+        LogicalPlan filled = analyzeOverDataset(schema, "FROM sales | FILLNULL 0 ON id");
+        Attribute column = filled.output().stream().filter(a -> a.name().equals("id")).findFirst().orElseThrow();
+        assertThat(column.getClass(), equalTo(ReferenceAttribute.class));
+        assertThat(column.dataType(), equalTo(LONG));
+        Attribute untouched = filled.output().stream().filter(a -> a.name().equals("name")).findFirst().orElseThrow();
+        assertThat(untouched.getClass(), equalTo(DatasetFieldAttribute.class));
+        assertThat(source.output(), hasSize(2));
+    }
+
+    /**
      * A list column and a map column carry their fields, and are otherwise the column a value of their type is.
      */
     public void testDatasetListAndMapColumnsCarryTheirFields() {

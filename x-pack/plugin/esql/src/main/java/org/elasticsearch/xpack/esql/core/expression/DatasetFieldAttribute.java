@@ -80,7 +80,7 @@ public sealed class DatasetFieldAttribute extends ReferenceAttribute permits Dat
 
     @Override
     public Attribute withDataType(DataType type) {
-        throw new UnsupportedOperationException(getClass().getSimpleName() + " obtains its type from the contained DatasetField.");
+        throw new UnsupportedOperationException("DatasetFieldAttribute obtains its type from the contained DatasetField.");
     }
 
     @Override

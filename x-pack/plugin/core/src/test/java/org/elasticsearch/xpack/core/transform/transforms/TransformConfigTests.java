@@ -604,6 +604,18 @@ public class TransformConfigTests extends AbstractSerializingTransformTestCase<T
         assertThat(copied.getCredentialId(), equalTo(original.getCredentialId()));
     }
 
+    public void testHasStoredCredentials() {
+        assertFalse(withCredentials(null, null).hasStoredCredentials());
+        assertFalse(withCredentials(Map.of(), null).hasStoredCredentials());
+        assertFalse(withCredentials(Map.of("x-trace-id", "trace-1"), null).hasStoredCredentials());
+        assertTrue(withCredentials(Map.of("_xpack_security_authentication", "encoded-auth"), null).hasStoredCredentials());
+        assertTrue(withCredentials(null, "cred-1").hasStoredCredentials());
+    }
+
+    private static TransformConfig withCredentials(Map<String, String> headers, String credentialId) {
+        return new TransformConfig.Builder(randomTransformConfig()).setHeaders(headers).setCredentialId(credentialId).build();
+    }
+
     public void testMaxLengthDescription() {
         IllegalArgumentException exception = expectThrows(
             IllegalArgumentException.class,

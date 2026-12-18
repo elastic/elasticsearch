@@ -35,6 +35,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.discovery.MasterNotDiscoveredException;
 import org.elasticsearch.persistent.AllocatedPersistentTask;
 import org.elasticsearch.persistent.PersistentTaskState;
@@ -43,7 +44,6 @@ import org.elasticsearch.persistent.PersistentTasksExecutor;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
-import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.indexing.IndexerState;
 import org.elasticsearch.xpack.core.security.cloud.PersistedCloudCredential;
@@ -427,7 +427,7 @@ public class TransformPersistentTasksExecutor extends PersistentTasksExecutor<Tr
 
             if (validationException == null) {
                 indexerBuilder.setTransformConfig(config);
-                maybeReportMissingCredentials(config);
+                maybeReportMissingCredentials(buildTask.getContext(), config);
                 numFailureRetriesHolder.set(TransformEffectiveSettings.getNumFailureRetries(config.getSettings(), numFailureRetries));
                 // ResourceNotFoundException means no stored doc exists yet (new transform) and must not be retried: `l`'s
                 // failure handler special-cases it to start the transform fresh, below.
@@ -480,15 +480,17 @@ public class TransformPersistentTasksExecutor extends PersistentTasksExecutor<Tr
         );
     }
 
-    void maybeReportMissingCredentials(TransformConfig config) {
-        if (securityEnabled && isServerless && hasNoStoredCredentials(config)) {
+    /**
+     * Transforms without stored credentials run as the internal transform user instead of the user who configured them.
+     * They are only counted today; in 10.0 they should fail to start instead.
+     */
+    @UpdateForV10(owner = UpdateForV10.Owner.MACHINE_LEARNING) // fail the transform when security is on and credentials are missing
+    void maybeReportMissingCredentials(TransformContext context, TransformConfig config) {
+        var missingCredentials = securityEnabled && (config.hasStoredCredentials() == false);
+        context.setMissingCredentials(missingCredentials);
+        if (missingCredentials && isServerless) {
             transformMeterRegistry.runningWithoutCredentialsCount().increment();
         }
-    }
-
-    private static boolean hasNoStoredCredentials(TransformConfig config) {
-        return config.getCredentialId() == null
-            && (config.getHeaders() == null || ClientHelper.filterSecurityHeaders(config.getHeaders()).isEmpty());
     }
 
     private static IndexerState currentIndexerState(TransformState previousState) {

@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.deprecation;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.core.UpdateForV10;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.deprecation.DeprecationIssue;
+import org.elasticsearch.xpack.core.transform.TransformDeprecations;
 import org.elasticsearch.xpack.core.transform.transforms.TransformConfig;
 
 import java.io.IOException;
@@ -24,14 +26,19 @@ public class ClusterDeprecationChecker {
 
     private static final Logger logger = LogManager.getLogger(ClusterDeprecationChecker.class);
     private final NamedXContentRegistry xContentRegistry;
+    private final boolean securityEnabled;
 
-    ClusterDeprecationChecker(NamedXContentRegistry xContentRegistry) {
+    ClusterDeprecationChecker(NamedXContentRegistry xContentRegistry, boolean securityEnabled) {
         this.xContentRegistry = xContentRegistry;
+        this.securityEnabled = securityEnabled;
     }
 
     public List<DeprecationIssue> check(List<TransformConfig> transformConfigs) {
         List<DeprecationIssue> allIssues = new ArrayList<>();
         checkTransformSettings(transformConfigs, allIssues);
+        if (securityEnabled) {
+            checkTransformCredentials(transformConfigs, allIssues);
+        }
         return allIssues;
     }
 
@@ -41,6 +48,24 @@ public class ClusterDeprecationChecker {
                 allIssues.addAll(config.checkForDeprecations(xContentRegistry));
             } catch (IOException e) {
                 logger.warn("failed to check transformation settings for '" + config.getId() + "'", e);
+            }
+        }
+    }
+
+    @UpdateForV10(owner = UpdateForV10.Owner.MACHINE_LEARNING) // transforms missing credentials fail in 10.0, remove this check
+    private static void checkTransformCredentials(List<TransformConfig> transformConfigs, List<DeprecationIssue> allIssues) {
+        for (var config : transformConfigs) {
+            if (config.hasStoredCredentials() == false) {
+                allIssues.add(
+                    new DeprecationIssue(
+                        DeprecationIssue.Level.WARNING,
+                        "Transform [" + config.getId() + "] has no stored credentials",
+                        TransformDeprecations.UPDATE_TRANSFORM_URL,
+                        TransformDeprecations.ACTION_STORE_TRANSFORM_CREDENTIALS,
+                        false,
+                        null
+                    )
+                );
             }
         }
     }

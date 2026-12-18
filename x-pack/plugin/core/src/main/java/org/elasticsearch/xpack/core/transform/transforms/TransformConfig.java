@@ -29,6 +29,7 @@ import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
+import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.common.time.TimeUtils;
 import org.elasticsearch.xpack.core.common.validation.SourceDestValidator.SourceDestValidation;
 import org.elasticsearch.xpack.core.deprecation.DeprecationIssue;
@@ -431,6 +432,10 @@ public final class TransformConfig implements SimpleDiffable<TransformConfig>, W
     @Nullable
     public String getCredentialId() {
         return credentialId;
+    }
+
+    public boolean hasStoredCredentials() {
+        return credentialId != null || (headers != null && ClientHelper.filterSecurityHeaders(headers).isEmpty() == false);
     }
 
     /**

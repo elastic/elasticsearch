@@ -49,6 +49,7 @@ import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ClientHelper;
+import org.elasticsearch.xpack.core.XPackSettings;
 import org.elasticsearch.xpack.core.action.util.PageParams;
 import org.elasticsearch.xpack.core.deprecation.DeprecationIssue;
 import org.elasticsearch.xpack.core.transform.action.GetTransformAction;
@@ -117,7 +118,7 @@ public class TransportDeprecationInfoAction extends TransportMasterNodeReadActio
         this.clusterInfoService = clusterInfoService;
         skipTheseDeprecations = SKIP_DEPRECATIONS_SETTING.get(settings);
         nodeDeprecationChecker = new NodeDeprecationChecker(threadPool);
-        clusterDeprecationChecker = new ClusterDeprecationChecker(xContentRegistry);
+        clusterDeprecationChecker = new ClusterDeprecationChecker(xContentRegistry, XPackSettings.SECURITY_ENABLED.get(settings));
         resourceDeprecationCheckers = List.of(
             new IndexDeprecationChecker(indexNameExpressionResolver),
             new DataStreamDeprecationChecker(indexNameExpressionResolver),

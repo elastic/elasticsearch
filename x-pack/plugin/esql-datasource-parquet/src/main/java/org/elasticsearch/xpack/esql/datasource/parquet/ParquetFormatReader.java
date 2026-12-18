@@ -467,36 +467,27 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * rather than throwing. The returned descriptor carries {@code maxRepetitionLevel} so callers
      * can route flat vs list paths off of it.
      * <p>
-     * {@code columnName} may be a dotted struct-leaf path (e.g. {@code "event.action"}) — the
-     * same resolution rule as {@link #resolveFieldType} applies: literal top-level match wins
-     * over dotted-path traversal.
+     * {@code columnName} may be a dotted struct-leaf path (e.g. {@code "event.action"}), resolved
+     * like the projection does it ({@link ExpansionPlan#findColumn}), so both bind the same leaf.
      * <p>
      * Package-private because {@link ParquetColumnExtractor} is the only collaborator and we
      * deliberately keep this primitive-type mapping single-sourced — duplicating it in the
      * extractor risks subtle type drift the next time a logical type is added.
      */
     static ColumnInfo resolveColumnInfo(MessageType schema, String columnName) {
-        Type field = resolveFieldType(schema, columnName);
-        if (field == null) {
+        String[] fieldPath = ExpansionPlan.findColumn(schema, columnName);
+        if (fieldPath == null) {
             return null;
         }
-        DataType esqlType = convertParquetTypeToEsql(field);
+        DataType esqlType = convertParquetTypeToEsql(schema.getType(fieldPath));
         if (esqlType == DataType.UNSUPPORTED || esqlType == DataType.NULL) {
             return null;
         }
-        // For top-level columns (flat scalars, literal-dot names, LIST<primitive>) match the
-        // descriptor by first path segment. For dotted struct-leaf columns (e.g. "event.action")
-        // the first segment is the struct name, not the full dotted attribute name, so match by
-        // the full joined path instead.
-        boolean isTopLevel = schema.containsField(columnName);
+        // The leaf at the field's path, or below it for a LIST (answers.text -> answers.text.list.element).
         ColumnDescriptor descriptor = null;
         for (ColumnDescriptor desc : schema.getColumns()) {
             String[] path = desc.getPath();
-            // Non-top-level names are matched against the flattener's logical leaf name (which stops
-            // at an enclosing LIST/MAP/VARIANT group) rather than the raw descriptor path, so a
-            // struct-nested list leaf (answers.text -> answers.text.list.element) resolves instead of
-            // returning null.
-            if (isTopLevel ? (path.length > 0 && path[0].equals(columnName)) : logicalLeafName(schema, path).equals(columnName)) {
+            if (path.length >= fieldPath.length && Arrays.equals(path, 0, fieldPath.length, fieldPath, 0, fieldPath.length)) {
                 descriptor = desc;
                 break;
             }
@@ -4013,14 +4004,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (dynamicThreshold == null) {
             return null;
         }
-        String columnName = dynamicThreshold.columnName();
-        for (ColumnDescriptor descriptor : schema.getColumns()) {
-            String[] path = descriptor.getPath();
-            if (String.join(".", path).equals(columnName) || (path.length == 1 && path[0].equals(columnName))) {
-                return descriptor;
-            }
-        }
-        return null;
+        String[] path = ExpansionPlan.findColumn(schema, dynamicThreshold.columnName());
+        return path != null && schema.getType(path).isPrimitive() ? schema.getColumnDescription(path) : null;
     }
 
     /**
@@ -4773,47 +4758,21 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     private static MessageType buildProjectedSchema(MessageType fullSchema, List<DatasetField> projectedAttributes) {
-        // Resolve each attribute to a path of segments. Exact top-level match wins over
-        // dotted-path traversal so that literal-dot top-level field names keep resolving to
-        // themselves. Each entry maps the resolved top-level field name -> ordered, deduplicated
-        // child paths (each a list of segments below that top-level field; empty for a literal
-        // top-level match).
+        // Resolve each attribute to its schema path (field names may contain dots at any level; see
+        // ExpansionPlan#findColumn). Each entry maps the resolved top-level field name -> ordered,
+        // deduplicated child paths (each the fields below that top-level field; empty for a top-level column).
         Map<String, LinkedHashMap<List<String>, Boolean>> topLevelToChildPaths = new LinkedHashMap<>();
         for (DatasetField attr : projectedAttributes) {
-            String name = attr.name();
-            if (fullSchema.containsField(name)) {
-                topLevelToChildPaths.computeIfAbsent(name, k -> new LinkedHashMap<>()).put(List.of(), Boolean.TRUE);
-                continue;
-            }
-            // Try dotted-path traversal: walk prefixes from shortest to longest and stop at the
-            // first one that resolves to a STRUCT group whose remainder also matches. The literal
-            // top-level name already won above; here we only deal with synthetic dotted names.
-            // Walk dot positions directly with substring rather than splitting + re-joining each
-            // probe; the segments array is still computed once for the remainder.
-            String[] segments = name.split("\\.");
-            int dotIdx = name.indexOf('.');
-            int prefixLen = 1;
-            while (dotIdx >= 0) {
-                String topLevel = name.substring(0, dotIdx);
-                if (fullSchema.containsField(topLevel)) {
-                    Type field = fullSchema.getType(topLevel);
-                    if (field.isPrimitive()) {
-                        break;
-                    }
-                    List<String> remainder = List.of(Arrays.copyOfRange(segments, prefixLen, segments.length));
-                    if (groupContainsPath(field.asGroupType(), remainder, 0)) {
-                        topLevelToChildPaths.computeIfAbsent(topLevel, k -> new LinkedHashMap<>()).put(remainder, Boolean.TRUE);
-                        break;
-                    }
-                }
-                dotIdx = name.indexOf('.', dotIdx + 1);
-                prefixLen++;
+            String[] path = ExpansionPlan.findColumn(fullSchema, attr.name());
+            if (path != null) {
+                topLevelToChildPaths.computeIfAbsent(path[0], k -> new LinkedHashMap<>())
+                    .put(List.of(Arrays.copyOfRange(path, 1, path.length)), Boolean.TRUE);
             }
         }
         List<Type> projectedFields = new ArrayList<>();
         for (Map.Entry<String, LinkedHashMap<List<String>, Boolean>> entry : topLevelToChildPaths.entrySet()) {
             Type field = fullSchema.getType(entry.getKey());
-            // A literal top-level match (List.of()) reads the whole field.
+            // A top-level column (List.of()) reads the whole field.
             if (entry.getValue().containsKey(List.<String>of())) {
                 projectedFields.add(field);
                 continue;
@@ -4924,55 +4883,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Resolves a (possibly dotted) attribute name to its {@link Type} in {@code fullSchema}.
-     * Literal top-level match wins over dotted-path traversal. Returns {@code null}
-     * when the name has no match.
+     * Resolves a (possibly dotted) attribute name to its {@link Type} in {@code fullSchema}, the same way
+     * {@link #buildProjectedSchema} does. Returns {@code null} when the name has no match.
      */
     private static Type resolveFieldType(MessageType fullSchema, String name) {
-        if (fullSchema.containsField(name)) {
-            return fullSchema.getType(name);
-        }
-        String[] segments = name.split("\\.");
-        int dotIdx = name.indexOf('.');
-        int prefixLen = 1;
-        while (dotIdx >= 0) {
-            String topLevel = name.substring(0, dotIdx);
-            if (fullSchema.containsField(topLevel)) {
-                Type field = fullSchema.getType(topLevel);
-                for (int i = prefixLen; i < segments.length; i++) {
-                    if (field.isPrimitive()) {
-                        return null;
-                    }
-                    GroupType group = field.asGroupType();
-                    if (group.containsField(segments[i]) == false) {
-                        return null;
-                    }
-                    field = group.getType(segments[i]);
-                }
-                return field;
-            }
-            dotIdx = name.indexOf('.', dotIdx + 1);
-            prefixLen++;
-        }
-        return null;
-    }
-
-    private static boolean groupContainsPath(GroupType group, List<String> path, int idx) {
-        if (idx >= path.size()) {
-            return true;
-        }
-        String name = path.get(idx);
-        if (group.containsField(name) == false) {
-            return false;
-        }
-        Type child = group.getType(name);
-        if (idx == path.size() - 1) {
-            return true;
-        }
-        if (child.isPrimitive()) {
-            return false;
-        }
-        return groupContainsPath(child.asGroupType(), path, idx + 1);
+        String[] path = ExpansionPlan.findColumn(fullSchema, name);
+        return path == null ? null : fullSchema.getType(path);
     }
 
     /**
@@ -5035,11 +4951,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * <p>Recursion is bounded by {@link DatasetField#MAX_DEPTH}; groups deeper than the cap
      * are emitted as a single UNSUPPORTED attribute; a column past the cap also logs a DEBUG line.
      *
-     * <p>Resolution rule for dotted projected names (see {@link #buildColumnInfos}): exact
-     * top-level match against the file schema is attempted first, then dotted-path traversal.
-     * This preserves files whose top-level field literally contains a dot — the ES|QL parser
-     * cannot distinguish {@code event.action} from {@code `event.action`} so we cannot
-     * disambiguate at parse time.
+     * <p>Resolution rule for dotted projected names ({@link ExpansionPlan#findColumn}): at every
+     * level a field named exactly the rest of the name wins over dotted-path traversal. This
+     * preserves fields whose own name contains a dot — the ES|QL parser cannot distinguish
+     * {@code event.action} from {@code `event.action`} so we cannot disambiguate at parse time.
      *
      * <p>Nullability follows Parquet repetition: a dotted leaf is non-nullable iff
      * every field on the path is {@link Type.Repetition#REQUIRED}. Anything else

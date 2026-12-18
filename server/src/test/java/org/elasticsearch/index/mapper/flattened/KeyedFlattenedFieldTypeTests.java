@@ -119,6 +119,12 @@ public class KeyedFlattenedFieldTypeTests extends FieldTypeTestCase {
         assertFalse(accepts(caseInsensitive, "KEY\0value"));
         assertFalse(accepts(caseInsensitive, "key\0values"));
 
+        // an empty value matches the key with an empty value
+        Query caseInsensitiveEmpty = ft.termQueryCaseInsensitive("", null);
+        assertTrue(accepts(caseInsensitiveEmpty, "key\0"));
+        assertFalse(accepts(caseInsensitiveEmpty, "key\0value"));
+        assertFalse(accepts(caseInsensitiveEmpty, "key"));
+
         KeyedFlattenedFieldType unsearchable = new KeyedFlattenedFieldType(
             "field",
             IndexType.NONE,

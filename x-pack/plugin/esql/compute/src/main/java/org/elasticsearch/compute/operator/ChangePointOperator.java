@@ -327,11 +327,14 @@ public class ChangePointOperator implements Operator {
                 currentGroupPages.removeFirst();
             } else {
                 Page truncated = page.slice(0, keep);
+                boolean success = false;
                 try {
                     outputPages.add(annotatePageWithChangePoints(truncated, pageChangePoints, pageStart));
-                } catch (Exception e) {
-                    truncated.releaseBlocks();
-                    throw e;
+                    success = true;
+                } finally {
+                    if (success == false) {
+                        truncated.releaseBlocks();
+                    }
                 }
                 currentGroupPages.removeFirst().releaseBlocks();
             }

@@ -440,13 +440,18 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("[MATCH] function cannot be used after LOOKUP when it targets an indexed field"));
 
         // nothing is pushed below CHANGE_POINT
-        // The filter of a single aggregate function becomes a WHERE right above CHANGE_POINT. That check does not reject
-        // CHANGE_POINT itself, only the TopN of its surrogate plan below it, so the error names that.
-        err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + stats));
-        assertThat(err, containsString("[MATCH] function cannot be used after SORT and LIMIT when it targets an indexed field"));
-        // With a second aggregate function the filter stays in the aggregation, whose check rejects CHANGE_POINT.
-        err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + stats + ", d = COUNT(*)"));
-        assertThat(err, containsString("[MATCH] function cannot be used after CHANGE_POINT when it targets an indexed field"));
+        for (String aggs : List.of(stats, stats + ", d = COUNT(*)")) {
+            err = error(fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id" + aggs));
+            assertThat(aggs, err, containsString("[MATCH] function cannot be used after CHANGE_POINT when it targets an indexed field"));
+        }
+        // a plain WHERE right after CHANGE_POINT is rejected already by the analyzer, and names CHANGE_POINT, not the SORT and
+        // LIMIT of its plan
+        var e = expectThrows(
+            VerificationException.class,
+            () -> fullTextAnalyzer().query("FROM test | CHANGE_POINT id ON id | WHERE match(title, \"Meditation\")")
+        );
+        assertThat(e.getMessage(), containsString("[MATCH] function cannot be used after CHANGE_POINT"));
+        assertThat(e.getMessage(), not(containsString("SORT and LIMIT")));
     }
 
     /**

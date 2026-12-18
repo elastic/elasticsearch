@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# Pull request builds must never write to the shared remote build cache, which is also read by release builds.
+# Pull request builds must never write to the shared remote build cache.
 # BUILDKITE_PULL_REQUEST is "false" for non-PR builds and the PR number otherwise.
 if [[ -n "${BUILDKITE_PULL_REQUEST:-}" && "${BUILDKITE_PULL_REQUEST}" != "false" ]]; then
   for arg in "$@"; do

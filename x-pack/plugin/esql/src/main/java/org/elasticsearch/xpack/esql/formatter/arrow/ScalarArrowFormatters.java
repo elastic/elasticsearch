@@ -444,6 +444,11 @@ final class ScalarArrowFormatters {
         }
 
         @Override
+        boolean supportsMultivalued() {
+            return false;
+        }
+
+        @Override
         public boolean isMultivalued(String columnName, Block block) {
             return false;
         }

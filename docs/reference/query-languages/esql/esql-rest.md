@@ -126,8 +126,8 @@ Compact binary encoding. To be used by applications.
 | `format` | HTTP header | Description |
 | --- | --- | --- |
 | `cbor` | `application/cbor` | [Concise Binary Object Representation](https://cbor.io/) |
-| `smile` | `application/smile` | [Smile](https://en.wikipedia.org/wiki/Smile_(data_interchange_format)) binary data format similarto CBOR |
-| `arrow` | `application/vnd.apache.arrow.stream` | [Apache Arrow](https://arrow.apache.org/) dataframes. See [Arrow response format](/reference/query-languages/esql/esql-arrow.md). {applies_to}`stack: experimental 9.0-9.6, ga 9.7+` {applies_to}`serverless: ga` |
+| `smile` | `application/smile` | [Smile](https://en.wikipedia.org/wiki/Smile_(data_interchange_format)) binary data format similar to CBOR |
+| `arrow` | `application/vnd.apache.arrow.stream` | [Apache Arrow](https://arrow.apache.org/) binary columnar format. See [Arrow response format](/reference/query-languages/esql/esql-arrow.md). {applies_to}`stack: experimental 9.0-9.6, ga 9.7+` {applies_to}`serverless: ga` |
 
 
 ## Filter using {{es}} Query DSL [esql-rest-filtering]
@@ -824,7 +824,7 @@ DELETE /_query/async/FmdMX2pIang3UWhLRU5QS0lqdlppYncaMUpYQ05oSkpTc3kwZ21EdC1tbFJ
 
 ::::{note}
 You will also receive the async ID and running status in the `X-Elasticsearch-Async-Id` and `X-Elasticsearch-Async-Is-Running` HTTP headers of the response, respectively.
-Useful if you use a tabular text format like `txt`, `csv` or `tsv`, as you won't receive those fields in the body there.
+Useful if you use a format like `txt`, `csv`, `tsv`, `md`, or `arrow`, as you won't receive those fields in the body there.
 ::::
 
 ## `documents_found` and `values_loaded` [esql-rest-documents-found]

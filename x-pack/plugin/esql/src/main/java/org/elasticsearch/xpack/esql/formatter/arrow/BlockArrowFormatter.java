@@ -83,6 +83,13 @@ abstract class BlockArrowFormatter {
     }
 
     /**
+     * Whether this formatter can encode a column as an Arrow list when its blocks contain multivalued positions.
+     */
+    boolean supportsMultivalued() {
+        return alwaysList() == false;
+    }
+
+    /**
      * Whether this block requires its column to be encoded as an Arrow list. The column is a list if any of its blocks
      * returns {@code true}, and the remaining blocks may then not be checked. This is decided before the schema is sent,
      * since the schema can't change once streaming has started.

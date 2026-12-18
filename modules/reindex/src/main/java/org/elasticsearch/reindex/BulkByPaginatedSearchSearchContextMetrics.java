@@ -106,12 +106,14 @@ public class BulkByPaginatedSearchSearchContextMetrics {
      * Records the estimated size in bytes of one bulk, tagged with the {@link TaskKind} and whether the search source is remote.
      */
     public void recordBulkSize(TaskKind taskKind, boolean remoteSearch, long bytes) {
-        Map<String, Object> attributes = new HashMap<>();
-        attributes.put(ATTRIBUTE_NAME_TASK_KIND, taskKind.attributeValue());
-        attributes.put(
-            ATTRIBUTE_NAME_SEARCH_SOURCE,
-            remoteSearch ? ATTRIBUTE_VALUE_SEARCH_SOURCE_REMOTE : ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL
+        bulkSizeHistogram.record(
+            bytes,
+            Map.of(
+                ATTRIBUTE_NAME_TASK_KIND,
+                taskKind.attributeValue(),
+                ATTRIBUTE_NAME_SEARCH_SOURCE,
+                remoteSearch ? ATTRIBUTE_VALUE_SEARCH_SOURCE_REMOTE : ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL
+            )
         );
-        bulkSizeHistogram.record(bytes, attributes);
     }
 }

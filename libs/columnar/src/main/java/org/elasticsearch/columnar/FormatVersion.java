@@ -26,8 +26,9 @@ package org.elasticsearch.columnar;
  * Bump {@link #CURRENT} on layout changes: a new field in {@code readFrom}, different block
  * framing, a different offset-table encoding. Those parse silently and return wrong values on an
  * old reader; a header bump turns that into
- * {@link org.apache.lucene.index.IndexFormatTooNewException} at segment open. Also bump for a new id that is read
- * from column metadata: an old reader would otherwise report the segment as corrupt.
+ * {@link org.apache.lucene.index.IndexFormatTooNewException} at segment open. Id additions do not
+ * require a bump: an unknown id already throws {@code IllegalArgumentException} at first field
+ * access, which is loud enough.
  *
  * <h2>How to introduce the next format version</h2>
  * <ol>
@@ -80,8 +81,8 @@ public record FormatVersion(int version) {
     public static final FormatVersion VERSION_MEMBERSHIP_FILTER = new FormatVersion(4);
 
     /**
-     * The skip region of a plain string column may hold the bounds of each chunk of a column that is not in order. A
-     * {@link #VERSION_MEMBERSHIP_FILTER} reader does not know that kind of region.
+     * The metadata of a plain string column has a second skipper slot, for the bounds of each chunk of a column that is
+     * not in order. A {@link #VERSION_MEMBERSHIP_FILTER} reader does not read that field.
      */
     public static final FormatVersion VERSION_PLAIN_CHUNK_RANGES = new FormatVersion(5);
 

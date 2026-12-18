@@ -135,14 +135,23 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
 
     /** The iterator keys column chunks by dotted path, so it could not tell two leaves with the same one apart. */
     private static void checkUnambiguous(List<ColumnDescriptor> fileColumns, ExpansionPlan plan, String fileLocation) {
-        Set<String> paths = plan.leafPaths();
+        String path = sharedPath(fileColumns, plan.leafPaths()::contains);
+        if (path != null) {
+            throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
+        }
+    }
+
+    /** A dotted path that two of {@code columns} share and that {@code used} accepts, like {@code s -> "x.y"} and {@code s -> x -> y}. */
+    @Nullable
+    static String sharedPath(List<ColumnDescriptor> columns, Predicate<String> used) {
         Set<String> seen = new HashSet<>();
-        for (ColumnDescriptor leaf : fileColumns) {
+        for (ColumnDescriptor leaf : columns) {
             String path = String.join(".", leaf.getPath());
-            if (paths.contains(path) && seen.add(path) == false) {
-                throw refusal(plan.column(), fileLocation, "the file has two columns with the path [" + path + "]");
+            if (used.test(path) && seen.add(path) == false) {
+                return path;
             }
         }
+        return null;
     }
 
     /**

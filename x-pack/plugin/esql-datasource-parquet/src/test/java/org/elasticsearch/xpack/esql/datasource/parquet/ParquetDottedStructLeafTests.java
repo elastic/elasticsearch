@@ -15,25 +15,35 @@ import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.compute.operator.topn.SharedNumericThreshold;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
+import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.junit.Before;
 
 import java.io.ByteArrayOutputStream;
@@ -41,11 +51,14 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItems;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
@@ -139,20 +152,102 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
     }
 
     /**
-     * {@code s} holds both {@code "x.y"} (ascending) and {@code x -> y} (descending), both named {@code s.x.y}. The parquet-mr
-     * read filters and reads the literal field; the optimized read, which keys leaves by dotted path, refuses the file.
+     * {@code s} holds a literal {@code "x.y"} (0..999) and, but for the first control shape, {@code x -> y} (1000..1999), both
+     * named {@code s.x.y}, in either sibling order. Reads, filters, TopN thresholds and stats must all use the literal field:
+     * the other one's page index or stats would drop the only row group.
      */
     public void testAmbiguousDottedNameReadsTheLiteralField() throws IOException {
-        MessageType schema = Types.buildMessage()
-            .requiredGroup()
-            .requiredGroup()
-            .required(INT32)
-            .named("y")
-            .named("x")
-            .required(INT32)
-            .named("x.y")
-            .named("s")
-            .named("ambiguous");
+        Type literal = Types.required(INT32).named("x.y");
+        Type nested = Types.requiredGroup().required(INT32).named("y").named("x");
+        String name = "s.x.y";
+        Expression filter = new LessThan(
+            Source.EMPTY,
+            new ReferenceAttribute(Source.EMPTY, name, DataType.INTEGER),
+            new Literal(Source.EMPTY, 5, DataType.INTEGER),
+            null
+        );
+        for (List<Type> fields : List.of(List.of(literal), List.of(literal, nested), List.of(nested, literal))) {
+            byte[] data = writeInts(new MessageType("m", new GroupType(Type.Repetition.REQUIRED, "s", fields)), (row, i) -> {
+                Group s = row.addGroup("s");
+                if (fields.size() > 1) {
+                    s.addGroup("x").append("y", ROWS_PER_GROUP + i);
+                }
+                s.append("x.y", i);
+            });
+            for (boolean optimized : new boolean[] { true, false }) {
+                ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
+                String msg = fields + " optimized=" + optimized;
+                assertEquals(msg, range(0, ROWS_PER_GROUP), readInts(reader, data, name));
+                // The read may keep whole pages; FilterExec rechecks what it returns.
+                List<Integer> filtered = readInts(pushed(filter, optimized), data, name);
+                assertEquals(msg, range(0, 5), filtered.stream().filter(v -> v < 5).toList());
+                List<Integer> topN;
+                try (DynamicThreshold threshold = ascendingThreshold(name, 9)) {
+                    topN = readInts((ParquetFormatReader) reader.withDynamicThreshold(threshold), data, name);
+                }
+                assertThat(msg, topN, hasItems(range(0, 10).toArray(Integer[]::new)));
+                if (optimized && fields.size() == 1) {
+                    assertThat(msg, topN.size(), lessThan(ROWS_PER_GROUP));
+                }
+            }
+            SourceStatistics.ColumnStatistics stats = new ParquetFormatReader(blockFactory).metadata(ExpansionPlanTests.storageObject(data))
+                .statistics()
+                .orElseThrow()
+                .columnStatistics()
+                .orElseThrow()
+                .get(name);
+            assertEquals(fields.toString(), ROWS_PER_GROUP - 1, ((Number) stats.maxValue().orElseThrow()).intValue());
+            for (RangeAwareFormatReader.SplitRange split : new ParquetFormatReader(blockFactory).discoverSplitRanges(
+                ExpansionPlanTests.storageObject(data)
+            )) {
+                Object max = split.statistics().get(SourceStatisticsSerializer.columnMaxKey(name));
+                assertEquals(fields.toString(), ROWS_PER_GROUP - 1, ((Number) max).intValue());
+            }
+            if (fields.size() > 1) {
+                // Deferred extraction needs the optimized read, which cannot tell the two fields apart.
+                List<String> deferred = List.of(name, ColumnExtractor.ROW_POSITION_COLUMN);
+                Exception e = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> readInts(new ParquetFormatReader(blockFactory, true), data, deferred, 0)
+                );
+                assertThat(e.getMessage(), containsString("the file has two columns with that path"));
+            }
+        }
+    }
+
+    /** {@code a -> b} next to a top-level struct {@code "a.b" -> c}, in either order: {@code a.b} and {@code a.b.c} bind their own leaves. */
+    public void testDottedTopLevelStructNextToItsPrefix() throws IOException {
+        Type a = Types.requiredGroup().required(INT32).named("b").named("a");
+        Type ab = Types.requiredGroup().required(INT32).named("c").named("a.b");
+        List<Integer> negated = range(0, ROWS_PER_GROUP).stream().map(i -> -i).toList();
+        for (List<Type> fields : List.of(List.of(a, ab), List.of(ab, a))) {
+            byte[] data = writeInts(new MessageType("m", fields), (row, i) -> {
+                row.addGroup("a").append("b", i);
+                row.addGroup("a.b").append("c", -i);
+            });
+            for (boolean optimized : new boolean[] { true, false }) {
+                ParquetFormatReader reader = new ParquetFormatReader(blockFactory, optimized);
+                String msg = fields + " optimized=" + optimized;
+                List<String> projection = List.of("a.b", "a.b.c");
+                assertEquals(msg, range(0, ROWS_PER_GROUP), readInts(reader, data, projection, 0));
+                assertEquals(msg, negated, readInts(reader, data, projection, 1));
+            }
+        }
+    }
+
+    /** A TopN ascending on {@code column} that already holds {@code bound}: rows above it are no longer competitive. */
+    private static DynamicThreshold ascendingThreshold(String column, long bound) {
+        SharedNumericThreshold channel = new SharedNumericThreshold.Supplier(true, false).get();
+        channel.offer(bound);
+        return new DynamicThreshold(column, ElementType.INT, true, false, channel);
+    }
+
+    private static List<Integer> range(int from, int to) {
+        return IntStream.range(from, to).boxed().toList();
+    }
+
+    /** One row group of {@link #ROWS_PER_GROUP} rows in 100-row pages, no dictionary. */
+    private static byte[] writeInts(MessageType schema, BiConsumer<Group, Integer> fill) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         SimpleGroupFactory groups = new SimpleGroupFactory(schema);
         try (
@@ -167,44 +262,31 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
         ) {
             for (int i = 0; i < ROWS_PER_GROUP; i++) {
                 Group row = groups.newGroup();
-                Group s = row.addGroup("s");
-                s.addGroup("x").append("y", ROWS_PER_GROUP - i);
-                s.append("x.y", i);
+                fill.accept(row, i);
                 writer.write(row);
             }
         }
-        byte[] data = bytes.toByteArray();
-        String name = "s.x.y";
-        Expression filter = new GreaterThan(
-            Source.EMPTY,
-            new ReferenceAttribute(Source.EMPTY, name, DataType.INTEGER),
-            new Literal(Source.EMPTY, ROWS_PER_GROUP - 5, DataType.INTEGER),
-            null
-        );
-        // Only the last page (100 rows) of the literal field holds values above 995; rows are rechecked after the read.
-        List<Integer> lastPage = new ArrayList<>();
-        for (int i = ROWS_PER_GROUP - 100; i < ROWS_PER_GROUP; i++) {
-            lastPage.add(i);
-        }
-        assertEquals(lastPage, readInts(pushed(filter, false), data, name));
-        Exception e = expectThrows(IllegalArgumentException.class, () -> readInts(pushed(filter, true), data, name));
-        assertThat(e.getMessage(), containsString("Duplicate column [s.x.y]"));
+        return bytes.toByteArray();
     }
 
     private List<Integer> readInts(ParquetFormatReader reader, byte[] data, String name) throws IOException {
+        return readInts(reader, data, List.of(name), 0);
+    }
+
+    private List<Integer> readInts(ParquetFormatReader reader, byte[] data, List<String> projection, int block) throws IOException {
         List<Integer> values = new ArrayList<>();
         try (
             CloseableIterator<Page> it = reader.read(
                 ExpansionPlanTests.storageObject(data),
-                FormatReadContext.builder().projectedColumns(List.of(name)).batchSize(1024).build()
+                FormatReadContext.builder().projectedColumns(projection).batchSize(1024).build()
             )
         ) {
             while (it.hasNext()) {
                 Page page = it.next();
                 try {
-                    IntBlock block = page.getBlock(0);
+                    IntBlock ints = page.getBlock(block);
                     for (int p = 0; p < page.getPositionCount(); p++) {
-                        values.add(block.getInt(p));
+                        values.add(ints.getInt(p));
                     }
                 } finally {
                     page.releaseBlocks();

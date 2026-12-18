@@ -149,6 +149,7 @@ import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactor
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
+import org.elasticsearch.xpack.stateless.cache.SearchRecoveryWaitOutcome;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
@@ -6415,7 +6416,7 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         )
             .stream()
             .anyMatch(
-                m -> SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
+                m -> SearchRecoveryWaitOutcome.WARMING_COMPLETE.name()
                     .equals(m.attributes().get(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY))
             );
         assertThat("reshard target search shard recovery should have blocked until warming completed", hasWarmingComplete, is(true));

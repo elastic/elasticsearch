@@ -63,9 +63,8 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
 import org.elasticsearch.xpack.stateless.TestUtils;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.AbstractWarmingTask;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmByteRangeFetch;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmSearchBlobRegionTask;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReaderService;
 import org.elasticsearch.xpack.stateless.cache.reader.FillCacheMemoryPressure;
@@ -3808,7 +3807,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     /// The search recovery warm durations recorded so far, one per recovery whose warming has finished
     private static List<Measurement> searchRecoveryWarmDurations(RecordingMeterRegistry meterRegistry) {
         return meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
     }
 
     public void testMergeWarmingRecordsDurationMetric() throws Exception {
@@ -3919,8 +3918,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
-    private static WarmByteRangeFetch regionFetch(Type type, long blobOffset, long position) {
-        return new WarmByteRangeFetch(type, blobOffset, position, regionListener -> {}, ActionListener.noop());
+    private static WarmSearchBlobRegionTask regionFetch(Type type, long blobOffset, long position) {
+        return new WarmSearchBlobRegionTask(type, blobOffset, position, regionListener -> {}, ActionListener.noop());
     }
 
     /**
@@ -3962,8 +3961,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         );
     }
 
-    private static WarmByteRangeFetch recordingFetch(List<String> events, Consumer<ActionListener<Boolean>> regionFetch) {
-        return new WarmByteRangeFetch(
+    private static WarmSearchBlobRegionTask recordingFetch(List<String> events, Consumer<ActionListener<Boolean>> regionFetch) {
+        return new WarmSearchBlobRegionTask(
             randomFrom(Type.values()),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
@@ -3973,7 +3972,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
     }
 
     /// The listener is completed before the slot is released, so the next region cannot start before this one's result is recorded.
-    public void testWarmByteRangeFetchReleasesItsSlotAfterCompletingItsListener() {
+    public void testWarmSearchBlobRegionTaskReleasesItsSlotAfterCompletingItsListener() {
         final var events = new ArrayList<String>();
         final boolean fetched = randomBoolean();
         final var fetch = recordingFetch(events, regionListener -> {
@@ -3986,7 +3985,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         assertThat(events, equalTo(List.of("fetch", "listener " + fetched, "released")));
     }
 
-    public void testWarmByteRangeFetchReleasesItsSlotWhenTheRegionFetchFails() {
+    public void testWarmSearchBlobRegionTaskReleasesItsSlotWhenTheRegionFetchFails() {
         final var events = new ArrayList<String>();
         final var fetch = recordingFetch(events, regionListener -> regionListener.onFailure(new IOException("fetch failed")));
 
@@ -3995,7 +3994,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         assertThat(events, equalTo(List.of("listener failed fetch failed", "released")));
     }
 
-    public void testWarmByteRangeFetchCompletesItsListenerWhenItCouldNotBeRun() {
+    public void testWarmSearchBlobRegionTaskCompletesItsListenerWhenItCouldNotBeRun() {
         final var events = new ArrayList<String>();
         final var fetch = recordingFetch(events, regionListener -> events.add("fetch"));
 

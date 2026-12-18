@@ -46,7 +46,6 @@ import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeout.TimeoutContext;
-import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SearchRecoveryWaitOutcome;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.WarmTarget;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
@@ -84,7 +83,7 @@ import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestU
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.clusterStateOneSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.initializingSearchReplica;
 import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingTestUtils.mockIndexShard;
-import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.SEARCH_RECOVERY_LOG_FIELD_PREFIX;
+import static org.elasticsearch.xpack.stateless.cache.SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_LOG_FIELD_PREFIX;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -320,7 +319,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=10GiB");
@@ -394,7 +393,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         );
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(
@@ -463,7 +462,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             warmDurationMillis
         );
         assertSearchRecoveryAttributes(warm, SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP, "<=100MiB");
@@ -520,7 +519,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
         Measurement warm = assertSingleDurationMeasurementAtLeast(
             meterRegistry,
-            SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
+            SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC,
             waitMillis
         );
         assertSearchRecoveryAttributes(
@@ -641,7 +640,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(resume);
         }
         final List<Measurement> warm = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
         assertThat(warm, hasSize(1));
         // measured when warming finished, before the timeout advanced the simulated time
         assertThat(warm.getFirst().getDouble(), equalTo(0.0D));
@@ -951,7 +950,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 new AtomicBoolean(),
                 resume
             );
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             switch (between(0, 2)) {
                 case 0 -> warmingListener.onResponse(null);
@@ -959,7 +958,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 case 2 -> threadPool.scheduledCommand.get().run();
                 default -> throw new AssertionError("unexpected case");
             }
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
         }
     }
 
@@ -982,17 +981,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 resume
             );
             assertFalse(resume.isDone());
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             // another shard closing does not end this shard's wait
             service.onShardClosing(randomMockIndexShard());
             assertFalse(resume.isDone());
-            assertTrue(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
 
             service.onShardClosing(indexShard);
 
             safeGet(resume);
-            assertFalse(service.shardsAwaitingRecoveryWarming.containsKey(indexShard));
+            assertFalse(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard));
             // warming and the timeout fire after losing the race: discarded no-ops
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
@@ -1027,7 +1026,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 resume
             );
             assertThat(resume.isDone(), is(false));
-            assertThat(service.shardsAwaitingRecoveryWarming.containsKey(indexShard), is(true));
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard), is(true));
 
             // another shard's cancellation does not end this shard's wait
             service.onRecoveryCancellationRequested(randomMockIndexShard());
@@ -1038,7 +1037,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             safeGet(resume);
             assertThat(recoveryCancelled.get(), is(true));
-            assertThat(service.shardsAwaitingRecoveryWarming, anEmptyMap());
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
             // a repeated request, warming and the timeout fire after losing the race: discarded no-ops
             service.onRecoveryCancellationRequested(indexShard);
             warmingListener.onResponse(null);
@@ -1059,7 +1058,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             // onShardClosing ran before the registration, so it is a no-op
             service.onShardClosing(indexShard);
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
 
             final PlainActionFuture<Void> resume = new PlainActionFuture<>();
             final var warmingListener = service.searchRecoveryWarmingListener(
@@ -1073,7 +1072,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             );
 
             safeGet(resume);
-            assertTrue(service.shardsAwaitingRecoveryWarming.isEmpty());
+            assertTrue(service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty());
             // warming and the timeout fire after losing the race: discarded no-ops
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
@@ -1103,7 +1102,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             // the hook ran before the registration, so it is a no-op
             service.onRecoveryCancellationRequested(indexShard);
-            assertThat(service.shardsAwaitingRecoveryWarming, anEmptyMap());
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
 
             final PlainActionFuture<Void> resume = new PlainActionFuture<>();
             final var recoveryCancelled = new AtomicBoolean();
@@ -1119,7 +1118,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
             safeGet(resume);
             assertThat(recoveryCancelled.get(), is(true));
-            assertThat(service.shardsAwaitingRecoveryWarming, anEmptyMap());
+            assertThat(service.recoveryWaitService.shardsAwaitingRecoveryWarming, anEmptyMap());
             // warming and the timeout fire after losing the race: discarded no-ops
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
@@ -2018,7 +2017,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }) {
             final var service = newWarmingService(threadPool);
             for (int i = 0; i < otherShardsAwaitingWarming; i++) {
-                service.shardsAwaitingRecoveryWarming.put(randomMockIndexShard(), outcome -> {});
+                service.recoveryWaitService.shardsAwaitingRecoveryWarming.put(randomMockIndexShard(), outcome -> {});
             }
             threadPool.advanceTime(uptimeBeforeRecovery);
             final var resume = new PlainActionFuture<Void>();
@@ -2099,17 +2098,17 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
     }
 
     public void testShardSizeBucket() {
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(0L), equalTo("<=100MiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
-        assertThat(SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(0L), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes()), equalTo("<=100MiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofMb(100).getBytes() + 1), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes()), equalTo("<=1GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(1).getBytes() + 1), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes()), equalTo("<=10GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(10).getBytes() + 1), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes()), equalTo("<=50GiB"));
+        assertThat(SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofGb(50).getBytes() + 1), equalTo(">50GiB"));
         assertThat(
-            SharedBlobCacheWarmingService.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
+            SearchRecoveryWarmingWaitService.shardSizeBucket(ByteSizeValue.ofTb(randomIntBetween(1, 100)).getBytes()),
             equalTo(">50GiB")
         );
     }
@@ -2610,11 +2609,11 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         boolean isAwaitingWarming() {
-            return service.shardsAwaitingRecoveryWarming.containsKey(indexShard);
+            return service.recoveryWaitService.shardsAwaitingRecoveryWarming.containsKey(indexShard);
         }
 
         boolean awaitingWarmingEmpty() {
-            return service.shardsAwaitingRecoveryWarming.isEmpty();
+            return service.recoveryWaitService.shardsAwaitingRecoveryWarming.isEmpty();
         }
 
         void assertBothRanOnGenericInOrder() {
@@ -2644,7 +2643,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
 
         List<Measurement> warmDurations() {
             return meterRegistry.getRecorder()
-                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
+                .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_WARM_DURATION_METRIC);
         }
 
         void assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome expected) {
@@ -2700,9 +2699,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                 Map.of(
                     SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_OUTCOME_ATTRIBUTE_KEY,
                     outcome.name(),
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
+                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_TIMEOUT_CONTEXT_ATTRIBUTE_KEY,
                     timeoutContext.name(),
-                    SharedBlobCacheWarmingService.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
+                    SearchRecoveryWarmingWaitService.SEARCH_RECOVERY_SHARD_SIZE_ATTRIBUTE_KEY,
                     shardSizeBucket
                 )
             )

@@ -71,7 +71,7 @@ def parquetFixtureOutputDir = file("${buildDir}/parquet-fixtures/iceberg-fixture
 def parquetFixtureDir = file("${parquetFixtureOutputDir}/standalone")
 def testFixturesProject = project(xpackModule('esql:qa:testFixtures'))
 def testFixturesDataDir = testFixturesProject.file('src/main/resources/data')
-def csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo', 'pre_epoch_nanos', 'list_uint32', 'time_of_day', 'list_time', 'micros_timestamp']
+def csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo', 'pre_epoch_nanos', 'list_uint32', 'time_of_day', 'list_time', 'micros_timestamp', 'nested_orders']
 
 tasks.register('syncIcebergFixtures', Sync) {
   dependsOn testFixturesProject.tasks.named('processResources')

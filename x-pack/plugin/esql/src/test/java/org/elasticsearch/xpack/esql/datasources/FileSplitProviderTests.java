@@ -9703,6 +9703,60 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(2, FileSplitProvider.filteredLimitPlanWave(ctx, 8, resolved));
     }
 
+    public void testFilteredLimitPlanWaveCoversPagedNonReducingUnboundedLimits() {
+        RangeAwareFormatReader parquet = countingRowCountReader(new AtomicInteger(), 10);
+        CsvFormatReader csv = new CsvFormatReader(
+            BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(NoopCircuitBreaker.INSTANCE).build()
+        );
+        FormatReader splittable = new CompressionDelegatingFormatReader(csv, new FakeSplittableCodec(new long[] { 0L }));
+        FormatReader gzip = new CompressionDelegatingFormatReader(csv, new GzipDecompressionCodec());
+
+        // Paged non-reducing LIMIT without usable RowBudget (e.g. MV_EXPAND | LIMIT): waves for range-aware & splittable.
+        SplitDiscoveryContext mvExpandPaged = pagedWaveContext(contextWithRowLimit(8, FormatReader.NO_LIMIT), FormatReader.NO_LIMIT);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, parquet));
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, splittable));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, csv));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, gzip));
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged, 8, null));
+
+        // Paged non-reducing LIMIT with error_mode: skip_row: RowBudget is unusable, so wave applies.
+        SplitDiscoveryContext skipRowPaged = pagedWaveContext(withConfig(contextWithRowLimit(8, 10), Map.of("error_mode", "skip_row")), 10);
+        assertEquals(2, FileSplitProvider.filteredLimitPlanWave(skipRowPaged, 8, parquet));
+
+        // Paged fail-fast LIMIT 10: RowBudget is usable, so no wave cap (budget stops once demand is covered).
+        SplitDiscoveryContext failFastLimitPaged = pagedWaveContext(contextWithRowLimit(8, 10), 10);
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(failFastLimitPaged, 8, parquet));
+
+        // Paged reducing scan (STATS / SORT): never waves.
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(mvExpandPaged.withReducingScan(true), 8, parquet));
+
+        // Non-paged eager without filteredLimit: never waves (even with skip_row or NO_LIMIT).
+        assertEquals(8, FileSplitProvider.filteredLimitPlanWave(skipRowPaged.withPagedListing(false), 8, parquet));
+    }
+
+    private static SplitDiscoveryContext pagedWaveContext(SplitDiscoveryContext base, int rowLimit) {
+        return new SplitDiscoveryContext(
+            base.metadata(),
+            base.fileList(),
+            base.schemaMap(),
+            base.config(),
+            base.partitionInfo(),
+            base.filterHints(),
+            base.querySchema(),
+            base.unifiedSchema(),
+            base.maxRecordBytes(),
+            base.isCancelled(),
+            base.declaredReadSpec(),
+            base.metadataColumnNames(),
+            base.retainedPartitionKeys(),
+            rowLimit,
+            null,
+            2,
+            TransportVersion.current(),
+            false
+        ).withPagedListing(true);
+    }
+
     /**
      * Splittable compressed text still pays {@code findBlockBoundaries} per planned file, so the
      * filtered-LIMIT wave keeps that scan to {@code taskConcurrency}. Files past the wave become

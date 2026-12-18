@@ -1406,7 +1406,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 case "delete" -> {
                     RequestWrapper<DeleteRequest> delete = wrap(new DeleteRequest(request.getIndex(), request.getId()));
                     delete.setVersion(request.getVersion());
-                    delete.setVersionType(VersionType.INTERNAL);
+                    delete.setVersionType(request.self().versionType());
                     delete.setRouting(request.getRouting());
                     delete.setRoutingFromSlice(request.isRoutingFromSlice());
                     delete.self().setIfSeqNo(request.self().ifSeqNo());

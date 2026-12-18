@@ -32,15 +32,17 @@ public class DedupUnsupportedTypesDocsTests extends ESTestCase {
     /**
      * Non-groupable types that never appear as a {@code DEDUP} column. Small numeric types are excluded
      * separately because they are widened on load. {@code unsupported} is ignored rather than rejected,
-     * {@code object} resolves to its subfields, {@code _doc} is implicit, and partial aggregates and
-     * time-series metadata never reach the command.
+     * {@code object} resolves to its subfields, {@code _doc} is implicit, partial aggregates and
+     * time-series metadata never reach the command, and a nested collection column holds no value to
+     * compare.
      */
     private static final Set<DataType> NOT_A_DEDUP_COLUMN = Set.of(
         DataType.UNSUPPORTED,
         DataType.OBJECT,
         DataType.DOC_DATA_TYPE,
         DataType.PARTIAL_AGG,
-        DataType.TIME_SERIES_METADATA_DATA_TYPE
+        DataType.TIME_SERIES_METADATA_DATA_TYPE,
+        DataType.NESTED
     );
 
     public void testSnippetListsExactlyTheRejectedTypes() {

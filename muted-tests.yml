@@ -409,11 +409,6 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testFlushesDeprecationsOnceTemplateAndPolicyExist
   issue: https://github.com/elastic/elasticsearch/issues/170735
-- class: org.elasticsearch.xpack.stateless.shutdown.SigtermShutdownIT
-  tasks:
-  - :x-pack:plugin:stateless-sigterm:javaRestTest
-  method: testShutdown
-  issue: https://github.com/elastic/elasticsearch/issues/170925
 - class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest

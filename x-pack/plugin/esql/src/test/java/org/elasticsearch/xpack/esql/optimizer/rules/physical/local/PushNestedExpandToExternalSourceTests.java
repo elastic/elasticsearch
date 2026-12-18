@@ -77,6 +77,7 @@ import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.plugin.ComputeService;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.session.Versioned;
+import org.hamcrest.Matcher;
 import org.junit.Before;
 
 import java.io.IOException;
@@ -405,7 +406,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         }
     }
 
-    /** Every element row carries its file row's record reference. So the scan keeps the reference and the row position. */
+    /**
+     * Every element row carries its file row's record reference. So the scan keeps the reference, and the row position that
+     * renders it. The row position is added after the expansion moves, by the whole local optimization run here, and so comes
+     * after the element columns.
+     */
     public void testRecordRefIsKept() {
         Attribute recordRef = new ExternalMetadataAttribute(Source.EMPTY, FileMetadataColumns.RECORD_REF, DataType.LONG);
         Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
@@ -424,7 +429,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
         assertMoved(plan);
         ExternalSourceExec expanding = scan(plan);
-        // Every reader emits the row position last, so the element columns come before it
+        // Every reader emits the row position last
         assertThat(names(expanding.output()), contains("id", FileMetadataColumns.RECORD_REF, "items.qty", "_rowPosition"));
         assertThat(expanding.expandedColumns(), equalTo(List.of(ExpandedColumnsFixtures.itemsWithQty(DataType.LONG))));
         assertThat(plan.output(), equalTo(expand.output()));
@@ -449,22 +454,32 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * The scan below already expands {@code tags}. Moving {@code items} into it would replace {@code tags}, so the plan stays
-     * as it is.
+     * The scan below already expands {@code tags}. Moving {@code items} into it would replace {@code tags}. No query leads to
+     * such a plan, so the rule fails as on a planner mistake.
      */
-    public void testScanThatAlreadyExpandsIsLeftAlone() {
-        ExternalSourceExec scan = scanExpandingTags();
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
-        assertSame(plan, applyRule(plan));
+    public void testScanThatAlreadyExpandsIsAPlannerMistake() {
+        assertPlannerMistake(scanExpandingTags(), equalTo("cannot expand [items] in a scan that already expands [tags]"));
     }
 
-    /** The same with a projection between the expansion and the scan. The projection is not rebuilt either. */
-    public void testScanThatAlreadyExpandsBelowAProjectionIsLeftAlone() {
+    /** The same with a projection between the expansion and the scan. */
+    public void testScanThatAlreadyExpandsBelowAProjectionIsAPlannerMistake() {
         ExternalSourceExec scan = scanExpandingTags();
         List<Attribute> kept = scan.output().stream().filter(a -> a.name().equals("tags.code") == false).toList();
         ProjectExec project = new ProjectExec(Source.EMPTY, scan, kept);
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(project), literal(5), null);
-        assertSame(plan, applyRule(plan));
+        assertPlannerMistake(project, equalTo("cannot expand [items] in a scan that already expands [tags]"));
+    }
+
+    /**
+     * Fails when the rule moves {@code NESTED_EXPAND items} over {@code below} with the walk's approval, both with a copy of
+     * the limit above the expansion between the expansion and {@code below}, the shape every query without STATS has, and
+     * with no limit below. The rule reports the scan's reason in both, not the limit's.
+     */
+    private static void assertPlannerMistake(PhysicalPlan below, Matcher<String> message) {
+        for (PhysicalPlan child : List.of(new LimitExec(Source.EMPTY, below, literal(5), null), below)) {
+            PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(child), literal(5), null);
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> applyRule(plan));
+            assertThat(plan.toString(), e.getMessage(), message);
+        }
     }
 
     /** A scan of {@code id} and {@code items} that already expands {@code tags}. */
@@ -487,10 +502,10 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
 
     /**
      * A filter given to the reader reads a top-level file column whose name is below {@code items}, and the scan no longer
-     * outputs that column. The reader would match the filter against the file row, so the expansion stays out of the scan.
+     * outputs that column. The reader would match the filter against the file row, so the expansion cannot move into the scan.
      * Without a schema the walk sees only the scan's columns. With one, a name that is no element path passes the walk.
      */
-    public void testPushedFilterReadingBelowTheExpandedColumnIsLeftAlone() {
+    public void testPushedFilterReadingBelowTheExpandedColumnIsAPlannerMistake() {
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
             "file:///ds.parquet",
@@ -510,14 +525,14 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         Map<String, ExternalSourceExec> scans = Map.of("items.qty", scan, "items.other", scan.withUnifiedSchema(schema));
         scans.forEach((name, unfiltered) -> {
             Attribute below = new ReferenceAttribute(Source.EMPTY, name, DataType.LONG);
-            ExternalSourceExec filtered = unfiltered.withPushedFilterAndExpressions("f", List.of(new IsNotNull(Source.EMPTY, below)));
-            PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(filtered), literal(5), null);
-            assertSame(name, plan, applyRule(plan));
+            IsNotNull filter = new IsNotNull(Source.EMPTY, below);
+            ExternalSourceExec filtered = unfiltered.withPushedFilterAndExpressions("f", List.of(filter));
+            assertPlannerMistake(filtered, equalTo("cannot expand [items] in a scan that gives the reader the filter [" + filter + "]"));
         });
     }
 
-    /** A filter given to the reader without its expressions could read {@code items}, so the expansion stays out of the scan. */
-    public void testPushedFilterWithoutItsExpressionsIsLeftAlone() {
+    /** A filter given to the reader without its expressions could read {@code items}, so the expansion cannot move into the scan. */
+    public void testPushedFilterWithoutItsExpressionsIsAPlannerMistake() {
         ExternalSourceExec scan = new ExternalSourceExec(
             Source.EMPTY,
             "file:///ds.parquet",
@@ -527,8 +542,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         ).withPushedFilter("f");
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
-        assertSame(plan, applyRule(plan));
+        assertPlannerMistake(scan, equalTo("cannot expand [items] in a scan that gives the reader a filter without its expressions"));
     }
 
     /**
@@ -685,18 +699,22 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     /**
-     * A filter on the column to expand. The node optimized the plan again, and refuses it for another reason than the
-     * coordinator's.
+     * A filter on the column to expand. The coordinator refuses the query. A node that gets the plan anyway gives the filter
+     * to the reader before the expansion moves, so the walk no longer sees it, and the scan cannot expand the column. That is
+     * a planner mistake, and the node names the filter. A copy of the implicit limit sits between the expansion and the scan,
+     * and is not blamed for it.
      */
-    public void testFilterOnTheColumnToExpandIsRefusedOnANode() {
+    public void testFilterOnTheColumnToExpandFailsOnANode() {
         for (String query : List.of(
             "FROM ds | WHERE items IS NOT NULL | NESTED_EXPAND items",
             "FROM ds | WHERE items IS NOT NULL | RENAME items AS i | NESTED_EXPAND i"
         )) {
             LogicalPlan plan = analyze(query);
             assertCoordinatorRefuses(plan, "[WHERE items IS NOT NULL] cannot use [items]");
-            VerificationException e = expectThrows(VerificationException.class, () -> fragmentPlan(plan));
-            assertThat(query, e.status(), equalTo(RestStatus.BAD_REQUEST));
+            String column = plan.collect(DatasetNestedExpand.class).getFirst().column().name();
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> fragmentPlan(plan));
+            assertThat(query, e.getMessage(), startsWith("cannot expand [" + column + "] in a scan that gives the reader the filter ["));
+            assertThat(query, e.getMessage(), containsString("IS NOT NULL]"));
         }
     }
 

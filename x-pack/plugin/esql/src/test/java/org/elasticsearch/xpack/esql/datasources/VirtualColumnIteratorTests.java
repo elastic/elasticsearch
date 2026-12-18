@@ -214,9 +214,9 @@ public class VirtualColumnIteratorTests extends ESTestCase {
     }
 
     /**
-     * A scan that expands a column, with its columns in the order {@code PushNestedExpandToExternalSource} builds them. The
-     * element columns come before the row position, which every reader emits last. The record reference is built from the
-     * positions.
+     * A scan that expands a column, with its columns in the order the local optimizer leaves them. The element columns
+     * come before the row position, which is added after the expansion moves and which every reader emits last. The
+     * record reference is built from the positions.
      */
     public void testRecordRefOfAScanThatExpandsAColumn() {
         List<Attribute> fullOutput = List.of(

@@ -87,7 +87,7 @@ import static org.hamcrest.Matchers.hasSize;
 /**
  * Follows a dataset's {@code NESTED_EXPAND} from the query to the reader. The query runs over {@code ds} of
  * {@link AnalyzerNestedExpandDatasetTests}. The coordinator optimizes it, then a node runs the whole local optimizer, whose
- * last rule moves the expansion into the scan. {@link LocalExecutionPlanner} and the file source factory then build the read,
+ * third batch moves the expansion into the scan. {@link LocalExecutionPlanner} and the file source factory then build the read,
  * over a reader that expands rows held in memory.
  */
 public class DatasetExpansionReadTests extends ESTestCase {

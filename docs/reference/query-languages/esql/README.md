@@ -34,12 +34,12 @@ To add a new processing command called `<my_command>`:
 1. Create the layout snippet `_snippets/commands/layout/<my_command>.md`
    - Write the command's content here
    - See existing files in that directory for examples
-   - Add version metadata: see [Add version metadata](#add-version-metadata)
+   - Don't add a page-level `{applies_to}` block here: it goes in the page's front matter in step 3
 2. Add the command to [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) or [`_snippets/lists/source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)
    - Link to the new standalone page path
    - Add [version tags](#update-list-files)
 3. Create the standalone wrapper page `commands/<my-command>.md`
-   - Add frontmatter with `navigation_title`
+   - Add frontmatter with `applies_to` as the first key, naming both `serverless` and `stack`, then `navigation_title`. Search and the docs MCP server only read `applies_to` from front matter.
    - Add an H1 heading with an anchor
    - Add an `:::{include}` of the layout snippet
    - See [`commands/change-point.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/commands/change-point.md) as a template
@@ -364,12 +364,13 @@ Operator reference pages in [`_snippets/operators/layout/`](https://github.com/e
 
 **Commands:**
 
-1. Update the `applies_to` front matter in `_snippets/commands/layout/<my_command>.md`:
+1. Update the `applies_to` front matter in the command's page, `commands/<my-command>.md`:
    ```diff
-   - stack: preview 9.1.0
-   - serverless: preview
-   + stack: preview 9.1.0, ga 9.3.0
-   + serverless: ga
+     applies_to:
+   -   serverless: preview
+   -   stack: preview 9.1
+   +   serverless: ga
+   +   stack: preview 9.1, ga 9.3
    ```
 2. Update the list entry in [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) (or [`source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)):
    ```diff

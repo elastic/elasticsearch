@@ -33,7 +33,6 @@ import java.util.Objects;
  */
 public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction {
     private final String path;
-    private final Expression body;
     /** Fields of one element that {@link #body} reads, in the order the source loads them. */
     private final List<Attribute> inputs;
     private final List<String> relativePaths;
@@ -48,7 +47,6 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
     ) {
         super(source, List.of(body), configuration);
         this.path = path;
-        this.body = body;
         this.inputs = List.copyOf(inputs);
         this.relativePaths = List.copyOf(relativePaths);
     }
@@ -69,8 +67,9 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
         return path;
     }
 
+    /** The predicate over one element, which is this node's one child. */
     public Expression body() {
-        return body;
+        return children().getFirst();
     }
 
     public List<Attribute> inputs() {
@@ -94,7 +93,7 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
      */
     @Override
     public Nullability nullable() {
-        return oneValuePerChild(body) ? Nullability.FALSE : Nullability.TRUE;
+        return oneValuePerChild(body()) ? Nullability.FALSE : Nullability.TRUE;
     }
 
     private static boolean oneValuePerChild(Expression body) {
@@ -118,21 +117,21 @@ public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction 
     /** The inputs are loaded from the elements by the source, so they are not columns of the row the predicate answers for. */
     @Override
     public AttributeSet references() {
-        return body.references().subtract(AttributeSet.of(inputs));
+        return body().references().subtract(AttributeSet.of(inputs));
     }
 
+    /** The body is the one child, which {@link org.elasticsearch.xpack.esql.core.expression.function.Function} already compares. */
     @Override
     public boolean equals(Object obj) {
         return super.equals(obj)
             && obj instanceof AbstractNestedPredicate other
             && path.equals(other.path)
-            && body.equals(other.body)
             && inputs.equals(other.inputs)
             && relativePaths.equals(other.relativePaths);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), path, body, inputs, relativePaths);
+        return Objects.hash(super.hashCode(), path, inputs, relativePaths);
     }
 }

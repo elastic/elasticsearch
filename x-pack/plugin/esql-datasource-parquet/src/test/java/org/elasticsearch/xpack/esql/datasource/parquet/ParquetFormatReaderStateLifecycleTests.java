@@ -89,6 +89,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
         Map.entry("withPushedFilter", WitherLifecycle.CREATES_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.CREATES_COPY),
+        Map.entry("withExpansion", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withNestedFilters", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDynamicThreshold", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredDateFormats", WitherLifecycle.CREATES_COPY),
@@ -260,6 +261,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         return switch (wither) {
             // FilterCompat.NOOP is a FilterCompat.Filter instance; passes the instanceof branch and always creates a copy.
             case "withPushedFilter" -> new Object[] { FilterCompat.NOOP };
+            case "withExpansion" -> new Object[] { List.of() };
             case "withPruningConditions" -> new Object[] {
                 List.of(
                     new Equals(

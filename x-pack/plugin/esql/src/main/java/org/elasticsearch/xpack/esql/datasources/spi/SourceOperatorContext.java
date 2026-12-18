@@ -76,6 +76,7 @@ public record SourceOperatorContext(
     TransportVersion minTransportVersion,
     @Nullable TaskId queryId,
     List<Expression> pruningConditions,
+    List<DatasetField> expandedColumns,
     List<NestedFilter> nestedFilters
 ) {
     /**
@@ -99,6 +100,7 @@ public record SourceOperatorContext(
         declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         minTransportVersion = minTransportVersion != null ? minTransportVersion : TransportVersion.current();
         pruningConditions = pruningConditions != null ? List.copyOf(pruningConditions) : List.of();
+        expandedColumns = expandedColumns != null ? List.copyOf(expandedColumns) : List.of();
         nestedFilters = nestedFilters != null ? List.copyOf(nestedFilters) : List.of();
 
         if (batchSize <= 0) {
@@ -165,6 +167,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -212,6 +215,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -258,6 +262,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -302,6 +307,7 @@ public record SourceOperatorContext(
             TransportVersion.current(),
             null,
             List.of(),
+            List.of(),
             List.of()
         );
     }
@@ -345,6 +351,7 @@ public record SourceOperatorContext(
         @Nullable
         private TaskId queryId;
         private List<Expression> pruningConditions;
+        private List<DatasetField> expandedColumns;
         private List<NestedFilter> nestedFilters;
 
         public Builder sourceType(String sourceType) {
@@ -528,6 +535,15 @@ public record SourceOperatorContext(
         }
 
         /**
+         * The columns the reader expands into one row per element. Each element keeps only the fields the scan reads.
+         * Empty when the scan expands nothing. The file source hands them to {@link FormatReader#withExpansion}.
+         */
+        public Builder expandedColumns(List<DatasetField> expandedColumns) {
+            this.expandedColumns = expandedColumns;
+            return this;
+        }
+
+        /**
          * The {@code NESTED_ANY} filters the reader applies to file rows. Empty when the scan has none. The file source hands
          * them to {@link FormatReader#withNestedFilters}.
          */
@@ -567,6 +583,7 @@ public record SourceOperatorContext(
                 minTransportVersion,
                 queryId,
                 pruningConditions,
+                expandedColumns,
                 nestedFilters
             );
         }

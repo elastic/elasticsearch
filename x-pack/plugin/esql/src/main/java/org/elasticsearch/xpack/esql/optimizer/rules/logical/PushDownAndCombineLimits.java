@@ -192,7 +192,7 @@ public final class PushDownAndCombineLimits extends OptimizerRules.Parameterized
     private boolean evalAliasNeedsData(Eval eval) {
         Holder<Boolean> needsData = new Holder<>(false);
         eval.forEachExpression(expr -> {
-            // A nested predicate reads the parent's child documents, which only the data node can do
+            // A nested predicate reads the elements of each row, which only the data node can do
             if (expr instanceof Score || expr instanceof AbstractNestedPredicate) {
                 needsData.set(true);
             }

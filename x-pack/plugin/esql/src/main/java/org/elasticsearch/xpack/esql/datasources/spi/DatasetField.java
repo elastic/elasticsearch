@@ -13,15 +13,14 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 
 /**
  * One field of a dataset's schema: its name, its kind, the Elasticsearch type it has, whether it can be missing, and the
@@ -126,6 +125,36 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
         return kind == Kind.MAP ? children.get(VALUE_NAME) : null;
     }
 
+    /**
+     * Returns this list of structs with only the child fields that {@code keep} accepts, and any other field unchanged.
+     * {@code keep} sees each child's path as {@link #childFields()} gives it, such as {@code meta.code}. A struct below
+     * the element stays only when a child below it stays; its own path is never tested. A list or a map below the element
+     * is one child, kept whole or dropped. The element always stays, even with no child left.
+     */
+    public DatasetField withChildFields(Predicate<String> keep) {
+        if (isListOfStructs() == false) {
+            return this;
+        }
+        DatasetField element = element();
+        return new DatasetField(name, kind, dataType, nullable, Map.of(element.name(), element.keepBelow("", keep)));
+    }
+
+    private DatasetField keepBelow(String prefix, Predicate<String> keep) {
+        Map<String, DatasetField> kept = new HashMap<>();
+        for (DatasetField child : children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                DatasetField narrowed = child.keepBelow(path + ".", keep);
+                if (narrowed.children.isEmpty() == false) {
+                    kept.put(child.name(), narrowed);
+                }
+            } else if (keep.test(path)) {
+                kept.put(child.name(), child);
+            }
+        }
+        return new DatasetField(name, kind, dataType, nullable, kept);
+    }
+
     /** Whether this is a list whose element is a struct, which is the list a query can expand. */
     public boolean isListOfStructs() {
         DatasetField element = element();
@@ -156,35 +185,6 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
                 childFields.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
             }
         }
-    }
-
-    /**
-     * This list of structs with only the fields of {@link #childFields} that {@code childPaths} names, and the structs on the
-     * way down to them. Everything kept is the field the dataset describes, with its own name, kind, type and nullability; a
-     * path the element does not have keeps nothing. A path that more than one field has keeps all of them, as reading it is
-     * refused where it is read rather than here.
-     */
-    public DatasetField prunedToChildPaths(Collection<String> childPaths) {
-        if (isListOfStructs() == false) {
-            throw new IllegalArgumentException("field [" + name + "] is not a list of structs");
-        }
-        return list(name, nullable, prunedStruct(element(), "", Set.copyOf(childPaths)));
-    }
-
-    private static DatasetField prunedStruct(DatasetField struct, String prefix, Set<String> childPaths) {
-        Map<String, DatasetField> kept = new HashMap<>();
-        for (DatasetField child : struct.children.values()) {
-            String path = prefix + child.name();
-            if (child.kind == Kind.STRUCT) {
-                DatasetField pruned = prunedStruct(child, path + ".", childPaths);
-                if (pruned.children.isEmpty() == false) {
-                    kept.put(pruned.name(), pruned);
-                }
-            } else if (childPaths.contains(path)) {
-                kept.put(child.name(), child);
-            }
-        }
-        return struct(struct.name, struct.nullable, kept);
     }
 
     /**

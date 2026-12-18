@@ -14,6 +14,8 @@ import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
@@ -37,9 +39,23 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class StatelessCommitCleaner extends AbstractLifecycleComponent implements ClusterStateListener {
     private final Logger logger = LogManager.getLogger(StatelessCommitCleaner.class);
+
+    /**
+     * How long the blobs of a deleted index are kept before they are deleted, so that searches that were reading them when the index was
+     * deleted can complete. This is best effort: the stale indices GC ({@code StaleIndicesGCService}) does not wait for it, so a GC run
+     * right after the deletion can delete the blobs earlier. This interference should be very rare.
+     */
+    public static final Setting<TimeValue> DELETED_INDEX_BLOB_DELETION_DELAY_SETTING = Setting.timeSetting(
+        "stateless.commits.deleted_index_blob_deletion_delay",
+        TimeValue.timeValueSeconds(30),
+        TimeValue.ZERO,
+        Setting.Property.OperatorDynamic,
+        Setting.Property.NodeScope
+    );
 
     private final AtomicBoolean isRunning = new AtomicBoolean(true);
     private final StatelessClusterConsistencyService consistencyService;
@@ -54,15 +70,19 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
     private final Map<ShardId, Set<StaleCompoundCommit>> commitsBeingProcessed = ConcurrentCollections.newConcurrentMap();
     private final Semaphore consistencyCheckPermit = new Semaphore(1);
     private final Semaphore relocatingPrimariesCheckPermit = new Semaphore(1);
+    private volatile TimeValue deletedIndexBlobDeletionDelay;
+    private final AtomicInteger delayedDeletesOfDeletedIndices = new AtomicInteger();
 
     public StatelessCommitCleaner(
         StatelessClusterConsistencyService consistencyService,
         ThreadPool threadPool,
-        ObjectStoreService objectStoreService
+        ObjectStoreService objectStoreService,
+        ClusterSettings clusterSettings
     ) {
         this.consistencyService = consistencyService;
         this.threadPool = threadPool;
         this.objectStoreService = objectStoreService;
+        clusterSettings.initializeAndWatch(DELETED_INDEX_BLOB_DELETION_DELAY_SETTING, delay -> this.deletedIndexBlobDeletionDelay = delay);
     }
 
     // protected for testing
@@ -192,9 +212,12 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
             );
             switch (shardDeletionState) {
                 case LOCAL_NODE_IS_PRIMARY:
-                case INDEX_DELETED:
                     logger.debug("Delete shard file {}, reason {}", staleCompoundCommit, shardDeletionState);
                     objectStoreService.asyncDeleteShardFile(staleCompoundCommit);
+                    removeFromCommitsBeingProcessed(staleCompoundCommit);
+                    break;
+                case INDEX_DELETED:
+                    deleteShardFileOfDeletedIndex(staleCompoundCommit);
                     removeFromCommitsBeingProcessed(staleCompoundCommit);
                     break;
                 case LOCAL_NODE_IS_RELOCATING_TARGET_PRIMARY:
@@ -215,6 +238,36 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
         if (addedPendingCommitsOfRelocatingPrimariesToDelete) {
             handlePendingCommitsOfRelocatingPrimariesToDelete();
         }
+    }
+
+    /**
+     * Search shards may still be reading the blobs of a deleted index, so these are only deleted after
+     * {@link #DELETED_INDEX_BLOB_DELETION_DELAY_SETTING}. If this node stops before then, the blobs are left behind and the
+     * {@code StaleIndicesGCService} deletes them.
+     */
+    private void deleteShardFileOfDeletedIndex(StaleCompoundCommit staleCompoundCommit) {
+        final TimeValue deletedIndexBlobDeletionDelay = this.deletedIndexBlobDeletionDelay;
+        if (deletedIndexBlobDeletionDelay.millis() == 0L) {
+            logger.debug("Delete shard file {}, reason {}", staleCompoundCommit, ShardDeletionState.INDEX_DELETED);
+            objectStoreService.asyncDeleteShardFile(staleCompoundCommit);
+            return;
+        }
+        logger.debug(
+            "Delete shard file {} in [{}], reason {}",
+            staleCompoundCommit,
+            deletedIndexBlobDeletionDelay,
+            ShardDeletionState.INDEX_DELETED
+        );
+        delayedDeletesOfDeletedIndices.incrementAndGet();
+        threadPool.schedule(() -> {
+            try {
+                if (isRunning.get()) {
+                    objectStoreService.asyncDeleteShardFile(staleCompoundCommit);
+                }
+            } finally {
+                delayedDeletesOfDeletedIndices.decrementAndGet();
+            }
+        }, deletedIndexBlobDeletionDelay, threadPool.generic());
     }
 
     private void removeFromCommitsBeingProcessed(StaleCompoundCommit staleCompoundCommit) {
@@ -290,7 +343,22 @@ public class StatelessCommitCleaner extends AbstractLifecycleComponent implement
     // visible for tests only
     public boolean hasPendingDeletes() {
         // order is semi-important, if we reversed it, we could falsely miss a pending delete
-        return pendingCommitsToDelete.isEmpty() == false || consistencyCheckPermit.availablePermits() == 0;
+        return hasQueuedCommitsToDelete() || isValidatingCommitsToDelete() || getDelayedDeletesOfDeletedIndices() > 0;
+    }
+
+    // visible for tests only
+    boolean hasQueuedCommitsToDelete() {
+        return pendingCommitsToDelete.isEmpty() == false;
+    }
+
+    // visible for tests only
+    boolean isValidatingCommitsToDelete() {
+        return consistencyCheckPermit.availablePermits() == 0;
+    }
+
+    // visible for tests only
+    int getDelayedDeletesOfDeletedIndices() {
+        return delayedDeletesOfDeletedIndices.get();
     }
 
     /**

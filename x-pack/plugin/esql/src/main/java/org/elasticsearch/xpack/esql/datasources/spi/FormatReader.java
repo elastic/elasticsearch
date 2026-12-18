@@ -272,6 +272,45 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Returns a reader that expands each of {@code columns} into one row per element. Each column holds a list of structs,
+     * such as {@code items}. The other columns repeat on every element's row.
+     * <p>
+     * Rows that carry no element:
+     * <ul>
+     *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     * </ul>
+     * <p>
+     * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as
+     * {@link ExpansionRequest#children()} lists them. It never names the column itself; a read whose projection does is refused with an
+     * {@link IllegalStateException}. A projected name below the column that {@code columns} does not describe, such as
+     * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
+     * below an expanded column never binds to a top-level file column of the same dotted name.
+     * <p>
+     * Batch sizes and row limits apply to the rows after expanding. A pushed filter reads the other columns only.
+     * <p>
+     * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
+     * may not list the field.
+     * <p>
+     * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
+     * expands returns one that does not. A format that expands refuses more than one
+     * column with an {@link IllegalArgumentException}, since the first version expands only one. A later call replaces an
+     * earlier one. Every other setting applied to the returned reader keeps the expansion.
+     *
+     * @param columns the columns to expand, each with only the children to read and named by its full path
+     * @throws UnsupportedOperationException when this format cannot expand a column
+     * @throws IllegalArgumentException when {@code columns} has more than one column, or an {@link ExpansionRequest} cannot be
+     *                                  made of one
+     */
+    default FormatReader withExpansion(List<DatasetField> columns) {
+        if (columns.isEmpty()) {
+            return this;
+        }
+        List<String> names = columns.stream().map(DatasetField::name).toList();
+        throw new UnsupportedOperationException("format [" + formatName() + "] cannot expand [" + String.join(", ", names) + "]");
+    }
+
+    /**
      * Returns a reader that drops every file row that one of {@code filters} rejects. A filter keeps a row when its
      * {@code NESTED_ANY} is {@code true} for the row, or {@code false} when it is negated. A row whose list is null, empty or
      * missing from the file has no element for the predicate to hold on, and a null result keeps no row.

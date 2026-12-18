@@ -97,7 +97,7 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
     public void testWhereBindsToTheDatasetForm() {
         DatasetNestedPredicate predicate = datasetPredicate(bind("FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60)"));
         assertThat(predicate.path(), equalTo("answers"));
-        assertThat(predicate.list(), equalTo(answers().prunedToChildPaths(List.of("ttl"))));
+        assertThat(predicate.list(), equalTo(answers().withChildFields(Set.of("ttl")::contains)));
         assertThat(predicate.dataType(), equalTo(DataType.BOOLEAN));
     }
 
@@ -149,6 +149,31 @@ public class AnalyzerNestedAnyDatasetTests extends ESTestCase {
         assertThat(predicate.relativePaths(), contains("pn"));
         assertThat(names(predicate.inputs()), contains("items.parts.pn"));
         assertThat(predicate.list(), equalTo(parts));
+    }
+
+    /** The list is the dataset's own field: expanding the column that holds it does not make it nullable here. */
+    public void testListBelowAnElementKeepsTheNullabilityTheDatasetGivesIt() {
+        assumeTrue("NESTED_EXPAND needs the nested feature flag", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        DatasetField parts = DatasetField.list(
+            "parts",
+            false,
+            DatasetField.struct("p", false, Map.of("pn", DatasetField.value("pn", KEYWORD, false)))
+        );
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("sku", DatasetField.value("sku", KEYWORD, true), "parts", parts))
+        );
+        List<DatasetField> columns = List.of(DatasetField.value("question", KEYWORD, true), items);
+
+        DatasetNestedPredicate predicate = datasetPredicate(
+            bind(columns, "FROM dns | NESTED_EXPAND items | WHERE NESTED_ANY(items.parts.pn == \"x\")", TransportVersion.current())
+        );
+        assertThat(predicate.path(), equalTo("items.parts"));
+        assertThat(predicate.list(), equalTo(parts));
+        assertFalse(predicate.list().nullable());
+        assertFalse(predicate.list().element().nullable());
+        assertFalse(predicate.list().element().children().get("pn").nullable());
     }
 
     public void testWhereBindsToANestedPredicate() {

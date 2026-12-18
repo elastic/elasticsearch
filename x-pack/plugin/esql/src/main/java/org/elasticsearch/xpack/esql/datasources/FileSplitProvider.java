@@ -2052,6 +2052,17 @@ public class FileSplitProvider implements SplitProvider {
      * parallel ahead of {@code nextEmitSlot}, buffers out-of-order completions, and emits
      * {@link ListedPage}s strictly in slot-index order. Implements {@link Releasable} so queue
      * close, drop, or failure aborts unstarted slots and releases buffered page reservations.
+     * <p>
+     * {@code concurrency} is {@code C = 16} when blob-store permits are disabled ({@code <= 0}),
+     * otherwise {@code min(MAX_PARALLEL_SPLIT_DISCOVERY = 16, blobStoreConcurrency) <= 16}. For
+     * FIFO queues when {@code lowWater <= splitsPerPage}, this bounds coordinator + queue memory to
+     * {@code <= C + 3} pages (up to 2 planned plus {@code C + 1} unplanned) and
+     * {@code slots * 700 + 2 * (pageListedEntries * 700 + Phase2Reservation(pageKeptFiles)) + (C + 1) * (pageListedEntries * 700)}
+     * bytes, where {@code pageListedEntries} includes retained partition/folder rejects reserved by
+     * {@code filterListingEntries} and {@code pageKeptFiles} is kept files passed to
+     * {@code Phase2Reservation}; when {@code lowWater > splitsPerPage}, or when ranked/best-first
+     * polling retains partially-drained pages across refills, additional planned pages can overlap
+     * until pending splits exceed {@code lowWater} or retained pages drain.
      */
     static final class SlotListingCoordinator implements Releasable {
         private static final int FILE_SLOT_BATCH_SIZE = 1000;
@@ -2484,6 +2495,28 @@ public class FileSplitProvider implements SplitProvider {
 
         boolean allowSpeculative() {
             return allowSpeculative;
+        }
+
+        record CoordinatorPageSnapshot(int inFlight, int buffered) {
+            int unplannedTotal() {
+                return inFlight + buffered;
+            }
+        }
+
+        CoordinatorPageSnapshot pageSnapshotForTest() {
+            synchronized (lock) {
+                int buffered = 0;
+                for (int i = nextEmitSlot; i < slotStates.length; i++) {
+                    if (slotStates[i].readyPage != null) {
+                        buffered++;
+                    }
+                }
+                return new CoordinatorPageSnapshot(inFlightCount, buffered);
+            }
+        }
+
+        int concurrencyForTest() {
+            return concurrency;
         }
 
         private static void closeAll(List<Releasable> toClose) {

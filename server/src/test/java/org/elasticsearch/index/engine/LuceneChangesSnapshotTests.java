@@ -11,12 +11,14 @@ package org.elasticsearch.index.engine;
 
 import org.apache.lucene.index.NoMergePolicy;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.engine.Engine.Operation.Origin;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -42,7 +44,9 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
             toSeqNo,
             requiredFullRange,
             singleConsumer,
-            accessStats
+            accessStats,
+            RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+            NoopCircuitBreaker.INSTANCE
         );
     }
 
@@ -77,7 +81,9 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
                     Long.MAX_VALUE,
                     false,
                     true,
-                    false
+                    false,
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes(),
+                    NoopCircuitBreaker.INSTANCE
                 )
             ) {
                 Translog.Operation op;
@@ -116,7 +122,8 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 while ((op = snapshot.next()) != null) {
@@ -133,7 +140,8 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
                     false,
                     randomBoolean(),
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 while ((op = snapshot.next()) != null) {
@@ -150,7 +158,8 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
                     false,
                     true,
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 while ((op = snapshot.next()) != null) {
@@ -167,7 +176,8 @@ public class LuceneChangesSnapshotTests extends SearchBasedChangesSnapshotTests 
                     false,
                     false,
                     randomBoolean(),
-                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes())
+                    randomLongBetween(1, ByteSizeValue.ofMb(32).getBytes()),
+                    RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
                 )
             ) {
                 while ((op = snapshot.next()) != null) {

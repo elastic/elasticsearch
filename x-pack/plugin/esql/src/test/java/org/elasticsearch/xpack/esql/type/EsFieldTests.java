@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.EsField.TimeSeriesFieldType;
 
+import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomEsField;
@@ -23,6 +24,13 @@ public class EsFieldTests extends AbstractEsFieldTypeTests<EsField> {
     @Override
     protected EsField createTestInstance() {
         return randomEsField(4);
+    }
+
+    public void testOnlyAFieldOfTheNestedTypeIsACollection() {
+        assertTrue(new EsField("items", DataType.NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE).isCollection());
+        for (DataType type : List.of(DataType.OBJECT, DataType.KEYWORD, DataType.SOURCE, DataType.UNSUPPORTED)) {
+            assertFalse(type.typeName(), new EsField("items", type, Map.of(), false, EsField.TimeSeriesFieldType.NONE).isCollection());
+        }
     }
 
     public void testTimeSeriesFieldTypeMergeMetricWithDimensionThrows() {

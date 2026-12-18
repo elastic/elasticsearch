@@ -28,6 +28,12 @@ public record ListDatasetField(String name, boolean nullable, DatasetField eleme
         element = element.withName(ELEMENT_NAME);
     }
 
+    /** A list of structs is the collection of a dataset. */
+    @Override
+    public boolean isCollection() {
+        return isListOfStructs();
+    }
+
     @Override
     public boolean isListOfStructs() {
         return element instanceof StructDatasetField;

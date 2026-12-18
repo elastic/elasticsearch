@@ -625,7 +625,8 @@ public class HollowIndexEngine extends Engine {
         boolean requiredFullRange,
         boolean singleConsumer,
         boolean accessStats,
-        long maxChunkSize
+        long maxChunkSize,
+        long maxPreloadedSourceBytes
     ) throws IOException {
         return Translog.Snapshot.EMPTY;
     }

@@ -76,10 +76,10 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         };
     }
 
-    /** A list whose element is a struct. A list of values or of lists, and a map, cannot be expanded. */
+    /** A list of structs, whatever type its column has. */
     @Override
-    public boolean isExpandable() {
-        return field.isListOfStructs();
+    public boolean isCollection() {
+        return field.isCollection();
     }
 
     @Override

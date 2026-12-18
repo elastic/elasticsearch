@@ -38,8 +38,19 @@ import java.util.function.Predicate;
  * @param elementOptional whether an element can be null; its entries are then one level below {@code elementDefLevel}
  * @param fields          one per requested child, in the order of the request
  * @param reference       the narrowest child that is read, or another column of the element when none is
+ * @param innerListDefLevel the definition level from which a list inside the element, that {@code reference} is in, has an
+ *                        entry; 0 when it is in none
+ * @param sharedStructs   the structs of the element that two children read are both in
  */
-record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional, List<Field> fields, ColumnInfo reference) {
+record ExpansionPlan(
+    String column,
+    int elementDefLevel,
+    boolean elementOptional,
+    List<Field> fields,
+    ColumnInfo reference,
+    int innerListDefLevel,
+    List<SharedStruct> sharedStructs
+) {
 
     /**
      * One requested child.
@@ -48,6 +59,31 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
      * @param info {@code null} when the child is null in every element
      */
     record Field(String name, @Nullable ColumnInfo info) {}
+
+    /**
+     * Two children that are read from the same struct of the element, which can be null: the innermost one that both are
+     * in. Their columns say the same of it, and of every struct around it, in a file that is not damaged.
+     *
+     * @param name     the struct's name
+     * @param first    the index in {@link #fields} of one child
+     * @param second   the index of the other
+     * @param defLevel the definition level from which an entry has the struct
+     */
+    record SharedStruct(String name, int first, int second, int defLevel) {}
+
+    /**
+     * The definition level of the innermost struct the child at {@code slot} of {@link #fields} shares with another, or the
+     * element's when it shares none.
+     */
+    int structDefLevel(int slot) {
+        int level = elementDefLevel;
+        for (SharedStruct shared : sharedStructs) {
+            if (shared.first() == slot || shared.second() == slot) {
+                level = Math.max(level, shared.defLevel());
+            }
+        }
+        return level;
+    }
 
     /**
      * What a file has of the request.
@@ -123,9 +159,44 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             .filter(Objects::nonNull)
             .min(Comparator.comparingInt(info -> widthRank(info.parquetType())))
             .orElseGet(() -> countLeaf(fileColumns, elementPath, column, fileLocation));
-        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference);
+        List<SharedStruct> shared = sharedStructs(fileSchema, column, elementPath, fields);
+        int innerList = innerListDefLevel(fileSchema, elementPath, reference.descriptor());
+        ExpansionPlan plan = new ExpansionPlan(column, elementDef, elementOptional, List.copyOf(fields), reference, innerList, shared);
         checkUnambiguous(fileColumns, plan, fileLocation);
         return new Resolved(plan, Set.copyOf(childrenInFile), List.copyOf(nullReasons));
+    }
+
+    /**
+     * The structs of the element at {@code elementPath} that two of {@code fields} are both read from and that can be null.
+     * With the children in the order of their paths, the ones next to each other share the most: two children further apart
+     * share only structs that every pair between them shares too, so comparing each child with the next compares them all.
+     */
+    private static List<SharedStruct> sharedStructs(MessageType fileSchema, String column, String[] elementPath, List<Field> fields) {
+        List<Integer> read = new ArrayList<>();
+        for (int slot = 0; slot < fields.size(); slot++) {
+            if (fields.get(slot).info() != null) {
+                read.add(slot);
+            }
+        }
+        read.sort(Comparator.comparing(slot -> fields.get(slot).info().descriptor().getPath(), Arrays::compare));
+        int elementDef = fileSchema.getMaxDefinitionLevel(elementPath);
+        List<SharedStruct> shared = new ArrayList<>();
+        for (int i = 1; i < read.size(); i++) {
+            String[] first = fields.get(read.get(i - 1)).info().descriptor().getPath();
+            String[] second = fields.get(read.get(i)).info().descriptor().getPath();
+            int common = Arrays.mismatch(first, second);
+            // The same column read as two children has nothing to compare.
+            if (common <= elementPath.length) {
+                continue;
+            }
+            String[] struct = Arrays.copyOf(first, common);
+            int defLevel = fileSchema.getMaxDefinitionLevel(struct);
+            if (defLevel > elementDef) {
+                String name = column + "." + String.join(".", Arrays.copyOfRange(struct, elementPath.length, common));
+                shared.add(new SharedStruct(name, read.get(i - 1), read.get(i), defLevel));
+            }
+        }
+        return List.copyOf(shared);
     }
 
     private static Resolved otherShape(ExpansionRequest request, String inFile) {
@@ -204,6 +275,24 @@ record ExpansionPlan(String column, int elementDefLevel, boolean elementOptional
             return null;
         }
         return ColumnInfo.of(fileSchema.getColumnDescription(path), wanted, null);
+    }
+
+    /**
+     * The definition level from which the first list or repeated field between the element and {@code leaf} has an entry,
+     * or 0 when the leaf is in none. A level that goes on in that list is valid only where it has one.
+     */
+    private static int innerListDefLevel(MessageType fileSchema, String[] elementPath, ColumnDescriptor leaf) {
+        if (leaf.getMaxRepetitionLevel() == 1) {
+            return 0;
+        }
+        String[] path = leaf.getPath();
+        for (int depth = elementPath.length + 1; depth <= path.length; depth++) {
+            String[] node = Arrays.copyOf(path, depth);
+            if (fileSchema.getType(node).isRepetition(Type.Repetition.REPEATED)) {
+                return fileSchema.getMaxDefinitionLevel(node);
+            }
+        }
+        throw new IllegalStateException(String.join(".", path) + " is repeated below the element with no repeated field there");
     }
 
     /**

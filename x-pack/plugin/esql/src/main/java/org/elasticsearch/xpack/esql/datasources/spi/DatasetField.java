@@ -53,6 +53,12 @@ public sealed interface DatasetField extends SchemaField<DatasetField> permits V
         return new MapDatasetField(name, nullable, key, value);
     }
 
+    /** Whether this is the collection of a dataset: a list of structs. No other field is. */
+    @Override
+    default boolean isCollection() {
+        return false;
+    }
+
     /** A value's type, or the kind of a struct, list or map: what it holds is not printed. */
     String typeName();
 

@@ -214,7 +214,7 @@ public final class StringColumnWriter {
         final StringColumnValues values = cursors.get();
         // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
         final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
-        final boolean chunkRanges = options.enableAdaptivePlainSkipIndex() && options.enablePlainSkipIndex() == false && valuesFitAChunk;
+        final boolean chunkRanges = options.chunkRangesEnabled() && options.enablePlainSkipIndex() == false && valuesFitAChunk;
         final PlainWritePlan plan = PlainWritePlan.of(
             plainSkipKind(options),
             chunkRanges,

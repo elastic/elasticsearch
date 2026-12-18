@@ -20,7 +20,7 @@ import java.io.IOException;
  *
  * <p>With {@code s} the number of bytes the smallest and the largest value of an entry share, capped at
  * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + b} bytes, where {@code b} is
- * {@link AdaptivePlainSkip#boundBytes()}. A lower bound is a prefix, so it is never above the smallest value. An upper
+ * {@link ChunkRangeOptions#boundBytes()}. A lower bound is a prefix, so it is never above the smallest value. An upper
  * bound that was cut is rounded up, so it is never below the largest value. Cutting after the shared part keeps entries
  * apart whose values start with the same long text.
  *
@@ -50,7 +50,7 @@ final class ChunkRangeSkip implements PlainSkipKind {
 
     /**
      * The longest bound a region can hold. A reader rejects a longer one as corrupt, so this is part of the format and may
-     * not shrink. The writer's limits, {@link #MAX_SHARED_BYTES} and {@link AdaptivePlainSkip#MAX_BOUND_BYTES}, may change
+     * not shrink. The writer's limits, {@link #MAX_SHARED_BYTES} and {@link ChunkRangeOptions#MAX_BOUND_BYTES}, may change
      * as long as their sum stays within it.
      */
     static final int MAX_BOUND_LENGTH = 512;

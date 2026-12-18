@@ -536,7 +536,7 @@ public class PerFieldFormatSupplier {
                 ? fieldOptions.withPlainSkipIndex(true)
                 : writesBloomFilters(field) ? fieldOptions.withMembershipFilter(BLOOM_FILTER_BITS_PER_VALUE)
                 : fieldOptions;
-            final StringColumnOptions options = writesChunkRanges(field) ? withRegion.withAdaptivePlainSkipIndex(true) : withRegion;
+            final StringColumnOptions options = writesChunkRanges(field) ? withRegion.withChunkRanges(true) : withRegion;
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

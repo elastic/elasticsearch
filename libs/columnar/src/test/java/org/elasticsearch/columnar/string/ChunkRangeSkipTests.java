@@ -42,12 +42,12 @@ public class ChunkRangeSkipTests extends ESTestCase {
     @Before
     public void chooseBoundBytes() {
         boundBytes = randomBoolean()
-            ? AdaptivePlainSkip.DEFAULT_BOUND_BYTES
-            : between(AdaptivePlainSkip.MIN_BOUND_BYTES, AdaptivePlainSkip.MAX_BOUND_BYTES);
+            ? ChunkRangeOptions.DEFAULT_BOUND_BYTES
+            : between(ChunkRangeOptions.MIN_BOUND_BYTES, ChunkRangeOptions.MAX_BOUND_BYTES);
     }
 
     public void testTheLongestBoundTheWriterCutsFitsTheFormat() {
-        assertTrue(ChunkRangeSkip.MAX_SHARED_BYTES + AdaptivePlainSkip.MAX_BOUND_BYTES <= ChunkRangeSkip.MAX_BOUND_LENGTH);
+        assertTrue(ChunkRangeSkip.MAX_SHARED_BYTES + ChunkRangeOptions.MAX_BOUND_BYTES <= ChunkRangeSkip.MAX_BOUND_LENGTH);
     }
 
     public void testAnEntryIsExcludedOnlyWhenNoValueItOwnsCanMatch() throws IOException {
@@ -100,14 +100,14 @@ public class ChunkRangeSkipTests extends ESTestCase {
         for (int round = 0; round < 20; round++) {
             assertBoundsHold(clusteredColumn());
         }
-        boundBytes = between(AdaptivePlainSkip.MIN_BOUND_BYTES, 32);
+        boundBytes = between(ChunkRangeOptions.MIN_BOUND_BYTES, 32);
         final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
         random().nextBytes(shared);
         assertBoundsHold(descendingChunks(12, (chunk, i) -> randomValue(shared, 30 - chunk)));
     }
 
     public void testLongestBound() throws IOException {
-        boundBytes = AdaptivePlainSkip.MAX_BOUND_BYTES;
+        boundBytes = ChunkRangeOptions.MAX_BOUND_BYTES;
         final byte[] shared = new byte[ChunkRangeSkip.MAX_SHARED_BYTES + 44];
         random().nextBytes(shared);
         final Column column = descendingChunks(12, (chunk, i) -> {
@@ -430,7 +430,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 IOContext.DEFAULT,
                 "test",
                 4,
-                AdaptivePlainSkip.DEFAULT_BOUND_BYTES
+                ChunkRangeOptions.DEFAULT_BOUND_BYTES
             );
             writer.add(0, 0, 3, new BytesRef("a"), false);
             expectThrows(IllegalStateException.class, () -> writer.add(2, 2, 3, new BytesRef("b"), false));

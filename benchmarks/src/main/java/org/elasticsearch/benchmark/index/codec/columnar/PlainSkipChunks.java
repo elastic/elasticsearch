@@ -25,7 +25,7 @@ import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
-import org.elasticsearch.columnar.string.AdaptivePlainSkip;
+import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.string.StringColumnOptionsSelector;
@@ -52,12 +52,12 @@ public enum PlainSkipChunks {
     }
 
     /** Writes {@code values} as one plain segment with these chunks and the given chunk bound settings. */
-    void write(Directory directory, BytesRef[] values, AdaptivePlainSkip skip) throws IOException {
+    void write(Directory directory, BytesRef[] values, ChunkRangeOptions skip) throws IOException {
         writeSegments(directory, values, 1, skip);
     }
 
     /** Writes {@code values} as {@code segments} plain segments of equal size, in order. */
-    void writeSegments(Directory directory, BytesRef[] values, int segments, AdaptivePlainSkip skip) throws IOException {
+    void writeSegments(Directory directory, BytesRef[] values, int segments, ChunkRangeOptions skip) throws IOException {
         final IndexWriterConfig config = config(skip).setMergePolicy(NoMergePolicy.INSTANCE)
             .setMaxBufferedDocs(Integer.MAX_VALUE)
             .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
@@ -78,7 +78,7 @@ public enum PlainSkipChunks {
     }
 
     /** Merges the segments in {@code directory} into one, keeping the order of their documents. */
-    void merge(Directory directory, AdaptivePlainSkip skip) throws IOException {
+    void merge(Directory directory, ChunkRangeOptions skip) throws IOException {
         final LogByteSizeMergePolicy policy = new LogByteSizeMergePolicy();
         policy.setNoCFSRatio(0.0);
         try (IndexWriter writer = new IndexWriter(directory, config(skip).setMergePolicy(policy))) {
@@ -97,7 +97,7 @@ public enum PlainSkipChunks {
         return bytes;
     }
 
-    private IndexWriterConfig config(AdaptivePlainSkip skip) {
+    private IndexWriterConfig config(ChunkRangeOptions skip) {
         final StringColumnOptions.Sizes defaults = StringColumnOptions.DEFAULT_SIZES;
         final StringColumnOptions options = StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(
@@ -112,7 +112,7 @@ public enum PlainSkipChunks {
                     defaults.lengthBlockSize()
                 )
             )
-            .withAdaptivePlainSkip(skip);
+            .withChunkRangeOptions(skip);
         final DocValuesFormat format = new ColumNARDocValuesFormat(
             (field, type) -> NumericPipeline::defaultPipeline,
             field -> ColumnarFieldType.STRING,

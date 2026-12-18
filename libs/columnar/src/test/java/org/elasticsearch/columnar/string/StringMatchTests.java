@@ -209,7 +209,7 @@ public class StringMatchTests extends ColumnarStringTestCase {
             DictionaryPolicy.NONE,
             StringColumnOptions.DEFAULT_COMPRESSED_ORDINAL_BLOCK_SIZE,
             StringColumnOptions.DEFAULT_SLOT_COUNTS_BLOCK_SIZE
-        ).withAdaptivePlainSkipIndex(false);
+        ).withChunkRanges(false);
     }
 
     private static BytesRef orderedTerm(int position) {

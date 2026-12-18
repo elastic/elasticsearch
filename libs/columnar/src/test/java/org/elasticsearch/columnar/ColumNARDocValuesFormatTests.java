@@ -125,7 +125,7 @@ public class ColumNARDocValuesFormatTests extends ESTestCase {
                     defaults.lengthBlockSize()
                 )
             )
-            .withAdaptivePlainSkipIndex(true);
+            .withChunkRanges(true);
         final ColumNARDocValuesFormat format = new ColumNARDocValuesFormat(
             (fieldName, type) -> NumericPipeline::defaultPipeline,
             field -> field.name.startsWith("string") ? ColumnarFieldType.STRING : ColumnarFieldType.LONG,

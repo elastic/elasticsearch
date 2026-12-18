@@ -248,7 +248,7 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
             final String value = String.format(Locale.ROOT, "%04d", docSlots.length - doc) + "x".repeat(chunkBytes);
             docSlots[doc] = new BytesRef[] { new BytesRef(value) };
         }
-        final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withAdaptivePlainSkipIndex(true);
+        final StringColumnOptions options = plain(false, sizes(128, chunkBytes)).withChunkRanges(true);
         final Counter held = new Counter();
         withColumn(docSlots, () -> new HoldingProbe(cursor(docSlots), held), options, (metadata, reader) -> {
             assertNull(((StringColumnMetadata.Plain) metadata).skipper());
@@ -627,7 +627,7 @@ public class PlainStringColumnSkipperTests extends ColumnarStringTestCase {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(sizes)
             .withPlainSkipIndex(bounded)
-            .withAdaptivePlainSkipIndex(false);
+            .withChunkRanges(false);
     }
 
     static StringColumnOptions dictionary(StringColumnOptions.Sizes sizes) {

@@ -15,7 +15,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.columnar.string.AdaptivePlainSkip;
+import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -115,7 +115,7 @@ public class ColumnarPlainSkipPruningBenchmark {
 
         path = Files.createTempDirectory("columnar-plain-skip-usage");
         directory = new MMapDirectory(path);
-        chunks.write(directory, values, AdaptivePlainSkip.of(bounds));
+        chunks.write(directory, values, ChunkRangeOptions.of(bounds));
         column = StringFormat.COLUMNAR_PLAIN_ADAPTIVE.open(directory, values.length, 1024);
         directoryReader = DirectoryReader.open(directory);
         reader = ((ColumnarStringBinaryDocValues) directoryReader.leaves().get(0).reader().getBinaryDocValues(StringFormat.FIELD)).reader();

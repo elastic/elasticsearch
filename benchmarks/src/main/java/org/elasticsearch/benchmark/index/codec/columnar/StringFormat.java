@@ -314,7 +314,7 @@ public enum StringFormat {
             StringColumnOptionsSelector.always(
                 StringColumnOptions.DEFAULT.withPolicies(dictionaryPolicy(), summaryPolicy())
                     .withPlainSkipIndex(this == COLUMNAR_PLAIN_BOUNDED)
-                    .withAdaptivePlainSkipIndex(this == COLUMNAR_PLAIN_ADAPTIVE)
+                    .withChunkRanges(this == COLUMNAR_PLAIN_ADAPTIVE)
                     .withMembershipFilter(membershipBits())
             ),
             FormatVersion.CURRENT

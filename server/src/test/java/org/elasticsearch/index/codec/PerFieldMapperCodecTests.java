@@ -817,7 +817,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     private static final StringColumnOptions ID_OPTIONS = StringColumnOptions.DEFAULT.withPolicies(
         DictionaryPolicy.NONE,
         SummaryPolicy.NONE
-    ).withSingleValued(true).withAdaptivePlainSkipIndex(false);
+    ).withSingleValued(true).withChunkRanges(false);
 
     public void testColumnarUsedForIdInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
@@ -934,17 +934,17 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             for (String field : List.of("category", "body", IdFieldMapper.NAME)) {
                 final StringColumnOptions options = fields.columnarFields().stringOptionsOf(field);
                 assertNotNull(mode + " " + field, options);
-                assertFalse(mode + " " + field, options.enableAdaptivePlainSkipIndex());
+                assertFalse(mode + " " + field, options.chunkRangesEnabled());
             }
             final StringColumnOptions payload = fields.columnarFields().stringOptionsOf("payload");
-            assertTrue(mode + " payload", payload == null || payload.enableAdaptivePlainSkipIndex() == false);
+            assertTrue(mode + " payload", payload == null || payload.chunkRangesEnabled() == false);
         }
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             final PerFieldFormatSupplier fields = createColumnarFormatSupplier(mode, IndexVersion.current(), COLUMNAR_IP_MAPPING);
             for (String field : List.of("ip", "ip_single", "ip_keyword")) {
                 final StringColumnOptions options = fields.columnarFields().stringOptionsOf(field);
                 assertNotNull(mode + " " + field, options);
-                assertFalse(mode + " " + field, options.enableAdaptivePlainSkipIndex());
+                assertFalse(mode + " " + field, options.chunkRangesEnabled());
             }
         }
     }
@@ -1284,11 +1284,11 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     private static Regions regionsOf(final StringColumnOptions options) {
         if (options.enablePlainSkipIndex()) {
             assertEquals("separators take no filters", 0, options.membershipBitsPerValue());
-            assertFalse("separators take no bounds", options.enableAdaptivePlainSkipIndex());
+            assertFalse("separators take no bounds", options.chunkRangesEnabled());
             return Regions.SEPARATORS;
         }
         final boolean filters = options.membershipBitsPerValue() > 0;
-        final boolean bounds = options.enableAdaptivePlainSkipIndex();
+        final boolean bounds = options.chunkRangesEnabled();
         return filters ? (bounds ? Regions.FILTERS_AND_BOUNDS : Regions.FILTERS) : (bounds ? Regions.BOUNDS : Regions.NONE);
     }
 

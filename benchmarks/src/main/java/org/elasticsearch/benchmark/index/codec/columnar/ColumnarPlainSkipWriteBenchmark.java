@@ -13,7 +13,7 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.benchmark.internal.BenchmarkLogging;
-import org.elasticsearch.columnar.string.AdaptivePlainSkip;
+import org.elasticsearch.columnar.string.ChunkRangeOptions;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -67,7 +67,7 @@ public class ColumnarPlainSkipWriteBenchmark {
         column = values.generate(numDocs, 42);
         // The size is the same for every invocation, so it is printed once. A JMH counter would be summed over iterations.
         try (Directory directory = new ByteBuffersDirectory()) {
-            chunks.write(directory, column, AdaptivePlainSkip.of(bounds));
+            chunks.write(directory, column, ChunkRangeOptions.of(bounds));
             System.out.println("skip index bytes after a write: " + PlainSkipChunks.skipBytes(directory));
         }
     }
@@ -75,7 +75,7 @@ public class ColumnarPlainSkipWriteBenchmark {
     @Benchmark
     public long write() throws IOException {
         try (Directory directory = new ByteBuffersDirectory()) {
-            chunks.write(directory, column, AdaptivePlainSkip.of(bounds));
+            chunks.write(directory, column, ChunkRangeOptions.of(bounds));
             return directory.listAll().length;
         }
     }

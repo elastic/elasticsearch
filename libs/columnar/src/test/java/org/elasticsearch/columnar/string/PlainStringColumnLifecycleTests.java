@@ -60,12 +60,12 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         final int segments = between(3, 5);
         final BytesRef[] pool = PlainSkipTestValues.sortedPool(between(8, 40));
         final BytesRef[][] docSlots = descendingColumn(segments * (INTERVAL + between(1, INTERVAL / 2)), pool);
-        final List<StringColumnOptions> perSegment = List.of(plain(true), adaptive(), dictionary(), plain(false), adaptive());
+        final List<StringColumnOptions> perSegment = List.of(plain(true), withBounds(), dictionary(), plain(false), withBounds());
         final boolean[] deleted = new boolean[docSlots.length];
         for (int doc = 0; doc < deleted.length; doc++) {
             deleted[doc] = randomInt(9) == 0;
         }
-        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), adaptive(), dictionary())) {
+        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), withBounds(), dictionary())) {
             try (Directory dir = newDirectory()) {
                 final int[] starts = writeSegments(dir, docSlots, segments, perSegment, FormatVersion.CURRENT);
                 try (DirectoryReader reader = DirectoryReader.open(dir)) {
@@ -209,13 +209,13 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         }
         final FormatVersion older = randomFrom(FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
         try (Directory dir = newDirectory()) {
-            final int[] starts = writeSegments(dir, docSlots, segments, List.of(adaptive()), older);
+            final int[] starts = writeSegments(dir, docSlots, segments, List.of(withBounds()), older);
             final long empty = skipBytesPerSegment(dir).get(0);
             assertEquals("no segment holds a region", segments * empty, skipFileBytes(dir));
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 checkLeaves(reader, docSlots, starts, pool);
             }
-            final BytesRef[][] kept = merge(dir, adaptive(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            final BytesRef[][] kept = merge(dir, withBounds(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
             assertThat("the merge writes one", skipFileBytes(dir), greaterThan(empty));
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 checkLeaves(reader, kept, new int[] { 0 }, pool);
@@ -223,8 +223,8 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         }
     }
 
-    private static StringColumnOptions adaptive() {
-        return plain(false).withAdaptivePlainSkipIndex(true);
+    private static StringColumnOptions withBounds() {
+        return plain(false).withChunkRanges(true);
     }
 
     public void testSmallSegmentsKeepTheirBoundsThroughMerges() throws IOException {
@@ -313,7 +313,7 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
     }
 
     private static StringColumnOptions oneChunkPerBlock() {
-        return adaptive().withSizes(PlainStringColumnSkipperTests.sizes(VALUES_PER_BLOCK, 1024));
+        return withBounds().withSizes(PlainStringColumnSkipperTests.sizes(VALUES_PER_BLOCK, 1024));
     }
 
     private static BytesRef[] sample(BytesRef[][] docSlots) {
@@ -505,7 +505,7 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(smallChunks())
             .withPlainSkipIndex(bounded)
-            .withAdaptivePlainSkipIndex(false);
+            .withChunkRanges(false);
     }
 
     private static StringColumnOptions dictionary() {

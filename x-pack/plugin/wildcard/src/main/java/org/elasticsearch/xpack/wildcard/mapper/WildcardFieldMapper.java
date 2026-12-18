@@ -47,6 +47,10 @@ import org.apache.lucene.util.automaton.FiniteStringsIterator;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.columnar.string.DictionaryPolicy;
+import org.elasticsearch.columnar.string.StringBinaryPayload;
+import org.elasticsearch.columnar.string.StringColumnOptions;
+import org.elasticsearch.columnar.string.SummaryPolicy;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.geo.ShapeRelation;
 import org.elasticsearch.common.lucene.BytesRefs;
@@ -80,7 +84,9 @@ import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.BinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
 import org.elasticsearch.index.mapper.ColumnarNullPolicy;
+import org.elasticsearch.index.mapper.ColumnarPayloadBinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -260,9 +266,24 @@ public class WildcardFieldMapper extends FieldMapper {
         final IndexMode indexMode;
         final IndexVersion indexCreatedVersion;
         final boolean storeIgnoredFieldsInBinaryDocValues;
+        final boolean columnarPayloadBinaryDocValues;
+
+        private static boolean usesColumnarPayload(IndexSettings indexSettings) {
+            boolean columnarPayload = indexSettings.getMode().isStrictColumnar()
+                && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_WILDCARD_PAYLOAD);
+            assert columnarPayload == false || ColumnarNullPolicy.dropsNulls(indexSettings) : "a columnar payload holds no null slots";
+            return columnarPayload;
+        }
 
         public Builder(final String name, IndexVersion indexVersionCreated) {
-            this(name, getIgnoreAboveDefaultValue(IndexMode.STANDARD, indexVersionCreated), IndexMode.STANDARD, indexVersionCreated, true);
+            this(
+                name,
+                getIgnoreAboveDefaultValue(IndexMode.STANDARD, indexVersionCreated),
+                IndexMode.STANDARD,
+                indexVersionCreated,
+                true,
+                false
+            );
         }
 
         private Builder(String name, MappingParserContext mappingParserContext) {
@@ -274,7 +295,9 @@ public class WildcardFieldMapper extends FieldMapper {
                 mappingParserContext.getIndexSettings()
                     .getIndexVersionCreated()
                     .onOrAfter(IndexVersions.STORE_IGNORED_WILDCARD_FIELDS_IN_BINARY_DOC_VALUES)
-                    && mappingParserContext.getIndexSettings().useTimeSeriesDocValuesFormat()
+                    && mappingParserContext.getIndexSettings().useTimeSeriesDocValuesFormat(),
+                // The codec stores the column, so the column is written in the payload it reads. Older indices keep their format.
+                usesColumnarPayload(mappingParserContext.getIndexSettings())
             );
         }
 
@@ -283,13 +306,15 @@ public class WildcardFieldMapper extends FieldMapper {
             int ignoreAboveDefault,
             IndexMode indexMode,
             IndexVersion indexCreatedVersion,
-            boolean storeIgnoredFieldsInBinaryDocValues
+            boolean storeIgnoredFieldsInBinaryDocValues,
+            boolean columnarPayloadBinaryDocValues
         ) {
             super(name);
             this.ignoreAboveDefault = ignoreAboveDefault;
             this.indexMode = indexMode;
             this.indexCreatedVersion = indexCreatedVersion;
             this.storeIgnoredFieldsInBinaryDocValues = storeIgnoredFieldsInBinaryDocValues;
+            this.columnarPayloadBinaryDocValues = columnarPayloadBinaryDocValues;
             this.ignoreAbove = Parameter.ignoreAboveParam(ignoreAboveDefault);
         }
 
@@ -318,7 +343,14 @@ public class WildcardFieldMapper extends FieldMapper {
             boolean arrayOrderBinaryDocValues = indexMode.isStrictColumnar();
             return new WildcardFieldMapper(
                 leafName(),
-                new WildcardFieldType(context.buildFullName(leafName()), indexCreatedVersion, meta.get(), this, arrayOrderBinaryDocValues),
+                new WildcardFieldType(
+                    context.buildFullName(leafName()),
+                    indexCreatedVersion,
+                    meta.get(),
+                    this,
+                    arrayOrderBinaryDocValues,
+                    columnarPayloadBinaryDocValues
+                ),
                 context.isSourceSynthetic(),
                 builderParams(this, context),
                 this
@@ -341,6 +373,7 @@ public class WildcardFieldMapper extends FieldMapper {
         private final IgnoreAbove ignoreAbove;
         private final IndexVersion indexVersion;
         private final boolean arrayOrderBinaryDocValues;
+        private final boolean columnarPayloadBinaryDocValues;
         private final QueryNgrams caseSensitiveNgrams = new CaseSensitiveNgrams();
 
         private WildcardFieldType(
@@ -348,7 +381,8 @@ public class WildcardFieldMapper extends FieldMapper {
             IndexVersion version,
             Map<String, String> meta,
             Builder builder,
-            boolean arrayOrderBinaryDocValues
+            boolean arrayOrderBinaryDocValues,
+            boolean columnarPayloadBinaryDocValues
         ) {
             super(name, IndexType.terms(true, true), false, meta);
             this.indexVersion = version;
@@ -360,6 +394,7 @@ public class WildcardFieldMapper extends FieldMapper {
             this.nullValue = builder.nullValue.getValue();
             this.ignoreAbove = new IgnoreAbove(builder.ignoreAbove.getValue(), builder.indexMode, builder.indexCreatedVersion);
             this.arrayOrderBinaryDocValues = arrayOrderBinaryDocValues;
+            this.columnarPayloadBinaryDocValues = columnarPayloadBinaryDocValues;
         }
 
         /**
@@ -371,8 +406,19 @@ public class WildcardFieldMapper extends FieldMapper {
             return arrayOrderBinaryDocValues;
         }
 
+        /**
+         * Whether the binary doc values are written as the ColumNAR codec's payload, which keeps array order too. Only for indices
+         * that drop nulls, so the payload never holds a null slot.
+         */
+        boolean usesColumnarPayload() {
+            return columnarPayloadBinaryDocValues;
+        }
+
         /** Which framing a reader of this field's binary doc values has to decode. */
         private BinaryDocValuesFormat binaryFormat() {
+            if (columnarPayloadBinaryDocValues) {
+                return BinaryDocValuesFormat.COLUMNAR_PAYLOAD;
+            }
             return arrayOrderBinaryDocValues ? BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL : BinaryDocValuesFormat.SEPARATE_COUNT;
         }
 
@@ -427,7 +473,7 @@ public class WildcardFieldMapper extends FieldMapper {
                     name(),
                     wildcardPattern,
                     caseInsensitive,
-                    arrayOrderBinaryDocValues,
+                    binaryFormat(),
                     breakerOf(context)
                 );
             } else {
@@ -436,7 +482,7 @@ public class WildcardFieldMapper extends FieldMapper {
                     name(),
                     wildcardPattern,
                     caseInsensitive,
-                    arrayOrderBinaryDocValues,
+                    binaryFormat(),
                     breakerOf(context)
                 );
             }
@@ -552,7 +598,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 name(),
                 automatonSupplier,
                 description,
-                arrayOrderBinaryDocValues,
+                binaryFormat(),
                 breakerOf(context)
             );
         }
@@ -598,7 +644,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 syntaxFlags,
                 matchFlags,
                 maxDeterminizedStates,
-                arrayOrderBinaryDocValues,
+                binaryFormat(),
                 breakerOf(context)
             );
         }
@@ -1178,7 +1224,7 @@ public class WildcardFieldMapper extends FieldMapper {
                     upper,
                     includeLower,
                     includeUpper,
-                    arrayOrderBinaryDocValues,
+                    binaryFormat(),
                     breakerOf(context)
                 );
             }
@@ -1189,7 +1235,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 upper,
                 includeLower,
                 includeUpper,
-                arrayOrderBinaryDocValues,
+                binaryFormat(),
                 breakerOf(context)
             );
         }
@@ -1286,11 +1332,11 @@ public class WildcardFieldMapper extends FieldMapper {
                         name(),
                         searchTerm,
                         fq,
-                        arrayOrderBinaryDocValues,
+                        binaryFormat(),
                         breakerOf(context)
                     );
                 }
-                return BinaryDvConfirmedQuery.fromFuzzyQuery(ngramQ, name(), searchTerm, fq, arrayOrderBinaryDocValues, breakerOf(context));
+                return BinaryDvConfirmedQuery.fromFuzzyQuery(ngramQ, name(), searchTerm, fq, binaryFormat(), breakerOf(context));
             } catch (IOException ioe) {
                 throw new ElasticsearchParseException("Error parsing wildcard field fuzzy string [" + searchTerm + "]");
             }
@@ -1313,14 +1359,9 @@ public class WildcardFieldMapper extends FieldMapper {
             Integer numClauses = getApproxWildCardQuery(escapeWildcardSyntax(searchTerm), rewritten, caseSensitiveNgrams);
             if (numClauses != null && numClauses > 0) {
                 Query approxQuery = rewritten.build();
-                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), arrayOrderBinaryDocValues, new BytesRef(searchTerm));
+                return BinaryDvConfirmedQuery.fromTerms(approxQuery, name(), binaryFormat(), new BytesRef(searchTerm));
             } else {
-                return BinaryDvConfirmedQuery.fromTerms(
-                    Queries.ALL_DOCS_INSTANCE,
-                    name(),
-                    arrayOrderBinaryDocValues,
-                    new BytesRef(searchTerm)
-                );
+                return BinaryDvConfirmedQuery.fromTerms(Queries.ALL_DOCS_INSTANCE, name(), binaryFormat(), new BytesRef(searchTerm));
             }
         }
 
@@ -1362,7 +1403,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 }
                 aproxQuery = new TermInSetQuery(name(), tokenList);
             }
-            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), arrayOrderBinaryDocValues, terms);
+            return BinaryDvConfirmedQuery.fromTerms(new ConstantScoreQuery(aproxQuery), name(), binaryFormat(), terms);
         }
 
         private static BytesRef getMiddleToken(Set<String> tokens) {
@@ -1478,6 +1519,8 @@ public class WildcardFieldMapper extends FieldMapper {
     private final boolean storeIgnored;
     private final String originalName;
     private final boolean storeIgnoredFieldsInBinaryDocValues;
+    // The type the doc-values payload reports for a document that holds no value; see ColumnarBinaryDocValuesField#fieldType.
+    private final FieldType payloadTypeWhenValueless = ColumnarBinaryDocValuesField.typeWhenValueless(NGRAM_FIELD_TYPE);
 
     private WildcardFieldMapper(
         String simpleName,
@@ -1563,7 +1606,15 @@ public class WildcardFieldMapper extends FieldMapper {
         fields.add(ngramField);
 
         BytesRef binaryValue = new BytesRef(value.getBytes(StandardCharsets.UTF_8));
-        if (fieldType().usesArrayOrderBinaryDocValues()) {
+        if (fieldType().usesColumnarPayload()) {
+            // The ColumNAR codec splits a document's values apart, so the count travels in the blob; see ColumnarBinaryDocValuesField.
+            ColumnarBinaryDocValuesField.recordValue(
+                parseDoc,
+                fieldType().name(),
+                binaryValue,
+                MultiValuedBinaryDocValuesField.ValueOrdering.UNSORTED
+            );
+        } else if (fieldType().usesArrayOrderBinaryDocValues()) {
             // In-order path: values are recorded in document order, keeping duplicates, directly in the field's own binary doc-values
             // column instead of the sorted-and-deduplicated set used elsewhere.
             MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordValue(parseDoc, fieldType().name(), binaryValue);
@@ -1591,6 +1642,24 @@ public class WildcardFieldMapper extends FieldMapper {
     @Override
     public boolean storesArrayValuesInOrder() {
         return fieldType().usesArrayOrderBinaryDocValues();
+    }
+
+    @Override
+    public void recordEmptyArrayInOrder(LuceneDocument doc) {
+        if (fieldType().usesColumnarPayload()) {
+            ColumnarBinaryDocValuesField.recordEmptyArray(doc, fieldType().name(), payloadTypeWhenValueless);
+        } else {
+            super.recordEmptyArrayInOrder(doc);
+        }
+    }
+
+    @Override
+    public StringColumnOptions columnarStringOptions() {
+        // Wildcard values are mostly all different, so surveying for a dictionary reads the column only to conclude that
+        // nothing repeats often enough to name.
+        return fieldType().usesColumnarPayload()
+            ? StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
+            : null;
     }
 
     @Override
@@ -1634,16 +1703,20 @@ public class WildcardFieldMapper extends FieldMapper {
 
         final BytesRefBuilder ngramScratch = new BytesRefBuilder();
 
+        // A columnar field's payload carries its own count, so it needs no companion column.
+        final boolean columnar = fieldType().usesColumnarPayload();
+
         try (
             EscfColumnBuilder terms = mergeStringColumn(recycler);
             EscfColumnBuilder binaryDvs = mergeStringColumn(recycler);
-            EscfColumnBuilder dvCounts = mergeLongColumn(recycler);
+            EscfColumnBuilder dvCounts = columnar ? null : mergeLongColumn(recycler);
             EscfColumnBuilder fallback = emitFallback ? mergeStringColumn(recycler) : null;
             EscfColumnBuilder fallbackCounts = emitFallback ? mergeLongColumn(recycler) : null
         ) {
             int currentDoc = -1;
             boolean ignoredThisDoc = false;
-            final BytesRefBuilder docBlob = new BytesRefBuilder();
+            final BytesRefBuilder docBlob = columnar ? null : new BytesRefBuilder();
+            final StringBinaryPayload.Builder payload = columnar ? new StringBinaryPayload.Builder() : null;
             int pos = 0;
             int docSlotCount = 0;
             int lastValueLength = 0;
@@ -1658,7 +1731,12 @@ public class WildcardFieldMapper extends FieldMapper {
                         // A bare null is the field being absent, matching the row path: the document keeps no slot for it. Only a
                         // null written inside the field's own array keeps its place. See keepsNullSlot.
                         final boolean bareNull = strictColumnar && hasNonNull == false && source.isNull(currentDoc);
-                        if (bareNull == false) {
+                        if (columnar) {
+                            // A columnar index drops nulls, so every slot of the document holds a value.
+                            final BytesRef blob = payload.build();
+                            binaryDvs.setString(currentDoc, blob.bytes, blob.offset, blob.length);
+                            payload.reset();
+                        } else if (bareNull == false) {
                             dvCounts.setLong(currentDoc, docSlotCount);
                             if (hasNonNull) {
                                 final int length = docSlotCount == 1 ? lastValueLength : pos;
@@ -1719,7 +1797,11 @@ public class WildcardFieldMapper extends FieldMapper {
                 ngramScratch.append((byte) TOKEN_START_OR_END_CHAR);
                 terms.setString(currentDoc, ngramScratch.get());
 
-                pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, binaryValue);
+                if (columnar) {
+                    payload.appendSlot(binaryValue);
+                } else {
+                    pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, binaryValue);
+                }
                 lastValueLength = binaryValue.length;
                 docSlotCount++;
                 hasNonNull = true;
@@ -1731,7 +1813,7 @@ public class WildcardFieldMapper extends FieldMapper {
             if (binaryDvs.isEmpty() == false) {
                 addOwnedBinaryColumn(ctx, binaryDvs, docCount, fieldType().name(), CustomDocValuesField.TYPE);
             }
-            if (dvCounts.isEmpty() == false) {
+            if (dvCounts != null && dvCounts.isEmpty() == false) {
                 final EscfColumnData dvCountData = dvCounts.finish(docCount);
                 ctx.addColumn(LuceneLongColumn.counts(dvCountData, fieldType().name()), dvCountData);
             }
@@ -1747,7 +1829,9 @@ public class WildcardFieldMapper extends FieldMapper {
     protected SyntheticSourceSupport syntheticSourceSupport() {
         return new SyntheticSourceSupport.Native(() -> {
             var layers = new ArrayList<CompositeSyntheticFieldLoader.Layer>();
-            if (fieldType().usesArrayOrderBinaryDocValues()) {
+            if (fieldType().usesColumnarPayload()) {
+                layers.add(new ColumnarPayloadBinaryDocValuesSyntheticFieldLoaderLayer(fullPath()));
+            } else if (fieldType().usesArrayOrderBinaryDocValues()) {
                 layers.add(new ArrayOrderBinaryDocValuesSyntheticFieldLoaderLayer(fullPath()));
             } else {
                 layers.add(new BinaryDocValuesSyntheticFieldLoaderLayer(fullPath(), indexVersionCreated));

@@ -32,8 +32,8 @@ import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerRules.ParameterizedAnalyzerRule;
 import org.elasticsearch.xpack.esql.analysis.rules.BindNestedAny;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.DetermineUnmappedFieldsToKeep;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
 import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
@@ -398,7 +398,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // doesn't type check is given the type error it would have for any value of the parameter.
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
-                new NestedColumnBoundary(),
+                new CollectionColumnBoundary(),
                 new RejectCollisionsPolicyIntoDataStream(),
                 new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
@@ -1042,7 +1042,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         public LogicalPlan apply(LogicalPlan plan) {
             if (plan.anyMatch(AbstractNestedExpand.class::isInstance) == false
                 && plan.anyMatch(p -> AbstractNestedPredicate.usedBy(p, NestedPredicate.class)) == false
-                && NestedColumnBoundary.readsACollection(plan) == false) {
+                && CollectionColumnBoundary.readsACollection(plan) == false) {
                 return plan;
             }
             Set<String> hidden = new HashSet<>();
@@ -2062,7 +2062,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
             }
             if (childrenOutput.stream()
-                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && NestedColumnBoundary.isMappedParent(a) == false)) {
+                .anyMatch(a -> a.synthetic() == false && a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a) == false)) {
                 throw nestedExpandError(target, "NESTED_EXPAND cannot use [" + path + "]: a column of that name replaces it here");
             }
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
@@ -2070,7 +2070,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
             // of the column takes the collection away too.
-            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && NestedColumnBoundary.isMappedParent(a))) {
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && CollectionColumnBoundary.isMappedParent(a))) {
                 throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
             }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
@@ -2835,7 +2835,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /** The columns the subquery returns: a nested collection column is not one, as it is not one of a result either. */
         private static List<Attribute> subqueryColumns(AbstractInSubqueryJoin semiJoin) {
-            return semiJoin.right().output().stream().filter(a -> NestedColumnBoundary.isCollectionColumn(a) == false).toList();
+            return semiJoin.right().output().stream().filter(a -> CollectionColumnBoundary.isCollectionColumn(a) == false).toList();
         }
 
         private static List<Attribute> resolveRightFields(AbstractInSubqueryJoin semiJoin) {

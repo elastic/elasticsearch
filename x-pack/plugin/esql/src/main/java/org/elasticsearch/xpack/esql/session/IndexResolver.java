@@ -49,7 +49,6 @@ import org.elasticsearch.xpack.esql.core.type.IndexAnalyzerGroup;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedTsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
-import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedSingleTypeEsField;
@@ -84,6 +83,9 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.NESTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.OBJECT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.TEXT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.dropNestedParentsOfNamesMappedOtherwise;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.giveCollectionsTheirChildren;
+import static org.elasticsearch.xpack.esql.session.IndexNestedFields.isTopLevelNested;
 
 public class IndexResolver {
 
@@ -772,7 +774,7 @@ public class IndexResolver {
         return IndexResolution.valid(index, indexProperties.keySet(), failures);
     }
 
-    private record IndexFieldCapabilitiesWithSourceHash(List<IndexFieldCapabilities> fieldCapabilities, String indexMappingHash) {}
+    record IndexFieldCapabilitiesWithSourceHash(List<IndexFieldCapabilities> fieldCapabilities, String indexMappingHash) {}
 
     private record CollectedFieldCaps(
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
@@ -1168,94 +1170,6 @@ public class IndexResolver {
         return isObject(fc) || isNested(fc) || holdsKeys(fc);
     }
 
-    /**
-     * Drops the nested-object mappings of a name that another index maps differently, so that the name is not the parent column
-     * there. A name that an index maps as a nested object and another maps as a field outside any nested object is that field: the
-     * nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
-     * nested object, one of {@code namesUnderNested}, is a child there, which no ordinary column is, so its nested mappings go and
-     * so does the name when nothing else maps it.
-     */
-    private static void dropNestedParentsOfNamesMappedOtherwise(
-        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
-        Set<String> namesUnderNested
-    ) {
-        var entries = fieldsCaps.entrySet().iterator();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
-            if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
-                continue;
-            }
-            if (namesUnderNested.contains(entry.getKey())) {
-                caps.removeIf(IndexResolver::isNested);
-                if (caps.isEmpty()) {
-                    entries.remove();
-                }
-            } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
-                caps.removeIf(IndexResolver::isNested);
-            }
-        }
-    }
-
-    /**
-     * Whether the field is a nested object that no other nested object holds, and so the parent column of a collection. A build that
-     * does not know the nested type yet has no such column.
-     * <p>
-     * Field caps names a field by its dotted path and does not say what holds it, so the nested object that holds it is found among
-     * its dotted prefixes, as {@link NestedScopeField#pathFor} finds it. That is exact: where an object has subobjects, the dots of a
-     * name are objects, and where it has none, a mapping is rejected if a field beside a nested object has a name under it.
-     */
-    private static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
-        if (isNested(fc) == false || NESTED.supportedVersion().supportedLocally() == false) {
-            return false;
-        }
-        int dot = fc.name().lastIndexOf('.');
-        return dot < 0 || NestedScopeField.pathFor(fc.name().substring(0, dot), fields) == null;
-    }
-
-    /**
-     * Gives the column of each nested collection the children that field discovery found under it, see {@link NestedEsField}, so
-     * that the column carries them wherever it is copied to. {@code scope} is the part of the private nested schema at the same level
-     * as {@code fields}.
-     */
-    private static void giveCollectionsTheirChildren(Map<String, EsField> fields, Map<String, EsField> scope) {
-        for (Map.Entry<String, EsField> entry : fields.entrySet()) {
-            EsField field = entry.getValue();
-            EsField scoped = scope.get(entry.getKey());
-            if (scoped == null) {
-                continue;
-            }
-            if (field.getDataType() == NESTED) {
-                if (scoped instanceof NestedScopeField collection && collection.kind() == NestedScopeField.Kind.COLLECTION) {
-                    entry.setValue(new NestedEsField(field, childrenOf(collection)));
-                }
-            } else if (field.getProperties().isEmpty() == false) {
-                giveCollectionsTheirChildren(field.getProperties(), scoped.getProperties());
-            }
-        }
-    }
-
-    /**
-     * The children of a collection or of an object under it, as ordinary fields: a value is the field resolution made of it, an object
-     * holds its own children, and a collection under the collection is a column of the nested type with its own children.
-     */
-    private static Map<String, EsField> childrenOf(EsField scoped) {
-        Map<String, EsField> children = new TreeMap<>();
-        for (Map.Entry<String, EsField> entry : scoped.getProperties().entrySet()) {
-            String name = entry.getKey();
-            EsField child = entry.getValue();
-            if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.VALUE) {
-                children.put(name, field.leaf());
-            } else if (child instanceof NestedScopeField field && field.kind() == NestedScopeField.Kind.COLLECTION) {
-                EsField collection = new EsField(name, NESTED, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-                children.put(name, new NestedEsField(collection, childrenOf(child)));
-            } else {
-                children.put(name, new EsField(name, OBJECT, childrenOf(child), false, EsField.TimeSeriesFieldType.NONE));
-            }
-        }
-        return children;
-    }
-
     /** Whether the field holds the names below it as keys, as a {@code flattened} field does. */
     private static boolean holdsKeys(IndexFieldCapabilities fc) {
         return FlattenedFieldMapper.CONTENT_TYPE.equals(fc.type());
@@ -1292,7 +1206,7 @@ public class IndexResolver {
         return ObjectMapper.CONTENT_TYPE.equals(fc.type());
     }
 
-    private static boolean isNested(IndexFieldCapabilities fc) {
+    static boolean isNested(IndexFieldCapabilities fc) {
         return "nested".equals(fc.type());
     }
 

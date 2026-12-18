@@ -54,7 +54,7 @@ public class GroupableTypesTests extends AnalyzerTestCase {
      * {@code UnsupportedAttribute} or to their subfields, small numeric types are widened on load, and
      * date_period, time_duration and null exist only as literals (pinned by the literal tests in
      * {@code VerifierTests} and {@link #testNullIsGroupable}). A nested collection column is rejected as a value by
-     * {@code NestedColumnBoundary} before any grouping check ({@code AnalyzerNestedParentColumnTests#testTheParentIsNotAValue}).
+     * {@code CollectionColumnBoundary} before any grouping check ({@code AnalyzerNestedParentColumnTests#testTheParentIsNotAValue}).
      */
     private static final Set<DataType> NEVER_A_GROUPING = Set.of(
         DataType.UNSUPPORTED,

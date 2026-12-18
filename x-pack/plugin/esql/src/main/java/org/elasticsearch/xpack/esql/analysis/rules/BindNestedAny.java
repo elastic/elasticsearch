@@ -238,7 +238,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      */
     private static boolean queryColumnReplaces(List<Attribute> output, String name) {
         for (Attribute column : output) {
-            if (column.synthetic() || column.name().equals(name) == false || NestedColumnBoundary.isMappedParent(column)) {
+            if (column.synthetic() || column.name().equals(name) == false || CollectionColumnBoundary.isMappedParent(column)) {
                 continue;
             }
             if (column instanceof FieldAttribute field
@@ -362,7 +362,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * first child it reads.
      */
     private static void requireTheCollectionColumn(NestedAny nested, LogicalPlan input, Reads reads) {
-        if (input.output().stream().anyMatch(a -> a.name().equals(reads.path()) && NestedColumnBoundary.isMappedParent(a))) {
+        if (input.output().stream().anyMatch(a -> a.name().equals(reads.path()) && CollectionColumnBoundary.isMappedParent(a))) {
             return;
         }
         String named = nested.collection() != null ? nested.collection().sourceText() : reads.children().values().iterator().next().name();
@@ -373,7 +373,9 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     private static boolean replacedByColumn(List<Attribute> output, String name) {
         return output.stream()
             .anyMatch(
-                column -> column.synthetic() == false && column.name().equals(name) && NestedColumnBoundary.isMappedParent(column) == false
+                column -> column.synthetic() == false
+                    && column.name().equals(name)
+                    && CollectionColumnBoundary.isMappedParent(column) == false
             );
     }
 

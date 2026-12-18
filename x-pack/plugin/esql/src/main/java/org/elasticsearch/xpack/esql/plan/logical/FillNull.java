@@ -10,7 +10,7 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.analysis.rules.NestedColumnBoundary;
+import org.elasticsearch.xpack.esql.analysis.rules.CollectionColumnBoundary;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -284,7 +284,7 @@ public class FillNull extends UnaryPlan implements TelemetryAware, PostAnalysisV
      * {@link #fillAliases}.
      */
     private static boolean leftAloneByAllFields(Attribute attribute) {
-        return attribute.isInternal() || attribute.name().startsWith("_") || NestedColumnBoundary.isCollectionColumn(attribute);
+        return attribute.isInternal() || attribute.name().startsWith("_") || CollectionColumnBoundary.isCollectionColumn(attribute);
     }
 
     public boolean fills(Attribute attribute) {

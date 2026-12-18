@@ -49,7 +49,7 @@ import java.util.Set;
  * column, and only the stripping of the children is left. Which collections it covers is decided by their type, see
  * {@link #isCollectionColumn}, and not by their source.
  */
-public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
+public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
     private static final String ALREADY_EXPANDED = "[{}] is a nested collection [{}] that NESTED_EXPAND already expanded; "
         + "read its fields, such as [{}.<field>]";
@@ -74,7 +74,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
 
     /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */
     public static boolean readsACollection(LogicalPlan plan) {
-        return plan.anyMatch(p -> p instanceof LeafPlan && p.output().stream().anyMatch(NestedColumnBoundary::isCollectionColumn));
+        return plan.anyMatch(p -> p instanceof LeafPlan && p.output().stream().anyMatch(CollectionColumnBoundary::isCollectionColumn));
     }
 
     /**
@@ -103,7 +103,10 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
      * their copies as plain references, which an {@code EVAL} or a {@code RENAME} of a plain parent gives too.
      */
     private static LogicalPlan withoutCarriedChildren(LogicalPlan plan) {
-        return plan.transformUp(LogicalPlan.class, p -> p.transformExpressionsOnly(Attribute.class, NestedColumnBoundary::withoutChildren));
+        return plan.transformUp(
+            LogicalPlan.class,
+            p -> p.transformExpressionsOnly(Attribute.class, CollectionColumnBoundary::withoutChildren)
+        );
     }
 
     private static Attribute withoutChildren(Attribute attribute) {

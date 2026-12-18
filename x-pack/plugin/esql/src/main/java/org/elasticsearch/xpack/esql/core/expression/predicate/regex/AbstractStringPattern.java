@@ -12,12 +12,16 @@ import org.apache.lucene.util.UnicodeUtil;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringRenderable;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 
 public abstract class AbstractStringPattern implements StringPattern, NodeStringRenderable {
 
@@ -33,20 +37,57 @@ public abstract class AbstractStringPattern implements StringPattern, NodeString
         sb.append('"').append(mapper.column(pattern())).append('"');
     }
 
+    /** Names the memory of a pattern's automaton on a circuit breaker. */
+    public static final String BREAKER_LABEL = "esql_pattern_automaton";
+
     private Automaton automaton;
 
+    /**
+     * The automaton that accepts what this pattern matches, as code points, for a caller with no circuit breaker at hand.
+     */
     @SuppressForbidden(reason = "TODO: replace with manual depth tracking before the overflow occurs")
     public final Automaton createAutomaton(boolean ignoreCase) {
         try {
             return doCreateAutomaton(ignoreCase);
         } catch (TooComplexToDeterminizeException e) {
             throw new IllegalArgumentException("Pattern was too complex to determinize", e);
+        } catch (FoldContext.FoldTooMuchMemoryException e) {
+            throw new IllegalArgumentException("Pattern needs too much memory to build", e);
         } catch (StackOverflowError e) { // TODO: unsafe - replace with manual depth tracking
             throw new IllegalArgumentException("Pattern nesting is too deep to evaluate", e);
         }
     }
 
-    protected abstract Automaton doCreateAutomaton(boolean ignoreCase);
+    /**
+     * The automaton of {@link #createAutomaton(boolean)}, built with every step accounted on {@code circuitBreaker}, as a
+     * shard builds the automaton of a {@code regexp} or {@code wildcard} query. Nothing stays reserved once it returns; the
+     * caller accounts the automaton it gets.
+     *
+     * @throws TooComplexToDeterminizeException if building or determinizing the automaton takes too much work
+     */
+    public abstract Automaton createAutomaton(boolean ignoreCase, CircuitBreaker circuitBreaker, String label);
+
+    /**
+     * Bounds the build the way constant folding is bounded: by a fold budget of its own, held only while the automaton is
+     * built. A subclass that overrides this builds without one.
+     */
+    protected Automaton doCreateAutomaton(boolean ignoreCase) {
+        return createAutomaton(ignoreCase, FoldContext.small().circuitBreakerView(Source.EMPTY), BREAKER_LABEL);
+    }
+
+    /**
+     * Determinizes {@code nfa} with the DFA charged to {@code circuitBreaker} as it grows, holding the NFA on the breaker
+     * until it is done. Nothing stays reserved once it returns.
+     */
+    protected static Automaton determinize(Automaton nfa, CircuitBreaker circuitBreaker, String label) {
+        long held = nfa.ramBytesUsed();
+        circuitBreaker.addEstimateBytesAndMaybeBreak(held, label);
+        try {
+            return CircuitBreakingOperations.determinize(nfa, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, circuitBreaker, label);
+        } finally {
+            circuitBreaker.addWithoutBreaking(-held, label);
+        }
+    }
 
     private Automaton automaton() {
         if (automaton == null) {

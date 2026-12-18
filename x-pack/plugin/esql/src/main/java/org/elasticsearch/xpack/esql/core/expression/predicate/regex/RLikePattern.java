@@ -7,11 +7,12 @@
 package org.elasticsearch.xpack.esql.core.expression.predicate.regex;
 
 import org.apache.lucene.util.automaton.Automaton;
-import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 
@@ -36,12 +37,13 @@ public class RLikePattern extends AbstractStringPattern implements Writeable {
     }
 
     @Override
-    protected Automaton doCreateAutomaton(boolean ignoreCase) {
+    public Automaton createAutomaton(boolean ignoreCase, CircuitBreaker circuitBreaker, String label) {
         int matchFlags = ignoreCase ? RegExp.CASE_INSENSITIVE : 0;
-        return Operations.determinize(
-            new RegExp(regexpPattern, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, matchFlags).toAutomaton(),
-            Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
+        Automaton nfa = new CircuitBreakingRegExp(regexpPattern, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, matchFlags).toAutomaton(
+            circuitBreaker,
+            label
         );
+        return determinize(nfa, circuitBreaker, label);
     }
 
     @Override

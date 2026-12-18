@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.multivalue;
 
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.automaton.Automata;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
@@ -123,10 +122,10 @@ public class MvLike extends MvRegexMatch {
     protected ExpressionEvaluator.Factory buildEvaluator(ToEvaluator toEvaluator, String patternString) {
         ExpressionEvaluator.Factory field = toEvaluator.apply(left());
         if (patternString.isEmpty()) {
-            // The empty pattern accepts the empty string — same special case RegexMatch.toEvaluator makes, so a value
+            // The empty pattern accepts the empty string — same special case LIKE makes (AutomataMatch.Compiled), so a value
             // matches mv_like exactly when it would match LIKE. A Lucene wildcard query built from an empty pattern
             // matches no term, which is why patternPushable() refuses it and this evaluator answers instead.
-            return MvAutomataMatch.toEvaluator(source(), field, Automata.makeEmptyString());
+            return MvAutomataMatch.toEvaluator(source(), toEvaluator.foldCtx(), field, new WildcardPattern(patternString));
         }
         /*
          * Affix-shaped patterns skip the automaton entirely, mirroring WildcardLike.toEvaluator. The saving is larger
@@ -161,8 +160,8 @@ public class MvLike extends MvRegexMatch {
             );
             // Affix (prefix*suffix / prefix*middle*suffix) stays on the automaton until
             // MvLikeAffixMatch grows a three-segment path. LIKE itself takes the Affix evaluator.
-            case WildcardPattern.Shape.Affix ignored -> MvAutomataMatch.toEvaluator(source(), field, pattern.createAutomaton(false));
-            case WildcardPattern.Shape.General ignored -> MvAutomataMatch.toEvaluator(source(), field, pattern.createAutomaton(false));
+            case WildcardPattern.Shape.Affix ignored -> MvAutomataMatch.toEvaluator(source(), toEvaluator.foldCtx(), field, pattern);
+            case WildcardPattern.Shape.General ignored -> MvAutomataMatch.toEvaluator(source(), toEvaluator.foldCtx(), field, pattern);
         };
     }
 

@@ -6,14 +6,17 @@
  */
 package org.elasticsearch.xpack.esql.core.expression.predicate.regex;
 
-import org.apache.lucene.index.Term;
-import org.apache.lucene.search.WildcardQuery;
+import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.RegExp;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingOperations;
+import org.elasticsearch.lucene.util.automaton.CircuitBreakingRegExp;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
@@ -86,14 +89,71 @@ public class WildcardPattern extends AbstractStringPattern implements Writeable 
     }
 
     @Override
-    protected Automaton doCreateAutomaton(boolean ignoreCase) {
-        return ignoreCase
-            ? Operations.determinize(
-                new RegExp(luceneWildcardToRegExp(wildcard), RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, RegExp.CASE_INSENSITIVE)
-                    .toAutomaton(),
-                Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
-            )
-            : WildcardQuery.toAutomaton(new Term(null, wildcard), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT);
+    public Automaton createAutomaton(boolean ignoreCase, CircuitBreaker circuitBreaker, String label) {
+        if (ignoreCase) {
+            Automaton nfa = new CircuitBreakingRegExp(
+                luceneWildcardToRegExp(wildcard),
+                RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT,
+                RegExp.CASE_INSENSITIVE
+            ).toAutomaton(circuitBreaker, label);
+            return determinize(nfa, circuitBreaker, label);
+        }
+        // a state of two ints and a bit and at most two transitions of three ints per character, and a copy of the pattern
+        long length = wildcard.length() + 1L;
+        long reserved = length * (2 * Integer.BYTES + 2 * 3 * Integer.BYTES + Character.BYTES) + length / Byte.SIZE + Long.BYTES;
+        circuitBreaker.addEstimateBytesAndMaybeBreak(reserved, label);
+        try {
+            return CircuitBreakingOperations.determinize(toNfa(wildcard), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, circuitBreaker, label);
+        } finally {
+            circuitBreaker.addWithoutBreaking(-reserved, label);
+        }
+    }
+
+    /**
+     * The automaton of a wildcard as Lucene's {@code WildcardQuery} reads it, before it is determinized. Lucene makes an
+     * automaton for each character and links them, which takes hundreds of bytes a character, and a number of transitions
+     * on the order of the square of the length of a run of {@code *}, with no way to account any of it. This is the same
+     * language as a single chain, sized before it is built: a character or {@code ?} is a step to the next state and
+     * {@code *} is a loop on the state it is read in.
+     */
+    static Automaton toNfa(String pattern) {
+        // as Lucene's Term holds it, which reads a lone surrogate as U+FFFD
+        String wildcard = new BytesRef(pattern).utf8ToString();
+        int length = wildcard.length();
+        if (length == 0) {
+            // Lucene links no automata into one that accepts nothing, not even the empty string
+            return Automata.makeEmpty();
+        }
+        Automaton nfa = new Automaton(length + 1, 2 * length);
+        int state = nfa.createState();
+        boolean loops = false;
+        for (int i = 0; i < length;) {
+            int c = wildcard.codePointAt(i);
+            i += Character.charCount(c);
+            if (c == '*') {
+                if (loops == false) {
+                    nfa.addTransition(state, state, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+                    loops = true;
+                }
+                continue;
+            }
+            int next = nfa.createState();
+            if (c == '?') {
+                nfa.addTransition(state, next, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+            } else {
+                // the character after an escape is a literal; a trailing escape is one itself, as Lucene reads it
+                if (c == '\\' && i < length) {
+                    c = wildcard.codePointAt(i);
+                    i += Character.charCount(c);
+                }
+                nfa.addTransition(state, next, c, c);
+            }
+            state = next;
+            loops = false;
+        }
+        nfa.setAccept(state, true);
+        nfa.finishState();
+        return nfa;
     }
 
     @Override

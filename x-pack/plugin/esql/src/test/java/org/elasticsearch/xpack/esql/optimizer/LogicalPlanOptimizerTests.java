@@ -4828,7 +4828,7 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
         // An over-complex wildcard (determinize work-limit) also fails as an invalid pattern.
         VerificationException complex = expectThrows(
             VerificationException.class,
-            () -> plan("from test | where mv_like(first_name, \"" + "*ab".repeat(200) + "\")")
+            () -> plan("from test | where mv_like(first_name, \"" + "*ab".repeat(400) + "\")")
         );
         assertThat(complex.getMessage(), containsString("invalid pattern"));
     }

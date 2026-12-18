@@ -697,3 +697,22 @@ id:keyword | _fork:keyword | attributes.host:keyword
 f1         | fork1         | x
 f2         | fork2         | c
 ;
+
+forkBranchAnswersTheColumnOfASiblingFromItsMapThenSortAndLimit
+required_capability: flattened_keys
+required_capability: flattened_key_reads
+required_capability: flattened_key_reads_in_branches
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| KEEP id, attributes
+| FORK (WHERE id == "f1" | EVAL attributes.host = "x") (WHERE true)
+| SORT attributes.host DESC, id
+| LIMIT 2
+| KEEP id, _fork, attributes.host
+;
+
+id:keyword | _fork:keyword | attributes.host:keyword
+f1         | fork1         | x
+f2         | fork2         | c
+;

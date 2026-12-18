@@ -3125,10 +3125,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * {@code flattened}, the branch of {@code flat} contributes the key {@code host} of {@code attrs} to {@code attrs.host}.
          */
         @Nullable
-        private static Alias childOfBranch(Attribute attr, Scope branchScope, Source source) {
-            if (attr.synthetic() || attr instanceof MetadataAttribute) {
+        private static Alias childOfBranch(Attribute attr, Scope branchScope, Source branchSource) {
+            // A qualified column is not the name that the branch is asked for: a qualified name is never a child
+            if (attr.synthetic() || attr.qualifier() != null) {
                 return null;
             }
+            // Nothing in the query names the column in this branch, so what is reported about the read points at where the sibling
+            // defines the column, if that is known
+            Source source = attr.source() == Source.EMPTY ? branchSource : attr.source();
             UnresolvedAttribute name = new UnresolvedAttribute(source, attr.name());
             return branchScope.meaning(name, true) instanceof Scope.Child child
                 ? new Alias(source, attr.name(), ChildReads.read(name, child))

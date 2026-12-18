@@ -585,6 +585,10 @@ public class ChildReadsTests extends ESTestCase {
                 assertThat(set + query, branchReads(plan), contains("flat"));
             }
             branches().statementError(
+                set + "FROM kwint, (FROM flat) | WHERE attrs.host > 1",
+                containsString("Column [attrs.host] has conflicting data types in subqueries: [integer, keyword]")
+            );
+            branches().statementError(
                 set + "FROM flat | FORK (EVAL attrs.host = 1) (WHERE true) | KEEP attrs.host",
                 containsString("Column [attrs.host] has conflicting data types in FORK branches: [KEYWORD] and [INTEGER]")
             );
@@ -619,6 +623,26 @@ public class ChildReadsTests extends ESTestCase {
             plan = branches().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
             assertThat(mode, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
             // the first branch reads the child where it is written and for the column of the FORK
+            assertThat(mode, branchReads(plan), contains("flat"));
+            List<List<String>> relations = plan.collect(EsRelation.class).stream().map(r -> Expressions.names(r.output())).toList();
+            assertThat(mode, relations.stream().filter(fields -> fields.contains("attrs.host")).count(), equalTo(1L));
+        }
+    }
+
+    /**
+     * A {@code FORK} branch that drops the map and then names the child has an unmapped field of that name, also where it drops
+     * that again. The branch that has the map reads the child for the column of the {@code FORK}, and nothing is loaded into it.
+     */
+    public void testAForkBranchThatDropsTheUnmappedFieldItNamed() {
+        String query = "FROM flat | FORK (WHERE id > 1) (DROP attrs | EVAL z = attrs.host | DROP attrs.host)";
+        branches().error(query, containsString("Unknown column [attrs.host]"));
+        branches().statementError(
+            "SET unmapped_fields=\"nullify\"; " + query,
+            containsString("Column [attrs.host] has conflicting data types in FORK branches: [KEYWORD] and [NULL]")
+        );
+        for (String mode : List.of("load", "load_all")) {
+            LogicalPlan plan = branches().statement("SET unmapped_fields=\"" + mode + "\"; " + query);
+            assertThat(mode, Expressions.names(plan.output()), hasItem("attrs.host"));
             assertThat(mode, branchReads(plan), contains("flat"));
             List<List<String>> relations = plan.collect(EsRelation.class).stream().map(r -> Expressions.names(r.output())).toList();
             assertThat(mode, relations.stream().filter(fields -> fields.contains("attrs.host")).count(), equalTo(1L));
@@ -663,7 +687,135 @@ public class ChildReadsTests extends ESTestCase {
         }
     }
 
-    /** {@link #flat()} with an index {@code kw} and an index {@code kwint} that map {@code attrs.host}, and a view {@code v}. */
+    /**
+     * What a branch outputs decides what answers in it, and not what its index maps: a map that the branch dropped, did not keep or
+     * overwrote answers nothing, so the name is unmapped in the branch. A map that a command of the branch passes on or adds, also
+     * under another name or from a lookup index, is read above that command.
+     */
+    public void testTheOutputOfABranchDecidesWhatAnswers() {
+        for (String set : ALL_MODES) {
+            boolean loadAll = set.contains("load_all");
+            LogicalPlan plan = branches().statement(set + "FROM kw, (FROM flat | DROP attrs) | KEEP attrs.host");
+            assertThat(set, reads(plan), empty());
+            assertThat(set, fieldsOfAll(plan, "flat").contains("attrs.host"), equalTo(loadAll));
+
+            plan = branches().statement(set + "FROM kw, (FROM flat | EVAL attrs = \"s\") | KEEP attrs.host");
+            assertThat(set, reads(plan), empty());
+            assertThat(set, fieldsOfAll(plan, "flat").contains("attrs.host"), equalTo(loadAll));
+
+            // nothing that is loaded would get past the KEEP
+            plan = branches().statement(set + "FROM kw, (FROM flat | KEEP id) | KEEP attrs.host");
+            assertThat(set, reads(plan), empty());
+            assertThat(set, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+
+            for (String branch : List.of(
+                "FROM flat | STATS c = COUNT(*) BY attrs",
+                "FROM flat | MV_EXPAND attrs",
+                "FROM plain | LOOKUP JOIN lk ON id",
+                "FROM maps | RENAME a AS attrs"
+            )) {
+                plan = branches().statement(set + "FROM kw, (" + branch + ") | KEEP attrs.host");
+                assertThat(set + branch, childrenRead(plan), contains("attrs/host"));
+                assertThat(set + branch, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+                for (String index : List.of("flat", "plain", "maps")) {
+                    assertThat(set + branch, fieldsOfAll(plan, index), not(hasItem("attrs.host")));
+                }
+            }
+        }
+    }
+
+    public void testTheMostSpecificMapOfABranchAnswers() {
+        for (String set : ALL_MODES) {
+            LogicalPlan plan = branches().statement(set + "FROM kwabc, (FROM maps) | KEEP a.b.c");
+            assertThat(set, childrenRead(plan), contains("a.b/c"));
+            assertThat(set, fieldsOfAll(plan, "maps"), not(hasItem("a.b.c")));
+
+            plan = branches().statement(set + "FROM kwdeep, (FROM flat) | KEEP attrs.host.name");
+            assertThat(set, childrenRead(plan), contains("attrs/host.name"));
+            assertThat(set, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host.name")));
+        }
+    }
+
+    /**
+     * A branch that has the column does not read the child: a column comes first.
+     */
+    public void testAColumnOfABranchComesBeforeItsMap() {
+        for (String set : ALL_MODES) {
+            for (String branch : List.of("FROM keyed", "FROM flat | EVAL attrs.host = \"e\"")) {
+                LogicalPlan plan = branches().statement(set + "FROM kw, (" + branch + ") | KEEP attrs.host");
+                assertThat(set + branch, reads(plan), empty());
+                assertThat(set + branch, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+                assertThat(set + branch, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            }
+        }
+    }
+
+    /**
+     * A branch that has branches of its own answers through them: each of those that has the map reads the child.
+     */
+    public void testBranchesInsideABranchAnswer() {
+        for (String set : ALL_MODES) {
+            for (String branch : List.of("(FROM plain, (FROM flat))", "vv", "vu")) {
+                LogicalPlan plan = branches().statement(set + "FROM kw, " + branch + " | KEEP attrs.host");
+                assertThat(set + branch, childrenRead(plan), contains("attrs/host"));
+                assertThat(set + branch, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+                assertThat(set + branch, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            }
+            LogicalPlan plan = branches().statement(set + "FROM kw, (FROM flat | FORK (WHERE true) (WHERE false)) | KEEP attrs.host");
+            assertThat(set, childrenRead(plan), contains("attrs/host", "attrs/host"));
+            assertThat(set, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+        }
+    }
+
+    /**
+     * A name above a union that no branch has as a column is the child of the map of the union, like after any other command, and
+     * nothing is nullified or loaded in a branch.
+     */
+    public void testANameAboveAUnionThatNoBranchHasIsAChildOfItsMap() {
+        for (String set : ALL_MODES) {
+            LogicalPlan plan = branches().statement(set + "FROM (FROM flat), (FROM plain) | WHERE attrs.host == \"x\"");
+            assertThat(set, childrenRead(plan), contains("attrs/host"));
+            assertThat(set, Expressions.names(plan.output()), not(hasItem("attrs.host")));
+            assertThat(set, fieldsOfAll(plan, "flat"), not(hasItem("attrs.host")));
+            assertThat(set, fieldsOfAll(plan, "plain"), not(hasItem("attrs.host")));
+        }
+    }
+
+    /**
+     * A sibling column of the null type next to the child, in every mode: an error in a {@code FORK} and a column that cannot be
+     * used in a union, also with a third branch that has the column as a keyword.
+     */
+    public void testAChildOfABranchNextToANullColumnOfASibling() {
+        for (String set : ALL_MODES) {
+            branches().statementError(
+                set + "FROM flat | FORK (EVAL attrs.host = null) (WHERE true) | KEEP attrs.host",
+                containsString("Column [attrs.host] has conflicting data types in FORK branches: [KEYWORD] and [NULL]")
+            );
+            LogicalPlan plan = branches().statement(
+                set + "FROM (FROM plain | EVAL attrs.host = null), (FROM kw), (FROM flat) | KEEP attrs.host"
+            );
+            assertThat(set, EsqlTestUtils.singleValue(plan.output()), instanceOf(UnsupportedAttribute.class));
+            assertThat(set, childrenRead(plan), contains("attrs/host"));
+        }
+    }
+
+    /**
+     * A sibling column that is a map itself, where the branch has only the map above it: the child of the branch is a keyword, which
+     * is another type than that of the column, so nothing can be read under it after the union.
+     */
+    public void testAChildOfABranchWhereTheColumnOfASiblingIsAMap() {
+        for (String set : ALL_MODES) {
+            branches().statementError(
+                set + "FROM maps, (FROM aonly) | WHERE a.b.c == \"x\"",
+                containsString("Column [a.b] has conflicting data types in subqueries: [flattened, keyword]")
+            );
+            LogicalPlan plan = branches().statement(set + "FROM maps, (FROM aonly) | KEEP a.b");
+            assertThat(set, EsqlTestUtils.singleValue(plan.output()), instanceOf(UnsupportedAttribute.class));
+            assertThat(set, childrenRead(plan), contains("a/b"));
+        }
+    }
+
+    /** {@link #flat()} with indices that map a name under {@code attrs} or {@code a} as a column, and views of {@code flat}. */
     private static TestAnalyzer branches() {
         return withBranches(flat());
     }
@@ -674,7 +826,17 @@ public class ChildReadsTests extends ESTestCase {
             .addIndex(
                 index("plain", IndexMode.STANDARD, Map.of("id", field("id", DataType.INTEGER), "name", field("name", DataType.KEYWORD)))
             )
-            .addView("v", "FROM flat");
+            .addIndex(index("kwabc", IndexMode.STANDARD, Map.of("a.b.c", field("a.b.c", DataType.KEYWORD))))
+            .addIndex(index("kwdeep", IndexMode.STANDARD, Map.of("attrs.host.name", field("attrs.host.name", DataType.KEYWORD))))
+            .addIndex(index("aonly", IndexMode.STANDARD, Map.of("a", field("a", DataType.FLATTENED))))
+            .addView("v", "FROM flat")
+            .addView("vv", "FROM v")
+            .addView("vu", "FROM flat, (FROM plain)");
+    }
+
+    /** Each child that {@code plan} reads, as {@code map/path}. */
+    private static List<String> childrenRead(LogicalPlan plan) {
+        return reads(plan).stream().map(read -> mapOf(read).name() + "/" + read.path()).toList();
     }
 
     /** The index below each {@code EVAL} that reads a child under the name {@code attrs.host}: the branch that answers the name. */

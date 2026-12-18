@@ -111,7 +111,8 @@ public class ParquetListExpandBenchmark {
     private StorageObject storageObject;
     private long fixtureBytes;
     private List<String> projection;
-    private Object pushedFilter;
+    /** One reader for every read, so that the footer is parsed once and a read measures the pages. */
+    private FormatReader reader;
 
     @Setup(Level.Trial)
     public void setup() throws IOException {
@@ -119,14 +120,21 @@ public class ParquetListExpandBenchmark {
         blockFactory = DatasourceBenchmarks.newBlockFactory();
         byte[] bytes = fixture();
         fixtureBytes = bytes.length;
-        storageObject = DatasourceBenchmarks.inMemoryStorageObject(bytes, "memory://list-expand.parquet");
+        storageObject = DatasourceBenchmarks.inMemoryStorageObject(bytes, "memory://list-expand.parquet", "1");
         projection = List.of("bucket", "name", isList() ? "items.x" : "x");
-        pushedFilter = switch (query) {
+        Object pushedFilter = switch (query) {
             case "filter1pct" -> bucketBelow(1);
             case "filter50pct" -> bucketBelow(50);
             case "all", "limit100" -> null;
             default -> throw new IllegalArgumentException("unknown query: " + query);
         };
+        FormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(pushedFilter);
+        if (isList()) {
+            DatasetField x = DatasetField.value("x", "long".equals(child) ? DataType.LONG : DataType.KEYWORD, true);
+            DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", x)));
+            reader = reader.withExpansion(List.of(items));
+        }
+        this.reader = reader;
     }
 
     @Benchmark
@@ -144,12 +152,6 @@ public class ParquetListExpandBenchmark {
     }
 
     private CloseableIterator<Page> pages() throws IOException {
-        FormatReader reader = new ParquetFormatReader(blockFactory).withPushedFilter(pushedFilter);
-        if (isList()) {
-            DatasetField x = DatasetField.value("x", "long".equals(child) ? DataType.LONG : DataType.KEYWORD, true);
-            DatasetField items = DatasetField.list("items", true, DatasetField.struct("element", true, Map.of("x", x)));
-            reader = reader.withExpansion(List.of(items));
-        }
         FormatReadContext context = FormatReadContext.builder()
             .projectedColumns(projection)
             .batchSize(1000)

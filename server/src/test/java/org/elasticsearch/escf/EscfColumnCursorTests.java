@@ -12,6 +12,8 @@ package org.elasticsearch.escf;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
@@ -399,8 +401,8 @@ public class EscfColumnCursorTests extends ESTestCase {
     }
 
     /**
-     * The columns of {@code batch}, the element columns of its arrays, a random window of each, and a BINARY column, which JSON
-     * documents do not make.
+     * The columns of {@code batch}, the element columns of its arrays, a random window of each, columns built row by row, and a
+     * copy of each whose payload is cut into pages of a few bytes, so values span pages.
      */
     private static List<EscfColumn> columnsToCheck(EscfBatch batch) {
         final List<EscfColumn> columns = new ArrayList<>();
@@ -414,7 +416,46 @@ public class EscfColumnCursorTests extends ESTestCase {
             columns.add((EscfColumn) column.slice(from, between(0, column.docCount() - from)));
         }
         columns.addAll(builtColumns());
+        final int count = columns.size();
+        for (int i = 0; i < count; i++) {
+            columns.add(EscfColumn.from(inSmallPages(columns.get(i).columnData())));
+        }
         return columns;
+    }
+
+    /**
+     * {@code data} with every payload, its children's included, cut into pages of a few bytes: 1 to 7 for variable-width values,
+     * which then span pages, and whole values for fixed-width ones, whose pages must hold whole values.
+     */
+    private static EscfColumnData inSmallPages(EscfColumnData data) {
+        return data == null
+            ? null
+            : new EscfColumnData(
+                data.kind(),
+                data.docCount(),
+                data.validity(),
+                data.values(),
+                data.typeVector(),
+                data.offsets(),
+                data.data() == null ? null : inSmallPages(data.data(), switch (data.kind()) {
+                    case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> Long.BYTES;
+                    case EscfColumnKind.FLOAT -> Float.BYTES;
+                    case EscfColumnKind.STRING, EscfColumnKind.BINARY, EscfColumnKind.UNION -> 1;
+                    default -> throw new AssertionError("no payload in " + EscfColumnKind.name(data.kind()) + " columns");
+                }),
+                inSmallPages(data.child()),
+                inSmallPages(data.lexicalForms())
+            );
+    }
+
+    private static BytesReference inSmallPages(BytesReference bytes, int valueLength) {
+        final List<BytesReference> pages = new ArrayList<>();
+        for (int from = 0; from < bytes.length();) {
+            final int length = Math.min(valueLength == 1 ? between(1, 7) : valueLength * between(1, 3), bytes.length() - from);
+            pages.add(new BytesArray(BytesRef.deepCopyOf(bytes.slice(from, length).toBytesRef())));
+            from += length;
+        }
+        return CompositeBytesReference.of(pages.toArray(new BytesReference[0]));
     }
 
     /**

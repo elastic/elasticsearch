@@ -16,6 +16,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.BytesReferenceCursor;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
@@ -45,6 +46,13 @@ public abstract class EscfColumn implements SliceableColumn {
      * type differs from row to row (BOOL, UNION). Lets {@link EscfColumnCursor#typeByte()} answer without a virtual call.
      */
     final byte constantTypeByte;
+
+    /** The pages of the column's payload, gathered by the first {@link #dataCursor} and shared by every later one.
+     * We use this, as we need the ability to copy cursors into the data, which BytesRefIterator on BytesReference does not offer.
+     * Every column, slices included, gathers its own pages, as we assume a payload typically has few of them. Should that turn
+     * out otherwise, we should allow slicing {@link BytesReferenceCursor.Pages} directly, so slices share their parent's pages.
+     */
+    private BytesReferenceCursor.Pages dataPages;
 
     EscfColumn(int docCount, FixedBitSet validity, byte constantTypeByte) {
         if (docCount >= DocIdSetIterator.NO_MORE_DOCS) {
@@ -119,6 +127,26 @@ public abstract class EscfColumn implements SliceableColumn {
 
     /** A forward-only cursor over this column's rows, positioned before the first one. */
     public abstract EscfColumnCursor cursor();
+
+    /** The column's payload, or {@code null} for kinds whose values are not stored in one (BOOL, ARRAY). */
+    @Nullable
+    abstract BytesReference payload();
+
+    /**
+     * A new cursor over this column's {@link #payload()}: the pages it walks are gathered once per column. Two threads that make
+     * the first cursor at the same time may both gather them, which is harmless as {@link BytesReferenceCursor.Pages} is
+     * immutable.
+     */
+    final BytesReferenceCursor dataCursor() {
+        BytesReferenceCursor.Pages pages = dataPages;
+        if (pages == null) {
+            final BytesReference payload = payload();
+            assert payload != null : EscfColumnKind.name(kind()) + " columns have no payload";
+            pages = BytesReferenceCursor.Pages.of(payload);
+            dataPages = pages;
+        }
+        return pages.cursor();
+    }
 
     /** A forward-only iterator over this column's present (non-absent) doc ids. */
     public final PresentDocIterator presentDocs() {

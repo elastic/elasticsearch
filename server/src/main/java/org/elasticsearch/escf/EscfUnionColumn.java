@@ -15,6 +15,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IntsRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.BytesReferenceCursor;
 import org.elasticsearch.plugins.internal.MeteringModel;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.InlineArrayReader;
@@ -116,12 +117,16 @@ final class EscfUnionColumn extends EscfColumn {
     /** The cursor of a UNION column, which reads the type byte and payload of the row it is on. */
     private static final class UnionCursor extends EscfColumnCursor {
 
+        private final BytesReferenceCursor data;
+
         UnionCursor(EscfUnionColumn column) {
             super(column);
+            this.data = column.dataCursor();
         }
 
         private UnionCursor(UnionCursor other) {
             super(other);
+            this.data = other.data.copy();
         }
 
         private EscfUnionColumn column() {
@@ -136,6 +141,14 @@ final class EscfUnionColumn extends EscfColumn {
         /** The offset of the current row's payload in the column's data. */
         private int payloadOffset() {
             return intAt(column().offsets, current());
+        }
+
+        /** The current row's payload, in {@code scratch}; see {@link BytesReferenceCursor#bytesRef}. */
+        private BytesRef payload(BytesRef scratch) {
+            final int row = current();
+            final IntsRef offsets = column().offsets;
+            final int off = intAt(offsets, row);
+            return data.bytesRef(off, intAt(offsets, row + 1) - off, scratch);
         }
 
         @Override
@@ -160,7 +173,7 @@ final class EscfUnionColumn extends EscfColumn {
             // INT values are stored as 4 bytes in the UNION column, so this reads them directly rather than
             // narrowing longValue(). Caller must have checked typeByte.
             assert typeByteForPresent() == SourceValueType.INT : notOfType(SourceValueType.INT);
-            return column().data.getIntLE(payloadOffset());
+            return data.getIntLE(payloadOffset());
         }
 
         @Override
@@ -168,19 +181,19 @@ final class EscfUnionColumn extends EscfColumn {
             // FLOAT values are stored as 4 raw bytes (bit-identical IEEE 754), not as a narrowed double.
             // Caller must have checked typeByte.
             assert typeByteForPresent() == SourceValueType.FLOAT : notOfType(SourceValueType.FLOAT);
-            return Float.intBitsToFloat(column().data.getIntLE(payloadOffset()));
+            return Float.intBitsToFloat(data.getIntLE(payloadOffset()));
         }
 
         @Override
         public long longValue() {
             assert typeByteForPresent() == SourceValueType.LONG : notOfType(SourceValueType.LONG);
-            return column().data.getLongLE(payloadOffset());
+            return data.getLongLE(payloadOffset());
         }
 
         @Override
         public double doubleValue() {
             assert typeByteForPresent() == SourceValueType.DOUBLE : notOfType(SourceValueType.DOUBLE);
-            return Double.longBitsToDouble(column().data.getLongLE(payloadOffset()));
+            return Double.longBitsToDouble(data.getLongLE(payloadOffset()));
         }
 
         private String notOfType(byte expected) {
@@ -197,28 +210,27 @@ final class EscfUnionColumn extends EscfColumn {
             if (type == SourceValueType.DOUBLE) {
                 return new Text(Double.toString(doubleValue()));
             }
-            final BytesRef ref = column().value(current());
+            final BytesRef ref = payload(new BytesRef());
             return new Text(new XContentString.UTF8Bytes(ref.bytes, ref.offset, ref.length));
         }
 
         @Override
         public BytesRef binaryValue(BytesRef scratch) {
-            // TODO: return the scratch, repointed at the value, to keep this allocation free, once BytesReference supports that
-            return column().value(current());
+            return payload(scratch);
         }
 
         @Override
         public ArrayReader arrayValue() {
             final boolean fixed = typeByteForPresent() == SourceValueType.FIXED_ARRAY;
             // InlineArrayReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = column().value(current());
+            final BytesRef ref = payload(new BytesRef());
             return new InlineArrayReader(ref.bytes, ref.offset, ref.length, fixed);
         }
 
         @Override
         public KeyValueReader keyValue() {
             // KeyValueReader takes a byte[]; materialise this one value's bytes (zero-copy when contiguous).
-            final BytesRef ref = column().value(current());
+            final BytesRef ref = payload(new BytesRef());
             return new KeyValueReader(ref.bytes, ref.offset, ref.length);
         }
 
@@ -410,6 +422,11 @@ final class EscfUnionColumn extends EscfColumn {
             sliceOffsets(offsets, from, count),
             data
         );
+    }
+
+    @Override
+    BytesReference payload() {
+        return data;
     }
 
     @Override

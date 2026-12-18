@@ -96,4 +96,14 @@ public class SourceOperatorContextTests extends ESTestCase {
         assertNotNull(ctx.partitionColumnNames());
         assertTrue(ctx.partitionColumnNames().isEmpty());
     }
+
+    public void testNestedFiltersDefaultToEmpty() {
+        SourceOperatorContext ctx = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/data.parquet"))
+            .executor(Runnable::run)
+            .build();
+
+        assertTrue(ctx.nestedFilters().isEmpty());
+    }
 }

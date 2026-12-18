@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvComp
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Contains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.EndsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -100,6 +101,10 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
         // motivation: avoiding double LIKE evaluation on every surviving row).
         List<Expression> remainder = new ArrayList<>();
         for (Expression filter : filters) {
+            if (translateNested(filter) != null) {
+                remainder.add(filter);
+                continue;
+            }
             // Rewrite only the pushed side so late-mat / FilterPredicate see column-typed bounds.
             // Remainder keeps the original expression — FilterExec re-checks the user's predicate.
             Expression rewritten = PushdownLiteralConversion.rewrite(filter);
@@ -129,7 +134,26 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     @Override
     public Pushability canPush(Expression expr) {
+        ParquetNestedQuery.Translation translation = translateNested(expr);
+        if (translation != null) {
+            return translation.pushability();
+        }
         return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr));
+    }
+
+    /**
+     * The translation of a bare or negated {@code NESTED_ANY}, or {@code null} for any other expression. A body holding
+     * another one is left alone: the reader runs one evaluator per element, and an inner predicate has no elements there.
+     * <p>
+     * {@link #canPush} answers with it, so a rule can ask whether the reader takes the predicate exactly. {@link #pushFilters}
+     * never takes it: a {@code NESTED_ANY} stays in its {@code FilterExec} until a later rule moves it into the scan.
+     */
+    private static ParquetNestedQuery.Translation translateNested(Expression expr) {
+        Expression inner = expr instanceof Not not ? not.field() : expr;
+        if (inner instanceof NestedPredicate predicate && predicate.body().anyMatch(NestedPredicate.class::isInstance) == false) {
+            return ParquetNestedQuery.translate(predicate, expr instanceof Not);
+        }
+        return null;
     }
 
     /** Pushability for an expression that has already been through {@link PushdownLiteralConversion#rewrite}. */

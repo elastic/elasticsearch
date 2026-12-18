@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadCounters;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -114,6 +115,12 @@ final class CompressionDelegatingFormatReader implements FormatReader {
     @Override
     public FormatReader withPruningConditions(List<Expression> pruningConditions) {
         FormatReader configured = inner.withPruningConditions(pruningConditions);
+        return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
+    }
+
+    @Override
+    public FormatReader withNestedFilters(List<NestedFilter> filters) {
+        FormatReader configured = inner.withNestedFilters(filters);
         return configured == inner ? this : new CompressionDelegatingFormatReader(configured, codec, maxDecompressionRatio);
     }
 

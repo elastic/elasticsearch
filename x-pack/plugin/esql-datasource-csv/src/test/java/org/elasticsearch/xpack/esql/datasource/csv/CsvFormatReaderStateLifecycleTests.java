@@ -95,6 +95,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
         Map.entry("withSchemaSampleBytes", WitherLifecycle.SHARES_COUNTERS),
         Map.entry("withPushedFilter", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.IDENTITY_NO_COPY),
+        Map.entry("withNestedFilters", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.IDENTITY_NO_COPY)
     );
 
@@ -280,6 +281,7 @@ public class CsvFormatReaderStateLifecycleTests extends ESTestCase {
             case "withSchemaSampleBytes" -> List.<Object[]>of(new Object[] { 4096L });
             case "withPushedFilter" -> List.<Object[]>of(new Object[] { new Object() });
             case "withPruningConditions" -> List.<Object[]>of(new Object[] { List.of() });
+            case "withNestedFilters" -> List.<Object[]>of(new Object[] { List.of() });
             case "withDeclaredTypeColumns" -> List.<Object[]>of(new Object[] { Set.of("a") });
             default -> throw new AssertionError("update sampleArgsFor() for new wither: " + wither);
         };

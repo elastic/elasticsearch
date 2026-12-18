@@ -2730,14 +2730,25 @@ public class LocalExecutionPlanner {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
         // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // Only that factory hands the filters to its reader. Any other would return the rows the filters exclude.
+        if (operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            if (externalSource.datasetName() != null) {
+                throw new IllegalArgumentException(
+                    "external dataset ["
+                        + externalSource.datasetName()
+                        + "] cannot be read through non-file source type ["
+                        + externalSource.sourceType()
+                        + "]"
+                );
+            }
+            if (externalSource.nestedFilters().isEmpty() == false) {
+                throw new IllegalStateException(
+                    "source type ["
+                        + externalSource.sourceType()
+                        + "] cannot filter by NESTED_ANY over "
+                        + externalSource.nestedFilters().stream().map(filter -> filter.list().name()).toList()
+                );
+            }
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());
@@ -2826,6 +2837,7 @@ public class LocalExecutionPlanner {
             .pushedFilter(externalSource.pushedFilter())
             .pushedExpressions(externalSource.pushedExpressions())
             .pruningConditions(externalSource.pruningConditions())
+            .nestedFilters(externalSource.nestedFilters())
             .fileList(fileList)
             .schemaMap(externalSource.schemaMap())
             .partitionColumnNames(partitionColumnNames)

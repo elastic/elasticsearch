@@ -12,13 +12,16 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FetchExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -81,6 +84,10 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
             }
         });
 
+        if (isLocal) {
+            checkNestedAnyOverDatasetIsInTheScan(optimizedPlan, failures);
+        }
+
         if (isLocal == false) {
             checkDocumentsLeaveTheirNodeOnlyForAFetch(optimizedPlan, failures);
             checkFetchesReadDocumentsThatLeftTheirNode(optimizedPlan, failures);
@@ -88,6 +95,27 @@ public final class PhysicalVerifier extends PostOptimizationPhasePlanVerifier<Ph
                 failures.add(fail(optimizedPlan, "document identity [_doc] cannot be returned, found {}", optimizedPlan.output()));
             }
         }
+    }
+
+    /**
+     * A dataset runs a {@code NESTED_ANY} only in its scan, where a reader drops the file rows it rejects. One that is left in a
+     * node above the scan, such as an {@code EVAL} or a filter the scan could not take, has nothing to evaluate it.
+     */
+    private static void checkNestedAnyOverDatasetIsInTheScan(PhysicalPlan plan, Failures failures) {
+        plan.forEachDown(UnaryExec.class, unary -> {
+            PhysicalPlan below = unary.child();
+            while (below instanceof UnaryExec next) {
+                below = next.child();
+            }
+            if (below instanceof ExternalSourceExec scan) {
+                unary.forEachExpression(
+                    NestedPredicate.class,
+                    predicate -> failures.add(
+                        fail(predicate, "NESTED_ANY over [{}] cannot be pushed to the [{}] source", predicate.path(), scan.sourceType())
+                    )
+                );
+            }
+        });
     }
 
     /**

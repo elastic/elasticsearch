@@ -89,6 +89,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
     private static final Map<String, WitherLifecycle> WITHER_LIFECYCLE = Map.ofEntries(
         Map.entry("withPushedFilter", WitherLifecycle.CREATES_COPY),
         Map.entry("withPruningConditions", WitherLifecycle.CREATES_COPY),
+        Map.entry("withNestedFilters", WitherLifecycle.IDENTITY_NO_COPY),
         Map.entry("withDynamicThreshold", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredDateFormats", WitherLifecycle.CREATES_COPY),
         Map.entry("withDeclaredTypeColumns", WitherLifecycle.CREATES_COPY),
@@ -267,6 +268,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
                         new Literal(Source.EMPTY, 1, DataType.INTEGER)
                     )
                 ) };
+            case "withNestedFilters" -> new Object[] { List.of() };
             // null is accepted by withDynamicThreshold and always produces a copy (no identity shortcut).
             case "withDynamicThreshold" -> new Object[] { null };
             case "withDeclaredDateFormats" -> new Object[] { Map.of("x", "yyyy-MM-dd") };

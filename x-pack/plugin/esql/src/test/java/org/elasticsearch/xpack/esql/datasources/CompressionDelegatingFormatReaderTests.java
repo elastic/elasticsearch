@@ -23,7 +23,12 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.QlIllegalArgumentException;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasource.brotli.BrotliDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.bzip2.Bzip2DecompressionCodec;
@@ -39,6 +44,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DecompressionCodec;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
@@ -46,6 +52,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.hamcrest.Matchers;
 import org.junit.Before;
 import org.xerial.snappy.SnappyFramedOutputStream;
@@ -885,5 +893,82 @@ public class CompressionDelegatingFormatReaderTests extends ESTestCase {
             List.of(),
             unforwarded
         );
+    }
+
+    /** The filters are the inner reader's to apply, and the wrapper keeps decompressing for the reader that comes back. */
+    public void testNestedFiltersAreHandedToTheInnerReaderAndTheCodecIsKept() {
+        FilteringReader inner = new FilteringReader();
+        FormatReader delegating = new CompressionDelegatingFormatReader(inner, new GzipDecompressionCodec());
+        List<NestedFilter> filters = List.of(nestedFilter());
+
+        FormatReader configured = delegating.withNestedFilters(filters);
+
+        assertNotSame(delegating, configured);
+        assertThat(configured, instanceOf(CompressionDelegatingFormatReader.class));
+        assertEquals(filters, inner.received);
+    }
+
+    public void testEmptyNestedFiltersLeaveTheWrapperAlone() {
+        FormatReader delegating = new CompressionDelegatingFormatReader(new FilteringReader(), new GzipDecompressionCodec());
+
+        assertSame(delegating, delegating.withNestedFilters(List.of()));
+    }
+
+    private static NestedFilter nestedFilter() {
+        Attribute ttl = new ReferenceAttribute(Source.EMPTY, "answers.ttl", DataType.LONG);
+        NestedPredicate predicate = new NestedPredicate(
+            Source.EMPTY,
+            "answers",
+            new Equals(Source.EMPTY, ttl, new Literal(Source.EMPTY, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            null,
+            EsqlTestUtils.TEST_CFG
+        );
+        return NestedFilter.of(predicate, false);
+    }
+
+    /** An inner reader that records the filters it is given and answers with another reader, as a reader that filters does. */
+    private static final class FilteringReader implements NoConfigFormatReader {
+        private List<NestedFilter> received;
+
+        @Override
+        public FormatReader withNestedFilters(List<NestedFilter> filters) {
+            if (filters.isEmpty()) {
+                return this;
+            }
+            FilteringReader configured = new FilteringReader();
+            received = filters;
+            configured.received = filters;
+            return configured;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String formatName() {
+            return "csv";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of(".csv");
+        }
+
+        @Override
+        public void close() {}
     }
 }

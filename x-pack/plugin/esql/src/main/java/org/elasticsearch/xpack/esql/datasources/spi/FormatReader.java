@@ -272,6 +272,31 @@ public interface FormatReader extends Closeable {
     }
 
     /**
+     * Returns a reader that drops every file row that one of {@code filters} rejects. A filter keeps a row when its
+     * {@code NESTED_ANY} is {@code true} for the row, or {@code false} when it is negated. A row whose list is null, empty or
+     * missing from the file has no element for the predicate to hold on, and a null result keeps no row.
+     * <p>
+     * The planner moves a predicate here only when the reader takes it exactly. Nothing above the scan evaluates it again, so
+     * a reader that does not apply a filter returns rows the query excludes. A format that cannot apply one refuses, which
+     * is the default.
+     * <p>
+     * Batch sizes, row limits and the error mode count the rows that remain. An empty {@code filters} means no filtering. A
+     * later call replaces an earlier one. Every other setting applied to the returned reader keeps the filters.
+     *
+     * @param filters the filters to apply, each over a list of this file's rows
+     * @throws UnsupportedOperationException when this format cannot filter by a {@code NESTED_ANY}
+     */
+    default FormatReader withNestedFilters(List<NestedFilter> filters) {
+        if (filters.isEmpty()) {
+            return this;
+        }
+        List<String> lists = filters.stream().map(filter -> filter.list().name()).toList();
+        throw new UnsupportedOperationException(
+            "format [" + formatName() + "] cannot filter by NESTED_ANY over [" + String.join(", ", lists) + "]"
+        );
+    }
+
+    /**
      * Returns the aggregate pushdown support for this format.
      * Only format readers with column statistics in their metadata (Parquet, ORC) override this.
      */

@@ -3427,8 +3427,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
             String sharedPath = useOptimized ? sharedReadPath(parquetSchema, projectedColumns) : null;
             if (sharedPath != null) {
-                // The baseline read tells the two leaves apart, but cannot hand deferred extraction a ColumnExtractorProducer.
-                if (projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)) {
+                // The baseline read tells the two leaves apart, but evaluates no pushed expressions (FilterExec only rechecks
+                // the non-YES ones), hands deferred extraction no ColumnExtractorProducer and, reading every column, would
+                // emit both same-named ones.
+                if (projectedColumns == null
+                    || projectedColumns.isEmpty()
+                    || projectedColumns.contains(ColumnExtractor.ROW_POSITION_COLUMN)
+                    || (pushedExpressions != null && pushedExpressions.evaluatedOnlyHere())) {
                     throw new IllegalArgumentException(
                         "Cannot read ["
                             + sharedPath
@@ -4043,7 +4048,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      */
     @Nullable
     private String sharedReadPath(MessageType schema, @Nullable List<String> projectedColumns) {
-        if (projectedColumns == null || projectedColumns.isEmpty()) {
+        if (projectedColumns == null) {
             return ExpansionPlan.sharedPath(schema.getColumns(), path -> true);
         }
         Set<String> used = new HashSet<>(projectedColumns);
@@ -4850,12 +4855,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * Whether reads bind another field under this leaf's dotted path ({@link ExpansionPlan#findColumn}), like {@code x -> y}
-     * next to {@code "x.y"}: its stats would fold into that column's.
+     * Whether reads bind another field under this leaf's column name ({@link #logicalLeafName}), like {@code x -> y} next to
+     * {@code "x.y"}: its stats would fold into that column's. A leaf that is not shadowed is the bound field or below it.
      */
     private static boolean isShadowedLeaf(MessageType schema, String[] path) {
-        String[] bound = ExpansionPlan.findColumn(schema, String.join(".", path));
-        return bound != null && Arrays.equals(bound, path) == false;
+        String[] bound = ExpansionPlan.findColumn(schema, logicalLeafName(schema, path));
+        return bound != null && (bound.length > path.length || Arrays.equals(bound, 0, bound.length, path, 0, bound.length) == false);
     }
 
     /**

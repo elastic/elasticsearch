@@ -33,6 +33,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -41,6 +42,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DynamicThreshold;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
@@ -51,6 +53,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 
@@ -86,6 +89,7 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
         .named("otel");
     private static final String[] PREFIXES = { "a", "m", "x" };
     private static final int ROWS_PER_GROUP = 1000;
+    private static final Type LABEL = Types.required(BINARY).as(LogicalTypeAnnotation.stringType()).named("label");
 
     private BlockFactory blockFactory;
 
@@ -153,8 +157,9 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
 
     /**
      * {@code s} holds a literal {@code "x.y"} (0..999) and, but for the first control shape, {@code x -> y} (1000..1999), both
-     * named {@code s.x.y}, in either sibling order. Reads, filters, TopN thresholds and stats must all use the literal field:
-     * the other one's page index or stats would drop the only row group.
+     * named {@code s.x.y}, in either sibling order. Reads, TopN thresholds and stats must all use the literal field: the other
+     * one's page index or stats would drop the only row group. The optimized read falls back to the baseline one, which
+     * evaluates no pushed expressions and feeds no deferred extraction: reads that need either are refused.
      */
     public void testAmbiguousDottedNameReadsTheLiteralField() throws IOException {
         Type literal = Types.required(INT32).named("x.y");
@@ -167,7 +172,9 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
             null
         );
         for (List<Type> fields : List.of(List.of(literal), List.of(literal, nested), List.of(nested, literal))) {
-            byte[] data = writeInts(new MessageType("m", new GroupType(Type.Repetition.REQUIRED, "s", fields)), (row, i) -> {
+            MessageType schema = new MessageType("m", new GroupType(Type.Repetition.REQUIRED, "s", fields), LABEL);
+            byte[] data = writeInts(schema, (row, i) -> {
+                row.append("label", "a" + i);
                 Group s = row.addGroup("s");
                 if (fields.size() > 1) {
                     s.addGroup("x").append("y", ROWS_PER_GROUP + i);
@@ -204,18 +211,54 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
                 assertEquals(fields.toString(), ROWS_PER_GROUP - 1, ((Number) max).intValue());
             }
             if (fields.size() > 1) {
-                // Deferred extraction needs the optimized read, which cannot tell the two fields apart.
                 List<String> deferred = List.of(name, ColumnExtractor.ROW_POSITION_COLUMN);
-                Exception e = expectThrows(
-                    IllegalArgumentException.class,
-                    () -> readInts(new ParquetFormatReader(blockFactory, true), data, deferred, 0)
+                assertRefused(() -> readInts(new ParquetFormatReader(blockFactory, true), data, deferred, 0));
+                // LIKE is pushed as YES: FilterExec no longer evaluates it.
+                Expression like = new WildcardLike(
+                    Source.EMPTY,
+                    new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD),
+                    new WildcardPattern("a1*")
                 );
-                assertThat(e.getMessage(), containsString("the file has two columns with that path"));
+                assertRefused(() -> readInts(pushed(like, true), data, name));
+                // Reading every column would emit both s.x.y; a filtered COUNT(*) would prune on either.
+                assertRefused(() -> readInts(new ParquetFormatReader(blockFactory, true), data, null, 0));
+                assertRefused(() -> countRows(pushed(filter, true), data));
             }
+            assertEquals(fields.toString(), ROWS_PER_GROUP, countRows(new ParquetFormatReader(blockFactory, true), data));
         }
     }
 
-    /** {@code a -> b} next to a top-level struct {@code "a.b" -> c}, in either order: {@code a.b} and {@code a.b.c} bind their own leaves. */
+    private static void assertRefused(ThrowingRunnable read) {
+        expectThrows(IllegalArgumentException.class, containsString("the file has two columns with that path"), read);
+    }
+
+    /** A LIST {@code tags} next to a scalar literally named {@code tags.list.element}: both keep their stats. */
+    public void testListNextToScalarNamedLikeItsLeaf() throws IOException {
+        Type tags = Types.requiredList().requiredElement(INT32).named("tags");
+        Type literal = Types.required(INT32).named("tags.list.element");
+        byte[] data = writeInts(new MessageType("m", tags, literal), (row, i) -> {
+            row.addGroup("tags").addGroup("list").append("element", i);
+            row.append("tags.list.element", -i);
+        });
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        Map<String, SourceStatistics.ColumnStatistics> columns = reader.metadata(ExpansionPlanTests.storageObject(data))
+            .statistics()
+            .orElseThrow()
+            .columnStatistics()
+            .orElseThrow();
+        assertTrue(columns.containsKey("tags"));
+        assertTrue("COUNT(tags) must scan", columns.get("tags").nullCount().isEmpty());
+        assertEquals(-ROWS_PER_GROUP + 1, ((Number) columns.get("tags.list.element").minValue().orElseThrow()).intValue());
+        for (RangeAwareFormatReader.SplitRange split : reader.discoverSplitRanges(ExpansionPlanTests.storageObject(data))) {
+            assertTrue(split.statistics().containsKey(SourceStatisticsSerializer.columnSizeBytesKey("tags")));
+            assertEquals(
+                -ROWS_PER_GROUP + 1,
+                ((Number) split.statistics().get(SourceStatisticsSerializer.columnMinKey("tags.list.element"))).intValue()
+            );
+        }
+    }
+
+    /** {@code a -> b} next to a top-level struct {@code "a.b" -> c}, in either order: {@code a.b} and {@code a.b.c} bind their leaves. */
     public void testDottedTopLevelStructNextToItsPrefix() throws IOException {
         Type a = Types.requiredGroup().required(INT32).named("b").named("a");
         Type ab = Types.requiredGroup().required(INT32).named("c").named("a.b");
@@ -267,6 +310,24 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
             }
         }
         return bytes.toByteArray();
+    }
+
+    /** A read with no column, as for {@code COUNT(*)}. */
+    private static int countRows(ParquetFormatReader reader, byte[] data) throws IOException {
+        int rows = 0;
+        try (
+            CloseableIterator<Page> it = reader.read(
+                ExpansionPlanTests.storageObject(data),
+                FormatReadContext.builder().projectedColumns(List.of()).batchSize(1024).build()
+            )
+        ) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        return rows;
     }
 
     private List<Integer> readInts(ParquetFormatReader reader, byte[] data, String name) throws IOException {

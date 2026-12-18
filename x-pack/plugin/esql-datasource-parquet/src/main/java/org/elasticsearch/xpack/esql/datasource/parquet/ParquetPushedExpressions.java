@@ -60,6 +60,7 @@ import org.elasticsearch.xpack.esql.core.util.ByteMatchers;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.pushdown.StringPrefixUtils;
 import org.elasticsearch.xpack.esql.datasources.spi.DeclaredTypeCoercions;
+import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ip.CIDRMatch;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvCompare;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
@@ -235,6 +236,12 @@ final class ParquetPushedExpressions {
 
     List<Expression> expressions() {
         return expressions;
+    }
+
+    /** Whether a conjunct was pushed as {@code YES}, so only this reader evaluates it ({@code FilterExec} no longer does). */
+    boolean evaluatedOnlyHere() {
+        return expressions.stream()
+            .anyMatch(e -> ParquetFilterPushdownSupport.pushabilityOfRewritten(e) == FilterPushdownSupport.Pushability.YES);
     }
 
     @Override

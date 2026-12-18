@@ -648,6 +648,10 @@ public class FakeStatelessNode implements Closeable {
     ) throws IOException {
         List<StatelessCommitRef> commits = new ArrayList<>(commitsNumber);
         IndexCommit previousCommit;
+        // Do not commit when the writer is closed, like the engine's writer (see InternalEngine). Otherwise, a merge that finishes after
+        // the last commit() is committed by close(), and that commit is never returned. The next call would take it as the previous commit
+        // and would not report the merged files as new, so no returned commit would introduce them.
+        indexWriterConfig.setCommitOnClose(false);
         try (var indexWriter = new IndexWriter(indexingStore.directory(), indexWriterConfig)) {
             try (var indexReader = DirectoryReader.open(indexingStore.directory())) {
                 previousCommit = indexReader.getIndexCommit();

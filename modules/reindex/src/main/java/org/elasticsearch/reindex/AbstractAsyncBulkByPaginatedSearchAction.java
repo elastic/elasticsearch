@@ -1473,12 +1473,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
          * {@link AbstractAsyncBulkByPaginatedSearchAction#currentPaginatedSearchResponse} CAS, not on this field alone.
          */
         private volatile int consumedOffset = 0;
-        /**
-         * The number of bulks sent for this page. Prepare steps for one page run one at a time, because each is scheduled by the bulk
-         * before it completing, so the plain increment has one writer. Each step counts before handing its bulk to the send path,
-         * because the next step can start as soon as that bulk completes. {@code volatile} makes the value visible to that next step
-         * on another thread.
-         */
+        /** The number of bulks sent for this page so far. Written by one prepare step at a time. */
         private volatile int bulksSent = 0;
         private final Releasable releaseRemainingHitsOnce;
 
@@ -1520,10 +1515,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         }
 
         /**
-         * Counts a bulk about to be sent for this page and returns how many have been sent so far, including this one.
+         * Counts a bulk about to be sent for this page.
          */
-        int countBulkSent() {
-            return ++bulksSent;
+        void countBulkSent() {
+            bulksSent++;
         }
 
         /**

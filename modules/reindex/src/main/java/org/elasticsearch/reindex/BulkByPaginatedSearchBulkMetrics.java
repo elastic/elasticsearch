@@ -22,7 +22,7 @@ import static org.elasticsearch.reindex.BulkByPaginatedSearchSearchContextMetric
 
 /**
  * Telemetry for how bulk-by-paginated-search tasks split a page of search hits into bulks, as the number of bulks sent per page and
- * the size of each bulk. It is separate from {@link BulkByPaginatedSearchSearchContextMetrics}, which only covers keep-alive expiry.
+ * the size of each bulk.
  */
 public class BulkByPaginatedSearchBulkMetrics {
 

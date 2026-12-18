@@ -25,10 +25,11 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
 /**
  * {@code NESTED_EXPAND} of a dataset's list of structs, whose objects are the elements of a list in the parent row. It reads
- * that list's column and replaces it. It stays a separate step until the last rule of the local physical optimizer moves it
- * into the dataset's scan. For now the coordinator refuses every dataset expansion: {@link #checkCanMoveIntoScan} adds a
- * failure for each one, saying why that rule could not move it when there is a reason, and that it is not supported yet
- * otherwise.
+ * that list's column and replaces it. Only a scan that expands the column reads the elements, so the expansion has to move
+ * into the dataset's scan. For now the coordinator refuses every dataset expansion left in the optimized plan:
+ * {@link #checkCanMoveIntoScan} adds a failure for each one, saying why it could not move into the scan when there is a
+ * reason, and that it is not supported yet otherwise. An expansion the optimizer removes, as over {@code WHERE false} or
+ * under {@code LIMIT 0}, is not refused, and the query returns no rows.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
     private final DatasetNestedAttribute column;
@@ -80,8 +81,9 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
     }
 
     /**
-     * Refuses every expansion of a dataset's column in {@code plan}. When an expansion could not move into the dataset's scan,
-     * the failure says why. Otherwise it says that dataset expansion is not supported yet.
+     * Refuses every expansion of a dataset's column in {@code plan}, the optimized plan. When something in the plan keeps an
+     * expansion from moving into the dataset's scan, the failure says why. Otherwise it says that dataset expansion is not
+     * supported yet.
      * <p>
      * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.

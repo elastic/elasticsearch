@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.junit.Before;
 
 import java.util.LinkedHashMap;
@@ -99,7 +100,13 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     /** A plan whose root is the expansion is checked too. Nothing above it limits the rows, so the limit below is refused. */
     public void testPlanRootedAtTheExpansion() {
         DatasetNestedExpand expand = analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items").collect(DatasetNestedExpand.class).getFirst();
-        assertEquals(List.of("[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(expand));
+        assertEquals(
+            List.of(
+                "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
+                    + "expansion, with no WHERE between the two limits"
+            ),
+            refusals(expand)
+        );
     }
 
     /** A command the optimizer made has no text of its own, so the reason names its kind. */
@@ -108,7 +115,27 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             DatasetNestedExpand.class,
             expand -> expand.replaceChild(new Limit(Source.EMPTY, new Literal(Source.EMPTY, 2, DataType.INTEGER), expand.child()))
         );
-        assertEquals(List.of("[Limit] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(plan));
+        assertEquals(
+            List.of(
+                "[Limit] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
+                    + "expansion, with no WHERE between the two limits"
+            ),
+            refusals(plan)
+        );
+    }
+
+    /**
+     * A projection below the expansion names the column to expand, so it refers to it. It only passes the column on, so it
+     * does not count as reading it.
+     */
+    public void testProjectionThatPassesTheColumnOnDoesNotReadIt() {
+        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items").transformUp(
+            DatasetNestedExpand.class,
+            expand -> expand.replaceChild(new Project(Source.EMPTY, expand.child(), expand.child().output()))
+        );
+        Project project = plan.collect(Project.class).getLast();
+        assertTrue(project.references().contains(plan.collect(DatasetNestedExpand.class).getFirst().column()));
+        assertEquals(List.of("NESTED_EXPAND is not supported on a dataset yet: [NESTED_EXPAND items]"), refusals(plan));
     }
 
     /** A projection that does not output the column to expand is a planner mistake. */

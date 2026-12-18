@@ -389,7 +389,7 @@ public class NestedExpandOptimizerTests extends AbstractLogicalPlanOptimizerTest
         assertThat(as(expand.child(), Limit.class).limit().fold(FoldContext.small()), equalTo(1));
     }
 
-    /** The refusal of datasets is the one error shown for the command, so this asks the check itself. */
+    /** The query also lists the unbounded sort as a problem of its own, so this asks the check itself. */
     public void testDatasetUnboundedSortBefore() {
         LogicalPlan plan = datasetPlan("FROM ds | SORT id | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 10");
         Failures failures = new Failures();

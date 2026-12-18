@@ -1,7 +1,7 @@
 // NESTED_EXPAND over a Parquet dataset whose items column is a list of structs. The fixture is generated from the
-// nested_orders test data, so these queries are copied from nested_expand.csv-spec and expect the same rows: order 1
-// has items a and b, order 2 has none, order 3 has item c. The dataset is named nested_orders_ds because nested_orders
-// is the name of the index loaded from the same data.
+// nested_orders test data, so the queries that nested_expand.csv-spec also has expect the same rows: order 1 has items
+// a and b, order 2 has none, order 3 has item c. The dataset is named nested_orders_ds because nested_orders is the
+// name of the index loaded from the same data.
 
 datasetExpandEachObject
 required_capability: dataset_in_from_command

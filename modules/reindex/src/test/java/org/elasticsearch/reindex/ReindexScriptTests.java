@@ -416,6 +416,7 @@ public class ReindexScriptTests extends AbstractAsyncBulkByPaginatedSearchAction
             randomBoolean() ? null : Version.CURRENT,
             randomPositiveTimeValue(),
             null,
+            null,
             new ReindexSettings(),
             NoopCircuitBreaker.INSTANCE
         );

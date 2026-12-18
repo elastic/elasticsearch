@@ -171,7 +171,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private TaskId taskId;
     private RecordingMeterRegistry meterRegistry;
     /** Null unless a test calls {@link #recordMetrics()}, which is how the action behaves when no metrics are wired in. */
-    private BulkByPaginatedSearchSearchContextMetrics metrics;
+    private BulkByPaginatedSearchBulkMetrics bulkMetrics;
     private BulkByPaginatedSearchSearchContextMetrics.TaskKind taskKind;
 
     @Before
@@ -2674,7 +2674,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 listener,
                 null,
                 null,
-                metrics,
+                null,
+                bulkMetrics,
                 taskKind,
                 false,
                 maxTaskShutdownGracePeriod,
@@ -3624,18 +3625,18 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     private void recordMetrics() {
-        metrics = new BulkByPaginatedSearchSearchContextMetrics(meterRegistry);
+        bulkMetrics = new BulkByPaginatedSearchBulkMetrics(meterRegistry);
     }
 
     /** The values recorded to the bulks per page histogram, asserting each carries the task kind and nothing else. */
     private List<Long> recordedBulksPerPage() {
-        return recordedValues(BulkByPaginatedSearchSearchContextMetrics.BULKS_PER_PAGE_HISTOGRAM, Map.of());
+        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULKS_PER_PAGE_HISTOGRAM, Map.of());
     }
 
     /** The values recorded to the bulk size histogram, asserting each carries the task kind and a local search source. */
     private List<Long> recordedBulkSizes() {
         return recordedValues(
-            BulkByPaginatedSearchSearchContextMetrics.BULK_SIZE_HISTOGRAM,
+            BulkByPaginatedSearchBulkMetrics.BULK_SIZE_HISTOGRAM,
             Map.of(
                 BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_NAME_SEARCH_SOURCE,
                 BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL

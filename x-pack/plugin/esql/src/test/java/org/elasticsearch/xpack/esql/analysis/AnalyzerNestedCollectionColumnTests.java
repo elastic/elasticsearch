@@ -323,11 +323,13 @@ public class AnalyzerNestedCollectionColumnTests extends AnalyzerTestCase {
         );
     }
 
-    public void testTheOriginalNameOfARenamedCollectionIsNoLongerAColumn() {
-        nestedAnalyzer().error(
+    public void testTheOriginalNameOfARenamedOrDroppedCollectionIsNoLongerAColumn() {
+        for (String query : List.of(
             "FROM ne | RENAME items AS i | NESTED_EXPAND items | KEEP id, items.sku",
-            containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
-        );
+            "FROM ne | DROP items | NESTED_EXPAND items"
+        )) {
+            nestedAnalyzer().error(query, containsString("NESTED_EXPAND requires a mapped nested field, not [items]"));
+        }
     }
 
     public void testBothCommandsFollowEveryReferenceShapeToTheSameCollection() {

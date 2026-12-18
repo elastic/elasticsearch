@@ -510,6 +510,16 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         }
     }
 
+    public void testTheOriginalNameOfARenamedOrDroppedCollectionIsNoColumnAfterAMerge() {
+        for (String query : List.of(
+            "FROM ne | RENAME items AS i | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items | KEEP id",
+            "FROM ne | DROP items | FORK (WHERE id == \"1\") (WHERE id == \"2\") | NESTED_EXPAND items",
+            "FROM (FROM ne | DROP items), (FROM ne | RENAME items AS i) | NESTED_EXPAND items"
+        )) {
+            nestedAnalyzer().error(query, containsString("NESTED_EXPAND requires a mapped nested field, not [items]"));
+        }
+    }
+
     public void testEachBranchReadsTheNestedFieldsAsItsOwnIndexMapsThem() {
         LogicalPlan plan = withAnIntegerQuantity().statement("FROM (FROM ne), (FROM ne_int) | WHERE NESTED_ANY(items.qty > 1) | KEEP id");
         List<DataType> types = predicates(plan).stream().map(predicate -> predicate.inputs().getFirst().dataType()).toList();

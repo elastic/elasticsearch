@@ -123,11 +123,11 @@ public final class FieldExpression {
     /** Only aggregations check the license, and expressions can't use them. */
     private static final Verifier VERIFIER = new Verifier(null, new XPackLicenseState(System::currentTimeMillis));
 
-    private final DataType type;
+    private final Expression expression;
     private final ExpressionEvaluator.Factory evaluator;
 
-    private FieldExpression(DataType type, ExpressionEvaluator.Factory evaluator) {
-        this.type = type;
+    private FieldExpression(Expression expression, ExpressionEvaluator.Factory evaluator) {
+        this.expression = expression;
         this.evaluator = evaluator;
     }
 
@@ -237,7 +237,7 @@ public final class FieldExpression {
         Layout.Builder layout = new Layout.Builder();
         fields.forEach(layout::append);
         ExpressionEvaluator.Factory evaluator = EvalMapper.toEvaluator(foldContext, resolved.get(), layout.build());
-        return new FieldExpression(resolved.get().dataType(), evaluator);
+        return new FieldExpression(resolved.get(), evaluator);
     }
 
     /** Folds a function that is null when any of its arguments is null, as its evaluator would compute it. */
@@ -249,7 +249,14 @@ public final class FieldExpression {
     }
 
     public DataType type() {
-        return type;
+        return expression.dataType();
+    }
+
+    /**
+     * The resolved expression, with its constants folded.
+     */
+    public Expression expression() {
+        return expression;
     }
 
     public ExpressionEvaluator.Factory evaluator() {

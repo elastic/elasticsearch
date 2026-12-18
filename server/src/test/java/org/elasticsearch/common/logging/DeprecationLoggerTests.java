@@ -35,10 +35,10 @@ public class DeprecationLoggerTests extends ESTestCase {
     static class LoggerTest {}
 
     public void testMultipleSlowLoggersUseSingleLog4jLogger() {
-        DeprecationLogger.getLogger(DeprecationLoggerTests.class);
+        var firstDeprecationLogger = DeprecationLogger.getLogger(DeprecationLoggerTests.class);
         var firstLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests");
 
-        DeprecationLogger.getLogger(LoggerTest.class);
+        var secondDeprecationLogger = DeprecationLogger.getLogger(LoggerTest.class);
         var secondLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests.LoggerTest");
 
         assertThat(firstLogger, not(equalTo(secondLogger)));

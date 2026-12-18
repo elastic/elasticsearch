@@ -45,7 +45,7 @@ An index is *dangling* if its data is present on a node's disk but its metadata 
 ::::{warning}
 Do not rely on dangling indices as a backup or recovery mechanism. This metadata is not needed in normal operation: the authoritative copy of the cluster's metadata is held by a majority of the [master-eligible nodes](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md#master-node-role), and your data is protected by [snapshots](docs-content://deploy-manage/tools/snapshot-and-restore.md).
 
-A data node's copy of the index metadata can be stale, and the node has no information about [which shard copies are in-sync](docs-content://deploy-manage/distributed-architecture/reading-and-writing-documents.md). Importing a dangling index can therefore silently select a stale shard copy as the primary, or import shards that are incompatible with the imported mappings, losing an arbitrary amount of data without any error or warning. Restore from a snapshot instead wherever possible.
+A data node's copy of the index metadata can be stale, and the node has no information about [which shard copies are in-sync](docs-content://deploy-manage/distributed-architecture/reading-and-writing-documents.md). Importing a dangling index can therefore silently select a stale shard copy as the primary, or import shards that are incompatible with the imported mappings, losing an arbitrary amount of data without any error or warning. Always restore from a snapshot instead of importing dangling indices.
 ::::
 
 `gateway.write_dangling_indices_info`

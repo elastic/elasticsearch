@@ -1,8 +1,3 @@
-```yaml {applies_to}
-stack: ga 9.7+
-serverless: ga
-```
-
 The `FILLNULL` processing command replaces null values in one or more columns with a value you choose, or with a per-type default.
 
 ## Syntax

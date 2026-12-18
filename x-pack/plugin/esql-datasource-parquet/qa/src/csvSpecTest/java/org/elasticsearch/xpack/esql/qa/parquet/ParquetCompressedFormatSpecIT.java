@@ -30,7 +30,7 @@ import java.util.List;
  * The fixtures are generated at build time by {@code ParquetFixtureGenerator} with the
  * corresponding codec and placed into codec-specific directories
  * ({@code standalone-snappy/}, {@code standalone-gzip/}, etc.).
- * This class runs two csv-spec files across four codecs and exceeds
+ * This class runs its csv-spec files across four codecs and exceeds
  * {@link EsqlSpecTestCase}'s 20-minute suite budget.
  */
 @TimeoutSuite(millis = 60 * TimeUnits.MINUTE)
@@ -86,7 +86,8 @@ public class ParquetCompressedFormatSpecIT extends AbstractParquetExternalSpecTe
             BWC_MATRIX_POLICY,
             CODECS,
             "/datasources/external-basic.csv-spec",
-            "/datasources/external-multivalue.csv-spec"
+            "/datasources/external-multivalue.csv-spec",
+            "/parquet-nested-expand*.csv-spec"
         );
     }
 }

@@ -3756,8 +3756,8 @@ public class FileSplitProvider implements SplitProvider {
      * Eager shapes stay bounded by {@link ExternalSourceSettings#MAX_DISCOVERED_FILES} in two distinct ways:
      * <ul>
      * <li>Complete Phase 1 listings reused here ({@code union_by_name}/{@code strict}, custom {@code file_order},
-     * Hive/template/{@code partition_types} ungrouped {@code STATS}, Parquet/ORC ungrouped {@code STATS}, and
-     * {@code external_paged_reducers = false} ungrouped {@code STATS}, which starts unbounded in Phase 1);</li>
+     * Hive/template/{@code partition_types} ungrouped {@code STATS}, and {@code external_paged_reducers = false}
+     * ungrouped {@code STATS} including Parquet/ORC, which starts unbounded in Phase 1);</li>
      * <li>Shapes that sample in Phase 1 (truncated listing, returning {@code false} here) and list eagerly in Phase 2
      * (multi-node adaptive, brace/comma multi-prefix globs, or {@code external_paged_reducers = false} grouped
      * {@code STATS}/{@code SORT}).</li>

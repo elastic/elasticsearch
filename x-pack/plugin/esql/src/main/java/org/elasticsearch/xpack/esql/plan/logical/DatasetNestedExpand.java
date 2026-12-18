@@ -96,7 +96,8 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
 
     /**
      * Refuses each expansion of a dataset's column in {@code plan} that could not move into the dataset's scan, saying why,
-     * and each command after an expansion that no test runs over a dataset: {@code COMPLETION} and {@code RERANK}.
+     * and each inference command after an expansion, such as {@code COMPLETION}, {@code RERANK} and {@code DENSE_VECTOR}:
+     * none runs over the element rows of a dataset yet.
      * <p>
      * The rows the query needs come from a limit just above each expansion, so this checks the whole plan, not one node. It
      * runs only on the coordinator: a data node's plan is the coordinator's plan, optimized again.
@@ -129,10 +130,6 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
 
     @Nullable
     private static Failure whyNot(DatasetNestedExpand expand, long needed) {
-        // No dataset is left below, as after LIMIT 0, so there is no move to check
-        if (expand.child().anyMatch(ExternalRelation.class::isInstance) == false) {
-            return null;
-        }
         return DatasetExpansionChain.check(
             expand,
             expand.column(),

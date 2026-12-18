@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
@@ -214,8 +215,8 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     }
 
     /**
-     * {@code COMPLETION} and {@code RERANK} after an expansion of a dataset are refused, also when other commands sit between
-     * them and the expansion. No test runs either command over a dataset.
+     * {@code COMPLETION}, {@code RERANK} and {@code DENSE_VECTOR} after an expansion of a dataset are refused, also when other
+     * commands sit between them and the expansion.
      */
     public void testInferenceAfterTheExpansionIsRefused() {
         LogicalPlan expanded = analyze("FROM ds | NESTED_EXPAND items | KEEP id | LIMIT 5");
@@ -239,10 +240,13 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             new ReferenceAttribute(Source.EMPTY, "_score", DataType.DOUBLE)
         );
         assertEquals(List.of("[RERANK \"q\" ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(rerank));
-        // Without the expansion below, neither is refused here
+        LogicalPlan denseVector = new DenseVector(new Source(1, 52, "DENSE_VECTOR ON id"), expanded, Literal.integer(Source.EMPTY, 10), List.of(id));
+        assertEquals(List.of("[DENSE_VECTOR ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(denseVector));
+        // Without the expansion below, none is refused here
         LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
         assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));
         assertEquals(List.of(), refusals(rerank.replaceChildrenSameSize(List.of(plain))));
+        assertEquals(List.of(), refusals(denseVector.replaceChildrenSameSize(List.of(plain))));
     }
 
     /**

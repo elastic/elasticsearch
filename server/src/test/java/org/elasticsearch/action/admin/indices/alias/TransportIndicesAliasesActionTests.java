@@ -100,7 +100,8 @@ public class TransportIndicesAliasesActionTests extends ESTestCase {
             projectResolver,
             TestIndexNameExpressionResolver.newInstance(projectResolver),
             new RequestValidators<>(List.of()),
-            EmptySystemIndices.INSTANCE
+            EmptySystemIndices.INSTANCE,
+            (reason, priority, listener) -> listener.onResponse(null)
         );
         setState(clusterService, stateWithMaster(localNode, 1));
 

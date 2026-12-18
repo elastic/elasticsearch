@@ -105,10 +105,7 @@ public class UpdateHealthInfoCacheAction extends ActionType<AcknowledgedResponse
             this.dataRecoveryHealthInfo = in.getTransportVersion().supports(DATA_RECOVERY_HEALTH_INFO)
                 ? in.readOptionalWriteable(DataRecoveryHealthInfo::new)
                 : null;
-            discardLegacyLocalRecoveryRetriesHealthInfo(in);
-        }
-
-        private static void discardLegacyLocalRecoveryRetriesHealthInfo(StreamInput in) throws IOException {
+            // discard legacy local recovery retries health info
             if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
                 // do nothing; the peer no longer sends this field
             } else if (in.getTransportVersion().supports(LOCAL_RECOVERY_RETRIES_HEALTH_INFO)) {

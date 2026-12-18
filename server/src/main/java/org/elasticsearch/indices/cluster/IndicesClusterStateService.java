@@ -154,8 +154,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     }
 
     /// The lifecycle state of an attempt to get one shard allocation created locally.
-    // Public for testing
-    public sealed interface PendingAllocationState {
+    // Package-private for testing
+    sealed interface PendingAllocationState {
         long primaryTerm();
 
         /// Marks exclusive ownership of a shard creation attempt: once claimed, nothing else claims or

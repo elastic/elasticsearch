@@ -185,7 +185,12 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     private RecoveryState(StreamInput in) throws IOException {
         timer = new Timer(in);
         stage = Stage.fromId(in.readByte());
-        discardLegacyLocalRetries(in);
+        // discard legacy local retries
+        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
+            // do nothing; the peer no longer sends this field
+        } else if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
+            in.readVInt(); // local recovery retries are no longer tracked; discard
+        }
         shardId = new ShardId(in);
         recoverySource = RecoverySource.readFrom(in);
         if (in.getTransportVersion().supports(RECOVERY_PRIORITY_TRANSPORT_VERSION)) {
@@ -199,14 +204,6 @@ public class RecoveryState implements ToXContentFragment, Writeable {
         translog = new Translog(in);
         verifyIndex = new VerifyIndex(in);
         primary = in.readBoolean();
-    }
-
-    private static void discardLegacyLocalRetries(StreamInput in) throws IOException {
-        if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_REMOVED_TRANSPORT_VERSION)) {
-            // do nothing; the peer no longer sends this field
-        } else if (in.getTransportVersion().supports(RECOVERY_LOCAL_RETRY_COUNT_TRANSPORT_VERSION)) {
-            in.readVInt(); // local recovery retries are no longer tracked; discard
-        }
     }
 
     @Override
@@ -276,7 +273,7 @@ public class RecoveryState implements ToXContentFragment, Writeable {
             }
             case INIT -> {
                 // Covers both the CREATED to INIT transition and re-initialization via reset().
-                // In both cases, all substate is reset but the start time and retry count are preserved once set.
+                // In both cases, all substate is reset except the start time which is preserved once set.
                 this.stage = Stage.INIT;
                 if (timer.startTime() == 0) {
                     timer.start();
@@ -398,12 +395,10 @@ public class RecoveryState implements ToXContentFragment, Writeable {
     @Override
     public String toString() {
         return Strings.format(
-            "RecoveryState{shardId=%s, recoverySource=%s, stage=%s, localRetries=%d, primary=%s, recoveryPriority=%s, "
-                + "sourceNode=%s, targetNode=%s}",
+            "RecoveryState{shardId=%s, recoverySource=%s, stage=%s, primary=%s, recoveryPriority=%s, sourceNode=%s, targetNode=%s}",
             shardId,
             recoverySource.getType(),
             getStage(),
-            getLocalRetries(),
             primary,
             recoveryPriority,
             sourceNode != null ? sourceNode.getId() : "null",

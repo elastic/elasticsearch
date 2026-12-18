@@ -144,7 +144,7 @@ public class ReservedPipelineAction implements ReservedProjectStateHandler<List<
                     )
                 );
             } catch (Exception e) {
-                throw new ElasticsearchGenerationException("Failed to generate [" + source + "]", e);
+                throw new ElasticsearchGenerationException("Failed to generate pipeline [" + id + "]", e);
             }
         }
 

@@ -26,7 +26,6 @@ import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xpack.esql.fetch.FetchService;
-import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.junit.After;
 import org.junit.Before;
@@ -78,7 +77,6 @@ public class EsqlFetchCancellationIT extends AbstractEsqlIntegTestCase {
 
     @Before
     public void setupIndexAndHooks() {
-        assumeTrue("the fetch phase needs its feature flag", EsqlFlags.FETCH_PHASE_FEATURE_FLAG.isEnabled());
         assumeTrue("the fetch_phase pragma needs a snapshot build", canUseQueryPragmas());
         SimplePauseFieldPlugin.resetPlugin();
         assertAcked(indicesAdmin().prepareCreate(INDEX).setSettings(indexSettings(between(1, 4), 0)).setMapping("""

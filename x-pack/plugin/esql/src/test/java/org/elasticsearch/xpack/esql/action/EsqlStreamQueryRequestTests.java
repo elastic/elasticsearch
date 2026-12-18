@@ -7,8 +7,9 @@
 
 package org.elasticsearch.xpack.esql.action;
 
-import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.StreamFooter;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
@@ -30,25 +31,38 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlStreamQueryRequestTests extends ESTestCase {
 
+    private static final EsqlStreamListener NOOP_LISTENER = new EsqlStreamListener() {
+        @Override
+        public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
+
+        @Override
+        public void onNext(StreamedQueryStats stats, Page page) {}
+
+        @Override
+        public void onComplete(StreamFooter footer) {}
+
+        @Override
+        public void onError(StreamFooter footer, Throwable throwable) {}
+    };
+
     public void testDropNullColumnsStoredOnRequest() {
         EsqlQueryRequest base = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
-        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false).dropNullColumns());
-        assertTrue(new EsqlStreamQueryRequest(base, ActionListener.noop(), true).dropNullColumns());
+        assertFalse(new EsqlStreamQueryRequest(base, NOOP_LISTENER, false).dropNullColumns());
+        assertTrue(new EsqlStreamQueryRequest(base, NOOP_LISTENER, true).dropNullColumns());
     }
 
     public void testUnlimitedResultsStoredOnRequest() {
         EsqlQueryRequest base = EsqlQueryRequest.syncEsqlQueryRequest("FROM idx");
         assertFalse(base.unlimitedResults());
-        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false).unlimitedResults());
-        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, footer -> {}).unlimitedResults());
-        assertFalse(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, false, footer -> {}).unlimitedResults());
-        assertTrue(new EsqlStreamQueryRequest(base, ActionListener.noop(), false, true, footer -> {}).unlimitedResults());
+        assertFalse(new EsqlStreamQueryRequest(base, NOOP_LISTENER, false).unlimitedResults());
+        assertFalse(new EsqlStreamQueryRequest(base, NOOP_LISTENER, false, false).unlimitedResults());
+        assertTrue(new EsqlStreamQueryRequest(base, NOOP_LISTENER, false, true).unlimitedResults());
     }
 
     public void testCreateTaskHoldsStreamId() {
         EsqlStreamQueryRequest request = new EsqlStreamQueryRequest(
             EsqlQueryRequest.syncEsqlQueryRequest("FROM test"),
-            ActionListener.noop(),
+            NOOP_LISTENER,
             false
         );
         TaskId taskId = randomTaskId();
@@ -77,7 +91,7 @@ public class EsqlStreamQueryRequestTests extends ESTestCase {
     public void testOriginHeadersAreSetOnce() throws IOException {
         // the task is created the way the task manager creates it, and has no owner until the action sets it
         EsqlStreamQueryRequestTask task = as(
-            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), ActionListener.noop(), false).createTask(
+            new EsqlStreamQueryRequest(EsqlQueryRequest.syncEsqlQueryRequest("FROM test"), NOOP_LISTENER, false).createTask(
                 randomTaskId(),
                 "transport",
                 EsqlStreamQueryAction.NAME,

@@ -13,12 +13,9 @@ import org.elasticsearch.common.time.DateFormatter;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
@@ -30,6 +27,7 @@ import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.datasetColumn;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -38,11 +36,11 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class NdJsonSchemaInferrerTests extends ESTestCase {
 
-    private Attribute field(String name, DataType type, boolean nullable) {
-        return new ReferenceAttribute(Source.EMPTY, null, name, type, nullable ? Nullability.TRUE : Nullability.FALSE, null, false);
+    private DatasetField field(String name, DataType type, boolean nullable) {
+        return datasetColumn(name, type, nullable);
     }
 
-    private Attribute field(String name, DataType type) {
+    private DatasetField field(String name, DataType type) {
         return field(name, type, false);
     }
 
@@ -294,7 +292,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     public void testWideRecordWithTrailingContentIsDroppedNotRefused() throws IOException {
         int maxFields = between(1, 20);
         String ndjson = "{\"a\":1}\n" + wideFlatRecord(maxFields + 1).stripTrailing() + " x\n{\"a\":3}\n";
-        List<Attribute> schema = infer(ndjson, maxFields, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        List<DatasetField> schema = infer(ndjson, maxFields, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
         assertThat(schema.size(), equalTo(1));
         assertThat(schema.get(0).name(), equalTo("a"));
     }
@@ -337,7 +335,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
                 new ArrayList<>(),
                 limit
             );
-            assertThat(sampled.schema().stream().map(Attribute::name).toList(), equalTo(List.of("a", "only_after")));
+            assertThat(sampled.schema().stream().map(DatasetField::name).toList(), equalTo(List.of("a", "only_after")));
             assertThat("the over-limit line is not a sampled record", sampled.sampleRows(), equalTo(2));
             assertThat(
                 "a is an integer: the over-limit line's keyword did not widen it",
@@ -367,8 +365,8 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
      */
     public void testRawTabInsideAStringStillMakesTheLineMalformed() throws IOException {
         String ndjson = "{\"a\":1}\n{\"a\":\"x\ty\",\"only_here\":1}\n{\"a\":3}\n";
-        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
-        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
         assertThat(schema.get(0).dataType(), equalTo(DataType.INTEGER));
     }
 
@@ -407,15 +405,15 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
      */
     public void testRecordSwallowedByAnOpenRecordStillShapesTheSample() throws IOException {
         String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":3,\"only_swallowed\":1}\n";
-        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
-        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a", "only_swallowed")));
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a", "only_swallowed")));
     }
 
     /** The swallowed line also contributes its types: here it is the only record that makes {@code a} a keyword. */
     public void testWideningOnlyInASwallowedRecordStillReachesTheSample() throws IOException {
         String ndjson = "{\"a\":1}\n{\"x\":\n{\"a\":\"text\"}\n";
-        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
-        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+        List<DatasetField> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
         assertThat(schema.get(0).dataType(), equalTo(DataType.KEYWORD));
     }
 
@@ -502,7 +500,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
             {"ts": "2023-10-23 12:15:03.360103847"}
             """;
         try (ByteArrayInputStream inputStream = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
-            List<Attribute> result = NdJsonSchemaInferrer.inferSchema(
+            List<DatasetField> result = NdJsonSchemaInferrer.inferSchema(
                 inputStream,
                 100,
                 ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,
@@ -715,11 +713,11 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     }
 
     /** No field cap, so only the breaker can refuse: these records are deliberately far wider than the default cap. */
-    private static List<Attribute> infer(String ndjson, LimitedBreaker breaker) throws IOException {
+    private static List<DatasetField> infer(String ndjson, LimitedBreaker breaker) throws IOException {
         return infer(ndjson, Integer.MAX_VALUE, breaker);
     }
 
-    private static List<Attribute> infer(String ndjson, int maxFields, LimitedBreaker breaker) throws IOException {
+    private static List<DatasetField> infer(String ndjson, int maxFields, LimitedBreaker breaker) throws IOException {
         try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
             return NdJsonSchemaInferrer.inferSchema(in, 100, maxFields, null, breaker);
         }
@@ -852,7 +850,7 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
     public void testVeryDeepDottedKeyDoesNotOverflowTheStack() throws IOException {
         String key = "a.".repeat(24_999) + "b";
         LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(64));
-        List<Attribute> schema = infer("{\"" + key + "\":1}\n", breaker);
+        List<DatasetField> schema = infer("{\"" + key + "\":1}\n", breaker);
         assertThat(schema.size(), equalTo(1));
         assertThat(schema.get(0).name(), equalTo(key));
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -929,18 +927,20 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         String duplicateKey = "{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1,\"k0\":2}\n";
         String ndjson = "{\"a\":1}\n" + duplicateKey + "{\"a\":2}\n";
         for (int maxFields : List.of(Integer.MAX_VALUE, 5)) {
-            List<Attribute> schema = infer(ndjson, maxFields, breaker);
-            assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+            List<DatasetField> schema = infer(ndjson, maxFields, breaker);
+            assertThat(schema.stream().map(DatasetField::name).toList(), equalTo(List.of("a")));
             assertThat(breaker.getUsed(), equalTo(0L));
         }
         // A nested object created by the malformed line goes too, leaving its pre-existing parent a leaf.
         assertThat(
-            infer("{\"a\":1}\n{\"a\":{\"b\":1,\"b\":2}}\n", 5, breaker).stream().map(Attribute::name).toList(),
+            infer("{\"a\":1}\n{\"a\":{\"b\":1,\"b\":2}}\n", 5, breaker).stream().map(DatasetField::name).toList(),
             equalTo(List.of("a"))
         );
         // A record cut short by the end of the stream is malformed too.
         assertThat(
-            infer("{\"a\":1}\n{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1", 5, breaker).stream().map(Attribute::name).toList(),
+            infer("{\"a\":1}\n{\"k0\":1,\"k1\":1,\"k2\":1,\"k3\":1,\"k4\":1,\"k5\":1", 5, breaker).stream()
+                .map(DatasetField::name)
+                .toList(),
             equalTo(List.of("a"))
         );
         assertThat(breaker.getUsed(), equalTo(0L));
@@ -955,9 +955,9 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    private void check(String ndjson, Attribute... expected) throws IOException {
+    private void check(String ndjson, DatasetField... expected) throws IOException {
         try (ByteArrayInputStream inputStream = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
-            List<Attribute> result = NdJsonSchemaInferrer.inferSchema(
+            List<DatasetField> result = NdJsonSchemaInferrer.inferSchema(
                 inputStream,
                 100,
                 ExternalSourceSettings.DEFAULT_SCHEMA_MAX_FIELDS,

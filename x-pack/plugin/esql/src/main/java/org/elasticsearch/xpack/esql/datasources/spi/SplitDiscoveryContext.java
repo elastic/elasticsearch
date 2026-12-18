@@ -92,7 +92,11 @@ public record SplitDiscoveryContext(
     boolean pagedListing,
     // True when the enclosing plan carries a reducing operator (STATS, SORT/TopN, LIMIT BY). Used to
     // distinguish paged reducers from unpushed LIMIT plans (e.g. MV_EXPAND | LIMIT).
-    boolean reducingScan
+    boolean reducingScan,
+    // Optional, system-derived pruning conditions from PrunableSource#pruningConditions().
+    // Isolated from filterHints so they never trigger listing hints, suppress paged listing, or
+    // fracture raw listing cache keys.
+    List<Expression> filePruningHints
 ) {
     /**
      * As the canonical constructor, with {@link TransportVersion#current()} as the minimum transport version.
@@ -139,7 +143,8 @@ public record SplitDiscoveryContext(
             false,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -189,7 +194,8 @@ public record SplitDiscoveryContext(
             false,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -238,7 +244,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             null,
             false,
-            false
+            false,
+            List.of()
         );
     }
 
@@ -329,7 +336,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -356,7 +364,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             newResume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -383,7 +392,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             newPagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -409,7 +419,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            newReducingScan
+            newReducingScan,
+            filePruningHints
         );
     }
 
@@ -439,7 +450,8 @@ public record SplitDiscoveryContext(
             filteredLimit,
             resume,
             pagedListing,
-            reducingScan
+            reducingScan,
+            filePruningHints
         );
     }
 
@@ -635,5 +647,6 @@ public record SplitDiscoveryContext(
         if (minTransportVersion == null) {
             throw new IllegalArgumentException("minTransportVersion cannot be null");
         }
+        filePruningHints = filePruningHints != null ? List.copyOf(filePruningHints) : List.of();
     }
 }

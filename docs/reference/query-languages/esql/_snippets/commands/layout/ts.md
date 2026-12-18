@@ -1,10 +1,3 @@
-```yaml {applies_to}
-
-
-serverless: ga
-stack: preview 9.2, ga 9.4
-```
-
 The `TS` source command is similar to the [`FROM`](/reference/query-languages/esql/commands/from.md)
 source command, with the following key differences:
 

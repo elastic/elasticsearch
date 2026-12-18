@@ -27,4 +27,7 @@ public interface SchemaField<F extends SchemaField<F>> {
 
     /** The fields under this one, keyed by name, in no particular order. */
     Map<String, F> children();
+
+    /** Whether the field holds a collection of objects that a nested command can read. */
+    boolean isCollection();
 }

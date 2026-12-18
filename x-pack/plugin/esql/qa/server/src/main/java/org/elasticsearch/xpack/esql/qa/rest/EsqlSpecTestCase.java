@@ -42,6 +42,7 @@ import org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.RequestObjectBuilde
 import org.elasticsearch.xpack.esql.telemetry.TookMetrics;
 import org.elasticsearch.xpack.esql.view.RestPutViewAction;
 import org.junit.After;
+import org.junit.AssumptionViolatedException;
 import org.junit.Before;
 import org.junit.Rule;
 
@@ -54,6 +55,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -120,6 +122,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         "TRACE"
     );
 
+    /** Index of the {@code testCase} constructor argument in the parameter arrays {@link SpecReader} builds. */
+    private static final int TEST_CASE_PARAM = 4;
+
     @ParametersFactory(argumentFormatting = "csv-spec:%2$s.%3$s")
     public static List<Object[]> readScriptSpec() throws Exception {
         List<URL> urls = classpathResources("/*.csv-spec");
@@ -135,6 +140,14 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         URL url = classpathResource(specFile);
         assertNotNull("No resource found for " + specFile, url);
         return SpecReader.readScriptSpec(List.of(url), CsvSpecReader::specParser);
+    }
+
+    /**
+     * Like {@link #readScriptSpec(String)}, keeping only the test cases a variant can run. Variants hide
+     * {@link #readScriptSpec(String)} with a call to this so the cases they would always skip aren't generated as tests.
+     */
+    protected static List<Object[]> readScriptSpec(String specFile, Predicate<CsvTestCase> runnable) throws Exception {
+        return readScriptSpec(specFile).stream().filter(spec -> runnable.test((CsvTestCase) spec[TEST_CASE_PARAM])).toList();
     }
 
     protected EsqlSpecTestCase(
@@ -206,9 +219,10 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     private static final Protected VIEWS = new Protected("view loading");
     protected static boolean testClustersOk = true;
     protected static boolean checkEmptyBreaker = true;
+    private boolean testStarted = false;
 
     @Before
-    public void setup() throws IOException {
+    public void setup() throws Exception {
         assumeTrue("test clusters were broken", testClustersOk);
         INGEST.protectedBlock(() -> {
             ensureRemoteClustersConnected();
@@ -234,6 +248,9 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
             });
             return null;
         });
+        // Before the per-test requests below and in subclass @Before methods, so a skipped test makes none of them.
+        beforeSkipCheck();
+        skipIfNotApplicable();
         // Views can be created before or after ingest, since index resolution is currently only done on the combined query.
         // Only load views for groups that reference them (see shouldLoadViews) to avoid issues with wildcards like "FROM *".
         if (shouldLoadViews()) {
@@ -258,6 +275,22 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     }
 
     /**
+     * Hook, run for every test after data ingestion and before {@link #shouldSkipTest} decides whether to skip it.
+     */
+    protected void beforeSkipCheck() throws Exception {}
+
+    private void skipIfNotApplicable() throws Exception {
+        try {
+            shouldSkipTest(testName);
+        } catch (AssumptionViolatedException e) {
+            throw e;
+        } catch (Exception e) {
+            ensureTestClustersAreOk(e);
+            throw reworkException(e);
+        }
+    }
+
+    /**
      * Hook, run once per JVM at the start of data ingestion, for suites that need a remote cluster to be connected before
      * any data load or query is issued.
      */
@@ -268,8 +301,8 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
     }
 
     public final void test() throws Throwable {
+        testStarted = true;
         try {
-            shouldSkipTest(testName);
             awaitReservedViews();
             doTest();
         } catch (Exception e) {
@@ -744,7 +777,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
         return false;
     }
 
-    private Throwable reworkException(Throwable th) {
+    private <T extends Throwable> T reworkException(T th) {
         StackTraceElement[] stackTrace = th.getStackTrace();
         StackTraceElement[] redone = new StackTraceElement[stackTrace.length + 1];
         System.arraycopy(stackTrace, 0, redone, 1, stackTrace.length);
@@ -761,7 +794,7 @@ public abstract class EsqlSpecTestCase extends ESRestTestCase {
 
     @After
     public void assertRequestBreakerEmptyAfterTests() throws Exception {
-        if (testClustersOk && checkEmptyBreaker) {
+        if (testStarted && testClustersOk && checkEmptyBreaker) {
             try {
                 assertRequestBreakerEmpty();
             } catch (AssertionError e) {

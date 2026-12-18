@@ -263,6 +263,11 @@ public abstract class Attribute extends NamedExpression {
         return synthetic();
     }
 
+    /** Whether the column is that of a collection of objects that a nested command can read, rather than a value. */
+    public boolean isCollection() {
+        return false;
+    }
+
     protected void checkAndSerializeQualifier(PlanStreamOutput out, TransportVersion version) throws IOException {
         if (version.supports(ESQL_QUALIFIERS_IN_ATTRIBUTES)) {
             out.writeOptionalCachedString(qualifier());

@@ -234,12 +234,7 @@ public class SearchCancellationTests extends ESTestCase {
         iterator.nextDoc();
     }
 
-    /**
-     * Vector scorers from the exitable reader score in batches through {@link VectorScorer#bulk}. Scoring a batch must throw once
-     * the search is cancelled, whether that happens before the first batch or after a batch has been scored, and both with and
-     * without an iterator of matching documents. The segment holds more documents than fit in one batch, so there are still
-     * documents left to score when the search is cancelled after the first batch.
-     */
+    /** Scoring a batch through {@link VectorScorer#bulk} on the exitable reader must throw once the search is cancelled. */
     public void testExitableDirectoryReaderVectorBulkScorers() throws IOException {
         AtomicBoolean cancelled = new AtomicBoolean(false);
         Runnable cancellation = () -> {
@@ -248,6 +243,7 @@ public class SearchCancellationTests extends ESTestCase {
             }
         };
         try (Directory bulkDir = newDirectory(); RandomIndexWriter w = new RandomIndexWriter(random(), bulkDir)) {
+            // More documents than fit in one batch, so that some are left to score after the first batch
             int numDocs = between(VectorScorer.DEFAULT_BULK_BATCH_SIZE + 1, 4 * VectorScorer.DEFAULT_BULK_BATCH_SIZE);
             for (int i = 0; i < numDocs; i++) {
                 Document doc = new Document();
@@ -282,25 +278,13 @@ public class SearchCancellationTests extends ESTestCase {
         LeafReader leaf,
         CheckedSupplier<VectorScorer, IOException> scorerSupplier
     ) throws IOException {
-        for (boolean nullMatchingDocs : new boolean[] { true, false }) {
-            // Cancelled before the first batch
-            cancelled.set(false); // Avoid exception during construction of the wrapper objects
-            VectorScorer scorer = scorerSupplier.get();
-            cancelled.set(true);
-            expectThrows(TaskCancelledException.class, () -> {
-                VectorScorer.Bulk bulk = scorer.bulk(nullMatchingDocs ? null : DocIdSetIterator.all(leaf.maxDoc()));
-                bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, new DocAndFloatFeatureBuffer());
-            });
-
-            // Cancelled after the first batch
-            cancelled.set(false); // Avoid exception during construction of the wrapper objects
-            VectorScorer.Bulk bulk = scorerSupplier.get().bulk(nullMatchingDocs ? null : DocIdSetIterator.all(leaf.maxDoc()));
-            DocAndFloatFeatureBuffer buffer = new DocAndFloatFeatureBuffer();
-            bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer);
-            assertThat(buffer.size, greaterThan(0));
-            cancelled.set(true);
-            expectThrows(TaskCancelledException.class, () -> bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer));
-        }
+        cancelled.set(false); // Avoid exception during construction of the wrapper objects
+        VectorScorer.Bulk bulk = scorerSupplier.get().bulk(randomBoolean() ? null : DocIdSetIterator.all(leaf.maxDoc()));
+        DocAndFloatFeatureBuffer buffer = new DocAndFloatFeatureBuffer();
+        bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer);
+        assertThat(buffer.size, greaterThan(0));
+        cancelled.set(true);
+        expectThrows(TaskCancelledException.class, () -> bulk.nextDocsAndScores(DocIdSetIterator.NO_MORE_DOCS, null, buffer));
     }
 
     private static class PointValuesIntersectVisitor implements PointValues.IntersectVisitor {

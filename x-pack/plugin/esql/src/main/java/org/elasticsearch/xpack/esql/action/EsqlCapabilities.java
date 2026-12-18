@@ -622,8 +622,9 @@ public class EsqlCapabilities {
         FLATTENED_KEY_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
-         * A name under a column that is {@code flattened} in some indices or subqueries and of another type in others is the error
-         * of that type conflict, in every mode of {@code unmapped_fields}.
+         * A name that is no column, under a column that is {@code flattened} in some indices or subqueries and of another type in
+         * others, is the error of that type conflict in every mode of {@code unmapped_fields}, where a command takes an expression.
+         * A key that is a column of the {@code FROM} indices, see {@link #FLATTENED_KEYS}, is still that column.
          */
         FLATTENED_KEY_READS_TYPE_CONFLICT(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 

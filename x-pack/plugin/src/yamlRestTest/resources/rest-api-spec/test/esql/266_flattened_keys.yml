@@ -406,3 +406,36 @@ setup:
         body:
           query: 'FROM (FROM kw | RENAME attrs AS a), (FROM flat | RENAME attrs AS a) | STATS c = COUNT(*) | LIMIT 1'
   - match: { values: [ [ 3 ] ] }
+
+---
+"a name under a field that is flattened in one index and a keyword in another":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: [ ]
+          capabilities: [ flattened_key_reads_type_conflict ]
+      reason: "A name under a column with a type conflict is an error"
+  # The key is a column of the indices, and that column comes first
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
+  - match: { values: [ [ "f1", "1" ], [ "f2", "10" ], [ "k1", null ] ] }
+  # Without that column, the conflict of the field above it counts, in every mode of unmapped_fields
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'
+  - do:
+      catch: '/Cannot use field \[attrs\] due to ambiguities being mapped as \[2\] incompatible types/'
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM flat, kw | KEEP attrs | EVAL n = attrs.n | LIMIT 10'

@@ -8,6 +8,10 @@
 package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesIndexResponse;
+import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
+import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
@@ -17,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.type.CompactInvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
@@ -30,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
+import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -455,6 +461,11 @@ public class ChildReadsTests extends ESTestCase {
         }
         // The column is unmapped in a third index
         assertTypeConflict("FROM conflicted_and_unmapped | EVAL h = attrs.host", "attrs");
+        // Every use of the name is the same use of the column, so the conflict is reported once
+        assertTypeConflict("FROM conflicted | WHERE attrs.host == \"x\" AND attrs.host != \"y\"", "attrs");
+        assertTypeConflict("FROM conflicted | EVAL h = attrs.host, g = attrs.host, z = attrs.zone", "attrs");
+        // The column is gone, and the conflicted column above it is not
+        assertTypeConflict("FROM conflicted_keyed | KEEP attrs | EVAL h = attrs.host", "attrs");
         // Through a view
         for (String set : MODES) {
             flat().addView("v", "FROM conflicted")
@@ -462,6 +473,101 @@ public class ChildReadsTests extends ESTestCase {
                     set + "FROM v | EVAL h = attrs.host",
                     allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
                 );
+        }
+    }
+
+    /**
+     * An aggregate that names a grouping waits for the grouping to resolve, which one under a type conflict never does. Without
+     * {@code unmapped_fields} the name in the aggregate is reported as unknown next to the conflict, as it is for a grouping by an
+     * unsupported column.
+     */
+    public void testAnAggregateThatNamesAGroupingUnderATypeConflict() {
+        String stats = " | STATS c = COUNT(*), m = MAX(attrs.host) BY attrs.host";
+        flat().error(
+            "FROM conflicted" + stats,
+            allOf(startsWith("Found 2 problems"), containsString(conflict("attrs")), containsString("Unknown column [attrs.host]"))
+        );
+        flat().error(
+            "FROM unsupported | STATS c = COUNT(*), m = MAX(attrs) BY attrs",
+            allOf(
+                startsWith("Found 2 problems"),
+                containsString("Cannot use field [attrs] with unsupported type [flattened]"),
+                containsString("Unknown column [attrs]")
+            )
+        );
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; FROM conflicted" + stats,
+                allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
+            );
+        }
+    }
+
+    /**
+     * The index resolver gives a name that the query uses under a {@code flattened} field a column, also in indices of which
+     * another maps the field as a {@code keyword}. That column comes first, and only where it is gone the conflict of the field
+     * above it counts.
+     */
+    public void testAKeyColumnOfTheIndexResolverComesBeforeATypeConflict() {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(List.of(indexWithAttrs("flat", "flattened"), indexWithAttrs("kw", "keyword")))
+            .build();
+        IndexResolution resolution = IndexResolver.mergedMappings(
+            "fk",
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()),
+                false
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        );
+        assertThat(resolution.get().mapping().get("attrs"), instanceOf(CompactInvalidMappedField.class));
+        for (String set : MODES) {
+            LogicalPlan plan = flat().addIndex("fk", resolution).statement(set + "FROM fk | EVAL h = attrs.bar | KEEP h");
+            assertThat(set, EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.KEYWORD));
+            assertThat(set, reads(plan), empty());
+            flat().addIndex("fk", resolution)
+                .statementError(
+                    set + "FROM fk | KEEP attrs | EVAL h = attrs.bar",
+                    allOf(startsWith("Found 1 problem"), containsString(conflict("attrs")))
+                );
+        }
+    }
+
+    private static FieldCapabilitiesIndexResponse indexWithAttrs(String index, String type) {
+        Map<String, IndexFieldCapabilities> fields = Map.of("attrs", new IndexFieldCapabilitiesBuilder("attrs", type).build());
+        return new FieldCapabilitiesIndexResponse(index, index, fields, true, IndexMode.STANDARD, 1, 0, 1L, 1L, null);
+    }
+
+    /**
+     * A {@code FORK} whose branches give a column a map-like type and another fails with the conflict of its branches, unless
+     * the first branch has the other type and {@code unmapped_fields} is not set: then the column is no map.
+     */
+    public void testANameUnderAColumnWithATypeConflictAcrossForkBranches() {
+        String conflict = "Column [attrs] has conflicting data types in FORK branches";
+        for (String set : MODES) {
+            flat().statementError(
+                set + "FROM flat | FORK (WHERE true) (EVAL attrs = \"x\") | EVAL h = attrs.host",
+                allOf(startsWith("Found 1 problem"), containsString(conflict))
+            );
+        }
+        String otherTypeFirst = "FROM flat | FORK (EVAL attrs = \"x\") (WHERE true) | EVAL h = attrs.host";
+        flat().error(otherTypeFirst, allOf(startsWith("Found 1 problem"), containsString("Unknown column [attrs.host]")));
+        for (String mode : List.of("nullify", "load")) {
+            flat().statementError(
+                "SET unmapped_fields=\"" + mode + "\"; " + otherTypeFirst,
+                allOf(startsWith("Found 1 problem"), containsString(conflict))
+            );
         }
     }
 
@@ -604,7 +710,10 @@ public class ChildReadsTests extends ESTestCase {
     public void testALabelMatcherInPromqlUnderATypeConflictIsAnError() {
         String promql = "SET unmapped_fields=\"nullify\"; PROMQL index=metrics_conflicted step=5m ";
         for (String matcher : List.of("labels.zone=\"a\"", "labels.zone!=\"a\"", "labels.zone=~\"a.*\"", "labels.zone=\"\"")) {
-            flat().statementError(promql + "cpu{" + matcher + "}", containsString(conflict("labels")));
+            flat().statementError(
+                promql + "cpu{" + matcher + "}",
+                allOf(startsWith("Found 1 problem"), containsString(conflict("labels")))
+            );
         }
         assertThat(Expressions.names(flat().statement(promql + "sum by (labels.zone) (cpu)").output()), hasItem("step"));
         assertThat(Expressions.names(flat().statement(promql + "cpu").output()), hasItem("cpu"));

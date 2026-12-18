@@ -14,11 +14,9 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
-import java.util.Collection;
 import java.util.List;
 
 /**
@@ -28,7 +26,8 @@ import java.util.List;
  * <p>
  * A column that is map-like in some indices and of another type in others answers the name too: the column cannot be used while
  * its types conflict, and neither can a name under it. Otherwise {@code unmapped_fields} would decide for the name until the
- * conflict is gone, and the name would mean something else afterwards.
+ * conflict is gone, and the name would mean something else afterwards. A column of the name still comes first, also a key under
+ * such a column that the index resolver made a column.
  * <p>
  * {@link Analyzer.ResolveRefs} asks for the read where a command takes an expression and no column has the name. A command that
  * takes the name of a column, such as {@code KEEP}, does not take a child, and the name stays an unknown column there.
@@ -46,7 +45,7 @@ public final class ChildReads {
 
     /**
      * The read of {@code name} from the column that {@link #mapColumn} picks in {@code scope}, or {@code null} if it picks none.
-     * Under a column whose types conflict, this is an unsupported column of that name with the error of the conflict.
+     * Under a column whose types conflict, this is that column, which the verifier rejects like any other use of it.
      */
     @Nullable
     public static Expression read(UnresolvedAttribute name, List<Attribute> scope) {
@@ -54,12 +53,11 @@ public final class ChildReads {
         if (map == null) {
             return null;
         }
-        if (MapLike.isMapLike(map.dataType()) == false) {
-            // Only a field has conflicting types, and flagging them makes it the unsupported column with the error of the conflict
-            UnsupportedAttribute conflicted = (UnsupportedAttribute) ((FieldAttribute) map).flagTypeConflicts();
-            return new UnsupportedAttribute(name.source(), name.name(), conflicted.field(), conflicted.unresolvedMessage());
-        }
         String path = name.name().substring(map.name().length() + 1);
+        UnsupportedAttribute conflicted = conflicted(map, path);
+        if (conflicted != null) {
+            return conflicted.withLocation(name.source());
+        }
         // The map was picked because its type has this child
         DataType childType = MapLike.of(map.dataType()).childType(path);
         return new ChildRead(name.source(), map, path, childType);
@@ -88,8 +86,7 @@ public final class ChildReads {
                 if (column.synthetic() || column.name().equals(prefix) == false) {
                     continue;
                 }
-                Collection<String> conflicting = conflictingTypes(column);
-                if (hasChild(column.dataType(), path) || conflicting.stream().anyMatch(t -> hasChild(DataType.fromTypeName(t), path))) {
+                if (hasChild(column.dataType(), path) || conflicted(column, path) != null) {
                     return column;
                 }
             }
@@ -102,15 +99,20 @@ public final class ChildReads {
     }
 
     /**
-     * The names of the types that the indices map {@code column} as when they do not agree, else none.
+     * {@code column} as the unsupported column that it is while its types conflict, if one of them is map-like and has the child
+     * {@code path}. Else {@code null}.
      */
-    private static Collection<String> conflictingTypes(Attribute column) {
-        Collection<String> types = List.of();
-        if (column instanceof UnsupportedAttribute unsupported) {
-            types = unsupported.originalTypes();
-        } else if (column instanceof FieldAttribute field && field.field() instanceof TypeConflictedField conflicted) {
-            types = conflicted.getTypesToIndices().keySet();
+    @Nullable
+    private static UnsupportedAttribute conflicted(Attribute column, String path) {
+        // A field that is only unmapped in some indices has the type of the others, and is not flagged
+        if (column.dataType() == DataType.UNSUPPORTED
+            && column instanceof FieldAttribute field
+            && field.flagTypeConflicts() instanceof UnsupportedAttribute unsupported) {
+            List<String> types = unsupported.originalTypes();
+            if (types.size() > 1 && types.stream().anyMatch(type -> hasChild(DataType.fromTypeName(type), path))) {
+                return unsupported;
+            }
         }
-        return types.size() > 1 ? types : List.of();
+        return null;
     }
 }

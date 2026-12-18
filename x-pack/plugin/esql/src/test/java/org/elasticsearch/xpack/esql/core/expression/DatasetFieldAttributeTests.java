@@ -10,6 +10,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 
 import java.util.List;
 import java.util.Map;
@@ -17,7 +18,7 @@ import java.util.Map;
 import static org.hamcrest.Matchers.equalTo;
 
 public class DatasetFieldAttributeTests extends ESTestCase {
-    private static final DatasetField ID = DatasetField.value("id", DataType.LONG, false);
+    private static final ValueDatasetField ID = DatasetField.value("id", DataType.LONG, false);
     private static final DatasetField ANSWERS = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
     private static final DatasetField TAGS = DatasetField.map(
         "tags",
@@ -30,13 +31,17 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         return new ReferenceAttribute(Source.EMPTY, null, attr.name(), attr.dataType(), attr.nullable(), attr.id(), attr.synthetic());
     }
 
-    /** The class is picked from the field: a list or a map is the nested attribute, and anything else the value column. */
+    /**
+     * The class is picked from the field: a value is the value attribute and a list or a map the nested one. A struct is never
+     * a column of a source, and is a plain reference.
+     */
     public void testColumnPicksTheClassFromTheField() {
         DatasetField odd = DatasetField.value("odd", DataType.UNSUPPORTED, true);
-        DatasetField struct = DatasetField.struct("s", true, Map.of("id", ID));
-        for (DatasetField field : List.of(ID, odd, struct)) {
-            assertThat(field.name(), DatasetFieldAttribute.column(Source.EMPTY, field).getClass(), equalTo(DatasetFieldAttribute.class));
+        for (DatasetField field : List.of(ID, odd)) {
+            assertThat(field.name(), DatasetFieldAttribute.column(Source.EMPTY, field).getClass(), equalTo(DatasetValueAttribute.class));
         }
+        DatasetField struct = DatasetField.struct("s", true, Map.of("id", ID));
+        assertThat(DatasetFieldAttribute.column(Source.EMPTY, struct).getClass(), equalTo(ReferenceAttribute.class));
         for (DatasetField field : List.of(ANSWERS, TAGS)) {
             assertThat(field.name(), DatasetFieldAttribute.column(Source.EMPTY, field).getClass(), equalTo(DatasetNestedAttribute.class));
         }
@@ -46,7 +51,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
     public void testColumnCarriesItsFieldAndPath() {
         Source source = new Source(1, 5, "id");
         for (DatasetField field : List.of(ID, ANSWERS, TAGS, DatasetField.value("name", DataType.KEYWORD, true))) {
-            DatasetFieldAttribute column = DatasetFieldAttribute.column(source, field);
+            DatasetFieldAttribute column = (DatasetFieldAttribute) DatasetFieldAttribute.column(source, field);
             assertSame(field, column.field());
             assertThat(column.fieldPath(), equalTo(field.name()));
             assertThat(column.name(), equalTo(field.name()));
@@ -72,7 +77,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
      * field through it.
      */
     public void testAliasOfAValueColumnIsAPlainReference() {
-        DatasetFieldAttribute id = DatasetFieldAttribute.column(Source.EMPTY, ID);
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID);
         assertNull(NestedAttribute.of(id));
         Alias alias = new Alias(Source.EMPTY, "x", id);
         Attribute renamed = alias.toAttribute();
@@ -90,7 +95,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
      * field: the result is still the column, so it keeps the class, the field and where the field is.
      */
     public void testCloneHelpersKeepTheFieldAndPath() {
-        DatasetFieldAttribute id = DatasetFieldAttribute.column(Source.EMPTY, ID);
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID);
         for (Expression clone : List.<Expression>of(
             id.withName("renamed"),
             id.withId(new NameId()),
@@ -99,7 +104,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
             id.withLocation(new Source(1, 1, "id")),
             id.canonical()
         )) {
-            assertThat(clone.getClass(), equalTo(DatasetFieldAttribute.class));
+            assertThat(clone.getClass(), equalTo(DatasetValueAttribute.class));
             assertSame(ID, ((DatasetFieldAttribute) clone).field());
             assertThat(((DatasetFieldAttribute) clone).fieldPath(), equalTo("id"));
         }
@@ -108,13 +113,13 @@ public class DatasetFieldAttributeTests extends ESTestCase {
     }
 
     public void testEqualsComparesFieldAndPath() {
-        DatasetFieldAttribute id = DatasetFieldAttribute.column(Source.EMPTY, ID);
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID);
         Attribute same = id.withId(id.id());
         assertEquals(id, same);
         assertEquals(id.hashCode(), same.hashCode());
 
         // a field that differs only in what the attribute does not otherwise hold: its own name
-        DatasetFieldAttribute otherField = new DatasetFieldAttribute(
+        DatasetValueAttribute otherField = new DatasetValueAttribute(
             Source.EMPTY,
             null,
             "id",
@@ -128,7 +133,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertNotEquals(id.ignoreId(), otherField.ignoreId());
         assertTrue(id.semanticEquals(otherField));
 
-        DatasetFieldAttribute otherPath = new DatasetFieldAttribute(
+        DatasetValueAttribute otherPath = new DatasetValueAttribute(
             Source.EMPTY,
             null,
             "id",
@@ -145,7 +150,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
 
     /** A column is not equal to the plain reference it is written as, and is the same column by id. */
     public void testNotEqualToItsPlainReference() {
-        DatasetFieldAttribute id = DatasetFieldAttribute.column(Source.EMPTY, ID);
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID);
         assertNotEquals(id, reference(id));
         assertNotEquals(reference(id), id);
         assertTrue(id.semanticEquals(reference(id)));
@@ -153,27 +158,10 @@ public class DatasetFieldAttributeTests extends ESTestCase {
         assertEquals(id.semanticHash(), reference(id).semanticHash());
     }
 
-    /** A list as a value column and as the nested attribute are different classes, so they are not equal either. */
-    public void testNotEqualToTheNestedAttributeOfTheSameField() {
-        DatasetNestedAttribute nested = (DatasetNestedAttribute) DatasetFieldAttribute.column(Source.EMPTY, ANSWERS);
-        DatasetFieldAttribute plain = new DatasetFieldAttribute(
-            Source.EMPTY,
-            null,
-            "answers",
-            ANSWERS,
-            "answers",
-            Nullability.TRUE,
-            nested.id(),
-            false
-        );
-        assertNotEquals(nested, plain);
-        assertNotEquals(plain, nested);
-    }
-
     public void testWithDataTypeIsRefused() {
-        DatasetFieldAttribute id = DatasetFieldAttribute.column(Source.EMPTY, ID);
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID);
         Exception e = expectThrows(UnsupportedOperationException.class, () -> id.withDataType(DataType.KEYWORD));
-        assertThat(e.getMessage(), equalTo("DatasetFieldAttribute obtains its type from the contained DatasetField."));
+        assertThat(e.getMessage(), equalTo("DatasetValueAttribute obtains its type from the contained DatasetField."));
         expectThrows(UnsupportedOperationException.class, () -> id.withDataType(DataType.LONG));
     }
 
@@ -184,7 +172,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
     public void testMergeOutputOfAValueColumnIsAPlainReference() {
         NameId existingId = new NameId();
         Attribute existing = new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, existingId, false);
-        DatasetFieldAttribute id = (DatasetFieldAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID).withQualifier("q");
+        DatasetValueAttribute id = (DatasetValueAttribute) DatasetFieldAttribute.column(Source.EMPTY, ID).withQualifier("q");
         for (boolean keepNestedFields : new boolean[] { true, false }) {
             Attribute merged = Expressions.toReferenceAttributesPreservingIds(List.of(id), List.of(existing), keepNestedFields).getFirst();
             assertThat(
@@ -196,7 +184,7 @@ public class DatasetFieldAttributeTests extends ESTestCase {
             assertNotEquals(id.id(), fresh.id());
         }
         // a list or a map is kept or not as the merge says
-        DatasetFieldAttribute answers = DatasetFieldAttribute.column(Source.EMPTY, ANSWERS);
+        ReferenceAttribute answers = DatasetFieldAttribute.column(Source.EMPTY, ANSWERS);
         Attribute kept = Expressions.toReferenceAttributesPreservingIds(List.of(answers), List.of(), true).getFirst();
         assertSame(ANSWERS, ((DatasetNestedAttribute) kept).field());
         Attribute dropped = Expressions.toReferenceAttributesPreservingIds(List.of(answers), List.of(), false).getFirst();

@@ -57,6 +57,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.elasticsearch.xpack.esql.enrich.MatchConfig;
 import org.elasticsearch.xpack.esql.expression.AnyParam;
 import org.elasticsearch.xpack.esql.expression.Order;
@@ -689,6 +690,9 @@ public class EsqlNodeSubclassTests<T extends B, B extends Node<B>> extends NodeS
                     new EsField(randomAlphaOfLength(5), DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
                 )
             );
+        }
+        if (argClass == ValueDatasetField.class) {
+            return DatasetField.value(randomAlphaOfLength(5), randomFrom(DataType.types()), randomBoolean());
         }
         if (argClass == DatasetField.class || argClass == NestedDatasetField.class) {
             return DatasetField.list(randomAlphaOfLength(5), randomBoolean(), DatasetField.value("e", randomFrom(DataType.types()), true));

@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetValueAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
@@ -143,8 +144,8 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
     /** A dataset's value column is written the same way: the bytes are those of the plain reference, on any version. */
     public void testDatasetFieldAttributeIsWrittenAsReferenceAttribute() throws IOException {
         DatasetField field = DatasetField.value("id", DataType.LONG, false);
-        DatasetFieldAttribute column = DatasetFieldAttribute.column(Source.EMPTY, field);
-        assertEquals(DatasetFieldAttribute.class, column.getClass());
+        ReferenceAttribute column = DatasetFieldAttribute.column(Source.EMPTY, field);
+        assertEquals(DatasetValueAttribute.class, column.getClass());
         ReferenceAttribute reference = new ReferenceAttribute(
             Source.EMPTY,
             null,

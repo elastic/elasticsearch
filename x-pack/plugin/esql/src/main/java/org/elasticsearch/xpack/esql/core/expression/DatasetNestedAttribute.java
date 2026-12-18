@@ -43,7 +43,7 @@ public final class DatasetNestedAttribute extends DatasetFieldAttribute implemen
         @Nullable NameId id,
         boolean synthetic
     ) {
-        super(source, qualifier, name, field, fieldPath, nullability, id, synthetic);
+        super(source, qualifier, name, field.dataType(), fieldPath, nullability, id, synthetic);
         this.field = field;
     }
 

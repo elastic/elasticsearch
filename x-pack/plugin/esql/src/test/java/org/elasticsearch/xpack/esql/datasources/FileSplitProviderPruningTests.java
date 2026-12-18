@@ -18,7 +18,7 @@ import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetFieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetValueAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -387,7 +387,7 @@ public class FileSplitProviderPruningTests extends ESTestCase {
         Expression eq2024 = new Equals(SRC, year, new Literal(SRC, 2024, DataType.INTEGER));
 
         // Real analyzed external sources emit a dataset column via Analyzer.datasetFieldAsAttribute, which carries its field.
-        assertEquals(DatasetFieldAttribute.class, year.getClass());
+        assertEquals(DatasetValueAttribute.class, year.getClass());
         assertEquals(List.of(p2024, defaultPath), discoverPaths(provider, yearFiles, List.of(year, v), SAFE_SKIP_ROW, List.of(eq2024)));
 
         // Rebound ReferenceAttribute (same NameId/type/name, different nullability) -> rebound and pruned. The output is the

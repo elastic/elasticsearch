@@ -20,7 +20,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
-import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
@@ -44,6 +43,9 @@ import java.util.Set;
  * <p>
  * The children a collection column carries are read only while the plan is analyzed. This is the last rule that reads them, so it
  * leaves the plan without them, as it is written to other nodes.
+ * <p>
+ * An index's nested parent and a dataset's list of structs are such columns. A dataset's other lists and its maps have the unsupported
+ * type, and stay in the result as unsupported columns.
  * <p>
  * This is transitional: once the column holds the nested objects of its row as its value, it is read and returned like any other
  * column, and only the stripping of the children is left. Which collections it covers is decided by their type, see
@@ -220,7 +222,7 @@ public final class CollectionColumnBoundary extends Rule<LogicalPlan, LogicalPla
     }
 
     private static void checkNoCollectionRead(LogicalPlan plan, Map<NameId, String> paths, Set<NameId> collections, Set<String> expanded) {
-        if (plan instanceof EsRelation || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
+        if (plan instanceof LeafPlan || plan instanceof MergePlan || plan instanceof Project || plan instanceof AbstractNestedExpand) {
             return;
         }
         if (plan instanceof Eval eval) {

@@ -311,6 +311,42 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
     }
 
     /**
+     * A list of structs that a query plans with as a nested column reads back as a nested reference, while the schema slot keeps
+     * the type the source gives it, which is what a reader reads.
+     */
+    public void testNestedListColumnReadsBackNestedWithItsSourceTypeInTheSchema() throws IOException {
+        DatasetField items = DatasetField.list(
+            "items",
+            true,
+            DatasetField.struct("e", true, Map.of("v", datasetColumn("v", DataType.LONG, true)))
+        );
+        List<DatasetField> schema = List.of(datasetColumn("id", DataType.LONG, false), items);
+        List<Attribute> output = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema, true);
+        assertThat(output.get(1).dataType(), equalTo(DataType.NESTED));
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(schema, "parquet", "s3://b/x.parquet", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            Source.EMPTY,
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        );
+
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+
+        assertThat(
+            roundTripped.output().get(1),
+            equalTo(new ReferenceAttribute(Source.EMPTY, null, "items", DataType.NESTED, Nullability.TRUE, output.get(1).id(), false))
+        );
+        assertThat(
+            roundTripped.metadata().schema(),
+            equalTo(List.of(datasetColumn("id", DataType.LONG, false), datasetColumn("items", DataType.UNSUPPORTED, true)))
+        );
+        assertThat(ExternalSchema.fieldsOf(roundTripped.output()), equalTo(roundTripped.metadata().schema()));
+    }
+
+    /**
      * {@code METADATA _file.path} puts a metadata attribute in {@code output} under the name of a real schema column. The
      * schema slot must still carry the physical column, not the metadata attribute standing in its place: the read-back
      * schema cannot tell the two apart, but a reader keeping the slot as attributes drops virtual ones.

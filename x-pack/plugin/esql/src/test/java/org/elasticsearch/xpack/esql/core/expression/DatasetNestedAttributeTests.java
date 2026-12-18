@@ -193,6 +193,83 @@ public class DatasetNestedAttributeTests extends ESTestCase {
         expectThrows(UnsupportedOperationException.class, () -> renamed.childFields().clear());
     }
 
+    public void testAListOfStructsIsANestedColumnWhereEveryNodeKnowsTheType() {
+        DatasetField items = listOfStructs("items");
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, items, true).dataType(), equalTo(DataType.NESTED));
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, items, false).dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, items).dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(items.dataType(), equalTo(DataType.UNSUPPORTED));
+    }
+
+    public void testOnlyAListOfStructsIsANestedColumn() {
+        DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        for (DatasetField field : List.of(
+            ANSWERS,
+            DatasetField.map("tags", true, key, value),
+            DatasetField.list("ll", true, ANSWERS.withName("e")),
+            DatasetField.list("lm", true, DatasetField.map("e", true, key, value))
+        )) {
+            assertThat(field.name(), DatasetNestedAttribute.column(Source.EMPTY, field, true).dataType(), equalTo(DataType.UNSUPPORTED));
+        }
+        assertThat(DatasetNestedAttribute.column(Source.EMPTY, value, true).dataType(), equalTo(DataType.LONG));
+    }
+
+    /** A list of structs below an element keeps the type of its field, as it is no column of the dataset itself. */
+    public void testAListOfStructsBelowTheElementKeepsTheTypeOfItsField() {
+        DatasetField parts = listOfStructs("parts");
+        DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("parts", parts)));
+        DatasetNestedAttribute column = (DatasetNestedAttribute) DatasetNestedAttribute.column(Source.EMPTY, items, true);
+        Attribute child = column.children(Source.EMPTY).get("parts");
+        assertThat(child.dataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(child.dataType(), equalTo(MapLike.childTypesOf(column).childType("parts")));
+    }
+
+    public void testCopiesKeepTheNestedType() {
+        DatasetField items = listOfStructs("items");
+        DatasetNestedAttribute column = (DatasetNestedAttribute) DatasetNestedAttribute.column(Source.EMPTY, items, true);
+        DatasetNestedAttribute alias = (DatasetNestedAttribute) new Alias(Source.EMPTY, "a", column).toAttribute();
+        assertThat(alias.dataType(), equalTo(DataType.NESTED));
+        assertSame(items, alias.field());
+        assertThat(column.withName("renamed").dataType(), equalTo(DataType.NESTED));
+        assertThat(column.withId(new NameId()).dataType(), equalTo(DataType.NESTED));
+        assertThat(column.asReference(Source.EMPTY, "r", Nullability.TRUE, null, false).dataType(), equalTo(DataType.NESTED));
+        assertNotEquals(column, DatasetNestedAttribute.column(Source.EMPTY, items, false).withId(column.id()));
+    }
+
+    public void testOnlyAListOfStructsTakesTheNestedType() {
+        DatasetNestedAttribute values = new DatasetNestedAttribute(
+            Source.EMPTY,
+            null,
+            "a",
+            ANSWERS,
+            "a",
+            true,
+            Nullability.TRUE,
+            null,
+            false
+        );
+        assertThat(values.dataType(), equalTo(DataType.UNSUPPORTED));
+        DatasetField items = listOfStructs("items");
+        DatasetNestedAttribute structs = new DatasetNestedAttribute(
+            Source.EMPTY,
+            null,
+            "i",
+            items,
+            "i",
+            true,
+            Nullability.TRUE,
+            null,
+            false
+        );
+        assertThat(structs.dataType(), equalTo(DataType.NESTED));
+    }
+
+    private static DatasetField listOfStructs(String name) {
+        DatasetField value = DatasetField.value("v", DataType.LONG, true);
+        return DatasetField.list(name, true, DatasetField.struct("e", true, Map.of("v", value)));
+    }
+
     /** Only a list whose element is a struct can be expanded, and only it has children. */
     public void testIsExpandable() {
         DatasetField key = DatasetField.value("k", DataType.KEYWORD, false);

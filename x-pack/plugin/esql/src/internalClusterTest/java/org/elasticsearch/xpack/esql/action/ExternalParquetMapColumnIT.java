@@ -96,30 +96,35 @@ public class ExternalParquetMapColumnIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A list of structs and a map are columns of type {@code unsupported} that read as null, whatever passes them through.
+     * A map is a column of type {@code unsupported} that reads as null, whatever passes it through. A list of structs is a nested
+     * column, as an index's nested parent is: the result leaves it out, and nothing reads it as a value.
      */
-    public void testListAndMapColumnsReadAsNull() throws Exception {
+    public void testListAndMapColumnsInTheResult() throws Exception {
         registerDataset("lists", StoragePath.fileUri(writeListOfStructsParquetFile()), Map.of());
 
         assertColumnsAndRows(
             "FROM lists | SORT id",
-            List.of("id:LONG", "answers:UNSUPPORTED", "m:UNSUPPORTED"),
-            List.of(Arrays.asList(0L, null, null), Arrays.asList(1L, null, null))
+            List.of("id:LONG", "m:UNSUPPORTED"),
+            List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
         );
         assertColumnsAndRows(
-            "FROM lists | WHERE id > 0 | SORT id | LIMIT 5 | KEEP answers",
-            List.of("answers:UNSUPPORTED"),
+            "FROM lists | WHERE id > 0 | SORT id | LIMIT 5 | KEEP m, answers",
+            List.of("m:UNSUPPORTED"),
             List.of(Collections.singletonList(null))
         );
         assertColumnsAndRows(
-            "FROM lists | RENAME answers AS a | SORT id | KEEP a, id",
-            List.of("a:UNSUPPORTED", "id:LONG"),
+            "FROM lists | RENAME answers AS a, m AS n | SORT id | KEEP a, n, id",
+            List.of("n:UNSUPPORTED", "id:LONG"),
             List.of(Arrays.asList(null, 0L), Arrays.asList(null, 1L))
         );
         assertColumnsAndRows(
-            "FROM lists | MV_EXPAND answers | SORT id | KEEP id, answers",
-            List.of("id:LONG", "answers:UNSUPPORTED"),
+            "FROM lists | MV_EXPAND m | SORT id | KEEP id, m",
+            List.of("id:LONG", "m:UNSUPPORTED"),
             List.of(Arrays.asList(0L, null), Arrays.asList(1L, null))
+        );
+        assertRefused(
+            "FROM lists | MV_EXPAND answers | SORT id | KEEP id, answers",
+            "[answers] is a nested collection [answers]; read it with NESTED_EXPAND or NESTED_ANY"
         );
     }
 

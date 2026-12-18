@@ -231,6 +231,7 @@ import org.elasticsearch.plugins.internal.RestExtension;
 import org.elasticsearch.plugins.internal.RestoreProjectCustomUpdater;
 import org.elasticsearch.plugins.internal.SettingsExtension;
 import org.elasticsearch.plugins.internal.ShardGenerationSizeListener;
+import org.elasticsearch.plugins.internal.ThreadContextHeadersProvider;
 import org.elasticsearch.readiness.ReadinessService;
 import org.elasticsearch.repositories.LocalPrimarySnapshotShardContextFactory;
 import org.elasticsearch.repositories.RepositoriesModule;
@@ -345,7 +346,7 @@ class NodeConstruction {
 
             Settings settings = constructor.createEnvironment(initialEnvironment, serviceProvider, pluginsLoader);
             constructor.loadLoggingDataProviders();
-            var threadContext = new ThreadContext(settings);
+            var threadContext = new ThreadContext(settings, constructor.loadLocalThreadContextHeadersToPreserve());
             TelemetryProvider telemetryProvider = constructor.createTelemetryProvider(threadContext);
             ThreadPool threadPool = constructor.createThreadPool(threadContext, settings, telemetryProvider.getMeterRegistry());
 
@@ -556,6 +557,13 @@ class NodeConstruction {
 
     private void loadLoggingDataProviders() {
         DynamicContextDataProvider.setDataProviders(pluginsService.loadServiceProviders(LoggingDataProvider.class));
+    }
+
+    private Set<String> loadLocalThreadContextHeadersToPreserve() {
+        return pluginsService.loadServiceProviders(ThreadContextHeadersProvider.class)
+            .stream()
+            .flatMap(provider -> provider.localHeadersToPreserve().stream())
+            .collect(Collectors.toUnmodifiableSet());
     }
 
     private TelemetryProvider createTelemetryProvider(ThreadContext threadContext) {

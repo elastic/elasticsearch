@@ -40,6 +40,7 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 /**
@@ -60,8 +61,8 @@ public class ScopeTests extends ESTestCase {
         assertThat(scope.columns(), hasItem(redefined.toAttribute()));
         assertThat(scope.columns(), not(hasItem(x)));
         assertThat(scope.defined(), contains(redefined.toAttribute()));
-        assertThat(scope.answers("x"), equalTo(true));
-        assertThat(scope.answers("z"), equalTo(false));
+        assertThat(scope.meaning(unresolved("x"), false), not(instanceOf(Scope.Nothing.class)));
+        assertThat(scope.meaning(unresolved("z"), false), instanceOf(Scope.Nothing.class));
     }
 
     public void testADefinitionThatIsNotResolvedIsPendingAndHidesNothing() {
@@ -70,14 +71,14 @@ public class ScopeTests extends ESTestCase {
         scope.define(alias("a", unresolved("missing")));
         scope.define(alias("x", unresolved("missing")));
 
-        assertThat(scope.isPending("a"), equalTo(true));
-        assertThat(scope.isPending("x"), equalTo(true));
-        assertThat(scope.answers("a"), equalTo(true));
+        assertThat(scope.meaning(unresolved("a"), false), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("x"), false), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("a"), false), not(instanceOf(Scope.Nothing.class)));
         assertThat(scope.columns(), contains(x));
         assertThat(scope.defined(), empty());
 
         scope.define(alias("a", one()));
-        assertThat(scope.isPending("a"), equalTo(false));
+        assertThat(scope.meaning(unresolved("a"), false), instanceOf(Scope.Column.class));
         assertThat(Expressions.names(scope.columns()), contains("x", "a"));
     }
 
@@ -89,24 +90,73 @@ public class ScopeTests extends ESTestCase {
         Alias notOfAKeyword = alias("a", new Not(Source.EMPTY, column("x", DataType.KEYWORD)));
         assertThat(notOfAKeyword.resolved(), equalTo(false));
         scope.define(notOfAKeyword);
-        assertThat(scope.isPending("a"), equalTo(true));
-        assertThat(scope.answers("a"), equalTo(true));
+        assertThat(scope.meaning(unresolved("a"), false), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("a"), false), not(instanceOf(Scope.Nothing.class)));
     }
 
-    public void testANameUnderAMapOrUnderAPendingNameMayBeAChild() {
-        Scope scope = Scope.of(List.of(column("map", DataType.FLATTENED), column("keyword", DataType.KEYWORD)));
-        assertThat(scope.mayBeChild(unresolved("map.key")), equalTo(true));
-        assertThat(scope.mayBeChild(unresolved("keyword.key")), equalTo(false));
-        assertThat(scope.mayBeChild(unresolved("pending.key")), equalTo(false));
+    /**
+     * The order in which a name is answered: what the command defines under it, the column of that name, the child of the most
+     * specific map, and else nothing.
+     */
+    public void testTheMeaningOfAName() {
+        Attribute map = column("map", DataType.FLATTENED);
+        Attribute key = column("map.key", DataType.KEYWORD);
+        Scope scope = Scope.of(List.of(map, key, column("keyword", DataType.KEYWORD)));
+
+        assertThat(scope.meaning(unresolved("map"), true), equalTo(new Scope.Column(map)));
+        assertThat(scope.meaning(unresolved("map.key"), true), equalTo(new Scope.Column(key)));
+        assertThat(scope.meaning(unresolved("map.other"), true), equalTo(new Scope.Child(map, "other")));
+        assertThat(scope.meaning(unresolved("map.key.sub"), true), equalTo(new Scope.Child(map, "key.sub")));
+        assertThat(scope.meaning(unresolved("keyword.key"), true), instanceOf(Scope.Nothing.class));
+        assertThat(scope.meaning(unresolved("missing"), true), instanceOf(Scope.Nothing.class));
+        // Without the setting no name is a child
+        assertThat(scope.meaning(unresolved("map.other"), false), instanceOf(Scope.Nothing.class));
+    }
+
+    public void testTheMostSpecificMapAnswers() {
+        Attribute outer = column("a", DataType.FLATTENED);
+        Attribute inner = column("a.b", DataType.FLATTENED);
+        Scope scope = Scope.of(List.of(outer, inner));
+        assertThat(scope.meaning(unresolved("a.b.c"), true), equalTo(new Scope.Child(inner, "c")));
+        assertThat(scope.meaning(unresolved("a.x"), true), equalTo(new Scope.Child(outer, "x")));
+    }
+
+    /**
+     * What is under a name that is not resolved yet is only known once it is resolved. Until then the name is in the place of the
+     * column that it will hide.
+     */
+    public void testANameUnderAPendingNameIsPending() {
+        Attribute map = column("map", DataType.FLATTENED);
+        Scope scope = Scope.of(List.of(map, column("keyword", DataType.KEYWORD)));
+        assertThat(scope.meaning(unresolved("pending.key"), true), instanceOf(Scope.Nothing.class));
 
         scope.define(alias("pending", unresolved("missing")));
         scope.define(alias("keyword", unresolved("missing")));
-        assertThat(scope.mayBeChild(unresolved("pending.key")), equalTo(true));
-        // What the pending name will be is not known, so it is in the place of the column that it will hide
-        assertThat(scope.mayBeChild(unresolved("keyword.key")), equalTo(true));
+        scope.define(alias("map", unresolved("missing")));
+        scope.define(alias("map.exact", unresolved("missing")));
+        assertThat(scope.meaning(unresolved("pending.key"), true), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("keyword.key"), true), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("map.key"), true), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("map.exact"), true), instanceOf(Scope.Pending.class));
+        assertThat(scope.meaning(unresolved("pending.key"), false), instanceOf(Scope.Nothing.class));
 
         scope.define(alias("pending", one()));
-        assertThat(scope.mayBeChild(unresolved("pending.key")), equalTo(false));
+        assertThat(scope.meaning(unresolved("pending.key"), true), instanceOf(Scope.Nothing.class));
+    }
+
+    /**
+     * The scope of one branch of a union, a view or a FORK is its output. It says what the name of a column of another branch
+     * means in this one: its own column of that name, the child of its map, or nothing.
+     */
+    public void testWhatTheColumnOfASiblingBranchMeansInABranch() {
+        UnresolvedAttribute ofTheSibling = unresolved("attrs.host");
+        Attribute map = column("attrs", DataType.FLATTENED);
+        Attribute host = column("attrs.host", DataType.KEYWORD);
+
+        assertThat(Scope.of(input(column("id"), map).output()).meaning(ofTheSibling, true), equalTo(new Scope.Child(map, "host")));
+        assertThat(Scope.of(input(column("id"), map, host).output()).meaning(ofTheSibling, true), equalTo(new Scope.Column(host)));
+        assertThat(Scope.of(input(column("id")).output()).meaning(ofTheSibling, true), instanceOf(Scope.Nothing.class));
+        assertThat(Scope.of(input(column("id"), map).output()).meaning(ofTheSibling, false), instanceOf(Scope.Nothing.class));
     }
 
     public void testAggregatesSeeTheGroupingsBeforeTheInput() {
@@ -116,19 +166,19 @@ public class ScopeTests extends ESTestCase {
         assertThat(resolved.defined(), contains(grouping.toAttribute()));
         assertThat(resolved.columns(), hasItem(grouping.toAttribute()));
         assertThat(resolved.columns(), not(hasItem(input.get(0))));
-        assertThat(resolved.isPending("g"), equalTo(false));
+        assertThat(resolved.meaning(unresolved("g"), false), instanceOf(Scope.Column.class));
 
         // A grouping that is not resolved yet hides the column of its name, so that no aggregate binds to the column
         Scope pending = Scope.ofAggregates(List.of(alias("g", unresolved("missing"))), input);
         assertThat(pending.defined(), empty());
         assertThat(Expressions.names(pending.columns()), contains("x"));
-        assertThat(pending.isPending("g"), equalTo(true));
-        assertThat(pending.answers("g"), equalTo(true));
+        assertThat(pending.meaning(unresolved("g"), false), instanceOf(Scope.Pending.class));
+        assertThat(pending.meaning(unresolved("g"), false), not(instanceOf(Scope.Nothing.class)));
 
         // The last grouping of a name is what the name means
         Scope last = Scope.ofAggregates(List.of(grouping, alias("g", unresolved("missing"))), input);
         assertThat(last.defined(), empty());
-        assertThat(last.isPending("g"), equalTo(true));
+        assertThat(last.meaning(unresolved("g"), false), instanceOf(Scope.Pending.class));
     }
 
     public void testAFieldOfAnEvalSeesTheInputAndTheFieldsBeforeIt() {
@@ -227,7 +277,7 @@ public class ScopeTests extends ESTestCase {
     private static List<String> walk(LogicalPlan plan) {
         List<String> names = new ArrayList<>();
         Scope.forEachName(plan, (name, scopes) -> {
-            boolean answered = scopes.stream().anyMatch(scope -> scope.answers(name.name()));
+            boolean answered = scopes.stream().anyMatch(scope -> scope.meaning(name, false) instanceof Scope.Nothing == false);
             names.add(name.name() + (answered ? ": answered" : ": unknown"));
         });
         return names;
@@ -237,7 +287,7 @@ public class ScopeTests extends ESTestCase {
     private static List<String> children(LogicalPlan plan) {
         List<String> names = new ArrayList<>();
         Scope.forEachName(plan, (name, scopes) -> {
-            boolean child = scopes.stream().anyMatch(scope -> scope.mayBeChild(name));
+            boolean child = scopes.stream().anyMatch(scope -> scope.meaning(name, true) instanceof Scope.Child);
             names.add(name.name() + (child ? ": child" : ": no child"));
         });
         return names;

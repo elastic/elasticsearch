@@ -2084,11 +2084,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
          * the column left it.
          */
         private static Expression orChildRead(Attribute unresolved, UnresolvedAttribute ua, List<Attribute> scope, boolean children) {
-            if (children && unresolved instanceof UnresolvedAttribute) {
-                Expression read = ChildReads.read(ua, scope);
-                if (read != null) {
-                    return read;
-                }
+            return children && unresolved instanceof UnresolvedAttribute ? orChildRead(unresolved, ua, Scope.of(scope), true) : unresolved;
+        }
+
+        private static Expression orChildRead(Attribute unresolved, UnresolvedAttribute ua, Scope scope, boolean children) {
+            if (children && unresolved instanceof UnresolvedAttribute && scope.meaning(ua, true) instanceof Scope.Child child) {
+                return ChildReads.read(ua, child);
             }
             return unresolved;
         }
@@ -2493,12 +2494,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             Expression maybeResolved = ua instanceof UnresolvedTimestamp
                                 ? maybeResolveAttribute(ua, childrenOutput)
                                 // A name that is the name of a grouping means that grouping, also while the grouping is not resolved
-                                : orChildRead(
-                                    maybeResolveAttribute(ua, resolvedList),
-                                    ua,
-                                    resolvedList,
-                                    children && scope.isPending(ua.name()) == false
-                                );
+                                : orChildRead(maybeResolveAttribute(ua, resolvedList), ua, scope, children);
                             // An item in aggregations can reference to groupings explicitly, if groupings are not resolved yet and
                             // maybeResolved is not resolved, return the original UnresolvedAttribute, so that it has another chance
                             // to get resolved in the next iteration.
@@ -3733,10 +3729,14 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             boolean changed = false;
             for (Alias field : fields) {
                 Alias result = (Alias) field.transformUp(UnresolvedAttribute.class, ua -> {
-                    Expression resolved = orChildRead(resolveAttribute(ua, scope.columns()), ua, scope.columns(), children);
+                    Expression resolved = orChildRead(resolveAttribute(ua, scope.columns()), ua, scope, children);
                     // If the unresolved attribute references another EVAL field, give it another opportunity to resolve
                     // in the next pass (after implicit casting has run). If we set customMessage() it won't try to resolve again
-                    if (resolved instanceof UnresolvedAttribute u && u.customMessage() && evalFieldNames.contains(ua.name())) {
+                    // The same goes for a name under an earlier field that is not resolved yet: what is under such a name is only
+                    // known once it is resolved, and until then it hides the input column of its name.
+                    if (resolved instanceof UnresolvedAttribute u
+                        && u.customMessage()
+                        && (evalFieldNames.contains(ua.name()) || children && scope.meaning(ua, true) instanceof Scope.Pending)) {
                         return ua;
                     }
                     return resolved;

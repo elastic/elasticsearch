@@ -102,7 +102,9 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
- * A name that a map-like column answers is the child of that column and never an unmapped field, see {@link #isChild}.
+ * A name that a map-like column answers is the child of that column and never an unmapped field, see {@link Scope#meaning}. This
+ * does not depend on whether ResolveRefs has been at the command yet, nor on whether the command takes a child where the name is:
+ * where it does not, the name stays an unknown column.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
  * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
@@ -264,20 +266,6 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Whether {@code name} is the child of a map-like column, see {@link ChildReads}, in one of the scopes that its command resolves
-     * it in. A child comes before an unmapped field. This does not depend on whether ResolveRefs has been at the command yet, nor
-     * on whether the command takes a child where the name is: where it does not, the name stays an unknown column.
-     */
-    private static boolean isChild(UnresolvedAttribute name, List<Scope> scopes) {
-        for (Scope scope : scopes) {
-            if (scope.mayBeChild(name)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * Passes on only fills of names that something other than a {@code DROP} references: a field the query drops is not in its
      * result, so whether the view would have loaded it does not matter.
      */
@@ -289,7 +277,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                 Set<String> names = new HashSet<>();
                 ViewUtils.forEachOutsideViews(plan, node -> {
                     if ((node instanceof ResolvingProject rp && rp.kind() == ResolvingProject.Kind.DROP) == false) {
-                        collectLoadCandidates(node, (ua, scopes) -> names.add(ua.name()));
+                        collectLoadCandidates(node, false, ua -> names.add(ua.name()));
                     }
                 });
                 observed.set(names);
@@ -634,12 +622,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * @return all the {@link UnresolvedAttribute}s in the given node / {@code plan}, grouped by name (preserving insertion order), but
      * excluding the {@link UnresolvedPattern} and {@link UnresolvedTimestamp} subtypes, and those inside view bodies: a reference
      * written in a view body fails resolution exactly as it would without the setting, which does not reach through the view boundary.
-     * With {@code children}, those that are the child of a map-like column are excluded too, see {@link #isChild}.
+     * With {@code children}, those that are the child of a map-like column are excluded too.
      */
     private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan, boolean children) {
         LinkedHashMap<String, List<UnresolvedAttribute>> unresolved = new LinkedHashMap<>();
-        BiConsumer<UnresolvedAttribute, List<Scope>> sink = (ua, scopes) -> {
-            if (leaveUnresolved(ua) == false && (children && isChild(ua, scopes)) == false) {
+        Consumer<UnresolvedAttribute> sink = ua -> {
+            if (leaveUnresolved(ua) == false) {
                 unresolved.computeIfAbsent(ua.name(), k -> new ArrayList<>()).add(ua);
             }
         };
@@ -647,24 +635,35 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // The expressions of the PromqlCommand itself are not relevant here.
             // The promqlPlan is a separate tree and its children may contain UnresolvedAttribute expressions
             List<Scope> inputs = Scope.ofInputs(promqlCommand);
-            promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> sink.accept(ua, inputs));
+            promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> {
+                if (isChild(ua, inputs, children) == false) {
+                    sink.accept(ua);
+                }
+            });
         } else {
-            ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, sink));
+            ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, children, sink));
         }
         return unresolved;
     }
 
     /**
      * Per-node walk: which unresolved attributes from this node's local context (its own expressions or join config)
-     * does their scope not answer, see {@link Scope}, and so are candidates for {@code _source} loading?
+     * does their scope not answer, see {@link Scope#meaning}, and so are candidates for {@code _source} loading?
      * UAs that their scope answers are skipped — ResolveRefs will wire them up on the next iteration.
-     * {@code sink} gets each candidate with the scopes that the node resolves it in.
+     *
+     * @param children whether a name under a map-like column is a child of it, which is no candidate
      */
-    private static void collectLoadCandidates(LogicalPlan node, BiConsumer<UnresolvedAttribute, List<Scope>> sink) {
+    private static void collectLoadCandidates(LogicalPlan node, boolean children, Consumer<UnresolvedAttribute> sink) {
         if (node instanceof LookupJoin || node instanceof AbstractInSubqueryJoin || node instanceof SubqueryJoin) {
-            // A join resolves a name against one of its sides
+            // Which side a key is looked for on is the join's to say. A join asks each of its sides on its own whether the name is a
+            // child: a map on either one makes it one. A column of that name on the other side does not hide the map, as it would in
+            // the merged output of both sides.
             List<Scope> sides = Scope.ofInputs(node);
-            collectJoinLoadCandidates((Join) node, ua -> sink.accept(ua, sides));
+            collectJoinLoadCandidates((Join) node, ua -> {
+                if (isChild(ua, sides, children) == false) {
+                    sink.accept(ua);
+                }
+            });
         } else {
             // The nested field that NESTED_EXPAND names, or that a NESTED_ANY predicate reads, binds to the private nested scope that the
             // child outputs, and ResolveRefs does that later than this rule can run. Until then the name is unresolved, but it is not an
@@ -687,21 +686,21 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // definition of a grouping, as in `BY tag = TO_UPPER(tag)`, is in the scope of the input.
             Scope.forEachName(node, (ua, scopes) -> {
                 if (policyName.contains(ua) == false
-                    && answers(scopes, ua.name()) == false
-                    && (boundToNestedScope.contains(ua) && answers(scopes, NestedScopeField.PREFIX + ua.name())) == false) {
-                    sink.accept(ua, scopes);
+                    && scopes.stream().allMatch(scope -> scope.meaning(ua, children) instanceof Scope.Nothing)
+                    && (boundToNestedScope.contains(ua) && hasNestedScopeField(scopes, ua)) == false) {
+                    sink.accept(ua);
                 }
             });
         }
     }
 
-    private static boolean answers(List<Scope> scopes, String name) {
-        for (Scope scope : scopes) {
-            if (scope.answers(name)) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isChild(UnresolvedAttribute name, List<Scope> scopes, boolean children) {
+        return children && scopes.stream().anyMatch(scope -> scope.meaning(name, true) instanceof Scope.Child);
+    }
+
+    private static boolean hasNestedScopeField(List<Scope> scopes, UnresolvedAttribute name) {
+        UnresolvedAttribute field = new UnresolvedAttribute(name.source(), NestedScopeField.PREFIX + name.name());
+        return scopes.stream().anyMatch(scope -> scope.meaning(field, false) instanceof Scope.Column);
     }
 
     /** The {@link #collectLoadCandidates} of a join that has them among its keys. */

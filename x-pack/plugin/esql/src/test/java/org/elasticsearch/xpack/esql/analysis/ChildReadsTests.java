@@ -17,9 +17,6 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.ChildRead;
@@ -286,20 +283,6 @@ public class ChildReadsTests extends ESTestCase {
     }
 
     /**
-     * A name that a renaming before it is yet to define, as it renames an unmapped field, is neither an unmapped field nor a child:
-     * it is renamed once the unmapped field is there.
-     */
-    public void testRenamingsSeeWhatARenamingBeforeThemIsYetToDefine() {
-        for (String mode : List.of("nullify", "load")) {
-            LogicalPlan plan = flat().statement(
-                "SET unmapped_fields=\"" + mode + "\"; FROM flat | RENAME nope AS b, b AS c, c AS d | KEEP d"
-            );
-            assertThat(mode, Expressions.names(plan.output()), contains("d"));
-            assertThat(mode, relationFields(plan, "flat"), containsInAnyOrder("id", "attrs", "nope"));
-        }
-    }
-
-    /**
      * The same name is a child or not by where it is in the command: the first [a.host] is renamed before [a] is the map, so it is
      * an unmapped field, and the second one after, so it is a child, which a RENAME does not take.
      */
@@ -504,26 +487,6 @@ public class ChildReadsTests extends ESTestCase {
                 }
             }
         }
-    }
-
-    /**
-     * What a name is under a name that is not resolved yet is not known, so it may be a child until then.
-     */
-    public void testANameUnderANameThatIsNotResolvedYetMayBeAChild() {
-        UnresolvedAttribute name = new UnresolvedAttribute(Source.EMPTY, "a.host");
-        Attribute map = new ReferenceAttribute(Source.EMPTY, "a", DataType.FLATTENED);
-        Attribute keyword = new ReferenceAttribute(Source.EMPTY, "a", DataType.KEYWORD);
-        assertThat(ChildReads.mayBeChild(name, List.of(map)), equalTo(true));
-        assertThat(ChildReads.mayBeChild(name, List.of(keyword)), equalTo(false));
-        assertThat(ChildReads.mayBeChild(name, List.of()), equalTo(false));
-        assertThat(ChildReads.mayBeChild(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(true));
-        assertThat(ChildReads.mayBeChild(name, List.of(map, new UnresolvedAttribute(Source.EMPTY, "a.host"))), equalTo(true));
-        // A column of that name comes first
-        assertThat(
-            ChildReads.mayBeChild(name, List.of(map, new ReferenceAttribute(Source.EMPTY, "a.host", DataType.KEYWORD))),
-            equalTo(false)
-        );
-        assertThat(ChildReads.mapColumn(name, List.of(new UnresolvedAttribute(Source.EMPTY, "a"))), equalTo(null));
     }
 
     /**

@@ -16,8 +16,8 @@ import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedTimestamp;
-import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.NamedExpressions;
+import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -40,7 +40,11 @@ import java.util.function.BiConsumer;
  * What a name can refer to at one place in a command: the columns of the input and the names that the command itself defines
  * before that place. {@link Analyzer.ResolveRefs} resolves the names of a command against its scopes, and builds them here, so
  * that another rule that has to know what a name in a command refers to walks the command with
- * {@link #forEachName(LogicalPlan, BiConsumer)} and does not repeat how each command scopes its names.
+ * {@link #forEachName(LogicalPlan, BiConsumer)} and does not repeat how each command scopes its names. What a name means in a
+ * scope is one question, {@link #meaning}, so that no caller has the order of the answers for itself.
+ * <p>
+ * The scope of something that is no command is {@link #of(List)} its columns: that of one branch of a union, say, to ask what
+ * the name of a column of another branch means in it.
  * <p>
  * A name that the command defines with an expression that is not resolved yet is <em>pending</em>: what it is, and what is under
  * it, is only known once it is resolved. It is a name of the command all the same, and so it is never a name that nothing answers,
@@ -49,17 +53,15 @@ import java.util.function.BiConsumer;
 public final class Scope {
 
     private final List<Attribute> columns;
-    /** What {@link #answers} looks a name up by: the names of {@link #columns}, or for a RENAME those of its input, see {@link #rename}. */
-    private final Set<String> names = new HashSet<>();
+    /** The column that has a name: one of {@link #columns}, or for a RENAME one of its input, see {@link #rename}. */
+    private final Map<String, Attribute> byName = new HashMap<>();
     private final List<Attribute> defined = new ArrayList<>();
     private final Set<String> pending = new HashSet<>();
-    /** {@link #columns} with the pending names, kept until the scope changes. */
-    private List<Attribute> withPending;
 
     private Scope(List<Attribute> columns) {
         this.columns = columns;
         for (Attribute column : columns) {
-            names.add(column.name());
+            byName.putIfAbsent(column.name(), column);
         }
     }
 
@@ -233,13 +235,11 @@ public final class Scope {
      */
     public void define(NamedExpression definition) {
         if (definition.resolved() == false) {
-            if (pending.add(definition.name())) {
-                withPending = null;
-            }
+            pending.add(definition.name());
             return;
         }
         // for proper resolution, duplicate attribute names are problematic, only last occurrence matters
-        if (names.contains(definition.name())) {
+        if (byName.containsKey(definition.name())) {
             Attribute existing = columns.stream().filter(column -> column.name().equals(definition.name())).findFirst().orElse(null);
             if (existing != null) {
                 columns.remove(existing);
@@ -248,9 +248,8 @@ public final class Scope {
         pending.remove(definition.name());
         Attribute attribute = definition.toAttribute();
         columns.add(attribute);
-        names.add(attribute.name());
+        byName.put(attribute.name(), attribute);
         defined.add(attribute);
-        withPending = null;
     }
 
     /**
@@ -258,8 +257,8 @@ public final class Scope {
      * {@code to} is pending: it is defined once {@code from} is, be that a pending name, which this takes the place of, or an
      * unmapped field.
      * <p>
-     * This changes the columns, which is where the child of a column is looked for, but not the names that the scope
-     * {@link #answers}: those stay the names of the input. The renamings resolve the names that they can by themselves, and
+     * This changes the columns, which is where the child of a column is looked for, but not the column that a name is the name
+     * of: those stay the columns of the input. The renamings resolve the names that they can by themselves, and
      * ResolveRefs resolves a name that they leave unresolved against the input of the command, where {@code from} still is a
      * name and {@code to} has not become one.
      */
@@ -274,7 +273,6 @@ public final class Scope {
             pending.remove(from);
             pending.add(to);
         }
-        withPending = null;
     }
 
     /** The columns to resolve a name against. */
@@ -287,29 +285,67 @@ public final class Scope {
         return defined;
     }
 
-    /** Whether the command defines {@code name} with an expression that is not resolved yet. */
-    public boolean isPending(String name) {
-        return pending.contains(name);
-    }
-
     /**
-     * Whether {@code name} refers to something in this scope: a column, or a name that is pending. A name that does not, and that
-     * is not the child of a column either, see {@link #mayBeChild}, is unknown here, which is what {@code unmapped_fields} is about.
+     * What {@code name} means in this scope. This is the one place that has the order in which a name is answered:
+     * <ol>
+     * <li>the name that the command defines under it, also while that is {@link Pending},</li>
+     * <li>the {@link Column} of that name,</li>
+     * <li>with {@code children}, the {@link Child} of the most specific map-like column whose name is a prefix of it and whose
+     * type has such a child, see {@link MapLike}; a pending name in the place of that column makes the name {@link Pending},</li>
+     * <li>{@link Nothing}, which is where {@code unmapped_fields} decides.</li>
+     * </ol>
+     * A caller decides what to do with the answer where it is, and not what the answer is: a command that takes an expression
+     * reads a child, a command that takes the name of a column leaves it an unknown column, and neither nullifies nor loads it.
+     *
+     * @param children whether a name under a map-like column is a child of it, see {@link ChildReads#enabled}
      */
-    public boolean answers(String name) {
-        return names.contains(name) || pending.contains(name);
-    }
-
-    /** Whether {@code name} is the child of a map-like column of this scope, or under a pending name, see {@link ChildReads}. */
-    public boolean mayBeChild(UnresolvedAttribute name) {
-        if (withPending == null) {
-            // A pending name is in the place of the column that it will hide
-            withPending = new ArrayList<>(columns);
-            withPending.removeIf(column -> pending.contains(column.name()));
-            for (String pendingName : pending) {
-                withPending.add(new UnresolvedAttribute(Source.EMPTY, pendingName));
+    public Meaning meaning(UnresolvedAttribute name, boolean children) {
+        String full = name.name();
+        if (pending.contains(full)) {
+            return PENDING;
+        }
+        Attribute column = byName.get(full);
+        if (column != null) {
+            return new Column(column);
+        }
+        if (children && name.qualifier() == null) {
+            for (int dot = full.lastIndexOf('.'); dot > 0; dot = full.lastIndexOf('.', dot - 1)) {
+                String prefix = full.substring(0, dot);
+                if (pending.contains(prefix)) {
+                    return PENDING;
+                }
+                String path = full.substring(dot + 1);
+                for (Attribute map : columns) {
+                    if (map.synthetic() || map.name().equals(prefix) == false) {
+                        continue;
+                    }
+                    if (map instanceof UnresolvedAttribute) {
+                        return PENDING;
+                    }
+                    if (MapLike.isMapLike(map.dataType()) && MapLike.of(map.dataType()).childType(path) != null) {
+                        return new Child(map, path);
+                    }
+                }
             }
         }
-        return ChildReads.mayBeChild(name, withPending);
+        return NOTHING;
     }
+
+    /** What a name means in a scope, see {@link #meaning}. */
+    public sealed interface Meaning permits Column, Child, Pending, Nothing {}
+
+    /** The name is the name of {@code column}. */
+    public record Column(Attribute column) implements Meaning {}
+
+    /** The name is the child {@code path} of the map-like column {@code map}. */
+    public record Child(Attribute map, String path) implements Meaning {}
+
+    /** The command defines the name, or the name that it would be a child of, with an expression that is not resolved yet. */
+    public record Pending() implements Meaning {}
+
+    /** Nothing in the scope answers the name. */
+    public record Nothing() implements Meaning {}
+
+    private static final Meaning PENDING = new Pending();
+    private static final Meaning NOTHING = new Nothing();
 }

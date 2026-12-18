@@ -53,6 +53,7 @@ import static org.hamcrest.Matchers.arrayWithSize;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.matchesPattern;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 @LuceneTestCase.SuppressFileSystems("ExtrasFS") // TODO: fix test to allow extras
@@ -108,6 +109,31 @@ public class NodeEnvironmentTests extends ESTestCase {
 
     // using a literal string here because the logger is mentioned in the docs, and therefore must only be changed with care
     private static final String NODE_ENVIRONMENT_LOGGER_NAME = "org.elasticsearch.env.NodeEnvironment";
+
+    public void testClosedShardLockDoesNotChangeTheDetailsOfTheNextHolder() throws Exception {
+        final Settings settings = buildEnvSettings(Settings.EMPTY);
+        final ShardId shardId = new ShardId(new Index("foo", "fooUUID"), 0);
+        try (NodeEnvironment env = newNodeEnvironment(settings)) {
+            final ShardLock first = env.shardLock(shardId, "first");
+            first.close();
+            final ShardLock second = env.shardLock(shardId, "second");
+            try {
+                first.setDetails(() -> "stale details from the first holder");
+                first.setDetails("more stale details");
+                final var e = expectThrows(ShardLockObtainFailedException.class, () -> env.shardLock(shardId, "third"));
+                assertThat(e.getMessage(), containsString("in state [second]"));
+                assertThat(e.getMessage(), not(containsString("stale")));
+
+                second.setDetails(() -> "live details from the second holder");
+                assertThat(
+                    expectThrows(ShardLockObtainFailedException.class, () -> env.shardLock(shardId, "third")).getMessage(),
+                    containsString("in state [live details from the second holder]")
+                );
+            } finally {
+                second.close();
+            }
+        }
+    }
 
     @TestLogging(reason = "test includes assertions about DEBUG logging", value = NODE_ENVIRONMENT_LOGGER_NAME + ":DEBUG")
     public void testShardLock() throws Exception {

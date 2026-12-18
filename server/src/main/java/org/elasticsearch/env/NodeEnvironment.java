@@ -686,7 +686,10 @@ public final class NodeEnvironment implements Closeable {
 
             @Override
             public void setDetails(Supplier<String> details) {
-                shardLock.setDetails(details);
+                // once this instance is closed the shared lock may be held by another instance, whose details must not be overwritten
+                if (isClosed() == false) {
+                    shardLock.setDetails(details);
+                }
             }
         };
     }

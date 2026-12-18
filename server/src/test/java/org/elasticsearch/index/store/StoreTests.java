@@ -1288,7 +1288,7 @@ public class StoreTests extends ESTestCase {
         assertNull("events before the close began are ignored", lock.details);
 
         store.beforeClose();
-        assertThat(lock.details.get(), startsWith("closing shard: events so far [none], 2 store reference(s) held, "));
+        assertThat(lock.details.get(), startsWith("closing shard: events so far [none], 2 store reference(s) held"));
 
         store.recordCloseEvent("engine close queued");
         // the shard closer closes the store while the engine close is still queued on another thread
@@ -1298,13 +1298,9 @@ public class StoreTests extends ESTestCase {
         assertThat(
             "events are all kept, in order, rather than the latest replacing the others",
             details,
-            allOf(
-                containsString("events so far [engine close queued ("),
-                containsString("), store closed by the shard closer ("),
-                endsWith(" after the close began")
-            )
+            allOf(containsString("events so far [engine close queued ("), containsString("), store closed by the shard closer ("))
         );
-        assertThat(details, containsString("], 1 store reference(s) held, "));
+        assertThat(details, endsWith("], 1 store reference(s) held"));
 
         store.recordCloseEvent("engine closed");
         assertThat(lock.details.get(), containsString("store closed by the shard closer ("));
@@ -1323,20 +1319,16 @@ public class StoreTests extends ESTestCase {
         store.close();
 
         final Supplier<String> details = lock.details; // set once, as it is read later
-        assertThat(details.get(), containsString("2 store reference(s) held, "));
+        assertThat(details.get(), containsString("2 store reference(s) held"));
         store.decRef();
         assertThat(
             "the count is read when the details are, not when they were set",
             details.get(),
-            containsString("1 store reference(s) held, ")
+            containsString("1 store reference(s) held")
         );
 
         store.decRef(); // the last reference, which releases the shard lock
-        assertThat(
-            "the details can still be read after the lock was released",
-            details.get(),
-            containsString("0 store reference(s) held, ")
-        );
+        assertThat("the details can still be read after the lock was released", details.get(), containsString("0 store reference(s) held"));
         store.recordCloseEvent("too late"); // must not throw
     }
 }

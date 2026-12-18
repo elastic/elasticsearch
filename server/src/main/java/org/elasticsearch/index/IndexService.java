@@ -721,11 +721,11 @@ public class IndexService extends AbstractIndexComponent implements IndicesClust
                                 logger.debug(() -> format("[%s] failed to run afterIndexShardClosed (reason: [%s])", shardId, reason), e);
                             } finally {
                                 try {
+                                    // record before releasing our reference, which closes the store, and could block, if it is the last one
+                                    recordCloseEvent(store, "after-closed listeners done");
                                     if (hasStoreRef) {
                                         store.decRef();
                                     }
-                                    // whatever references remain now are held by something other than the shard close itself
-                                    recordCloseEvent(store, "after-closed listeners done, waiting for the other store references");
                                 } finally {
                                     shardClosedRef.close();
                                 }

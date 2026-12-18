@@ -928,7 +928,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertNull("a double field is not a string column", supplier.columnarFields().stringOptionsOf("score"));
     }
 
-    public void testNoFieldOptsIntoChunkBounds() throws IOException {
+    public void testFieldsOutsideTheIndexSortKeepNoChunkBounds() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR)) {
             final PerFieldFormatSupplier fields = createColumnarFormatSupplier(mode, IndexVersion.current());
             for (String field : List.of("category", "body", IdFieldMapper.NAME)) {

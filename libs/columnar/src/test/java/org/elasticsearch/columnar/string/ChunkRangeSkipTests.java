@@ -29,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -403,7 +404,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             for (int chunk = 0; chunk < 100; chunk++) {
                 small.add(chunk, chunk, chunk, new BytesRef(padded(100 - chunk)), false);
             }
-            assertEquals("a small column stays in memory", 0, directory.listAll().length);
+            assertEquals("a small column stays in memory", 0, files(directory).size());
             small.close();
 
             final int chunks = 60_000;
@@ -411,12 +412,12 @@ public class ChunkRangeSkipTests extends ESTestCase {
             for (int chunk = 0; chunk < chunks; chunk++) {
                 large.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
             }
-            assertEquals("a large column is staged in a directory file and a payload file", 2, directory.listAll().length);
+            assertEquals("a large column is staged in a directory file and a payload file", 2, files(directory).size());
             final StringColumnMetadata.Plain.Skipper skipper;
             try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
                 skipper = large.finish(out);
             }
-            assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
+            assertEquals(Set.of(SKIP_FILE), files(directory));
             try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
                 final PlainSkipKind.Reader reader = ChunkRangeSkip.INSTANCE.newReader(skipper, chunks, in);
                 assertEquals(chunks, reader.entryCount());
@@ -443,10 +444,10 @@ public class ChunkRangeSkipTests extends ESTestCase {
                         try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
                             assertEquals(ascending, writer.finish(out) == null);
                         }
-                        assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
+                        assertEquals(Set.of(SKIP_FILE), files(directory));
                     } else {
                         writer.close();
-                        assertEquals(Set.of(), Set.of(directory.listAll()));
+                        assertEquals(Set.of(), files(directory));
                     }
                 }
             }
@@ -474,7 +475,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
                 }
             });
             writer.close();
-            assertEquals(Set.of(), Set.of(directory.listAll()));
+            assertEquals(Set.of(), files(directory));
         }
     }
 
@@ -485,7 +486,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             for (int chunk = 0; chunk < chunks; chunk++) {
                 writer.add(chunk, chunk, chunk, new BytesRef(padded(chunks - chunk)), false);
             }
-            assertThat("the entries were staged", directory.listAll().length, greaterThan(0));
+            assertThat("the entries were staged", files(directory).size(), greaterThan(0));
             try (IndexOutput skipIndex = new FilterIndexOutput("failing", SKIP_FILE, directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
                 @Override
                 public void copyBytes(DataInput input, long numBytes) throws IOException {
@@ -494,8 +495,15 @@ public class ChunkRangeSkipTests extends ESTestCase {
             }) {
                 expectThrows(IOException.class, () -> writer.finish(skipIndex));
             }
-            assertEquals(Set.of(SKIP_FILE), Set.of(directory.listAll()));
+            assertEquals(Set.of(SKIP_FILE), files(directory));
         }
+    }
+
+    /** The files of a test directory, without the extra files that the Lucene test file system adds at random. */
+    private static Set<String> files(Directory directory) throws IOException {
+        final Set<String> files = new HashSet<>(Arrays.asList(directory.listAll()));
+        files.removeIf(name -> name.startsWith("extra"));
+        return files;
     }
 
     /** The heap the writer holds after it took {@code chunks} chunks of one value each, without the files it stages. */

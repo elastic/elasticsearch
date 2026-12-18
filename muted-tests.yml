@@ -443,3 +443,8 @@ tests:
   - :x-pack:plugin:deprecation:test
   method: testCloseDoesNotWaitWhenFlushNeverEnabled
   issue: https://github.com/elastic/elasticsearch/issues/170931
+- class: org.elasticsearch.xpack.deprecation.logging.DeprecationIndexingComponentTests
+  tasks:
+  - :x-pack:plugin:deprecation:test
+  method: testCloseDoesNotWaitForBatchPendingAtStop
+  issue: https://github.com/elastic/elasticsearch/issues/170733

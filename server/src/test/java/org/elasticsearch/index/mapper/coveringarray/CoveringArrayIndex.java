@@ -82,6 +82,10 @@ record CoveringArrayIndex(CoveringArrayField field) {
             .put("index.mapping.ignore_malformed", row.get("index.ignore_malformed"))
             .put("index.mapping.ignore_above", row.get("index.ignore_above"))
             .put("index.codec", row.get("codec"));
+        // the column exists only while the setting's feature flag is on (CoveringArrayParameters#STRICT_COLUMNAR)
+        if (IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()) {
+            b.put("index.binary_numeric_doc_values.enabled", row.get("index.binary_numeric_doc_values"));
+        }
         return b.build();
     }
 

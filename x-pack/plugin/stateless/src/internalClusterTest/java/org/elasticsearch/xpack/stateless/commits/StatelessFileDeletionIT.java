@@ -2039,6 +2039,45 @@ public class StatelessFileDeletionIT extends AbstractStatelessPluginIntegTestCas
         }
     }
 
+    public void testDeleteIndexKeepsCommitsDuringDeletionDelay() throws Exception {
+        startMasterOnlyNode();
+        // The only index node, so it also runs the object store GC
+        var indexNode = startIndexNode(
+            Settings.builder()
+                .put(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING.getKey(), TimeValue.timeValueHours(1))
+                .put(ObjectStoreGCTask.GC_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1))
+                .build()
+        );
+        var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build());
+        ensureGreen(indexName);
+        var shardId = new ShardId(resolveIndex(indexName), 0);
+        var shardCommitsContainer = getShardCommitsContainerForCurrentPrimaryTerm(indexName, indexNode, 0);
+        indexDocsAndFlush(indexName);
+        var cleaner = internalCluster().getInstance(StatelessCommitCleaner.class, indexNode);
+        // Commits deleted before the index is, e.g. the one superseded by the flush, must be gone from the object store
+        assertBusy(() -> {
+            assertFalse(cleaner.hasPendingDeletes());
+            assertThat(getObjectStoreService(indexNode).getCommitBlobsDeletionsInProgress(shardId), empty());
+        });
+        final var commits = listBccBlobsWithAbsolutePath(shardCommitsContainer);
+        assertThat(commits, not(empty()));
+
+        assertAcked(indicesAdmin().delete(new DeleteIndexRequest(indexName)).actionGet());
+        // Without the deletion delay, the commits would be deleted once validated
+        assertBusy(() -> {
+            assertFalse(cleaner.hasQueuedCommitsToDelete());
+            assertFalse(cleaner.isValidatingCommitsToDelete());
+            assertThat(cleaner.getDelayedDeletesOfDeletedIndices(), equalTo(commits.size()));
+        });
+        assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), equalTo(commits));
+
+        // Stopping the index node drops its delayed deletes, and the object store GC moves to the new index node, which deletes them
+        startIndexNode(Settings.builder().put(ObjectStoreGCTask.GC_INTERVAL_SETTING.getKey(), TimeValue.timeValueSeconds(1)).build());
+        internalCluster().stopNode(indexNode);
+        assertBusy(() -> assertThat(listBccBlobsWithAbsolutePath(shardCommitsContainer), empty()));
+    }
+
     /**
      * Logs what keeps every BCC blob of the shard alive: the index node's view of each blob (ref count, local commits and readers,
      * search nodes, dependent blobs) and, for every node still hosting a copy, the shard's routing entry and the BCCs its search

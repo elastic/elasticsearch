@@ -123,8 +123,8 @@ public final class StreamQueryTestUtils {
             }
 
             @Override
-            public void onNext(Page page) {
-                listener.onNext(page);
+            public void onNext(StreamedQueryStats stats, Page page) {
+                listener.onNext(stats, page);
             }
 
             @Override
@@ -157,7 +157,7 @@ public final class StreamQueryTestUtils {
             public void onStart(StreamHeader header, EsqlStreamSubscription subscription) {}
 
             @Override
-            public void onNext(Page page) {
+            public void onNext(StreamedQueryStats stats, Page page) {
                 page.releaseBlocks();
             }
 
@@ -253,7 +253,7 @@ public final class StreamQueryTestUtils {
         }
 
         @Override
-        public void onNext(Page page) {
+        public void onNext(StreamedQueryStats stats, Page page) {
             try {
                 rowCount.addAndGet(page.getPositionCount());
                 page.releaseBlocks();

@@ -101,8 +101,9 @@ public final class IntoMappingCheck {
             return;
         }
         if (mapping.isObject(name)) {
-            // An object takes an object, and a SOURCE column is one
-            if (column.dataType() != DataType.SOURCE) {
+            // An object takes an object: a SOURCE column, or one of a type that is written as an object, such as a geo_point into
+            // the object that the destination mapped it as when it was first written
+            if (PageToEscfBatch.writesObjects(column.dataType()) == false) {
                 Attribute at = column.withLocation(into.source());
                 failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
             }

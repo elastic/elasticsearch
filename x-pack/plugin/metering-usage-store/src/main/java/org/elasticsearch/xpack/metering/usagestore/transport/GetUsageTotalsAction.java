@@ -5,7 +5,7 @@
  * 2.0.
  */
 
-package org.elasticsearch.xpack.metering.usagestore;
+package org.elasticsearch.xpack.metering.usagestore.transport;
 
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
@@ -153,6 +153,19 @@ public class GetUsageTotalsAction extends ActionType<GetUsageTotalsAction.Respon
         @Override
         public void writeTo(StreamOutput out) {
             TransportAction.localOnly();
+        }
+    }
+
+    /**
+     * The usage of one type in one instance group.
+     *
+     * @param total      the sum of all quantities
+     * @param firstUsage the UTC day of the earliest usage, not the day recording started. A day and nothing finer, as for the range.
+     */
+    public record UsageTotal(long total, LocalDate firstUsage) {
+
+        public UsageTotal {
+            Objects.requireNonNull(firstUsage, "firstUsage");
         }
     }
 }

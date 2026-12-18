@@ -127,7 +127,8 @@ import java.util.function.IntConsumer;
  * the current one.
  *
  * <p><b>Trivially-passes guard:</b> when late materialization is enabled and row-group
- * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}),
+ * statistics prove every row satisfies the pushed filter ({@link TriviallyPassesChecker}), or the
+ * dictionaries read for pruning do ({@link DictionaryPruning#allMatch}),
  * the iterator routes that row group through {@code nextStandard} for the remainder of the
  * row group, skipping per-row filter evaluation and survivor compaction. This benefits queries
  * that mix selective and non-selective row groups (e.g., time-bucketed data with skewed
@@ -409,6 +410,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final FilterPredicate triviallyPassesPredicate;
     private final Set<ColumnPath> triviallyPassesTemporalBoundsColumns;
     private final Set<ColumnPath> triviallyPassesNonNegativeLongColumns;
+    /** Row groups whose dictionaries prove every row matches; {@code null} when none was probed for that. */
+    @Nullable
+    private final boolean[] dictionaryAllMatch;
     private final WordMask survivorMask;
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
@@ -554,6 +558,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         FilterPredicate triviallyPassesPredicate,
         Set<ColumnPath> triviallyPassesTemporalBoundsColumns,
         Set<ColumnPath> triviallyPassesNonNegativeLongColumns,
+        @Nullable boolean[] dictionaryAllMatch,
         ParquetFormatReader formatReader,
         ParquetMetadata fullFooter,
         DynamicThreshold dynamicThreshold,
@@ -649,6 +654,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.triviallyPassesNonNegativeLongColumns = this.triviallyPassesPredicate != null && triviallyPassesNonNegativeLongColumns != null
             ? triviallyPassesNonNegativeLongColumns
             : Set.of();
+        this.dictionaryAllMatch = dictionaryAllMatch;
         this.allMatchLimit = rowLimit != FormatReader.NO_LIMIT
             && this.triviallyPassesPredicate != null
             && rowDropHelper == null
@@ -1439,10 +1445,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         return rows;
     }
 
-    /** True when statistics prove every row of the row group at {@code ordinal} matches the pushed filter. */
+    /**
+     * True when every row of the group at {@code ordinal} matches the pushed filter, by footer statistics or by the
+     * dictionaries read for pruning. Look-ahead and the open group must agree, so both ask here.
+     */
     private boolean triviallyPasses(int ordinal) {
         if (triviallyPassesPredicate == null) {
             return false;
+        }
+        if (dictionaryAllMatch != null && dictionaryAllMatch[ordinal]) {
+            return true;
         }
         if (triviallyPassesVerdicts == null) {
             triviallyPassesVerdicts = new Boolean[reader.getRowGroups().size()];
@@ -2501,7 +2513,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 if (useTwoPhase) {
                     if (currentRowGroupTriviallyPasses && prefetch.fullProjection() == false && syncFallback == false) {
-                        // Queue-time and consume-time use the same checker on the same stats, so
+                        // Queue-time and consume-time ask the same triviallyPasses helper, so
                         // this path should be unreachable. Keep P1+P2 forced growth if the assert
                         // is wrong so the scan does not hang.
                         trivialFallbackForced++;

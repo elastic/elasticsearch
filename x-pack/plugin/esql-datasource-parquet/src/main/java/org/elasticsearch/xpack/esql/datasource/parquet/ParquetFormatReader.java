@@ -250,6 +250,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      */
     static final int FOOTER_TAIL_PREFETCH_BYTES = 64 * 1024;
 
+    /**
+     * Maximum object length for which {@link #readFooterFromStorage} issues a single whole-file
+     * {@code [0, length)} read instead of a {@link #FOOTER_TAIL_PREFETCH_BYTES} tail read. Files up
+     * to this size avoid a second GET when a small file carries a wide footer, while bounding any
+     * unused prefix below one {@code readTailDirect} chunk and the G1 humongous-object threshold.
+     * Deliberately wider than {@link #loadFooterAsync}'s {@link #FOOTER_TAIL_PREFETCH_BYTES} tail
+     * prefetch; larger files always read the 64 KiB tail first.
+     */
+    static final int SYNC_WHOLE_FILE_FOOTER_MAX_BYTES = 256 * 1024;
+
     /** The 4-byte magic that both opens and closes a (non-encrypted) Parquet file. */
     private static final byte[] PARQUET_MAGIC = { 'P', 'A', 'R', '1' };
 
@@ -304,6 +314,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         parsedFooters.invalidateAll();
         splitRanges.invalidateAll();
         footerBytes.invalidateAll();
+    }
+
+    /** Clears parsed footer and split caches while retaining {@link FooterByteCache}. Test isolation only. */
+    void clearParsedFootersForTests() {
+        parsedFooters.invalidateAll();
+        splitRanges.invalidateAll();
     }
 
     /** Peeks a cached parsed footer. Test assertions only. */
@@ -1486,13 +1502,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * range, which would make getFooter() unusable for other splits.
      *
      * <p>Consults {@link #footerBytes} first (when {@code adapter} has a key covering the whole file);
-     * on a miss, reads {@code [0, length)} directly when the file fits in {@code adapter}'s window
-     * ({@link ParquetStorageObjectAdapter#fitsInWindow()}, storing it in {@link #footerBytes} only
-     * when {@code length <= FOOTER_TAIL_PREFETCH_BYTES}, matching {@code wholeFileIsFooter}), or
-     * otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES} from EOF (with a second exact read only
-     * when {@code footer + 8 > tail}) and stores the read bytes (or the exact {@code footer + 8}
-     * slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()} and the exact footer fits)
-     * via {@link FooterByteCache#put}. Direct reads allocate through
+     * on a miss, reads {@code [0, length)} directly when {@code length <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES}
+     * (storing the whole file in {@link #footerBytes} when {@code length <= FOOTER_TAIL_PREFETCH_BYTES},
+     * matching {@code wholeFileIsFooter}, or only the exact trailing {@code footer + 8} slice when
+     * {@code length > FOOTER_TAIL_PREFETCH_BYTES}), or otherwise reads {@link #FOOTER_TAIL_PREFETCH_BYTES}
+     * from EOF (with a second exact read only when {@code footer + 8 > tail}) and stores the read
+     * bytes (or the exact {@code footer + 8} slice when the tail exceeds {@link FooterByteCache#maxEntryBytes()}
+     * and the exact footer fits) via {@link FooterByteCache#put}. Direct reads allocate through
      * {@link ParquetIoWatermark#bufferFactory} so both the request breaker (with G1 region rounding)
      * and the node-wide {@link #ioWatermark} hold and release the buffer across read and parse. A
      * parsed hit reads nothing either way, so it never renews the byte entry; for a small object
@@ -1508,8 +1524,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
         byte[] cached = cacheable ? footerBytes.get(cacheKey) : null;
         boolean fromCache = cached != null && cached.length >= PARQUET_TRAILER_BYTES;
-        boolean fitsInWindow = adapter.fitsInWindow();
-        int tailLen = fitsInWindow ? (int) length : (int) Math.min(FOOTER_TAIL_PREFETCH_BYTES, length);
+        boolean wholeFileRead = length <= SYNC_WHOLE_FILE_FOOTER_MAX_BYTES;
+        int tailLen = wholeFileRead ? (int) length : (int) Math.min(FOOTER_TAIL_PREFETCH_BYTES, length);
 
         final long footerRegion;
         try (DirectReadBuffer tailBuffer = fromCache ? null : readTailDirect(object, length - tailLen, tailLen)) {
@@ -1524,8 +1540,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             if (footerRegion <= availableTail.length) {
                 ParsedParquetFooter parsed = parseFooterForSync(object, length, availableTail);
-                if (cacheable && fromCache == false && (fitsInWindow == false || length <= FOOTER_TAIL_PREFETCH_BYTES)) {
-                    putFooterBytes(cacheKey, availableTail, (int) footerRegion);
+                if (cacheable && fromCache == false) {
+                    boolean exactSliceOnly = wholeFileRead && length > FOOTER_TAIL_PREFETCH_BYTES;
+                    putFooterBytes(cacheKey, availableTail, (int) footerRegion, exactSliceOnly);
                 }
                 return parsed;
             }
@@ -1533,9 +1550,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         return readExactAndParseFooter(object, length, cacheKey, cacheable, (int) footerRegion);
     }
 
-    private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen) {
+    private void putFooterBytes(FooterByteCache.Key cacheKey, byte[] availableTail, int exactLen, boolean exactSliceOnly) {
         long maxEntry = footerBytes.maxEntryBytes();
-        if (availableTail.length <= maxEntry) {
+        if (exactSliceOnly == false && availableTail.length <= maxEntry) {
             footerBytes.put(cacheKey, availableTail);
         } else if (exactLen <= maxEntry) {
             footerBytes.put(cacheKey, Arrays.copyOfRange(availableTail, availableTail.length - exactLen, availableTail.length));
@@ -3852,6 +3869,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             adapter.installPreWarmedChunks(preloadedMetadata.preWarmedChunks());
 
             boolean[] survivingRowGroups;
+            // Dictionary all-match proofs only feed the trivially-passes path, which needs the exact predicate.
+            DictionaryPruning.DictionaryAllMatch dictionaryAllMatch = filterPredicate != null
+                && allConjunctsExact
+                && pushedExpressions != null
+                    ? new DictionaryPruning.DictionaryAllMatch(new boolean[blocks.size()], temporalBoundsColumns, nonNegativeLongColumns)
+                    : null;
             try {
                 survivingRowGroups = computeSurvivingRowGroups(
                     reader,
@@ -3869,7 +3892,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     false,
                     fileSchema,
                     pushedExpressions,
-                    stringColumns
+                    stringColumns,
+                    dictionaryAllMatch
                 );
                 if (counters != null && survivingRowGroups != null) {
                     for (boolean kept : survivingRowGroups) {
@@ -3974,6 +3998,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 triviallyPassesPredicate,
                 triviallyPassesTemporalBounds,
                 triviallyPassesNonNegativeLongs,
+                dictionaryAllMatch != null ? dictionaryAllMatch.groups() : null,
                 this,
                 fullFooter.metadata(),
                 dynamicThreshold,
@@ -4193,6 +4218,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             true,
             reader.getFileMetaData().getSchema(),
             null,
+            null,
             null
         );
     }
@@ -4244,7 +4270,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         boolean recordRowGroupFiltered,
         MessageType fileSchema,
         @Nullable ParquetPushedExpressions pushedExpressions,
-        @Nullable List<Set<String>> stringColumns
+        @Nullable List<Set<String>> stringColumns,
+        @Nullable DictionaryPruning.DictionaryAllMatch dictionaryAllMatch
     ) {
         if (FilterCompat.isFilteringRequired(recordFilter) == false) {
             return stringDictionarySurvivors(
@@ -4344,6 +4371,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(i))) {
                 if (DictionaryPruning.canDrop(filterPredicate, blocks.get(i), dictionaries)) {
                     flags[i] = false;
+                } else if (dictionaryAllMatch != null) {
+                    // Same pages, already read: proving every row matches costs no further GET.
+                    dictionaryAllMatch.groups()[i] = DictionaryPruning.allMatch(
+                        filterPredicate,
+                        blocks.get(i),
+                        probeColumns,
+                        dictionaryAllMatch,
+                        dictionaries
+                    );
                 }
             }
         }

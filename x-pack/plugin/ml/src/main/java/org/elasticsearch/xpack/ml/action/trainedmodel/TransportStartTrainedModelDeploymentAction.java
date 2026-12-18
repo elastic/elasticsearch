@@ -60,8 +60,10 @@ import org.elasticsearch.xpack.core.ml.inference.persistence.InferenceIndexConst
 import org.elasticsearch.xpack.core.ml.inference.trainedmodel.IndexLocation;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
+import org.elasticsearch.xpack.core.ml.utils.MlStrings;
 import org.elasticsearch.xpack.core.ml.utils.TransportVersionUtils;
 import org.elasticsearch.xpack.ml.MachineLearning;
+import org.elasticsearch.xpack.ml.inference.DeploymentPathUnsafeIdTelemetry;
 import org.elasticsearch.xpack.ml.inference.assignment.ModelDeploymentTimeoutException;
 import org.elasticsearch.xpack.ml.inference.assignment.TrainedModelAssignmentService;
 import org.elasticsearch.xpack.ml.inference.persistence.TrainedModelDefinitionDoc;
@@ -98,6 +100,7 @@ public class TransportStartTrainedModelDeploymentAction extends TransportMasterN
     private final TrainedModelAssignmentService trainedModelAssignmentService;
     private final MlMemoryTracker memoryTracker;
     private final InferenceAuditor auditor;
+    private final DeploymentPathUnsafeIdTelemetry deploymentPathUnsafeIdTelemetry;
 
     @Inject
     public TransportStartTrainedModelDeploymentAction(
@@ -109,7 +112,8 @@ public class TransportStartTrainedModelDeploymentAction extends TransportMasterN
         XPackLicenseState licenseState,
         TrainedModelAssignmentService trainedModelAssignmentService,
         MlMemoryTracker memoryTracker,
-        InferenceAuditor auditor
+        InferenceAuditor auditor,
+        DeploymentPathUnsafeIdTelemetry deploymentPathUnsafeIdTelemetry
     ) {
         super(
             StartTrainedModelDeploymentAction.NAME,
@@ -126,6 +130,7 @@ public class TransportStartTrainedModelDeploymentAction extends TransportMasterN
         this.memoryTracker = Objects.requireNonNull(memoryTracker);
         this.trainedModelAssignmentService = Objects.requireNonNull(trainedModelAssignmentService);
         this.auditor = Objects.requireNonNull(auditor);
+        this.deploymentPathUnsafeIdTelemetry = Objects.requireNonNull(deploymentPathUnsafeIdTelemetry);
     }
 
     @Override
@@ -137,6 +142,9 @@ public class TransportStartTrainedModelDeploymentAction extends TransportMasterN
     ) throws Exception {
         var remainingTime = RemainingTime.from(Instant::now, request.getTimeout());
         logger.debug(() -> "[" + request.getDeploymentId() + "] received deploy request for model [" + request.getModelId() + "]");
+        if (MlStrings.isValidPathSafeId(request.getDeploymentId()) == false) {
+            deploymentPathUnsafeIdTelemetry.recordPathUnsafeDeploymentIdStart();
+        }
         if (MachineLearningField.ML_API_FEATURE.check(licenseState) == false) {
             listener.onFailure(LicenseUtils.newComplianceException(XPackField.MACHINE_LEARNING));
             return;

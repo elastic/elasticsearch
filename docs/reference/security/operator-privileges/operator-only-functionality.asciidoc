@@ -37,6 +37,7 @@ given {es} version.
   - `xpack.ml.use_auto_machine_memory_percent`
   - `xpack.ml.max_lazy_ml_nodes`
   - `xpack.ml.process_connect_timeout`
+  - `xpack.ml.trained_models.sandbox_enabled`
   - `xpack.ml.nightly_maintenance_requests_per_second`
   - `xpack.ml.max_ml_node_size`
   - `xpack.ml.enable_config_migration`

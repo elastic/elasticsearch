@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.transform.transforms;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.ActionTestUtils;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
@@ -488,6 +490,23 @@ public class TransformTaskTests extends ESTestCase {
         var persistedState = (TransformState) invocations.iterator().next().getArgument(2);
         assertThat(persistedState.getTaskState(), equalTo(TransformTaskState.STARTED));
         assertFalse(persistedState.isMissingCredentials());
+    }
+
+    public void testMissingCredentialsRestoredWhenPersistFails() {
+        var persistentTasksService = mock(PersistentTasksService.class, invocation -> {
+            for (var argument : invocation.getArguments()) {
+                if (argument instanceof ActionListener<?> listener) {
+                    listener.onFailure(new ElasticsearchException("master unavailable"));
+                }
+            }
+            return null;
+        });
+        var transformTask = taskForMissingCredentials(TransformTaskState.STARTED, persistentTasksService);
+        transformTask.getContext().setMissingCredentials(true);
+
+        transformTask.getContext().clearMissingCredentials();
+
+        assertTrue(transformTask.getContext().isMissingCredentials());
     }
 
     public void testMissingCredentialsClearedDoesNotPersistStateWhenFailed() {

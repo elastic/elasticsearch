@@ -987,6 +987,43 @@ public class TransformIndexerStateTests extends ESTestCase {
         assertBusy(() -> assertThat(indexer.getState(), equalTo(IndexerState.STOPPED)));
     }
 
+    /**
+     * Given a running transform whose stored config already has credentials
+     * And the cleared flag was set again after its first run (e.g. persisting it to cluster state failed)
+     * When the next run reloads the unchanged config
+     * Then the flag is cleared again and the task is notified to persist it
+     */
+    public void testUnchangedConfigReloadWithCredentialsClearsMissingCredentials() throws Exception {
+        var config = new TransformConfig.Builder(createTransformConfig()).setHeaders(Map.of("_xpack_security_authentication", "auth"))
+            .build();
+        var contextListener = mock(TransformContext.Listener.class);
+        var context = new TransformContext(TransformTaskState.STARTED, "", 0, contextListener);
+        var indexer = createMockIndexer(
+            config,
+            new AtomicReference<>(IndexerState.STARTED),
+            null,
+            threadPool,
+            auditor,
+            null,
+            new TransformIndexerStats(),
+            context
+        );
+
+        assertEquals(IndexerState.STARTED, indexer.start());
+        indexer.finishCheckpoint();
+        assertTrue(indexer.maybeTriggerAsyncJob(System.currentTimeMillis()));
+        indexer.waitUntilFinished();
+        verify(contextListener, never()).missingCredentialsCleared();
+
+        context.setMissingCredentials(true);
+        assertBusy(() -> assertTrue(indexer.maybeTriggerAsyncJob(System.currentTimeMillis())));
+
+        assertBusy(() -> verify(contextListener).missingCredentialsCleared());
+        assertFalse(context.isMissingCredentials());
+        indexer.stop();
+        assertBusy(() -> assertThat(indexer.getState(), equalTo(IndexerState.STOPPED)));
+    }
+
     @TestIssueLogging(
         value = "org.elasticsearch.xpack.transform.transforms:DEBUG",
         issueUrl = "https://github.com/elastic/elasticsearch/issues/92069"

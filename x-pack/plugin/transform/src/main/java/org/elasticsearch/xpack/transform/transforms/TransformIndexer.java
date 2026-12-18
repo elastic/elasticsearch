@@ -427,15 +427,15 @@ public abstract class TransformIndexer extends AsyncTwoPhaseIndexer<TransformInd
             deducedDestIndexMappings.set(validationResponse.getDestIndexMappings());
             if (isContinuous()) {
                 transformsConfigManager.getTransformConfiguration(getJobId(), ActionListener.wrap(config -> {
+                    if (config.hasStoredCredentials()) {
+                        context.clearMissingCredentials();
+                    }
                     if (transformConfig.equals(config) && fieldMappings != null && shouldMaybeCreateDestIndex == false) {
                         logger.trace("[{}] transform config has not changed.", getJobId());
                         configurationReadyListener.onResponse(null);
                     } else {
                         TransformConfig priorConfig = transformConfig;
                         transformConfig = config;
-                        if (config.hasStoredCredentials()) {
-                            context.clearMissingCredentials();
-                        }
                         logger.debug("[{}] successfully refreshed transform config from index.", getJobId());
                         // Give subclasses a chance to reconcile the cloud token (load new + revoke old)
                         // when the credentialId on the config has changed.

@@ -540,7 +540,7 @@ public class TransformTask extends AllocatedPersistentTask
             if (context.getTaskState() != TransformTaskState.STARTED) {
                 return;
             }
-            persistStateToClusterState(getState(), ActionListener.noop());
+            persistStateToClusterState(getState(), ActionListener.wrap(ignored -> {}, e -> context.setMissingCredentials(true)));
         }
     }
 

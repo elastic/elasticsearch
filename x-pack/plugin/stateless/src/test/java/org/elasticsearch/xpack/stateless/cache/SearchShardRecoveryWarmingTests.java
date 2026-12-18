@@ -2231,7 +2231,8 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             safeGet(shardOpenDone);
             safeGet(offlineWarmingAwait);
             assertBusy(() -> assertTrue(fixture.service.pendingOfflineWarmings.isEmpty()));
-            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.NO_WAIT);
+            // null end targets mean no warming plan was computed, so the recovery wait is skipped rather than timed
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.NO_WAIT, TimeoutContext.SKIP);
         }
     }
 
@@ -2452,15 +2453,14 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         }
 
         void assertSingleWaitOutcome(SearchRecoveryWaitOutcome expected) {
+            assertSingleWaitOutcome(expected, TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY);
+        }
+
+        void assertSingleWaitOutcome(SearchRecoveryWaitOutcome expected, TimeoutContext expectedTimeoutContext) {
             List<Measurement> measurements = meterRegistry.getRecorder()
                 .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
             assertThat(measurements, hasSize(1));
-            assertSearchRecoveryAttributes(
-                measurements.getFirst(),
-                expected,
-                TimeoutContext.NON_RELOCATION_ANOTHER_ACTIVE_COPY,
-                "<=100MiB"
-            );
+            assertSearchRecoveryAttributes(measurements.getFirst(), expected, expectedTimeoutContext, "<=100MiB");
         }
 
         List<Measurement> warmDurations() {

@@ -212,10 +212,20 @@ public final class RecentUseHintStore implements Releasable {
      * {@code EsqlPlugin#dataSourceSecretSettingNames}) has been fully populated.
      */
     public RecentUseHintStore(@Nullable NodeEnvironment nodeEnvironment, ThreadPool threadPool, Set<String> secretSettingNames) {
+        this(nodeEnvironment, threadPool, secretSettingNames, System::currentTimeMillis);
+    }
+
+    /** Creates a hint store using the supplied millisecond clock (intended for deterministic testing). */
+    public RecentUseHintStore(
+        @Nullable NodeEnvironment nodeEnvironment,
+        ThreadPool threadPool,
+        Set<String> secretSettingNames,
+        LongSupplier clockMillis
+    ) {
         this(
             resolveHintFile(nodeEnvironment),
             secretSettingNames,
-            System::currentTimeMillis,
+            clockMillis,
             DEFAULT_DEBOUNCE_DELAY,
             threadPool == null ? null : (task, delay) -> {
                 try {

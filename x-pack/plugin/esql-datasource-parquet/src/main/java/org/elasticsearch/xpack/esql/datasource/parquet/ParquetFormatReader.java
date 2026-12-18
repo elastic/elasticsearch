@@ -74,6 +74,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
+import org.elasticsearch.xpack.esql.datasources.cache.ExternalByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.cache.ParsedFooterCache;
@@ -545,6 +546,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * share one node cap.
      */
     public ParquetFormatReader(Settings settings, BlockFactory blockFactory, @Nullable NodeByteBudget nodeByteBudget) {
+        this(settings, blockFactory, nodeByteBudget, null);
+    }
+
+    /**
+     * Production root with an optional {@link ExternalByteCache} (e.g., an SSD/disk cache); when
+     * non-null, {@link FooterByteCache} delegates raw footer bytes directly and admits zero bytes
+     * into JVM heap while {@link ParsedFooterCache} stays active.
+     */
+    public ParquetFormatReader(
+        Settings settings,
+        BlockFactory blockFactory,
+        @Nullable NodeByteBudget nodeByteBudget,
+        @Nullable ExternalByteCache externalByteCache
+    ) {
         this(
             blockFactory,
             FilterCompat.NOOP,
@@ -556,7 +571,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             Map.of(),
             Set.of(),
             null,
-            FooterByteCache.fromSettings(settings),
+            FooterByteCache.fromSettings(settings, externalByteCache),
             ParsedFooterCache.fromSettings(settings, ParquetFormatReader::estimateParsedFooterWeightBytes),
             ParsedFooterCache.fromSettingsWithoutInsertionTracking(settings, ParquetFormatReader::estimateSplitRangeWeightBytes),
             nodeByteBudget == null ? ParquetIoWatermark.forHeap() : new ParquetIoWatermark(nodeByteBudget),

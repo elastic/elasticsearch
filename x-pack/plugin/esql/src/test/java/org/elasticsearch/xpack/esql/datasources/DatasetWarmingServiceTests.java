@@ -44,6 +44,7 @@ import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
+import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
@@ -161,14 +162,22 @@ public class DatasetWarmingServiceTests extends ESTestCase {
     public void testSettingsDefaultsAndValidation() {
         Settings defaults = Settings.EMPTY;
         assertFalse(ExternalSourceCacheSettings.WARMING_ENABLED.get(defaults));
+        assertEquals(TimeValue.ZERO, ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.get(defaults));
         assertEquals(128, ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET.get(defaults).intValue());
         assertEquals(500, ExternalSourceCacheSettings.WARMING_MAX_REQUESTS.get(defaults).intValue());
         assertTrue(ExternalSourceCacheSettings.WARMING_FEATURE_FLAG.isEnabled());
 
         assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_ENABLED));
+        assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL));
         assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET));
         assertThat(ExternalSourceCacheSettings.settings(), hasItem(ExternalSourceCacheSettings.WARMING_MAX_REQUESTS));
 
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.get(
+                Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "-1s").build()
+            )
+        );
         expectThrows(
             IllegalArgumentException.class,
             () -> ExternalSourceCacheSettings.WARMING_MAX_FILES_PER_DATASET.get(
@@ -181,6 +190,369 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                 Settings.builder().put(ExternalSourceCacheSettings.WARMING_MAX_REQUESTS.getKey(), 100_001).build()
             )
         );
+    }
+
+    public void testActiveOnlyPollingWarmsNewlyArrivedFilesAfterListingTtlAndSkipsIdleDatasets() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset dsActive = dataset("ds_active", "src1", "s3://bucket/active/*.parquet", true);
+            Dataset dsIdle = dataset("ds_idle", "src1", "s3://bucket/idle/*.parquet", true);
+            Dataset dsNeverQueried = dataset("ds_unqueried", "src1", "s3://bucket/unqueried/*.parquet", true);
+            setMultipleDatasets(fixture, Map.of("ds_active", dsActive, "ds_idle", dsIdle, "ds_unqueried", dsNeverQueried));
+
+            fixture.putFile("s3://bucket/active/f1.parquet", 1_000L, "v1");
+            fixture.putFile("s3://bucket/idle/i1.parquet", 1_000L, "vi1");
+            fixture.putFile("s3://bucket/unqueried/u1.parquet", 1_000L, "vu1");
+
+            fixture.service.start();
+            assertEquals(1, pollScheduler.pendingCount());
+            assertEquals(TimeValue.timeValueMinutes(1), pollScheduler.lastDelay());
+
+            // Query ds_idle first, then advance 26m and query ds_active.
+            fixture.service.onQueryUseDataset("ds_idle", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasItem("s3://bucket/idle/i1.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(26).millis());
+            fixture.service.onQueryUseDataset("ds_active", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasItem("s3://bucket/active/f1.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+            int listCallsBeforePoll = fixture.storage.listCalls.get();
+
+            // Advance 2m (< 5m LISTING_TTL since ds_active was warmed, while ds_idle is now 28m old — still < 30m,
+            // wait: ds_idle was warmed 28m ago > 5m LISTING_TTL so keep ds_idle > 30m before first poll).
+            // Advance 5m01s from ds_active query: ds_active is 5m01s old (active <= 30m, > 5m LISTING_TTL);
+            // ds_idle is 31m01s old (idle > 30m).
+            fixture.putFile("s3://bucket/active/f2.parquet", 2_000L, "v2");
+            fixture.putFile("s3://bucket/idle/i2.parquet", 2_000L, "vi2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+
+            pollScheduler.fireNext();
+
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/active/f2.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            assertEquals("only ds_active must be re-listed", listCallsBeforePoll + 1, fixture.storage.listCalls.get());
+
+            // A second poll tick 1m later (< 5m LISTING_TTL) must perform zero storage requests.
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(1).millis());
+            pollScheduler.fireNext();
+            assertBusy(() -> assertEquals(1, pollScheduler.pendingCount()));
+            assertEquals(listCallsBeforePoll + 1, fixture.storage.listCalls.get());
+        }
+    }
+
+    public void testPollingDynamicRescheduleDisableAndCloseCancelCleanly() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "5m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        ScheduledPollTask staleTask;
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds = dataset("ds_dyn", "src1", "s3://bucket/dyn/*.parquet", true);
+            fixture.setClusterMetadata(ds, src1);
+            fixture.putFile("s3://bucket/dyn/f1.parquet", 1_000L, "v1");
+
+            fixture.service.start();
+            assertEquals(1, pollScheduler.pendingCount());
+            assertEquals(TimeValue.timeValueMinutes(5), pollScheduler.lastDelay());
+
+            fixture.service.onQueryUseDataset("ds_dyn", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/dyn/f1.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            int listsAfterFirstUse = fixture.storage.listCalls.get();
+
+            // Dynamic reschedule 5m -> 1m cancels the 5m task and schedules 1m.
+            ScheduledPollTask old5m = pollScheduler.lastTask();
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build());
+            assertTrue("previous poll task must be cancelled on reschedule", old5m.cancelled.get());
+            assertEquals(1, pollScheduler.pendingCount());
+            assertEquals(TimeValue.timeValueMinutes(1), pollScheduler.lastDelay());
+
+            // Dynamic poll_interval = 0s cancels polling; firing stale runnable does zero work and does not reschedule.
+            ScheduledPollTask active1m = pollScheduler.lastTask();
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "0s").build());
+            assertTrue("poll task must be cancelled when poll_interval set to 0s", active1m.cancelled.get());
+            assertEquals(0, pollScheduler.pendingCount());
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(6).millis());
+            active1m.command.run();
+            assertEquals(0, pollScheduler.pendingCount());
+            assertEquals(listsAfterFirstUse, fixture.storage.listCalls.get());
+
+            // Re-enable poll_interval = 1m, then disable warming.enabled = false -> cancels poll cleanly.
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build());
+            assertEquals(1, pollScheduler.pendingCount());
+            ScheduledPollTask reenabled = pollScheduler.lastTask();
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_ENABLED.getKey(), false).build());
+            assertTrue("poll task must be cancelled when warming.enabled set to false", reenabled.cancelled.get());
+            assertEquals(0, pollScheduler.pendingCount());
+
+            // Re-enable warming.enabled = true -> polling resumes; then close() cancels it.
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_ENABLED.getKey(), true).build());
+            assertEquals(1, pollScheduler.pendingCount());
+            staleTask = pollScheduler.lastTask();
+        }
+        assertTrue("close() must cancel scheduled poll task", staleTask.cancelled.get());
+        assertEquals(0, pollScheduler.pendingCount());
+        // Invoking the captured runnable post-close must be a safe no-op without throwing or rescheduling.
+        staleTask.command.run();
+        assertEquals(0, pollScheduler.pendingCount());
+    }
+
+    public void testPollIntervalZeroMidBatchStopsRemainingTargetsFromIssuingLists() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds1 = dataset("ds_batch1", "src1", "s3://bucket/b1/*.parquet", true);
+            Dataset ds2 = dataset("ds_batch2", "src1", "s3://bucket/b2/*.parquet", true);
+            setMultipleDatasets(fixture, Map.of("ds_batch1", ds1, "ds_batch2", ds2));
+            fixture.putFile("s3://bucket/b1/f1.parquet", 1_000L, "v1");
+            fixture.putFile("s3://bucket/b2/f1.parquet", 1_000L, "v1");
+
+            fixture.service.start();
+            fixture.setRecovered(true);
+            fixture.service.onQueryUseDataset("ds_batch2", "parquet");
+            fixture.clock.addAndGet(10L);
+            fixture.service.onQueryUseDataset("ds_batch1", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasSize(2));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+
+            fixture.putFile("s3://bucket/b1/f2.parquet", 2_000L, "v2");
+            fixture.putFile("s3://bucket/b2/f2.parquet", 2_000L, "v2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+            int listCallsBeforePoll = fixture.storage.listCalls.get();
+
+            // When target 1 in the poll batch enters listing, dynamically set poll_interval = 0s.
+            AtomicBoolean cancelledMidBatch = new AtomicBoolean();
+            CountDownLatch batchDrained = new CountDownLatch(1);
+            fixture.service.setOnBatchDrainCompleteForTests(batchDrained::countDown);
+            fixture.storage.onListHook = () -> {
+                if (cancelledMidBatch.compareAndSet(false, true)) {
+                    fixture.updateClusterSettings(
+                        Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "0s").build()
+                    );
+                }
+            };
+
+            pollScheduler.fireNext();
+
+            assertTrue("poll batch continuation did not drain", batchDrained.await(10, TimeUnit.SECONDS));
+            fixture.service.setOnBatchDrainCompleteForTests(null);
+            fixture.storage.onListHook = null;
+            assertTrue(cancelledMidBatch.get());
+            assertEquals(0, fixture.service.activeWarmCount());
+            assertEquals(
+                "poll_interval=0 mid-batch must stop ds_batch2 from listing",
+                listCallsBeforePoll + 1,
+                fixture.storage.listCalls.get()
+            );
+            assertEquals(0, pollScheduler.pendingCount());
+        }
+    }
+
+    public void testPollCancelledBetweenListingAndFooterDispatchPreservesBaselineAndWarmsDeltaOnResume() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds = dataset("ds_delta", "src1", "s3://bucket/delta/*.parquet", true);
+            fixture.setClusterMetadata(ds, src1);
+            fixture.putFile("s3://bucket/delta/f1.parquet", 1_000L, "v1");
+
+            fixture.service.start();
+            fixture.setRecovered(true);
+            fixture.service.onQueryUseDataset("ds_delta", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/delta/f1.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+
+            // Add f2 and advance past LISTING_TTL so the poll re-lists {f1, f2}.
+            fixture.putFile("s3://bucket/delta/f2.parquet", 2_000L, "v2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+
+            // Disable polling right after listing completes and before footer dispatch runs.
+            AtomicBoolean cancelledBeforeFooterDispatch = new AtomicBoolean();
+            CountDownLatch cancelledBatchDrained = new CountDownLatch(1);
+            fixture.service.setOnBatchDrainCompleteForTests(cancelledBatchDrained::countDown);
+            fixture.service.setBeforeFooterDispatchHookForTests(targetId -> {
+                if ("dataset:ds_delta".equals(targetId) && cancelledBeforeFooterDispatch.compareAndSet(false, true)) {
+                    fixture.updateClusterSettings(
+                        Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "0s").build()
+                    );
+                }
+            });
+
+            pollScheduler.fireNext();
+
+            assertTrue("cancelled poll batch did not drain", cancelledBatchDrained.await(10, TimeUnit.SECONDS));
+            fixture.service.setBeforeFooterDispatchHookForTests(null);
+            fixture.service.setOnBatchDrainCompleteForTests(null);
+            assertTrue(cancelledBeforeFooterDispatch.get());
+            assertEquals(0, fixture.service.activeWarmCount());
+            assertThat("cancelled poll must not warm f2", fixture.reader.warmedPaths, hasSize(0));
+            assertEquals(0, pollScheduler.pendingCount());
+
+            // Re-enable polling and run next poll: baseline {f1} was preserved so f2 must now warm.
+            fixture.updateClusterSettings(Settings.builder().put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build());
+            assertEquals(1, pollScheduler.pendingCount());
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(1).millis());
+
+            pollScheduler.fireNext();
+
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/delta/f2.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+        }
+    }
+
+    public void testExternalCacheDisableAndReenableResumesPolling() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds = dataset("ds_cache_toggle", "src1", "s3://bucket/toggle/*.parquet", true);
+            fixture.setClusterMetadata(ds, src1);
+            fixture.putFile("s3://bucket/toggle/f1.parquet", 1_000L, "v1");
+
+            fixture.service.start();
+            assertEquals(1, pollScheduler.pendingCount());
+            ScheduledPollTask initialTask = pollScheduler.lastTask();
+
+            fixture.service.onQueryUseDataset("ds_cache_toggle", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, contains("s3://bucket/toggle/f1.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+
+            // Disable external cache -> poll task is cancelled and stale tick schedules nothing.
+            fixture.cacheService.setEnabled(false);
+            assertTrue("external cache disable must cancel scheduled poll", initialTask.cancelled.get());
+            assertEquals(0, pollScheduler.pendingCount());
+            initialTask.command.run();
+            assertEquals(0, pollScheduler.pendingCount());
+
+            // Re-enable external cache -> polling resumes cleanly and warms new files after LISTING_TTL.
+            fixture.cacheService.setEnabled(true);
+            assertEquals(1, pollScheduler.pendingCount());
+            assertEquals(TimeValue.timeValueMinutes(1), pollScheduler.lastDelay());
+
+            fixture.putFile("s3://bucket/toggle/f2.parquet", 2_000L, "v2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+            pollScheduler.fireNext();
+
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasItem("s3://bucket/toggle/f2.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+        }
+    }
+
+    public void testPollingPreservesQueryRefreshedListingWithoutEvictionOrRedundantList() throws Exception {
+        Settings settings = baseSettings(true).put(ExternalSourceCacheSettings.WARMING_POLL_INTERVAL.getKey(), "1m").build();
+        TestPollScheduler pollScheduler = new TestPollScheduler();
+        try (Fixture fixture = new Fixture(settings, null, pollScheduler)) {
+            DataSource src1 = dataSource("src1", "s3", true);
+            Dataset ds1 = dataset("ds_poll_a", "src1", "s3://bucket/pa/*.parquet", true);
+            Dataset ds2 = dataset("ds_poll_b", "src1", "s3://bucket/pb/*.parquet", true);
+            setMultipleDatasets(fixture, Map.of("ds_poll_a", ds1, "ds_poll_b", ds2));
+            fixture.putFile("s3://bucket/pa/f1.parquet", 1_000L, "v1");
+            fixture.putFile("s3://bucket/pb/f1.parquet", 1_000L, "v1");
+
+            fixture.service.start();
+            fixture.service.onQueryUseDataset("ds_poll_b", "parquet");
+            fixture.clock.addAndGet(10L);
+            fixture.service.onQueryUseDataset("ds_poll_a", "parquet");
+            assertBusy(() -> {
+                assertThat(fixture.reader.warmedPaths, hasSize(2));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            fixture.reader.warmedPaths.clear();
+
+            fixture.putFile("s3://bucket/pa/f2.parquet", 2_000L, "v2");
+            fixture.putFile("s3://bucket/pb/f2.parquet", 2_000L, "v2");
+            fixture.clock.addAndGet(TimeValue.timeValueMinutes(5).millis() + 1_000L);
+
+            int listsBeforePoll = fixture.storage.listCalls.get();
+            AtomicBoolean queryRefreshedB = new AtomicBoolean();
+            AtomicInteger listsAfterQueryRefresh = new AtomicInteger();
+
+            // Between poll selection (which picked ds_poll_a and ds_poll_b) and ds_poll_b dispatch,
+            // a live query refreshes ds_poll_b. Poll must reuse ds_poll_b's fresh listing with 0 extra LISTs.
+            fixture.service.setResolveTargetHookForTests(targetId -> {
+                if ("dataset:ds_poll_a".equals(targetId) && queryRefreshedB.compareAndSet(false, true)) {
+                    try {
+                        ExternalSourceResolver queryResolver = new ExternalSourceResolver(
+                            fixture.threadPool.executor(ThreadPool.Names.GENERIC),
+                            fixture.module,
+                            settings,
+                            fixture.cacheService,
+                            null,
+                            ExternalSourceResolver.DEFAULT_METADATA_READ_CONCURRENCY,
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            fixture.listingService
+                        );
+                        ExternalSourceSpec specB = new ExternalSourceSpec(ds2.resource(), DatasetRewriter.datasetConfig(src1, ds2));
+                        CountDownLatch done = new CountDownLatch(1);
+                        AtomicReference<Throwable> err = new AtomicReference<>();
+                        queryResolver.resolve(
+                            List.of(specB),
+                            null,
+                            null,
+                            null,
+                            null,
+                            null,
+                            false,
+                            ActionListener.wrap(r -> done.countDown(), e -> {
+                                err.set(e);
+                                done.countDown();
+                            })
+                        );
+                        assertTrue(done.await(10, TimeUnit.SECONDS));
+                        if (err.get() != null) {
+                            throw new RuntimeException(err.get());
+                        }
+                        listsAfterQueryRefresh.set(fixture.storage.listCalls.get());
+                    } catch (Exception e) {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+
+            pollScheduler.fireNext();
+
+            assertBusy(() -> {
+                assertTrue(queryRefreshedB.get());
+                assertThat(fixture.reader.warmedPaths, hasItem("s3://bucket/pa/f2.parquet"));
+                assertThat(fixture.reader.warmedPaths, hasItem("s3://bucket/pb/f2.parquet"));
+                assertEquals(0, fixture.service.activeWarmCount());
+            });
+            assertEquals("query refresh of ds_poll_b must issue exactly 1 LIST", listsBeforePoll + 1, listsAfterQueryRefresh.get());
+            assertEquals(
+                "total LISTs across query refresh (ds_poll_b) + poll (ds_poll_a) must be 2, with 0 redundant LIST for ds_poll_b",
+                listsBeforePoll + 2,
+                fixture.storage.listCalls.get()
+            );
+        }
     }
 
     public void testDisabledByDefaultPerformsNoStorageIo() throws Exception {
@@ -472,8 +844,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
             // While full warm is active, add f2 and run a live listing refresh.
             // Because full warm is active, onListingRefreshed must NOT advance snapshot to include f2.
             fixture.putFile("s3://bucket/active/f2.parquet", 2_000L, "v2");
-            fixture.cacheService.setEnabled(false);
-            fixture.cacheService.setEnabled(true);
+            fixture.cacheService.clearAll();
             ExternalSourceResolver queryResolver = new ExternalSourceResolver(
                 fixture.ioExecutor(),
                 fixture.module,
@@ -507,8 +878,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
 
             // Next live listing refresh must still detect f2 as newly added because the earlier live refresh
             // during active full warm did NOT advance the snapshot.
-            fixture.cacheService.setEnabled(false);
-            fixture.cacheService.setEnabled(true);
+            fixture.cacheService.clearAll();
             PlainActionFuture<ExternalSourceResolution> liveFut2 = new PlainActionFuture<>();
             queryResolver.resolve(List.of(spec), null, null, Set.of(spec), Set.of(), null, false, liveFut2);
             liveFut2.get(10, TimeUnit.SECONDS);
@@ -2190,10 +2560,18 @@ public class DatasetWarmingServiceTests extends ESTestCase {
         final DatasetWarmingService service;
 
         Fixture(Settings settings) throws Exception {
-            this(settings, null);
+            this(settings, null, null);
         }
 
         Fixture(Settings settings, @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper) throws Exception {
+            this(settings, ioExecutorWrapper, null);
+        }
+
+        Fixture(
+            Settings settings,
+            @Nullable Function<ExecutorService, ExecutorService> ioExecutorWrapper,
+            @Nullable DatasetWarmingService.PollScheduler pollScheduler
+        ) throws Exception {
             threadPool = new TestThreadPool(
                 getTestName(),
                 new FixedExecutorBuilder(settings, IO_POOL, 4, 100, IO_POOL, EsExecutors.TaskTrackingConfig.DEFAULT)
@@ -2221,7 +2599,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                     threadPool,
                     new ClusterSettings(settings, registeredSettings)
                 );
-                this.cacheService = new ExternalSourceCacheService(settings);
+                this.cacheService = new ExternalSourceCacheService(settings, () -> TimeUnit.MILLISECONDS.toNanos(clock.get()), true);
                 this.listingService = new DatasetListingService(
                     settings,
                     cacheService,
@@ -2270,7 +2648,7 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                     threadPool.executor(IO_POOL),
                     listingService
                 );
-                this.hintStore = new RecentUseHintStore((NodeEnvironment) null, threadPool, Set.of());
+                this.hintStore = new RecentUseHintStore((NodeEnvironment) null, threadPool, Set.of(), clock::get);
                 OnlinePrewarmingService prewarming = new OnlinePrewarmingService() {
                     @Override
                     public void prewarm(org.elasticsearch.index.shard.IndexShard indexShard) {}
@@ -2294,7 +2672,9 @@ public class DatasetWarmingServiceTests extends ESTestCase {
                     bf,
                     IO_POOL,
                     () -> 0L,
-                    clock::get
+                    clock::get,
+                    pollScheduler,
+                    DatasetWarmingService.DEFAULT_ACTIVE_RECENCY_WINDOW_MS
                 );
             } catch (Throwable t) {
                 terminate(threadPool);
@@ -2354,6 +2734,84 @@ public class DatasetWarmingServiceTests extends ESTestCase {
             module.close();
             clusterService.close();
             terminate(threadPool);
+        }
+    }
+
+    static final class ScheduledPollTask implements Scheduler.ScheduledCancellable {
+        final TimeValue delay;
+        final Runnable command;
+        final AtomicBoolean cancelled = new AtomicBoolean();
+
+        ScheduledPollTask(TimeValue delay, Runnable command) {
+            this.delay = delay;
+            this.command = command;
+        }
+
+        @Override
+        public boolean cancel() {
+            return cancelled.compareAndSet(false, true);
+        }
+
+        @Override
+        public boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        @Override
+        public long getDelay(TimeUnit unit) {
+            return unit.convert(delay.millis(), TimeUnit.MILLISECONDS);
+        }
+
+        @Override
+        public int compareTo(java.util.concurrent.Delayed o) {
+            return Long.compare(getDelay(TimeUnit.NANOSECONDS), o.getDelay(TimeUnit.NANOSECONDS));
+        }
+    }
+
+    static final class TestPollScheduler implements DatasetWarmingService.PollScheduler {
+        private final List<ScheduledPollTask> tasks = new ArrayList<>();
+
+        @Override
+        public synchronized Scheduler.ScheduledCancellable schedule(TimeValue delay, Runnable command) {
+            ScheduledPollTask task = new ScheduledPollTask(delay, command);
+            tasks.add(task);
+            return task;
+        }
+
+        synchronized int pendingCount() {
+            int count = 0;
+            for (ScheduledPollTask task : tasks) {
+                if (task.isCancelled() == false) {
+                    count++;
+                }
+            }
+            return count;
+        }
+
+        synchronized TimeValue lastDelay() {
+            return tasks.get(tasks.size() - 1).delay;
+        }
+
+        synchronized ScheduledPollTask lastTask() {
+            return tasks.get(tasks.size() - 1);
+        }
+
+        void fireNext() {
+            ScheduledPollTask next = null;
+            synchronized (this) {
+                for (ScheduledPollTask task : tasks) {
+                    if (task.isCancelled() == false) {
+                        next = task;
+                        break;
+                    }
+                }
+                if (next != null) {
+                    tasks.remove(next);
+                }
+            }
+            if (next != null) {
+                next.command.run();
+            }
         }
     }
 

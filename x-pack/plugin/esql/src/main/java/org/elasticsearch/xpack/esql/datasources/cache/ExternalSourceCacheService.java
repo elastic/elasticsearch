@@ -200,14 +200,23 @@ public class ExternalSourceCacheService implements Closeable {
     private final LongAdder statsAggregateIncomplete = new LongAdder();
     private final LongAdder schemaFanOutRefused = new LongAdder();
     private final LongSupplier clockNanos;
+    private final boolean expireCompleteListingsOnClock;
     private final long listingTtlNanos;
+    @Nullable
+    private volatile Consumer<Boolean> enabledChangeObserver;
 
     public ExternalSourceCacheService(Settings settings) {
-        this(settings, System::nanoTime);
+        this(settings, System::nanoTime, false);
     }
 
     ExternalSourceCacheService(Settings settings, LongSupplier clockNanos) {
+        this(settings, clockNanos, false);
+    }
+
+    /** Creates a cache service driven by the supplied nanosecond clock (intended for deterministic tests). */
+    public ExternalSourceCacheService(Settings settings, LongSupplier clockNanos, boolean expireCompleteListingsOnClock) {
         this.clockNanos = Objects.requireNonNull(clockNanos);
+        this.expireCompleteListingsOnClock = expireCompleteListingsOnClock;
         ByteSizeValue totalBudget = ExternalSourceCacheSettings.CACHE_SIZE.get(settings);
         this.maxTotalBytes = totalBudget.getBytes();
         this.enabled = ExternalSourceCacheSettings.CACHE_ENABLED.get(settings);
@@ -663,7 +672,7 @@ public class ExternalSourceCacheService implements Closeable {
         if (enabled == false) {
             return loader.load(key);
         }
-        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> new OrdinaryListingEntry(loader.load(k)), cancelled))
+        return ((CompleteListingEntry) listingInFlightCache.getOrLoadSync(key, k -> newCompleteListingEntry(loader.load(k)), cancelled))
             .fileList();
     }
 
@@ -682,9 +691,16 @@ public class ExternalSourceCacheService implements Closeable {
         }
         listingInFlightCache.getOrLoad(
             key,
-            c -> compute.accept(c.map(OrdinaryListingEntry::new)),
+            c -> compute.accept(c.map(this::newCompleteListingEntry)),
             listener.safeMap(e -> ((CompleteListingEntry) e).fileList())
         );
+    }
+
+    private CompleteListingEntry newCompleteListingEntry(FileList fileList) {
+        if (expireCompleteListingsOnClock && listingTtlNanos > 0L) {
+            return new ExpiringListingEntry(fileList, clockNanos.getAsLong() + listingTtlNanos);
+        }
+        return new OrdinaryListingEntry(fileList);
     }
 
     public long captureListingGeneration(ListingCacheKey key) {
@@ -703,7 +719,7 @@ public class ExternalSourceCacheService implements Closeable {
      */
     public void publishListingIfAbsent(ListingCacheKey key, FileList listing, long expectedGeneration) {
         if (enabled) {
-            listingInFlightCache.offerIfIdle(key, new OrdinaryListingEntry(listing), expectedGeneration);
+            listingInFlightCache.offerIfIdle(key, newCompleteListingEntry(listing), expectedGeneration);
         }
     }
 
@@ -727,7 +743,7 @@ public class ExternalSourceCacheService implements Closeable {
             || withinListingAdmissionCaps(entries.size(), listedSoFar, maxDiscoveredFiles, maxListedObjects) == false) {
             return false;
         }
-        CompleteListingEntry entry = new OrdinaryListingEntry(compactor.apply(entries));
+        CompleteListingEntry entry = newCompleteListingEntry(compactor.apply(entries));
         return entry.estimatedBytes() <= listingStore.maxEntryBytes() && listingInFlightCache.offerIfIdle(key, entry, expectedGeneration);
     }
 
@@ -2448,14 +2464,27 @@ public class ExternalSourceCacheService implements Closeable {
         statisticsStore.putIfWithinCeiling(key, new StatisticsRecord(merged));
     }
 
+    public void setEnabledChangeObserver(@Nullable Consumer<Boolean> observer) {
+        this.enabledChangeObserver = observer;
+    }
+
     public void setEnabled(boolean enabled) {
+        boolean changed = false;
         if (enabled == false && this.enabled) {
             this.enabled = false;
             clearAll();
             logger.info("External source cache disabled and cleared");
+            changed = true;
         } else if (enabled && this.enabled == false) {
             this.enabled = true;
             logger.info("External source cache re-enabled");
+            changed = true;
+        }
+        if (changed) {
+            Consumer<Boolean> observer = enabledChangeObserver;
+            if (observer != null) {
+                observer.accept(enabled);
+            }
         }
     }
 

@@ -439,15 +439,15 @@ public class ParquetListExpandTests extends ESTestCase {
     public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
         Elem bad = new Elem(-1L, "bad");
         Elem good = new Elem(2L, "good");
-        // Every other row loses three of its four elements, which a batch of three does not hold together. The ratio is
-        // checked after each batch, so a row that loses none comes first.
+        // Every other row loses three of its four elements, which a batch of three does not hold together, and a batch of one
+        // reads as a loss, none, and two more. The ratio is checked after each batch, so a row that loses none comes first.
         List<List<Elem>> rows = IntStream.range(0, 10)
             .mapToObj(i -> i % 2 == 1 ? List.of(bad, good, bad, bad) : List.of(good, good))
             .toList();
         byte[] file = write("standard", rows, 2, 10, i -> "c");
         FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
         List<String> columns = List.of("items.s", "items.x");
-        for (int batchSize : new int[] { 3, 1000 }) {
+        for (int batchSize : new int[] { 1, 3, 1000 }) {
             for (ErrorPolicy enough : List.of(new ErrorPolicy(5, false), new ErrorPolicy(Long.MAX_VALUE, 0.5, false))) {
                 assertEquals(15, read(reader, storage(file), contextBuilder(columns, batchSize).errorPolicy(enough).build()).size());
             }

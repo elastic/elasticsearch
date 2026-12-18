@@ -232,11 +232,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testReshardWithDisruption
   issue: https://github.com/elastic/elasticsearch/issues/161494
-- class: org.elasticsearch.compute.operator.exchange.ExchangeServiceTests
-  tasks:
-  - :x-pack:plugin:esql:compute:test
-  method: testExchangeSourceContinueOnFailure
-  issue: https://github.com/elastic/elasticsearch/issues/157535
 - class: org.elasticsearch.search.fieldcaps.FieldCapsHasValueTests
   tasks:
   - :server:internalClusterTest

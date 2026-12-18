@@ -1328,6 +1328,11 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(List.of("1", "null", "3"), read(declared, storage(file), permissive));
         FormatReadContext skipping = contextBuilder(List.of("items.x"), 4).errorPolicy(new ErrorPolicy(1, false)).build();
         assertEquals(List.of("1", "3"), read(declared, storage(file), skipping));
+        // A whole number declared a date is milliseconds, read as they are, and null where nothing declares it.
+        DatasetField date = DatasetField.value("x", DataType.DATETIME, true);
+        assertEquals(List.of("null", "null", "null"), read(reader(date), storage(file), permissive));
+        FormatReader declaredDate = reader(date).withDeclaredTypeColumns(Set.of("items.x"));
+        assertEquals(List.of("1", Long.toString(1L << 40), "3"), read(declaredDate, storage(file), permissive));
     }
 
     /** A declared type that the file's type cannot be converted to at all follows the error mode, as for a column. */

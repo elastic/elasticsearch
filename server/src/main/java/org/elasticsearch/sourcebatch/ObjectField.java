@@ -16,7 +16,7 @@ package org.elasticsearch.sourcebatch;
  * @param name the name of the field in the object
  * @param id the index of the field among those of its field type, from 0 and without gaps, so that a sink can keep what
  *     it holds for each field in an array and does not have to look the field up by name for every value. The fields of an
- *     object within the object count too, so that two of them with the same name, each in its own object, have two ids
+ *     object within the object count too, so that two of them with the same name, each in its own object, have two ids.
  */
 public record ObjectField(String name, int id) {
     public ObjectField {

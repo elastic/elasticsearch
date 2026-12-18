@@ -50,6 +50,12 @@ final class ChildPageReader implements PageReader, Releasable {
     /** Whether the list inside the element had no entry at the last level read, for the first level of the next word. */
     private long lastWithoutInnerEntry;
 
+    private final String name;
+    private final String fileLocation;
+    /** The last failure this named the column and the file in, so that whoever catches it does not name them again. */
+    @Nullable
+    private RuntimeException named;
+
     /**
      * @param listDepth how many lists the list whose entries are the positions is in, itself included
      * @param missing   what the definition levels of each page say of the list and its element; closed with this
@@ -58,6 +64,7 @@ final class ChildPageReader implements PageReader, Releasable {
         PageReader pages,
         ColumnDescriptor descriptor,
         String name,
+        String fileLocation,
         int listDepth,
         CircuitBreaker breaker,
         MissingElements missing
@@ -65,6 +72,8 @@ final class ChildPageReader implements PageReader, Releasable {
         assert listDepth >= 1 && descriptor.getMaxRepetitionLevel() >= listDepth : name + " is not below [" + listDepth + "] lists";
         this.pages = pages;
         this.descriptor = descriptor;
+        this.name = name;
+        this.fileLocation = fileLocation;
         this.totalLevels = pages.getTotalValueCount();
         this.rowStarts = new EntryBits(breaker);
         this.missing = missing;
@@ -95,7 +104,26 @@ final class ChildPageReader implements PageReader, Releasable {
 
     @Override
     public DictionaryPage readDictionaryPage() {
-        return pages.readDictionaryPage();
+        try {
+            return pages.readDictionaryPage();
+        } catch (RuntimeException e) {
+            throw failure(e, "dictionary");
+        }
+    }
+
+    /** Whether {@code e} is a failure of this to read a page, which says which column of which file it is. */
+    boolean named(RuntimeException e) {
+        return e == named;
+    }
+
+    private RuntimeException failure(Exception e, String what) {
+        RuntimeException failure = ParquetReadFailures.wrap(
+            e,
+            "Failed to read the " + what + " of [" + name + "] in file [" + fileLocation + "]"
+        );
+        // A failure that is no read failure comes back as it was, and names nothing.
+        named = failure == e ? null : failure;
+        return failure;
     }
 
     @Override
@@ -124,7 +152,7 @@ final class ChildPageReader implements PageReader, Releasable {
                 default -> throw new IllegalArgumentException("Unexpected page type: " + page.getClass().getName());
             };
         } catch (IOException | IllegalArgumentException e) {
-            throw ParquetReadFailures.wrap(e, "Failed to read the levels");
+            throw failure(e, "levels");
         }
     }
 

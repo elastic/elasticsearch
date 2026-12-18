@@ -490,11 +490,6 @@ tests:
   tasks:
   - :x-pack:plugin:sql:qa:jdbc:v9.6.1#bwcTest
   issue: https://github.com/elastic/elasticsearch/issues/169943
-- class: org.elasticsearch.xpack.esql.qa.single_node.GenerativeRandomMappingIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/156415
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980

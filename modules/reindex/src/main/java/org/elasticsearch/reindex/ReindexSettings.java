@@ -50,11 +50,27 @@ public final class ReindexSettings {
         Property.NodeScope
     );
 
+    /**
+     * Roughly the most bytes a worker puts into one bulk request. A search page that would build a bigger bulk is split into several, and a
+     * single document over the value goes in a bulk of its own. Nothing stops an operator setting this above what a node's coordinating
+     * indexing pressure limit admits, and such a bulk is never accepted, so choose it with the smallest nodes in mind.
+     */
+    public static final Setting<ByteSizeValue> REINDEX_BULK_MAX_SIZE_SETTING = Setting.byteSizeSetting(
+        "cluster.reindex.bulk_max_size",
+        ByteSizeValue.ofMb(64),
+        ByteSizeValue.ofBytes(1),
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     private volatile TimeValue pitKeepAlive;
     private volatile long memoryAccountingThresholdInBytes;
+    private volatile long bulkMaxSizeInBytes;
 
     /**
-     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
+     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
+     * Pages are never split, so enrich reindex ({@code TransportEnrichReindexAction}) ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
      */
     public ReindexSettings() {
         // For nodes that do not load ReindexPlugin, the TransportEnrichReindexAction constructor, and some tests,
@@ -62,14 +78,17 @@ public final class ReindexSettings {
         // This uses the static default and skips dynamic updates.
         this.pitKeepAlive = REINDEX_PIT_KEEP_ALIVE_SETTING.get(Settings.EMPTY);
         this.memoryAccountingThresholdInBytes = REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.EMPTY).getBytes();
+        // Not the setting's default, because pages from these callers must never split
+        this.bulkMaxSizeInBytes = Long.MAX_VALUE;
     }
 
     /**
-     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
+     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
         clusterSettings.initializeAndWatch(REINDEX_PIT_KEEP_ALIVE_SETTING, this::setPitKeepAlive);
         clusterSettings.initializeAndWatch(REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING, this::setMemoryAccountingThreshold);
+        clusterSettings.initializeAndWatch(REINDEX_BULK_MAX_SIZE_SETTING, this::setBulkMaxSize);
     }
 
     /**
@@ -92,5 +111,16 @@ public final class ReindexSettings {
 
     private void setMemoryAccountingThreshold(ByteSizeValue memoryAccountingThreshold) {
         this.memoryAccountingThresholdInBytes = memoryAccountingThreshold.getBytes();
+    }
+
+    /**
+     * The most bytes a worker puts into one bulk request.
+     */
+    public long bulkMaxSizeInBytes() {
+        return bulkMaxSizeInBytes;
+    }
+
+    private void setBulkMaxSize(ByteSizeValue bulkMaxSize) {
+        this.bulkMaxSizeInBytes = bulkMaxSize.getBytes();
     }
 }

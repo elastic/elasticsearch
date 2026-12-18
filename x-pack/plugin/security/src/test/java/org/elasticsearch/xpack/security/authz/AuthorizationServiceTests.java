@@ -2827,6 +2827,31 @@ public class AuthorizationServiceTests extends ESTestCase {
         assertThat(completions.failures().get(0), instanceOf(ElasticsearchParseException.class));
     }
 
+    public void testCreateIndexWithoutAliasesSkipsTheAliasesPass() {
+        CreateIndexRequest request = new CreateIndexRequest("a");
+        mockEmptyMetadata();
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportCreateIndexAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
     public void testCreateIndexWithAlias() {
         CreateIndexRequest request = new CreateIndexRequest("a");
         request.alias(new Alias("a2"));

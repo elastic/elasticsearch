@@ -16,11 +16,9 @@ import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
-import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
-import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
@@ -96,10 +94,7 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
      * is the same column for the commands that read the collection.
      */
     public static boolean isMappedParent(Expression expression) {
-        if (expression instanceof UnsupportedAttribute unsupported) {
-            return unsupported.field() instanceof UnsupportedEsField field && field.getOriginalTypes().contains(DataType.NESTED.esType());
-        }
-        return expression instanceof FieldAttribute field && field.dataType() == DataType.NESTED;
+        return expression instanceof FieldAttribute field && field.field().isCollection();
     }
 
     /**

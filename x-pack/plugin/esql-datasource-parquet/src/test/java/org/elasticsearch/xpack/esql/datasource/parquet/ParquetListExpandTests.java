@@ -1277,6 +1277,29 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(ExpansionRequest.class.getName(), e.getStackTrace()[0].getClassName());
     }
 
+    /** A declared type or date format decides how a top-level column is converted. A child is not converted by one yet. */
+    public void testDeclaredChildIsRefused() throws IOException {
+        byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
+        List<FormatReader> declared = List.of(
+            reader(X).withDeclaredTypeColumns(Set.of("id", "items.x")),
+            reader(X).withDeclaredDateFormats(Map.of("items.x", "yyyy-MM-dd"))
+        );
+        for (FormatReader reader : declared) {
+            IllegalStateException e = expectThrows(
+                IllegalStateException.class,
+                () -> reader.read(storage(file), context(List.of("id", "items.x"), 4))
+            );
+            assertEquals("a declared type for [items.x] cannot be applied to a read that expands [items]", e.getMessage());
+        }
+        // One for a field of the element that is not read changes nothing.
+        FormatReader unread = reader(X).withDeclaredTypeColumns(Set.of("items.s")).withDeclaredDateFormats(Map.of("items.s", "yyyy-MM-dd"));
+        try (CloseableIterator<Page> pages = unread.read(storage(file), context(List.of("id", "items.x"), 4))) {
+            while (pages.hasNext()) {
+                pages.next().releaseBlocks();
+            }
+        }
+    }
+
     public void testRefusals() throws IOException {
         byte[] file = write("standard", randomRows(10, true), 3, 10, i -> "c" + i);
         IllegalStateException asColumn = expectThrows(

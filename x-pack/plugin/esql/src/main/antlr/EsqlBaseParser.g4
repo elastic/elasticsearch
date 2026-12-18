@@ -88,6 +88,7 @@ processingCommand
     | dedupCommand
     | {this.isDevVersion()}? intoCommand
     | {EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled()}? nestedExpandCommand
+    | {this.isDevVersion()}? decisionCommand
     ;
 
 whereCommand
@@ -367,6 +368,10 @@ forkSubQueryProcessingCommand
 
 rerankCommand
     : RERANK (targetField=qualifiedName ASSIGN)? queryText=constant ON rerankFields=fields commandNamedParameters
+    ;
+
+decisionCommand
+    : DEV_DECISION decisions=fields ON inputFields=fields commandNamedParameters
     ;
 
 completionCommand

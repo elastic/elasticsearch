@@ -965,7 +965,7 @@ public abstract class RestEsqlTestCase extends ESRestTestCase {
                         .params("[{\"cmd\" : {\"identifier\" : \"" + command.getKey() + "\"}}]")
                 )
             );
-            error = re.getMessage();
+            error = re.getMessage().replaceAll("\\\\\n\s+\\\\", "");
             assertThat(error, containsString("ParsingException"));
             assertThat(error, containsString("line 1:23: mismatched input '?cmd' expecting {"));
             assertThat(error, containsString("'dissect', 'eval', 'grok', 'limit', 'rerank', 'sample', 'sort'"));

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -83,6 +84,23 @@ public class DatasetNestedPredicateTests extends AbstractNodeTestCase<DatasetNes
         assertEquals(node.inputs(), replaced.inputs());
         assertEquals(node.relativePaths(), replaced.relativePaths());
         assertEquals(node.list(), replaced.list());
+    }
+
+    public void testDatasetPredicateIsNotSerialized() {
+        DatasetNestedPredicate predicate = randomDatasetNestedPredicate();
+        expectThrows(UnsupportedOperationException.class, () -> predicate.writeTo(new BytesStreamOutput()));
+        expectThrows(UnsupportedOperationException.class, predicate::getWriteableName);
+    }
+
+    public void testListIsPartOfEquality() {
+        DatasetNestedPredicate predicate = randomDatasetNestedPredicate();
+        assertEquals(predicate, copy(predicate));
+        assertEquals(predicate.hashCode(), copy(predicate).hashCode());
+
+        DatasetField other = predicate.list().withNullability(predicate.list().nullable() == false);
+        DatasetNestedPredicate relisted = (DatasetNestedPredicate) predicate.transformPropertiesOnly(DatasetField.class, p -> other);
+        assertNotEquals(predicate, relisted);
+        assertNotEquals(predicate.hashCode(), relisted.hashCode());
     }
 
     public void testRequiresAList() {

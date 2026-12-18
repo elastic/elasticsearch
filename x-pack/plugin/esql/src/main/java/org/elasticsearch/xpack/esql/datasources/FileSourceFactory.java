@@ -867,13 +867,21 @@ final class FileSourceFactory implements ExternalSourceFactory {
      * Page warnings ride {@link SplitDiscoveryResult#warnings()} to the producer thread.
      */
     private void wirePagedRefill(SourceOperatorContext context) {
-        ExternalSliceQueue queue = context.sliceQueue();
+        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
+        wirePagedRefill(context.sliceQueue(), fileIo);
+    }
+
+    /**
+     * Wires paged refill, prefetch, and page planning onto a slice queue that still holds a
+     * listing continuation. Used both by {@link #wirePagedRefill(SourceOperatorContext)} on a
+     * single-node scan and by the coordinator split broker on a multi-node paged reducing scan.
+     */
+    void wirePagedRefill(@Nullable ExternalSliceQueue queue, @Nullable Executor ioExecutor) {
         if (queue == null || queue.hasContinuation() == false) {
             return;
         }
         SplitProvider provider = splitProvider();
-        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
-        final Executor io = fileIo != null ? fileIo : Runnable::run;
+        Executor io = ioExecutor != null ? ioExecutor : Runnable::run;
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
         queue.setRefill((cont, cancelled, listener) -> {
@@ -881,7 +889,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 files.listListingPageAsync(
                     ctx,
-                    discoveredCapPrior(queue),
+                    queue.strictResidency() ? 0 : discoveredCapPrior(queue),
                     io,
                     restorable,
                     cont.planningIo(),
@@ -895,6 +903,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
                             listed.listingReservation(),
                             wrapped,
                             claimLease -> {
+                                if (queue.deferListedPageIfCapExceeded(cont, listed)) {
+                                    claimLease.run();
+                                    listener.onResponse(null);
+                                    return;
+                                }
                                 files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
                                 claimLease.run();
                                 files.planListedPageAsync(ctx, listed, io, wrapped);
@@ -907,7 +920,20 @@ final class FileSourceFactory implements ExternalSourceFactory {
             runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
                 if (provider instanceof FileSplitProvider files) {
-                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue), cancelled);
+                    int listPrior = queue.strictResidency() ? 0 : discoveredCapPrior(queue);
+                    FileSplitProvider.ListedPage listed = files.listListingPage(ctx, listPrior, cancelled);
+                    if (queue.deferListedPageIfCapExceeded(cont, listed)) {
+                        listener.onResponse(null);
+                        return;
+                    }
+                    if (queue.strictResidency()) {
+                        try {
+                            files.enforceResidentDiscoveredCap(discoveredCapPrior(queue), listed.files().fileCount());
+                        } catch (Throwable t) {
+                            Releasables.close(listed.listingReservation());
+                            throw t;
+                        }
+                    }
                     files.planListedPageAsync(ctx, listed, io, coalescingRefillListener(cont, queue, listener));
                 } else {
                     listener.onResponse(provider.discoverSplits(ctx));
@@ -975,6 +1001,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 );
             });
             queue.setPrefetchPublisher(files::publishPrefetchedPage);
+            if (queue.strictResidency()) {
+                queue.setMaxDiscoveredFiles(files::maxDiscoveredFiles);
+            }
         }
     }
 

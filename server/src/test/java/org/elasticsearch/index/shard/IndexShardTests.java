@@ -127,6 +127,8 @@ import org.elasticsearch.index.seqno.RetentionLeaseSyncer;
 import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SeqNoStats;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.store.ReleaseCountingShardCodecState;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.index.store.StoreUtils;
@@ -5457,6 +5459,11 @@ public class IndexShardTests extends IndexShardTestCase {
             }
         }
         assertEquals(4, segments.size());
+        ReleaseCountingShardCodecState codecState = ShardCodecStateDirectory.getOrCreate(
+            shard.store().directory(),
+            ReleaseCountingShardCodecState.class,
+            ReleaseCountingShardCodecState::new
+        );
 
         shard.flushOnIdle(0);
         assertFalse(shard.isActive());
@@ -5468,6 +5475,7 @@ public class IndexShardTests extends IndexShardTestCase {
                 assertTrue(segment.committed);
                 assertTrue(segment.search);
             }
+            assertThat("released once idle", codecState.released(), equalTo(1));
         });
         closeShards(shard);
     }

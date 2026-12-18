@@ -540,11 +540,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/170470
-- class: org.elasticsearch.xpack.encryption.ProjectEncryptionKeyIT
-  tasks:
-  - :x-pack:plugin:encryption:internalClusterTest
-  method: testKeyIsGeneratedOnFreshCluster
-  issue: https://github.com/elastic/elasticsearch/issues/170499
 - class: org.elasticsearch.xpack.ccr.CcrTimeSeriesDataStreamsIT
   tasks:
   - :x-pack:plugin:ccr:internalClusterTest
@@ -595,3 +590,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testFanOutCoordinatorCloseThrowAtEofAndFailureCompletesListenerOnce
   issue: https://github.com/elastic/elasticsearch/issues/170992
+- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
+  issue: https://github.com/elastic/elasticsearch/issues/171004

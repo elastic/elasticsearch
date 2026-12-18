@@ -788,4 +788,113 @@ public class ExternalPagedReducerIT extends AbstractExternalDataSourceIT {
         settings.put("schema_resolution", "first_file_wins");
         return registerDataset(name, glob, settings);
     }
+
+    public void testParquetStatsByAndTopNPageWithControls() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        String coordinator = internalCluster().getNodeNames()[0];
+        List<String> templates = List.of("FROM %s | STATS c = COUNT(*) BY grp | SORT grp", "FROM %s | SORT id | LIMIT 5");
+        for (int i = 0; i < templates.size(); i++) {
+            String template = templates.get(i);
+            String pagedDataset = registerParquetReducerDataset("pq_paged_reducers_" + i, FILES);
+            String eagerDataset = registerParquetReducerDataset("pq_eager_reducers_" + i, FILES);
+            query(coordinator, "FROM " + pagedDataset + " | LIMIT 0", eagerPragmas()).close();
+            query(coordinator, "FROM " + eagerDataset + " | LIMIT 0", eagerPragmas()).close();
+            awaitRequestBreakerZero(coordinator);
+
+            String pagedQuery = String.format(Locale.ROOT, template, pagedDataset);
+            String eagerQuery = String.format(Locale.ROOT, template, eagerDataset);
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            List<List<Object>> pagedRows;
+            EsqlQueryProfile pagedProfile;
+            try (EsqlQueryResponse paged = queryWithProfile(coordinator, pagedQuery, pagedReducers())) {
+                pagedRows = getValuesList(paged);
+                pagedProfile = paged.getExecutionInfo().queryProfile();
+            }
+            assertThat("Parquet reducer with pragma=true must page", CountingStorageProvider.listingPages(), greaterThan(0L));
+            assertThat(
+                "Parquet reducer must run footer planning via planSplitsAsync",
+                pagedProfile.externalPlanningRequests() - pagedProfile.externalResolutionRequests(),
+                greaterThan(0L)
+            );
+            awaitRequestBreakerZero(coordinator);
+
+            CountingStorageProvider.reset();
+            CountingStorageProvider.listPageSize(PAGE_SIZE);
+            try (EsqlQueryResponse eager = query(coordinator, eagerQuery, eagerPragmas())) {
+                assertThat(getValuesList(eager), equalTo(pagedRows));
+            }
+            assertThat("external_paged_reducers=false must stay eager", CountingStorageProvider.listingPages(), equalTo(0L));
+            awaitRequestBreakerZero(coordinator);
+        }
+    }
+
+    public void testParquetTopNDominanceStopsSubsequentLists() throws Exception {
+        assumeTrue("external_paged_reducers is snapshot-only", Build.current().isSnapshot());
+        int files = 12;
+        int pageSize = 4;
+        String dataset = registerParquetTopNDominanceDataset("pq_topn_dominance", files);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 0", eagerPragmas()).close();
+        awaitRequestBreakerZero(coordinator);
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(pageSize);
+        String q = "FROM " + dataset + " | SORT val ASC NULLS FIRST | LIMIT 2 | KEEP id, val";
+        try (EsqlQueryResponse response = query(coordinator, q, pagedReducers(1))) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(2));
+            assertNull(rows.get(0).get(1));
+            assertNull(rows.get(1).get(1));
+        }
+        assertThat(
+            "NULLS FIRST saturation on Page 1 must page (>= 1) and close ExternalSliceQueue before listing all 3 pages",
+            CountingStorageProvider.listingPages(),
+            org.hamcrest.Matchers.allOf(greaterThanOrEqualTo(1L), org.hamcrest.Matchers.lessThan((long) files / pageSize))
+        );
+        awaitRequestBreakerZero(coordinator);
+    }
+
+    private String registerParquetReducerDataset(String name, int fileCount) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            int fileIdx = f;
+            writeParquet(
+                dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)),
+                "message test { required int64 id; required binary grp (STRING); optional int64 val; }",
+                ROWS_PER_FILE,
+                1024,
+                (g, r) -> {
+                    g.add("id", (long) fileIdx * ROWS_PER_FILE + r);
+                    g.add("grp", "g" + (fileIdx % 3));
+                    g.add("val", 100L + fileIdx * ROWS_PER_FILE + r);
+                }
+            );
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        return registerDataset(name, glob, Map.of("schema_resolution", "first_file_wins", "partition_sample_size", 1));
+    }
+
+    private String registerParquetTopNDominanceDataset(String name, int fileCount) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            int fileIdx = f;
+            int rows = f == 0 ? 16_384 : ROWS_PER_FILE;
+            writeParquet(
+                dir.resolve(String.format(Locale.ROOT, "part-%04d.parquet", f)),
+                "message test { required int64 id; optional int64 val; }",
+                rows,
+                1024,
+                (g, r) -> {
+                    g.add("id", (long) fileIdx * 20_000L + r);
+                    if (fileIdx > 0) {
+                        g.add("val", 100L + fileIdx * 100L + r);
+                    }
+                }
+            );
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.parquet";
+        return registerDataset(name, glob, Map.of("schema_resolution", "first_file_wins", "partition_sample_size", 1));
+    }
 }

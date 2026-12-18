@@ -51,8 +51,9 @@ import java.util.Set;
 import java.util.SortedMap;
 
 /**
- * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
- * that schema, so {@link #scope} runs while attributes are still unresolved and this rule runs after implicit casting.
+ * Binds {@code NESTED_ANY} and lowers it to a {@link NestedPredicate} over an index's private nested schema, or to a
+ * {@link DatasetNestedPredicate} over a dataset's list column. Name resolution ignores that schema, so {@link #scope} runs
+ * while attributes are still unresolved and this rule runs after implicit casting.
  */
 public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
     /**

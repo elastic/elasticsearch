@@ -413,6 +413,7 @@ public class ReplaceRoundToWithQueryAndTags extends PhysicalOptimizerRules.Param
                 newAttributes,
                 queryExec.limit(),
                 queryExec.sorts(),
+                queryExec.keepSortTies(),
                 queryExec.estimatedRowSize(),
                 queryBuilderAndTags
             )

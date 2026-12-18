@@ -53,6 +53,7 @@ import java.util.Map;
 import java.util.function.Function;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DOUBLE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.GEO_POINT;
 import static org.elasticsearch.xpack.esql.core.type.DataType.INTEGER;
@@ -62,6 +63,7 @@ import static org.elasticsearch.xpack.esql.plan.physical.AbstractPhysicalPlanSer
 import static org.elasticsearch.xpack.esql.plugin.QueryPragmas.MAX_KEYWORD_SORT_FIELDS;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class PushTopNToSourceTests extends ESTestCase {
 
@@ -224,11 +226,66 @@ public class PushTopNToSourceTests extends ESTestCase {
     public void testPartiallyPushableSort() {
         // FROM index | EVAL sum = 1 + integer | SORT integer, sum, field | LIMIT 10
         var query = from("index").eval("sum", b -> b.add(b.i(1), b.field("integer"))).sort("integer").sort("sum").sort("field").limit(10);
-        // 'integer' and 'field' are pushable but the non-pushable 'sum' sits between them. Pushing only the leading 'integer'
-        // sort together with the limit would let Lucene truncate to 10 documents ordered by 'integer' alone, dropping documents
-        // that the full 'integer, sum, field' sort would rank into the top-10 whenever 'integer' ties straddle the limit. Since
-        // the sort keys are not fully pushable, nothing is pushed and the compute-layer TopN stays authoritative.
-        assertNoPushdownSort(query, "when a non-pushable sort key prevents full sort pushdown");
+        // 'integer' and 'field' are pushable but the non-pushable 'sum' sits between them, so only the leading 'integer' is
+        // pushed, with the limit. Lucene's top 10 on 'integer' alone would cut the documents that tie with its last one, though
+        // 'sum' and 'field' can rank any of them into the top 10. So the source keeps those ties and the TopN stays to sort by
+        // all three keys.
+        var topNExec = query.build();
+        var result = pushTopNToSource(topNExec);
+        assertPushdownSort(result, List.of(query.orders.get(0)), null, List.of(TopNExec.class, EvalExec.class, EsQueryExec.class));
+        assertThat(as(result, TopNExec.class).order(), is(topNExec.order()));
+        var source = findEsQueryExec(result);
+        assertThat(source.keepSortTies(), is(true));
+        assertThat(source.limit(), is(topNExec.limit()));
+        // The TopN is still in the plan, so the rule sees it again. It has nothing more to push.
+        assertThat(pushTopNToSource(as(result, TopNExec.class)), sameInstance(result));
+        assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
+    }
+
+    public void testFullyPushableSortDoesNotKeepTies() {
+        // FROM index | EVAL sum = 1 + integer | SORT integer, field | LIMIT 10
+        var query = from("index").eval("sum", b -> b.add(b.i(1), b.field("integer"))).sort("integer").sort("field").limit(10);
+        var result = pushTopNToSource(query.build());
+        // Lucene sorts by all the keys, so its top 10 is the result and the documents that tie with its last one aren't needed
+        assertPushdownSort(result, query.orders, null, List.of(EvalExec.class, EsQueryExec.class));
+        assertThat(findEsQueryExec(result).keepSortTies(), is(false));
+    }
+
+    public void testPartiallyPushableSortWithScore() {
+        // FROM index METADATA _score | EVAL sum = 1 + integer | SORT integer, sum | LIMIT 10
+        var query = from("index").metadata("_score", DOUBLE, false)
+            .eval("sum", b -> b.add(b.i(1), b.field("integer")))
+            .sort("integer")
+            .sort("sum")
+            .limit(10);
+        // The source can't keep the documents that tie on 'integer' while it also collects their scores
+        assertNoPushdownSort(query, "when only some sort keys are pushable and the source loads the score");
+
+        // FROM index METADATA _score | EVAL sum = 1 + integer | SORT _score, sum | LIMIT 10
+        query = from("index").metadata("_score", DOUBLE, false)
+            .eval("sum", b -> b.add(b.i(1), b.field("integer")))
+            .scoreSort()
+            .sort("sum")
+            .limit(10);
+        assertNoPushdownSort(query, "when only some sort keys are pushable and one of them is the score");
+    }
+
+    public void testPartiallyPushableSortOnGeoDistance() {
+        // FROM index | EVAL distance = ST_DISTANCE(location, POINT(1 2)), sum = 1 + integer | SORT distance, sum | LIMIT 10
+        var query = from("index").eval("distance", b -> b.distance("location", "POINT(1 2)"))
+            .eval("sum", b -> b.add(b.i(1), b.field("integer")))
+            .sort("distance", Order.OrderDirection.ASC)
+            .sort("sum")
+            .limit(10);
+        var result = pushTopNToSource(query.build());
+        // The pushed-down sort will use the underlying field 'location', not the sorted reference field 'distance'
+        assertPushdownSort(
+            result,
+            List.of(query.orders.get(0)),
+            Map.of("distance", "location"),
+            List.of(TopNExec.class, EvalExec.class, EsQueryExec.class)
+        );
+        assertThat(findEsQueryExec(result).keepSortTies(), is(true));
         assertNoPushdownSort(query.asTimeSeries(), "for time series index mode");
     }
 
@@ -774,6 +831,8 @@ public class PushTopNToSourceTests extends ESTestCase {
 
         public TopNExec build() {
             List<Attribute> attributes = new ArrayList<>(fields.values());
+            // The source outputs the metadata it loads, like the _score
+            attributes.addAll(metadata.values());
             PhysicalPlan child = new EsQueryExec(
                 Source.EMPTY,
                 this.index,

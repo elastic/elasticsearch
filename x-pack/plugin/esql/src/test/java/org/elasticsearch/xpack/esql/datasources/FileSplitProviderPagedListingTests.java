@@ -7549,7 +7549,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             null,
             taskConcurrency,
             TransportVersion.current(),
-            true
+            filteredLimit
         ).withPagedListing(true).withLive(isCancelled, memory);
     }
 

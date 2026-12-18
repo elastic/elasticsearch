@@ -226,6 +226,12 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
         assertEquals(2, warnings.size());
         assertEquals(reason, warnings.get(1));
+
+        // Where a condition rules out every row group, no row reads null, so nothing warns.
+        warnings.clear();
+        FormatReader pruned = reader().withPruningConditions(List.of(equalsId(1000)));
+        assertEquals(List.of(), read(pruned, storage(file), context(List.of(), 7)));
+        assertEquals(List.of(), warnings);
     }
 
     /** A declared column the file cannot give drops its rows under {@code skip_row}, so nothing is said to read null. */
@@ -434,15 +440,15 @@ public class ParquetListExpandTests extends ESTestCase {
     public void testDroppedElementsAndTheErrorBudgetAndLimit() throws IOException {
         Elem bad = new Elem(-1L, "bad");
         Elem good = new Elem(2L, "good");
-        // Every other row loses three of its four elements, which a batch of three does not hold together. The ratio is
-        // checked after each batch, so a row that loses none comes first.
+        // Every other row loses three of its four elements, which a batch of three does not hold together, and a batch of one
+        // reads as a loss, none, and two more. The ratio is checked after each batch, so a row that loses none comes first.
         List<List<Elem>> rows = IntStream.range(0, 10)
             .mapToObj(i -> i % 2 == 1 ? List.of(bad, good, bad, bad) : List.of(good, good))
             .toList();
         byte[] file = write("standard", rows, 2, 10, i -> "c");
         FormatReader reader = reader(DatasetField.value("x", DataType.UNSIGNED_LONG, true), S);
         List<String> columns = List.of("items.s", "items.x");
-        for (int batchSize : new int[] { 3, 1000 }) {
+        for (int batchSize : new int[] { 1, 3, 1000 }) {
             for (ErrorPolicy enough : List.of(new ErrorPolicy(5, false), new ErrorPolicy(Long.MAX_VALUE, 0.5, false))) {
                 assertEquals(15, read(reader, storage(file), contextBuilder(columns, batchSize).errorPolicy(enough).build()).size());
             }
@@ -1579,11 +1585,11 @@ public class ParquetListExpandTests extends ESTestCase {
     }
 
     /**
-     * The pages of the file do not end a page of rows: one has fewer rows than the batch size only to end where a file row
-     * does, or with the row group. The row before the end of a page of the file is not kept to be repeated either. Compressed,
-     * as only then do the pages of a column share one buffer, which reading a page ahead must not overwrite.
+     * A page of the list in the file ends a page of rows: no page of a child is read before the values of the one before are
+     * decoded. So pages of a few rows in the file give pages of a few rows, whatever the batch size, and the rows are the
+     * same. Compressed, as only then do the pages of a column share one buffer.
      */
-    public void testPagesOfTheFileDoNotEndAPageOfRows() throws IOException {
+    public void testPagesOfTheFileEndAPageOfRows() throws IOException {
         codec = randomFrom(CompressionCodecName.SNAPPY, CompressionCodecName.ZSTD);
         List<List<Elem>> rows = randomRows(between(400, 600), true);
         // One row group, and pages of a few rows in every leaf.
@@ -1601,11 +1607,8 @@ public class ParquetListExpandTests extends ESTestCase {
         }
         assertEquals(expected(rows, columns, i -> true), values);
         for (int size : sizes) {
-            assertThat(size, lessThanOrEqualTo(batchSize));
-        }
-        for (int size : sizes.subList(0, sizes.size() - 1)) {
-            // A row has five elements at most, so a row starts that close to the end of a full page.
-            assertThat(size, greaterThan(batchSize - 5));
+            // A page of the file has six rows at most, of five elements at most.
+            assertThat(size, lessThanOrEqualTo(30));
         }
     }
 

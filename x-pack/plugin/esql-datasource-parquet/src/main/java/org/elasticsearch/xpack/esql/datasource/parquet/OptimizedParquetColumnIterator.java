@@ -90,7 +90,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
-import java.util.function.IntPredicate;
 
 /**
  * Default Parquet column iterator with vectorized decoding and I/O prefetch.
@@ -168,8 +167,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      */
     @Nullable
     private final ColumnarRowDropHelper rowDropHelper;
-    /** Which rows of the current batch a value that could not be converted dropped. */
-    private final IntPredicate failedRow;
     private final ColumnInfo[] columnInfos;
     private final RowEmitter emitter;
     /** The rows of the current row group; between row groups, those of none. */
@@ -618,7 +615,6 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.rowDropHelper = sharedErrorBudget != null
             ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
             : ColumnarRowDropHelper.forPolicy(errorPolicy, fileLocation);
-        this.failedRow = rowDropHelper == null ? row -> false : rowDropHelper::isFailed;
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions, rowDropHelper != null);
         this.recordsDictionaryIds = markColumns(
             attributes,
@@ -692,6 +688,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 projectionOnlyColumnPaths,
                 fileLocation
             );
+        // That path does not give its rows to the emitter, so an expansion on it would emit rows as they were read.
+        assert expansionPlan == null || useTwoPhase == false : "an expanding read must not take the two-phase path";
         this.prefetchDepthFloor = computePrefetchDepth(reader.getRowGroups(), this.projectedColumnPaths);
         this.prefetchDepth = this.prefetchDepthFloor;
 
@@ -5009,7 +5007,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     blocks[col] = blockFactory.newConstantNullBlock(producedRows);
                 }
             }
-            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows(), failedRow)));
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, keptRows, producedRows, failedRows())));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;
@@ -5137,7 +5135,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
             }
 
-            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows(), failedRow)));
+            return counted(groupRows.emit(blocks, new RowEmitter.ReadRows(rowsToRead, positions, survivorCount, failedRows())));
         } catch (CircuitBreakingException | Error e) {
             ParquetReadFailures.closePreservingCause(e, blocks);
             throw e;

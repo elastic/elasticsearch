@@ -110,6 +110,7 @@ import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -131,11 +132,13 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
+import org.elasticsearch.xpack.esql.datasources.PagedStatsFoldSpec;
 import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SourceExtractors;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -168,6 +171,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -268,6 +272,7 @@ import java.util.stream.LongStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.nestedAnalyzer;
 import static org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures.itemsWithQty;
@@ -3865,6 +3870,19 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(notNarrowed.searchedClusters(), empty());
     }
 
+    public void testEqlSourcePagesAreBoundedByRowsAndBytes() throws IOException {
+        List<Attribute> output = List.of(fieldAttribute("name", DataType.KEYWORD), fieldAttribute("pid", DataType.LONG));
+        EsqlExecutionInfo executionInfo = eqlExecutionInfo();
+        EqlSourceOperator.Factory factory = planEqlSource("logs", output, pragmas, executionInfo, Settings.EMPTY);
+        int rowSize = DataType.KEYWORD.estimatedSize() + DataType.LONG.estimatedSize();
+        assertThat(factory.maxPageRows(), equalTo(Operator.TARGET_PAGE_SIZE / rowSize));
+        assertThat(factory.maxPageBytes(), equalTo(PlannerSettings.DEFAULTS.valuesLoadingJumboSize().getBytes()));
+
+        int pageSize = between(1, 100);
+        QueryPragmas pagePragma = new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build());
+        assertThat(planEqlSource("logs", output, pagePragma, executionInfo, Settings.EMPTY).maxPageRows(), equalTo(pageSize));
+    }
+
     public void testExternalTopNDisablesThresholdWhenSortColumnHasReconciliationCast() throws IOException {
         SourceOperatorFactoryProvider provider = context -> AsyncExternalSourceOperatorFactory.builder(
             new NoopStorageProvider(),
@@ -4481,13 +4499,23 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
     private EqlSourceOperator.Factory planEqlSource(String indices, EsqlExecutionInfo executionInfo, Settings nodeSettings)
         throws IOException {
+        return planEqlSource(indices, List.of(), pragmas, executionInfo, nodeSettings);
+    }
+
+    private EqlSourceOperator.Factory planEqlSource(
+        String indices,
+        List<Attribute> output,
+        QueryPragmas queryPragmas,
+        EsqlExecutionInfo executionInfo,
+        Settings nodeSettings
+    ) throws IOException {
         EqlSourceExec eql = new EqlSourceExec(
             Source.EMPTY,
             "any where true",
             indices,
             Map.of(),
             EqlRelation.Mode.EVENT,
-            List.of(),
+            output,
             null,
             null,
             null
@@ -4500,7 +4528,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             nodeSettings,
-            config(),
+            config(queryPragmas),
             executionInfo
         ).plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, eql, EmptyIndexedByShardId.instance(), randomBoolean());
         return (EqlSourceOperator.Factory) plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;
@@ -5105,5 +5133,111 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             throw new RuntimeException(e);
         }
         return reader;
+    }
+
+    public void testPagedStatsFoldRequiresExchangeSink() throws IOException {
+        OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(
+            Map.of(),
+            Map.of("file", context -> new DeferredNoopSourceFactory()),
+            Runnable::run,
+            Runnable::run
+        );
+        FieldAttribute valAttr = new FieldAttribute(
+            Source.EMPTY,
+            "v",
+            new EsField("v", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "file:///test/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
+        PagedStatsFoldSpec spec = new PagedStatsFoldSpec(
+            List.of(new org.elasticsearch.xpack.esql.expression.function.aggregate.Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*"))),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.of(valAttr)
+        );
+        ExternalSourceExec source = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///test/*.parquet",
+            "file",
+            List.of(valAttr),
+            Map.of(),
+            Map.of(),
+            null,
+            10
+        ).withListingContinuation(cont.withPagedStatsFoldSpec(spec));
+
+        IllegalStateException err = expectThrows(
+            IllegalStateException.class,
+            () -> planner(operatorFactoryRegistry, true).plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                source,
+                EmptyIndexedByShardId.instance(),
+                false
+            )
+        );
+        assertEquals("hybrid MATCH stats page requires an exchange sink", err.getMessage());
+    }
+
+    public void testAsyncMatchSourceOperatorClosesConsumerEvenWhenQueueCloseThrows() throws Exception {
+        FieldAttribute valAttr = new FieldAttribute(
+            Source.EMPTY,
+            "v",
+            new EsField("v", DataType.LONG, Map.of(), true, EsField.TimeSeriesFieldType.NONE)
+        );
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "parquet", "file:///test/*.parquet"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        PagedStatsFoldSpec spec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, valAttr)),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.of(valAttr)
+        );
+        ListingContinuation cont = new ListingContinuation(seed, new ListingResume("tok-1", 1, 1)).withPagedStatsFoldSpec(spec);
+        Releasable throwingLease = () -> { throw new RuntimeException("boom lease"); };
+        SplitStats.Builder statsBuilder = new SplitStats.Builder().rowCount(10);
+        int col = statsBuilder.addColumn("v");
+        statsBuilder.nullCount(col, 0);
+        statsBuilder.min(col, 1L);
+        statsBuilder.max(col, 10L);
+        FileSplit servable = FileSplit.withSplitStats(
+            "test",
+            StoragePath.of("file:///test/a.parquet"),
+            0,
+            1024,
+            "parquet",
+            Map.of(),
+            Map.of(),
+            null,
+            statsBuilder.build()
+        );
+        FileSplit unservable = new FileSplit("test", StoragePath.of("file:///test/b.parquet"), 0, 1024, "parquet", Map.of(), Map.of());
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(servable), cont, 1, 1);
+        queue.setRefill(
+            (c, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(List.of(unservable), 1, false, 0L, null, null, List.of()).withPlanningReservation(throwingLease)
+            )
+        );
+        assertTrue(queue.refill(() -> false).isDone());
+        assertTrue(queue.isStatsFoldDone());
+
+        LocalExecutionPlanner.AsyncMatchSourceOperator op = new LocalExecutionPlanner.AsyncMatchSourceOperator(queue);
+        RuntimeException err = expectThrows(RuntimeException.class, op::close);
+        assertEquals("boom lease", err.getMessage());
+        assertNull("closeStatsFoldConsumer() in finally must still release untaken MATCH page", queue.takeStatsFoldPage());
     }
 }

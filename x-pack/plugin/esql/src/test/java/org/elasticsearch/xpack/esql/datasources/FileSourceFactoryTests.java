@@ -26,6 +26,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -62,6 +63,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -325,6 +327,28 @@ public class FileSourceFactoryTests extends ESTestCase {
         ExternalSliceQueue reducer = new ExternalSliceQueue(List.of(), continuation, 1, 1);
         assertEquals(FileSplitProvider.CUMULATIVE_DISCOVERED_CAP, FileSourceFactory.prefetchCapPrior(limit));
         assertEquals(0, FileSourceFactory.prefetchCapPrior(reducer));
+
+        PagedStatsFoldSpec foldSpec = new PagedStatsFoldSpec(
+            List.of(new Count(Source.EMPTY, Literal.keyword(Source.EMPTY, "*"))),
+            List.of(DataType.LONG),
+            true,
+            Set.of(),
+            AttributeSet.EMPTY
+        );
+        ExternalSliceQueue folded = new ExternalSliceQueue(
+            List.of(
+                new FileSplit("file", StoragePath.of("s3://bucket/a.parquet"), 0, 1024, "parquet", Map.of(), Map.of()),
+                new FileSplit("file", StoragePath.of("s3://bucket/b.parquet"), 0, 1024, "parquet", Map.of(), Map.of())
+            ),
+            continuation.withPagedStatsFoldSpec(foldSpec),
+            1,
+            1
+        );
+        assertEquals(2, FileSourceFactory.prefetchCapPrior(folded));
+        assertNotNull(folded.nextSplit());
+        assertNotNull(folded.nextSplit());
+        assertEquals(0, folded.residentFiles());
+        assertEquals("admittedFiles stays cumulative after unservable splits are claimed", 2, FileSourceFactory.prefetchCapPrior(folded));
     }
 
     /**

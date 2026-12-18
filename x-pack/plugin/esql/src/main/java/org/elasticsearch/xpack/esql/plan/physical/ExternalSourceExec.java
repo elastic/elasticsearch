@@ -1770,6 +1770,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         if (matchInitialPage != null) {
             sb.append("[matchInitial]");
         }
+        if (listingContinuation != null && listingContinuation.pagedStatsFoldSpec() != null) {
+            sb.append("[pagedStatsFold]");
+        }
         if (datasetName != null) {
             sb.append("[dataset=").append(mapper.location(datasetName)).append("]");
         }

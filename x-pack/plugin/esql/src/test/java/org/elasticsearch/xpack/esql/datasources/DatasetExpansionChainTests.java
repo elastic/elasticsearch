@@ -12,12 +12,17 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandDatasetTests;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
-import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
@@ -35,12 +40,12 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 
 /**
- * The coordinator classifies the logical commands between a dataset's expansion and the dataset. The rule that moves the
- * expansion classifies their physical forms. The two classifiers are written separately, so this test maps each sample
- * command with the production mapper and checks that both give the same kind of step.
+ * How {@link DatasetExpansionChain} classifies the commands between a dataset's expansion and the dataset, on plans the
+ * optimizer would not make. The datasets are those of {@link AnalyzerNestedExpandDatasetTests}.
  */
 public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -75,10 +80,15 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
     }
 
+    /**
+     * The coordinator classifies the logical commands between a dataset's expansion and the dataset. The rule that moves the
+     * expansion classifies their physical forms. The two classifiers are written separately, so this maps each sample command
+     * with the production mapper and checks that both give the same kind of step.
+     */
     public void testBothClassifiersGiveTheSameStep() throws IOException {
         Set<Class<?>> accepted = new HashSet<>();
         for (String command : SAMPLES) {
-            LogicalPlan plan = optimizeUnverified(analyze("FROM ds | " + command + " | NESTED_EXPAND items"));
+            LogicalPlan plan = optimizeWithoutVerification(logicalOptimizerCtx, analyze("FROM ds | " + command + " | NESTED_EXPAND items"));
             plan.forEachDown(node -> {
                 DatasetExpansionChain.Step logical = DatasetExpansionChain.step(node);
                 PhysicalPlan mapped = LocalMapper.INSTANCE.map(node);
@@ -155,6 +165,23 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         assertEquals(List.of("[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(expand));
     }
 
+    /** A command the optimizer made has no text of its own, so the reason names its kind. */
+    public void testCommandWithoutTextIsNamedByItsKind() {
+        LogicalPlan plan = analyze("FROM ds | NESTED_EXPAND items").transformUp(
+            DatasetNestedExpand.class,
+            expand -> expand.replaceChild(new Limit(Source.EMPTY, new Literal(Source.EMPTY, 2, DataType.INTEGER), expand.child()))
+        );
+        assertEquals(List.of("[Limit] cannot run before [NESTED_EXPAND items] on a dataset"), refusals(plan));
+    }
+
+    /** A projection that does not output the column to expand is a planner mistake. */
+    public void testColumnBelowAProjectionThatDoesNotOutputIt() {
+        Attribute items = new ReferenceAttribute(Source.EMPTY, "items", DataType.KEYWORD);
+        Attribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD);
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> DatasetExpansionChain.columnBelow(List.of(id), items));
+        assertThat(e.getMessage(), containsString("does not output [items"));
+    }
+
     private static List<String> refusals(LogicalPlan plan) {
         Failures failures = new Failures();
         DatasetNestedExpand.checkCanMoveIntoScan(plan, failures);
@@ -164,13 +191,5 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
     private LogicalPlan analyze(String query) {
         TransportVersion version = minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
         return AnalyzerNestedExpandDatasetTests.analyze(query, version);
-    }
-
-    private LogicalPlan optimizeUnverified(LogicalPlan analyzed) {
-        return new LogicalPlanOptimizer(logicalOptimizerCtx) {
-            LogicalPlan withoutVerification() {
-                return execute(analyzed);
-            }
-        }.withoutVerification();
     }
 }

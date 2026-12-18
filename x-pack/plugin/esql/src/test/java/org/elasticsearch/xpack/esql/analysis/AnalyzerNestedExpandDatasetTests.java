@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -432,6 +433,24 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
     /** {@code query} over the datasets and indices this class describes, analyzed for nodes of {@code minimumVersion}. */
     public static LogicalPlan analyze(String query, TransportVersion minimumVersion) {
         return analyze(AnalyzerNestedExpandTests.nestedAnalyzer(minimumVersion), query);
+    }
+
+    /** {@code plan} with each dataset's columns read under the names {@code renames} gives them in the file. */
+    public static LogicalPlan withRenames(LogicalPlan plan, Map<String, String> renames) {
+        return plan.transformUp(
+            ExternalRelation.class,
+            r -> new ExternalRelation(
+                r.source(),
+                r.sourcePath(),
+                r.metadata(),
+                r.output(),
+                r.fileList(),
+                r.schemaMap(),
+                r.datasetName(),
+                r.metadataFields(),
+                DeclaredReadSpec.of(renames)
+            )
+        );
     }
 
     private LogicalPlan analyze(String query) {

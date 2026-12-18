@@ -454,6 +454,10 @@ final class PlainValues {
             return numValues;
         }
 
+        long bytesToCharge() {
+            return chunks.bytesToCharge();
+        }
+
         /**
          * Writes the byte length of the value at each of {@code ranks[0..count)} to the same position of {@code out}. A
          * negative rank is skipped and leaves its position untouched. Ranks are value addresses, so this is for a column

@@ -595,3 +595,8 @@ tests:
   - :x-pack:plugin:esql:test
   method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
   issue: https://github.com/elastic/elasticsearch/issues/171004
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search.vectors/280_vectordb_columnar_index_mode/Create vectordb_columnar index with dynamic text and vector fields}
+  issue: https://github.com/elastic/elasticsearch/issues/171045

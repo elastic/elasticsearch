@@ -25,7 +25,7 @@ import java.util.Map;
  * step above a scan. The rule tests use these to show what each rule does to a scan with the expansion above it.
  */
 public final class DatasetExpansionFixtures {
-    public static final DatasetField ITEMS = DatasetField.list(
+    private static final DatasetField ITEMS = DatasetField.list(
         "items",
         true,
         DatasetField.struct("element", true, Map.of("qty", DatasetField.value("qty", DataType.LONG, true)))

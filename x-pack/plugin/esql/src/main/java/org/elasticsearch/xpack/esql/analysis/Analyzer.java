@@ -2095,6 +2095,15 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
+         * Resolves {@code ua} where a command takes an expression: to the column of that name in {@code scope}, else to the child
+         * of that name, see {@link #orChildRead}. A place that takes the name of a column looks up the column only, with
+         * {@link #maybeResolveAttribute}.
+         */
+        private Expression resolveName(UnresolvedAttribute ua, List<Attribute> scope, boolean readChildren) {
+            return orChildRead(maybeResolveAttribute(ua, scope), ua, scope, readChildren);
+        }
+
+        /**
          * Binds {@code NESTED_EXPAND} to a mapped nested collection, or to a dataset's list column. An unknown name stays
          * unresolved, so the verifier reports it like any other unknown column. A name that exists but is not nested fails here.
          */
@@ -2416,12 +2425,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (Resolvables.resolved(groupings) == false) {
                 Holder<Boolean> changed = new Holder<>(false);
                 List<Expression> newGroupings = new ArrayList<>(groupings.size());
-                Function<UnresolvedAttribute, Expression> resolve = ua -> orChildRead(
-                    maybeResolveAttribute(ua, childrenOutput),
-                    ua,
-                    childrenOutput,
-                    readChildren
-                );
+                Function<UnresolvedAttribute, Expression> resolve = ua -> resolveName(ua, childrenOutput, readChildren);
                 for (Expression g : groupings) {
                     Expression resolved = g.transformUp(UnresolvedAttribute.class, resolve);
                     if (g instanceof UnresolvedAttribute ua && resolved instanceof Attribute == false) {
@@ -2511,12 +2515,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             Expression maybeResolved = ua instanceof UnresolvedTimestamp
                                 ? maybeResolveAttribute(ua, childrenOutput)
                                 // A name that is the name of a grouping means that grouping, also while the grouping is not resolved
-                                : orChildRead(
-                                    maybeResolveAttribute(ua, resolvedList),
-                                    ua,
-                                    resolvedList,
-                                    readChildren && unresolvedGroupingNames.contains(ua.name()) == false
-                                );
+                                : resolveName(ua, resolvedList, readChildren && unresolvedGroupingNames.contains(ua.name()) == false);
                             // An item in aggregations can reference to groupings explicitly, if groupings are not resolved yet and
                             // maybeResolved is not resolved, return the original UnresolvedAttribute, so that it has another chance
                             // to get resolved in the next iteration.
@@ -2548,10 +2547,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
 
             if (prompt.resolved() == false) {
-                prompt = prompt.transformUp(
-                    UnresolvedAttribute.class,
-                    ua -> orChildRead(maybeResolveAttribute(ua, childrenOutput), ua, childrenOutput, readChildren)
-                );
+                prompt = prompt.transformUp(UnresolvedAttribute.class, ua -> resolveName(ua, childrenOutput, readChildren));
             }
 
             return new Completion(p.source(), p.child(), p.inferenceId(), p.rowLimit(), prompt, targetField, p.taskSettings(), p.timeout());
@@ -3638,13 +3634,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         ) {
             if (namesOfColumns != null) {
                 return plan.transformExpressionsOnly(UnresolvedAttribute.class, ua -> {
-                    Attribute resolved = maybeResolveAttribute(ua, childrenOutput);
                     for (Expression column : namesOfColumns) {
                         if (column == ua) {
-                            return resolved;
+                            return maybeResolveAttribute(ua, childrenOutput);
                         }
                     }
-                    return orChildRead(resolved, ua, childrenOutput, true);
+                    return resolveName(ua, childrenOutput, true);
                 });
             }
             if (childrenOutput.size() <= nameIndexThreshold) {

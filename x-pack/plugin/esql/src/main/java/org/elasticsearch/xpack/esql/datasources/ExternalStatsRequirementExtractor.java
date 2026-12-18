@@ -41,7 +41,7 @@ import java.util.Set;
  *
  * <h2>Blocking nodes between STATS and the relation</h2>
  * Eager harvest only helps when skip-discovery can fire: ungrouped {@code STATS} whose walk down
- * to the relation hits no {@link Filter}, {@link Limit}, or {@link Sample}. Those nodes already
+ * to the relation hits no {@link Filter}, {@link Limit}, {@link Sample} or {@code NESTED_EXPAND}. Those nodes already
  * make {@code canSkipSplitDiscovery} false, so harvesting every footer in Phase 1 is wasted
  * (hive/VPC {@code WHERE} especially). {@code KEEP}/{@code DROP}/{@code RENAME}/{@code Project}/
  * {@code Eval} stay non-blocking ({@code PruneColumns} strips unused KEEP for {@code COUNT(*)}).

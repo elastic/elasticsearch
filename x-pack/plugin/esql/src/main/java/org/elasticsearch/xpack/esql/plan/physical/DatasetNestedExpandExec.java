@@ -22,9 +22,10 @@ import java.util.Objects;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 
 /**
- * Physical form of {@link DatasetNestedExpand}. No operator runs it: the last rule of the local physical optimizer moves it
- * into the dataset's scan, which then reads one row per element. Until then the scan below it reads file rows, so the rules
- * that assume file rows act on that scan as on any other. It is made on the node that reads the dataset and never sent.
+ * Physical form of {@link DatasetNestedExpand}. No operator runs it: only a scan that expands the column reads the elements,
+ * and a plan that still has this node when operators are built is refused. While it is in the plan, the scan below it reads
+ * file rows, so the rules that assume file rows act on that scan as on any other. It is made on the node that reads the
+ * dataset and never sent.
  */
 public final class DatasetNestedExpandExec extends UnaryExec {
     private final DatasetNestedAttribute column;

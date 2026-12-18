@@ -636,7 +636,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat("with nothing to expand it reads as before", captured.get(), notNullValue());
     }
 
-    /** Nothing runs a dataset's expansion that the last local rule did not move into the scan, so planning fails. */
+    /** No operator runs a dataset's expansion, so planning a plan that still has one fails. */
     public void testDatasetExpansionLeftInThePlanIsNotRun() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         LocalExecutionPlanner planner = planner(
@@ -667,6 +667,21 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             )
         );
         assertThat(e.getMessage(), containsString("was not moved into the dataset's scan"));
+    }
+
+    /** The walk from a Top-N down to the scan stops at a dataset's expansion, whose rows are elements. */
+    public void testWalkToTheScanStopsAtADatasetExpansion() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG), DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            10
+        );
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(scan), sameInstance(scan));
+        assertThat(LocalExecutionPlanner.findExternalSourceBelow(DatasetExpansionFixtures.expandItems(scan)), nullValue());
     }
 
     /**

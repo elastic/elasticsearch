@@ -40,7 +40,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
     }
 
-    /** The coordinator sends the expansion with the dataset in one fragment. */
+    /** The coordinator's mapper keeps the expansion in one fragment with the dataset. */
     public void testExpansionStaysInTheFragment() {
         PhysicalPlan mapped = new Mapper().map(new Versioned<>(optimize("FROM ds | NESTED_EXPAND items | KEEP id, items.sku"), version()));
         assertThat(mapped.collect(DatasetNestedExpandExec.class), empty());
@@ -74,7 +74,7 @@ public class DatasetNestedExpandMapperTests extends AbstractLogicalPlanOptimizer
         return minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
     }
 
-    /** The coordinator's optimization, without the verification that refuses every dataset expansion for now. */
+    /** The coordinator's optimization, without the verification that refuses every dataset expansion left in the plan. */
     private LogicalPlan optimize(String query) {
         return optimizeWithoutVerification(logicalOptimizerCtx, AnalyzerNestedExpandDatasetTests.analyze(query, version()));
     }

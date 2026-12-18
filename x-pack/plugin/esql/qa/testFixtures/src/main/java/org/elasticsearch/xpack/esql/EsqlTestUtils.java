@@ -116,6 +116,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FlattenedCases;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StGeohash;
@@ -362,9 +363,9 @@ public final class EsqlTestUtils {
         return new Literal(source, value, dataType);
     }
 
-    /** The element of a field that is a list, which only a {@link DatasetField.ListField} has. */
+    /** The element of a field that is a list, which only a {@link ListDatasetField} has. */
     public static DatasetField elementOf(DatasetField list) {
-        return ((DatasetField.ListField) list).element();
+        return ((ListDatasetField) list).element();
     }
 
     /** One column of a dataset's schema: a name, a type and whether it can be null. */

@@ -30,7 +30,11 @@ import org.elasticsearch.xpack.esql.datasource.parquet.ExpansionPlan.Resolved;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -49,6 +53,7 @@ import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.elementOf;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class ExpansionPlanTests extends ESTestCase {
@@ -796,7 +801,7 @@ public class ExpansionPlanTests extends ESTestCase {
      */
     private static Map<String, DatasetField> describedChildren(MessageType schema, String column) throws IOException {
         DatasetField element = elementOf(inferred(schema, column));
-        assertEquals(DatasetField.Kind.STRUCT, element.kind());
+        assertThat(element, instanceOf(StructDatasetField.class));
         Map<String, DatasetField> byPath = new HashMap<>();
         collectByPath("", element.children(), byPath);
         return byPath;
@@ -822,11 +827,12 @@ public class ExpansionPlanTests extends ESTestCase {
     private static void collectByPath(String prefix, Map<String, DatasetField> fields, Map<String, DatasetField> out) {
         for (DatasetField field : fields.values()) {
             String path = prefix + field.name();
-            switch (field.kind()) {
-                case VALUE -> out.put(path, DatasetField.value(path, field.dataType(), field.nullable()));
-                case STRUCT -> collectByPath(path + ".", field.children(), out);
+            switch (field) {
+                case ValueDatasetField value -> out.put(path, DatasetField.value(path, field.dataType(), field.nullable()));
+                case StructDatasetField struct -> collectByPath(path + ".", struct.fields(), out);
                 // A list or a map inside the element is one field a request cannot read, whatever inference says is in it.
-                case LIST, MAP -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
+                case ListDatasetField list -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
+                case MapDatasetField map -> out.put(path, DatasetField.value(path, DataType.UNSUPPORTED, field.nullable()));
             }
         }
     }

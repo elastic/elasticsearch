@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.ChildTypes;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
 
 import java.util.Collections;
 import java.util.List;
@@ -45,7 +47,7 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
         super(source, qualifier, name, field.dataType(), nullability, id, synthetic);
         this.field = field;
         this.fieldPath = fieldPath;
-        assert field.kind() == DatasetField.Kind.LIST || field.kind() == DatasetField.Kind.MAP : field;
+        assert field instanceof ListDatasetField || field instanceof MapDatasetField : field;
     }
 
     /**
@@ -63,10 +65,9 @@ public final class DatasetNestedAttribute extends ReferenceAttribute implements 
 
     private static ReferenceAttribute column(Source source, DatasetField field, String name, String fieldPath) {
         Nullability nullability = nullability(field);
-        return switch (field.kind()) {
-            case VALUE, STRUCT -> new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
-            case LIST, MAP -> new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false);
-        };
+        return field instanceof ListDatasetField || field instanceof MapDatasetField
+            ? new DatasetNestedAttribute(source, null, name, field, fieldPath, nullability, null, false)
+            : new ReferenceAttribute(source, null, name, field.dataType(), nullability, null, false);
     }
 
     /** A list whose element is a struct. A list of values or of lists, and a map, cannot be expanded. */

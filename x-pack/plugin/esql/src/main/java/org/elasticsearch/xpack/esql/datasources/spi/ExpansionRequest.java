@@ -38,7 +38,7 @@ public final class ExpansionRequest {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: more than one field has the path [" + name + "]");
             }
             DatasetField child = fields.getFirst();
-            if (child.kind() != DatasetField.Kind.VALUE) {
+            if (child instanceof ValueDatasetField == false) {
                 throw new IllegalArgumentException("cannot expand [" + list.name() + "]: [" + name + "] is a list or a map");
             }
             children.put(name, child.withName(name));

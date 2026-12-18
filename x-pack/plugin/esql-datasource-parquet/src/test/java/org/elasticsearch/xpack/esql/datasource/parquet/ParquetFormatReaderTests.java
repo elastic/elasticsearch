@@ -114,6 +114,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapFootprint;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.MapDatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -122,6 +124,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.datasources.spi.StructDatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ValueDatasetField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
@@ -6626,7 +6630,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         List<DatasetField> schema = new ParquetFormatReader(blockFactory).withSchemaMaxFields(cap)
             .metadata(createStorageObject(data))
             .schema();
-        return schema.stream().map(field -> field.kind() == DatasetField.Kind.LIST ? elementOf(field).children().size() : 0).toList();
+        return schema.stream().map(field -> field instanceof ListDatasetField ? elementOf(field).children().size() : 0).toList();
     }
 
     /** {@code data} is refused at {@code cap} with the message a file without lists gets. */
@@ -7157,8 +7161,8 @@ public class ParquetFormatReaderTests extends ESTestCase {
             }
             """);
         assertEquals(
-            List.of(DatasetField.Kind.LIST, DatasetField.Kind.LIST, DatasetField.Kind.MAP, DatasetField.Kind.VALUE),
-            schema.stream().map(DatasetField::kind).toList()
+            List.of(ListDatasetField.class, ListDatasetField.class, MapDatasetField.class, ValueDatasetField.class),
+            schema.stream().map(DatasetField::getClass).toList()
         );
         List<Attribute> attributes = Analyzer.datasetFieldsAsAttributes(Source.EMPTY, schema);
         assertEquals(List.of("answers", "grid", "attrs", "id"), attributes.stream().map(Attribute::name).toList());
@@ -7295,7 +7299,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 + "; optional int64 x; } } } }"
         );
         DatasetField struct = elementOf(schema.get(0));
-        assertEquals(DatasetField.Kind.STRUCT, struct.kind());
+        assertThat(struct, instanceOf(StructDatasetField.class));
         assertEquals(Map.of(elementName, longValue(elementName), "x", longValue("x")), struct.children());
     }
 

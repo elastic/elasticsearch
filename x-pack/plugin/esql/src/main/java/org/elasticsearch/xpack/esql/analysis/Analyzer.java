@@ -2067,6 +2067,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (collections.stream().anyMatch(parent -> path.startsWith(parent + "."))) {
                 throw nestedExpandError(target, "NESTED_EXPAND supports one nesting level");
             }
+            // The collection is still found by its mapped name, so its column must still be there under that name: a RENAME or a DROP
+            // of the column takes the collection away too.
+            if (childrenOutput.stream().noneMatch(a -> a.name().equals(path) && NestedColumnBoundary.isMappedParent(a))) {
+                throw nestedExpandError(target, "NESTED_EXPAND requires a mapped nested field, not [" + name + "]");
+            }
             checkNestedExpandReadsInputRows(expand.child(), target, "nested documents");
             List<FieldAttribute> children = new ArrayList<>();
             for (Attribute attribute : childrenOutput) {

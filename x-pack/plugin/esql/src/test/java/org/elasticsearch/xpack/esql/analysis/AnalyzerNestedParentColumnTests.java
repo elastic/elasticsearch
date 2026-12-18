@@ -355,6 +355,34 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         assertThat(names(plan), equalTo(List.of("id", "z")));
     }
 
+    public void testTheCommandsDoNotReadACollectionWhoseColumnWasRenamedOrDropped() {
+        for (String before : List.of("RENAME items AS i", "DROP items")) {
+            nestedAnalyzer().error(
+                "FROM ne | " + before + " | NESTED_EXPAND items",
+                containsString("NESTED_EXPAND requires a mapped nested field, not [items]")
+            );
+            nestedAnalyzer().error(
+                "FROM ne | " + before + " | WHERE NESTED_ANY(items.qty > 1)",
+                containsString("Unknown column [items.qty]")
+            );
+            nestedAnalyzer().error(
+                "FROM ne | " + before + " | WHERE NESTED_ANY(items, items.qty > 1)",
+                containsString("Unknown column [items]")
+            );
+        }
+    }
+
+    public void testTheCommandsReadACollectionWhoseColumnIsStillThere() {
+        for (String before : List.of("DROP id", "RENAME id AS k", "EVAL x = 1")) {
+            assertThat(before, names(nestedAnalyzer().statement("FROM ne | " + before + " | NESTED_EXPAND items")), hasItem("items.sku"));
+            List<NestedPredicate> predicates = new ArrayList<>();
+            nestedAnalyzer().statement("FROM ne | " + before + " | WHERE NESTED_ANY(items.qty > 1)")
+                .forEachExpressionDown(NestedPredicate.class, predicates::add);
+            assertThat(before, predicates, hasSize(1));
+            assertThat(before, predicates.getFirst().path(), equalTo("items"));
+        }
+    }
+
     public void testReadingACollectionColumnAsAValueSaysHowToReadIt() {
         nestedAnalyzer().error(
             "FROM ne | WHERE items IS NOT NULL",

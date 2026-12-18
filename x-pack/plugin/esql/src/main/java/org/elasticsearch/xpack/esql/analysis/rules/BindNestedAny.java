@@ -148,6 +148,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
+        requireTheCollectionColumn(nested, input, reads);
         rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         checkSearchesChildren(nested, body);
@@ -351,6 +352,19 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return scope.path();
         }
         throw notACollection(nested);
+    }
+
+    /**
+     * The collection is still found by its mapped name, so its column must still be in the input under that name: a {@code RENAME} or
+     * a {@code DROP} of the column takes the collection away too. The error names what the call wrote: the collection, or else the
+     * first child it reads.
+     */
+    private static void requireTheCollectionColumn(NestedAny nested, LogicalPlan input, Reads reads) {
+        if (input.output().stream().anyMatch(a -> a.name().equals(reads.path()) && NestedColumnBoundary.isMappedParent(a))) {
+            return;
+        }
+        String named = nested.collection() != null ? nested.collection().sourceText() : reads.children().values().iterator().next().name();
+        throw error(nested, "Unknown column [" + named + "]");
     }
 
     /** Whether a column of the query, not a private schema entry or the column of the collection itself, has this name. */

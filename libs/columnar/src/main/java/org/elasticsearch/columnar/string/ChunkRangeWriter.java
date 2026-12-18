@@ -22,9 +22,10 @@ import java.io.IOException;
 import java.util.Arrays;
 
 /**
- * Writes the region of {@link ChunkRangeSkip}. An ascending column keeps none, also where its nulls or multi-valued
- * documents keep a search from bisecting it. Every other column keeps one: the writer does not judge whether the
- * bounds will rule chunks out, because whoever enables them chose the column.
+ * Writes the region of {@link ChunkRangeSkip}. A column that a search can bisect keeps none, because its order serves it.
+ * Every other column keeps one, an ascending one included if a document with several values keeps a search from
+ * bisecting it. The writer does not judge whether the bounds will rule chunks out, because whoever enables them chose
+ * the column.
  *
  * <p>Each chunk is serialized when it closes. The bytes stay in memory up to {@link #MAX_BUFFERED_BYTES}, and beyond that
  * they go to temporary files, so the heap does not grow with the column and a small column creates no file. {@code finish}
@@ -114,12 +115,23 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
 
     @Override
     public StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex) throws IOException {
+        return finish(skipIndex, true);
+    }
+
+    /**
+     * Appends the region to {@code skipIndex}, or returns null where the column needs none. A column that a search can
+     * bisect is served by its order, so it gets no region. One that ascends but cannot be bisected, because a document
+     * with several values breaks the ranks, gets the bounds like any other column.
+     *
+     * @param searchBisects whether a search can bisect the column, which the caller knows once every slot has arrived
+     */
+    StringColumnMetadata.Plain.Skipper finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
         if (nextAddress != numValues) {
             throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
         }
         sealEntry();
         try {
-            if (order.ascending() || entries == 0) {
+            if ((order.ascending() && searchBisects) || entries == 0) {
                 return null;
             }
             final long offset = skipIndex.getFilePointer();

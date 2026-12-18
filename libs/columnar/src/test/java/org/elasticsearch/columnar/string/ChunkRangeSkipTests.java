@@ -212,6 +212,18 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testAnAscendingColumnThatASearchCannotBisectKeepsItsBounds() throws IOException {
+        final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(11 - chunk) + "-" + i));
+        try (Directory directory = newDirectory()) {
+            assertNull("a search bisects it", write(directory, column, true));
+        }
+        try (Directory directory = newDirectory()) {
+            final StringColumnMetadata.Plain.Skipper skipper = write(directory, column, false);
+            assertEquals(ChunkRangeSkip.ID, skipper.kind());
+            assertEquals(12, skipper.entryCount());
+        }
+    }
+
     public void testAColumnWhoseChunksAllCoverTheSameValuesStillRecordsItsBounds() throws IOException {
         final int chunks = between(1, 40);
         final Column column = descendingChunks(chunks, (chunk, i) -> new BytesRef(i % 2 == 0 ? "z" : "a"));
@@ -627,6 +639,10 @@ public class ChunkRangeSkipTests extends ESTestCase {
     }
 
     private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column) throws IOException {
+        return write(directory, column, true);
+    }
+
+    private StringColumnMetadata.Plain.Skipper write(Directory directory, Column column, boolean searchBisects) throws IOException {
         final ChunkRangeWriter writer = new ChunkRangeWriter(directory, IOContext.DEFAULT, "test", column.values.length);
         BytesRef previous = null;
         for (int slot = 0; slot < column.values.length; slot++) {
@@ -636,7 +652,7 @@ public class ChunkRangeSkipTests extends ESTestCase {
             previous = value;
         }
         try (IndexOutput out = directory.createOutput(SKIP_FILE, IOContext.DEFAULT)) {
-            return writer.finish(out);
+            return writer.finish(out, searchBisects);
         }
     }
 

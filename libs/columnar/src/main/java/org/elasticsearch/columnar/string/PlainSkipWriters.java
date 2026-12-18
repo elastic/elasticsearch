@@ -27,9 +27,9 @@ final class PlainSkipWriters implements Closeable {
     record Regions(StringColumnMetadata.Plain.Skipper skipper, StringColumnMetadata.Plain.Skipper chunkRanges) {}
 
     private final PlainSkipKind.Writer region;
-    private final PlainSkipKind.Writer chunkRanges;
+    private final ChunkRangeWriter chunkRanges;
 
-    private PlainSkipWriters(PlainSkipKind.Writer region, PlainSkipKind.Writer chunkRanges) {
+    private PlainSkipWriters(PlainSkipKind.Writer region, ChunkRangeWriter chunkRanges) {
         this.region = region;
         this.chunkRanges = chunkRanges;
     }
@@ -47,13 +47,13 @@ final class PlainSkipWriters implements Closeable {
             return null;
         }
         PlainSkipKind.Writer region = null;
-        PlainSkipKind.Writer chunkRanges = null;
+        ChunkRangeWriter chunkRanges = null;
         try {
             if (plan.skipKind() != null) {
                 region = plan.skipKind().newWriter(directory, context, dataName, numValues);
             }
             if (plan.chunkRanges()) {
-                chunkRanges = ChunkRangeSkip.INSTANCE.newWriter(directory, context, dataName, numValues);
+                chunkRanges = new ChunkRangeWriter(directory, context, dataName, numValues);
             }
         } catch (IOException | RuntimeException e) {
             IOUtils.closeWhileHandlingException(region, chunkRanges);
@@ -85,10 +85,14 @@ final class PlainSkipWriters implements Closeable {
         return region != null ? region.ascending() : chunkRanges.ascending();
     }
 
-    /** Appends the regions to {@code skipIndex}, the one that serves terms and order first. */
-    Regions finish(IndexOutput skipIndex) throws IOException {
+    /**
+     * Appends the regions to {@code skipIndex}, the one that serves terms and order first.
+     *
+     * @param searchBisects whether a search can bisect the column, so its order serves it and it needs no bounds
+     */
+    Regions finish(IndexOutput skipIndex, boolean searchBisects) throws IOException {
         final StringColumnMetadata.Plain.Skipper skipper = region == null ? null : region.finish(skipIndex);
-        final StringColumnMetadata.Plain.Skipper ranges = chunkRanges == null ? null : chunkRanges.finish(skipIndex);
+        final StringColumnMetadata.Plain.Skipper ranges = chunkRanges == null ? null : chunkRanges.finish(skipIndex, searchBisects);
         return new Regions(skipper, ranges);
     }
 

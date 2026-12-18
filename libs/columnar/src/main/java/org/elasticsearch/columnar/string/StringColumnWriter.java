@@ -339,7 +339,9 @@ public final class StringColumnWriter {
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            regions = skipWriters == null ? new PlainSkipWriters.Regions(null, null) : skipWriters.finish(skipIndex);
+            regions = skipWriters == null
+                ? new PlainSkipWriters.Regions(null, null)
+                : skipWriters.finish(skipIndex, sorted && SlotAddressing.NONE.equals(addressing));
             finished = true;
         } finally {
             if (finished == false) {

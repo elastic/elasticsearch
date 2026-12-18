@@ -91,10 +91,17 @@ public abstract class OpenAiTaskSettings<T extends OpenAiTaskSettings<T>> implem
             builder.field(HEADERS, taskSettings.headers());
         }
 
+        writeAdditionalFields(builder);
+
         builder.endObject();
 
         return builder;
     }
+
+    /**
+     * Writes any settings that are specific to a subclass. Called before the enclosing object is closed.
+     */
+    protected void writeAdditionalFields(XContentBuilder builder) throws IOException {}
 
     @Override
     public boolean equals(Object o) {

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.inference.action;
 
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
@@ -23,6 +22,8 @@ import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
+import org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest;
 import org.elasticsearch.xpack.core.inference.action.DecisionAction;
 import org.elasticsearch.xpack.core.inference.action.DocumentExtractionAction;
 import org.elasticsearch.xpack.core.inference.action.EmbeddingAction;
@@ -191,12 +192,14 @@ public class TransportInferenceActionProxy extends HandledTransportAction<Infere
         execute(InferenceAction.INSTANCE, inferenceActionRequestBuilder.build(), listener);
     }
 
-    private <Request extends ActionRequest, Response extends ActionResponse> void execute(
+    private <Request extends BaseInferenceActionRequest, Response extends ActionResponse> void execute(
         ActionType<Response> action,
         Request request,
         ActionListener<Response> listener
     ) {
         var threadContext = client.threadPool().getThreadContext();
+        // read this before the stash, which clears it
+        request.setCaller(InferenceCaller.fromAuthentication(threadContext));
         // stash the context so we clear the user's security headers, then restore and copy the response headers
         var supplier = threadContext.newRestorableContext(true);
         try (ThreadContext.StoredContext ignore = threadContext.stashWithOrigin(INFERENCE_ORIGIN)) {

@@ -101,6 +101,9 @@ public abstract class BaseTransportInferenceAction<Request extends BaseInference
         var timer = InferenceTimer.start();
 
         request.getContext().metadata().forEachPresent((field, value) -> putIfAbsent(field.httpHeader(), value));
+        if (request.getCaller() != null) {
+            request.getCaller().store(threadPool.getThreadContext());
+        }
 
         var attribution = InferenceRequestMetadata.capture(threadPool.getThreadContext()::getHeader);
         var taskId = new TaskId(transportService.getLocalNode().getId(), task.getId());

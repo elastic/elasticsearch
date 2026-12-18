@@ -17,6 +17,7 @@ import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
 import org.elasticsearch.xpack.core.inference.InferenceContext;
 
 import java.io.IOException;
@@ -71,6 +72,11 @@ public abstract class BaseInferenceActionRequest extends UntypedActionRequest {
     );
 
     private final InferenceContext context;
+    /**
+     * Not serialized, and not part of equality, because inference requests run on the node that receives them.
+     */
+    @Nullable
+    private InferenceCaller caller;
 
     public BaseInferenceActionRequest(InferenceContext context) {
         super();
@@ -134,6 +140,18 @@ public abstract class BaseInferenceActionRequest extends UntypedActionRequest {
 
     public InferenceContext getContext() {
         return context;
+    }
+
+    /**
+     * The authenticated user who made the request, or null if it isn't known.
+     */
+    @Nullable
+    public InferenceCaller getCaller() {
+        return caller;
+    }
+
+    public void setCaller(@Nullable InferenceCaller caller) {
+        this.caller = caller;
     }
 
     @Override

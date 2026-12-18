@@ -20,16 +20,19 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.http.MockResponse;
 import org.elasticsearch.test.http.MockWebServer;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.inference.InferenceCaller;
 import org.elasticsearch.xpack.inference.InputTypeTests;
 import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
 import org.elasticsearch.xpack.inference.external.http.sender.CompletionInput;
 import org.elasticsearch.xpack.inference.external.http.sender.EmbeddingsInput;
 import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests;
 import org.elasticsearch.xpack.inference.logging.ThrottlerManager;
+import org.elasticsearch.xpack.inference.services.openai.OpenAiServiceFields;
 import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -324,6 +327,31 @@ public class OpenAiActionCreatorTests extends ESTestCase {
             assertThat(requestMap.get("model"), is("model"));
             assertThat(requestMap.get("user"), is("overridden_user"));
             assertThat(requestMap.get("stream"), is(false));
+        }
+    }
+
+    public void testCreate_OpenAiChatCompletionModel_SendsRequestUser() throws IOException {
+        var senderFactory = HttpRequestSenderTests.createSenderFactory(threadPool, clientManager);
+
+        try (var sender = createSender(senderFactory); var ignored = threadPool.getThreadContext().stashContext()) {
+            webServer.enqueue(new MockResponse().setResponseCode(200).setBody("""
+                {
+                  "object": "chat.completion",
+                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}]
+                }
+                """));
+            new InferenceCaller("request-user", null).store(threadPool.getThreadContext());
+
+            var model = createCompletionModel(getUrl(webServer), "org", "secret", "model", "user");
+            var actionCreator = new OpenAiActionCreator(sender, createWithEmptySettings(threadPool));
+            var action = actionCreator.create(model, new HashMap<>(Map.of(OpenAiServiceFields.USER_SOURCE, "username")));
+
+            PlainActionFuture<InferenceServiceResults> listener = new PlainActionFuture<>();
+            action.execute(new CompletionInput(List.of("abc")), null, listener);
+
+            assertThat(listener.actionGet(TIMEOUT).asMap(), is(buildExpectationCompletion(List.of("hello"))));
+            assertThat(webServer.requests(), hasSize(1));
+            assertThat(entityAsMap(webServer.requests().getFirst().getBody()).get("user"), is("request-user"));
         }
     }
 

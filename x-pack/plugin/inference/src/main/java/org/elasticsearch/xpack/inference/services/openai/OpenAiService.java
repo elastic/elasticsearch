@@ -242,7 +242,7 @@ public class OpenAiService extends SenderService<OpenAiModel> {
             getServiceComponents().threadPool(),
             tokenCache,
             oauth2ClusterSettings
-        );
+        ).withRequestUser(getServiceComponents().threadPool().getThreadContext());
 
         var manager = new GenericRequestManager<>(
             getServiceComponents().threadPool(),

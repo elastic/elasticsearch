@@ -11,9 +11,9 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.time.Instant;
 
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.EMPTY_ID;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.ID_TOO_LONG;
-import static org.elasticsearch.xpack.metering.usagestore.UsageRecord.Violation.TYPE_TOO_LONG;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.EMPTY_ID;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.ID_TOO_LONG;
+import static org.elasticsearch.xpack.metering.usagestore.StoreUsageAction.UsageRecord.Violation.TYPE_TOO_LONG;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -21,7 +21,7 @@ public class UsageRecordTests extends ESTestCase {
 
     public void testAValidRecordHasNoViolation() {
         assertThat(record("workflows", "abc").violation(), nullValue());
-        assertThat(new UsageRecord("workflows", "abc", Instant.EPOCH, -1).violation(), nullValue());
+        assertThat(new StoreUsageAction.UsageRecord("workflows", "abc", Instant.EPOCH, -1).violation(), nullValue());
     }
 
     public void testEmptyId() {
@@ -58,7 +58,7 @@ public class UsageRecordTests extends ESTestCase {
         expectThrows(AssertionError.class, () -> record("workflows", "id-\ud83d").violation());
     }
 
-    private static UsageRecord record(String type, String id) {
-        return new UsageRecord(type, id, Instant.EPOCH, 1);
+    private static StoreUsageAction.UsageRecord record(String type, String id) {
+        return new StoreUsageAction.UsageRecord(type, id, Instant.EPOCH, 1);
     }
 }

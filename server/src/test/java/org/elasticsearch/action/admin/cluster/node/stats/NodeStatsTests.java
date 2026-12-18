@@ -598,6 +598,7 @@ public class NodeStatsTests extends ESTestCase {
             ++iota,
             ++iota,
             ++iota,
+            ++iota, // indexFailedDueToImmenseTermCount
             ++iota,
             ++iota,
             ++iota,

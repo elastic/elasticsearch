@@ -1768,9 +1768,7 @@ public final class KeywordFieldMapper extends FieldMapper {
      * to the read-modify-reindex path, where the same limit surfaces the error to the client.
      */
     private BytesRef checkValueLength(BytesRef value) {
-        if (value.length > maxValueLength) {
-            throw largeTermException(value);
-        }
+        ImmenseTerms.checkTerm(fieldType().name(), value, maxValueLength);
         return value;
     }
 

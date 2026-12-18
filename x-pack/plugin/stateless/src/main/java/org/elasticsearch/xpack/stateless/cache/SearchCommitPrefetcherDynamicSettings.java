@@ -34,11 +34,10 @@ public class SearchCommitPrefetcherDynamicSettings {
         Setting.Property.NodeScope
     );
 
-    /// Whether the prefetcher records [SearchCommitPrefetcherMetrics]. Disabled by default: it is meant to be enabled on specific projects
-    /// only, while investigating prefetching.
+    /// Whether the prefetcher records [SearchCommitPrefetcherMetrics]. Enabled on this benchmark branch for offline warming metrics.
     public static final Setting<Boolean> PREFETCH_METRICS_ENABLED_SETTING = Setting.boolSetting(
         "stateless.search.prefetch_commits.metrics.enabled",
-        false,
+        true,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );

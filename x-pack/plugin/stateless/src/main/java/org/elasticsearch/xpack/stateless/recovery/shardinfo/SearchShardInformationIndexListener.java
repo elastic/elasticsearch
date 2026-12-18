@@ -18,6 +18,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
+import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.xpack.stateless.engine.SearchEngine;
 
 import java.util.Map;
@@ -79,16 +80,22 @@ public class SearchShardInformationIndexListener implements IndexEventListener {
             }
 
             // if relocation from another node is in the routing entry, this is the best source of information, no need to ask other shards
+            final ShardId shardId = indexShard.shardId();
             String relocatingNodeId = indexShard.routingEntry().relocatingNodeId();
 
             final long start = nowSupplier.getAsLong();
             TransportFetchSearchShardInformationAction.Request request = new TransportFetchSearchShardInformationAction.Request(
                 relocatingNodeId,
-                indexShard.shardId()
+                shardId
             );
 
             client.execute(TransportFetchSearchShardInformationAction.TYPE, request, ActionListener.wrap(response -> {
                 if (NO_OTHER_SHARDS_FOUND_RESPONSE.equals(response)) {
+                    logger.debug(
+                        "{} retrieved no other shards for search shard information (relocatingNodeId=[{}])",
+                        shardId,
+                        relocatingNodeId
+                    );
                     return;
                 }
 
@@ -99,6 +106,12 @@ public class SearchShardInformationIndexListener implements IndexEventListener {
                 }
 
                 long lastSearcherAcquiredTime = response.getLastSearcherAcquiredTime();
+                logger.debug(
+                    "{} retrieved search shard information: relocatingNodeId=[{}], lastSearcherAcquiredTime=[{}]",
+                    shardId,
+                    relocatingNodeId,
+                    lastSearcherAcquiredTime
+                );
 
                 var attributes = Map.<String, Object>of("es_search_last_searcher_acquired_greater_zero", lastSearcherAcquiredTime > 0);
                 collector.recordSuccess(nowSupplier.getAsLong() - start, attributes);

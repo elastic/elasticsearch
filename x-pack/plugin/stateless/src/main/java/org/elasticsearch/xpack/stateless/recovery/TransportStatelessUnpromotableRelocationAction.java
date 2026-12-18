@@ -207,6 +207,10 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 if (warmingService.isOpenEngineDuringWarmingEnabled()) {
                     // Notify the listeners early. The call is idempotent, so no need to coordinate with other downstream callers.
                     indexShard.notifyEngineOpenedForUnpromotableRecovery();
+                    logger.info(
+                        "{} opened search engine early during offline warming (openEngineDuringWarming=[true])",
+                        indexShard.shardId()
+                    );
                 }
                 return null;
             }).<Void>andThen(l -> warmingService.awaitSearchRecoveryOfflineWarming(indexShard, l)).andThenApply(unused -> {

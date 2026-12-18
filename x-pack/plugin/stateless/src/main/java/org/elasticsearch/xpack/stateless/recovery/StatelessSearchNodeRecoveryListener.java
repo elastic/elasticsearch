@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.recovery;
 
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
@@ -352,7 +353,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
         afterSearchShardRecovery(indexShard, listener);
     }
 
-    private static void afterSearchShardRecovery(final IndexShard indexShard, final ActionListener<Void> listener) {
+    private void afterSearchShardRecovery(final IndexShard indexShard, final ActionListener<Void> listener) {
         ActionListener.run(listener, l -> indexShard.withEngineException(engine -> {
             switch (engine) {
                 case SearchEngine searchEngine -> {
@@ -366,6 +367,7 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
                         : "expected initializing shard routing state but is: " + indexShard.state();
                     indexShard.updateGlobalCheckpointOnReplica(searchEngine.getLastSyncedGlobalCheckpoint(), "search shard recovery");
                     searchEngine.afterRecovery();
+                    logRecoverySummary(indexShard, searchEngine);
                     l.onResponse(null);
                 }
                 case NoOpEngine ignored -> l.onResponse(null);
@@ -373,6 +375,30 @@ public class StatelessSearchNodeRecoveryListener extends AbstractStatelessRecove
             }
             return null;
         }));
+    }
+
+    private void logRecoverySummary(final IndexShard indexShard, final SearchEngine searchEngine) {
+        final Store store = indexShard.store();
+        if (store.tryIncRef() == false) {
+            return;
+        }
+        try {
+            final SearchDirectory searchDirectory = SearchDirectory.unwrapDirectory(store.directory());
+            logger.info(
+                "{} finished search shard recovery: openEngineDuringWarming=[{}], lastSearcherAcquiredTime=[{}], "
+                    + "millisSinceLastSearcherAcquired=[{}], objectStoreBytesPrefetched=[{}], indexingNodeBytesPrefetched=[{}]",
+                indexShard.shardId(),
+                warmingService.isOpenEngineDuringWarmingEnabled(),
+                searchEngine.getLastSearcherAcquiredTime(),
+                searchEngine.getMillisSinceLastSearcherAcquired(),
+                searchDirectory.totalBytesPrefetchedFromObjectStore(),
+                searchDirectory.totalBytesPrefetchedFromIndexing()
+            );
+        } catch (AlreadyClosedException ignored) {
+            // Best-effort diagnostic logging must not fail recovery if the shard closes concurrently.
+        } finally {
+            store.decRef();
+        }
     }
 
     private static void logBootstrappingFromIndexingShard(

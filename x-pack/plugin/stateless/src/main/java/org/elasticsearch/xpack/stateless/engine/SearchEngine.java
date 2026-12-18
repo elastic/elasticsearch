@@ -1220,8 +1220,7 @@ public class SearchEngine extends Engine {
         );
     }
 
-    // visible for testing
-    long getMillisSinceLastSearcherAcquired() {
+    public long getMillisSinceLastSearcherAcquired() {
         final long acquired = lastSearcherAcquiredTime;
         return acquired == NO_SEARCHER_ACQUIRED
             ? Long.MAX_VALUE // never acquired a searcher

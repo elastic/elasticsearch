@@ -89,6 +89,7 @@ import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -842,10 +843,23 @@ public class SharedBlobCacheWarmingService {
         SourceShardWarmingInfo sourceShardWarmingInfo,
         ActionListener<Void> shardOpenReadyListener
     ) {
+        final long startedMillis = threadPool.relativeTimeInMillis();
+        final boolean openEngineDuringWarming = openEngineDuringWarmingEnabled;
         final var allWarmingDone = new SubscribableListener<Void>();
         allWarmingDone.addListener(ActionListener.running(() -> pendingOfflineWarmings.remove(indexShard, allWarmingDone)));
         final var previous = pendingOfflineWarmings.put(indexShard, allWarmingDone);
         assert previous == null : "duplicate pending offline warming for " + indexShard.shardId();
+        final long bytesToWarm = totalBytesToWarm(endTargetsToWarm);
+        final ActionListener<Void> loggedShardOpenReadyListener = ActionListener.runBefore(
+            shardOpenReadyListener,
+            () -> logger.info(
+                "{} shard-open warming ready for early engine open in [{}ms] (openEngineDuringWarming=[{}], bytesToWarm=[{}])",
+                indexShard.shardId(),
+                threadPool.relativeTimeInMillis() - startedMillis,
+                openEngineDuringWarming,
+                bytesToWarm
+            )
+        );
         final ActionListener<Void> fullWarmingListener = ActionListener.wrap(ignored -> allWarmingDone.onResponse(null), e -> {
             logger.warn(() -> indexShard.shardId() + " search recovery offline warming failed", e);
             allWarmingDone.onResponse(null);
@@ -859,7 +873,7 @@ public class SharedBlobCacheWarmingService {
                 warmingRatioProvider,
                 endTargetsToWarm,
                 sourceShardWarmingInfo,
-                shardOpenReadyListener,
+                loggedShardOpenReadyListener,
                 fullWarmingListener
             );
         } catch (Throwable t) {
@@ -928,12 +942,38 @@ public class SharedBlobCacheWarmingService {
             : SearchRecoveryTimeout.skip();
         if (plan.awaitWarming()) {
             assert endTargetsToWarm != null;
+            final long startedMillis = threadPool.relativeTimeInMillis();
+            final boolean openEngineDuringWarming = openEngineDuringWarmingEnabled;
+            final var waitMetricAttributes = new AtomicReference<Map<String, Object>>();
             final var shardOpenReady = new SubscribableListener<Void>();
             final var fullWarmingDone = new SubscribableListener<Void>();
             final var metricAttributes = new SubscribableListener<Map<String, Object>>();
+            metricAttributes.addListener(ActionListener.wrap(waitMetricAttributes::set, ignored -> {}));
             // Set when the recovery's wait on this warming ends because the recovery was cancelled: the recovery fails right after, so
             // the warming that the wait covered stops early instead of reading from the object store for nothing.
             final var recoveryCancelled = new AtomicBoolean();
+            fullWarmingDone.addListener(
+                ActionListener.wrap(
+                    ignored -> logger.info(
+                        "{} search recovery offline warming finished in [{}ms] "
+                            + "(openEngineDuringWarming=[{}], bytesToWarm=[{}], attributes=[{}])",
+                        indexShard.shardId(),
+                        threadPool.relativeTimeInMillis() - startedMillis,
+                        openEngineDuringWarming,
+                        totalBytesToWarm,
+                        waitMetricAttributes.get()
+                    ),
+                    e -> logger.info(
+                        "{} search recovery offline warming failed after [{}ms] "
+                            + "(openEngineDuringWarming=[{}], bytesToWarm=[{}], error=[{}])",
+                        indexShard.shardId(),
+                        threadPool.relativeTimeInMillis() - startedMillis,
+                        openEngineDuringWarming,
+                        totalBytesToWarm,
+                        e.toString()
+                    )
+                )
+            );
             // Timeout or full-warming finishing also unblocks shardOpenReady.
             fullWarmingDone.addListener(ActionListener.running(() -> shardOpenReady.onResponse(null)));
             // Run shardOpenReadyListener on generic first, then subscribe fullWarmingListener to fullWarmingDone so the two listeners

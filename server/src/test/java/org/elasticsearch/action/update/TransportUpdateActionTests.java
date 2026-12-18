@@ -816,10 +816,14 @@ public class TransportUpdateActionTests extends ESTestCase {
             .getRequestHandler(action.shardActionName);
         // A failure before the bulk starts would otherwise only show up as a timeout in awaitBulk. Completing a PlainActionFuture twice is
         // ignored, so a failure after the bulk has started leaves bulkStarted as it was.
-        shardHandler.processMessageReceived(request, new TestTransportChannel(ActionListener.wrap(inFlight.response::onResponse, e -> {
-            inFlight.bulkStarted.onFailure(e);
-            inFlight.response.onFailure(e);
-        })));
+        // Like the transport layer, the message is processed in a fresh thread context: registering the task makes it the one of the
+        // context, which would otherwise remain in the context of the test thread and fail the creation of the next test's MasterService.
+        try (var ignored = THREAD_POOL.getThreadContext().stashContext()) {
+            shardHandler.processMessageReceived(request, new TestTransportChannel(ActionListener.wrap(inFlight.response::onResponse, e -> {
+                inFlight.bulkStarted.onFailure(e);
+                inFlight.response.onFailure(e);
+            })));
+        }
         return inFlight;
     }
 

@@ -588,7 +588,8 @@ public class TasksIT extends ESIntegTestCase {
     /**
      * Test wait for completion.
      * @param storeResult should the task store its results
-     * @param wait start waiting for a task. Accepts that id of the task to wait for and returns a future waiting for it.
+     * @param wait start waiting for a task. Accepts that id of the task to wait for and returns a future waiting for it. Must not return
+     *             before the request has captured the task.
      * @param validator validate the response and return the task ids that were found
      */
     private <T> void waitForCompletionTestCase(boolean storeResult, Function<TaskId, ActionFuture<T>> wait, Consumer<T> validator)
@@ -610,18 +611,21 @@ public class TasksIT extends ESIntegTestCase {
             TransportService.class,
             clusterService().state().getNodes().resolveNode(taskId.getNodeId()).getName()
         ).getTaskManager();
+        var removedTaskListenerRegistered = new CountDownLatch(1);
         var listener = new MockTaskManagerListener() {
             @Override
             public void onRemovedTaskListenerRegistered(RemovedTaskListener removedTaskListener) {
-                // Unblock the request only after it started waiting for task completion
-                client().execute(UNBLOCK_TASK_ACTION, new TestTaskPlugin.UnblockTestTasksRequest());
+                removedTaskListenerRegistered.countDown();
             }
         };
         taskManager.addListener(listener);
         try {
             // Spin up a request to wait for the test task to finish
-            // The task will be unblocked as soon as the request started waiting for task completion
-            T waitResponse = wait.apply(taskId).get();
+            ActionFuture<T> waitResponseFuture = wait.apply(taskId);
+            // Unblock the task only after the request started waiting for task completion
+            safeAwait(removedTaskListenerRegistered);
+            safeGet(client().execute(UNBLOCK_TASK_ACTION, new TestTaskPlugin.UnblockTestTasksRequest()));
+            T waitResponse = waitResponseFuture.get();
             validator.accept(waitResponse);
         } finally {
             taskManager.removeListener(listener);

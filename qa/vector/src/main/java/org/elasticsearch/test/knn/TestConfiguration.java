@@ -477,7 +477,7 @@ public record TestConfiguration(
         private Integer queryQuantizeBits = null;
         private KnnIndexTester.VectorEncoding vectorEncoding = KnnIndexTester.VectorEncoding.FLOAT32;
         private int dimensions;
-        private List<Boolean> earlyTermination = List.of(Boolean.FALSE);
+        private List<Boolean> earlyTermination = List.of(Boolean.TRUE);
         private List<Boolean> postFilter = List.of(Boolean.FALSE);
         private List<Float> filterSelectivity = List.of(1f);
         private List<Long> seed = List.of(1751900822751L);

@@ -616,7 +616,8 @@ public class EsqlCapabilities {
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
-         * A key named only in a JOIN or IN subquery does not add a column to the outer query's flattened fields.
+         * A key named only in a JOIN subquery, IN subquery, or sibling merge branch does not add a column to another scope's
+         * flattened fields.
          */
         FLATTENED_KEYS_SUBQUERY_SCOPE(FLATTENED_KEYS.isEnabled()),
 

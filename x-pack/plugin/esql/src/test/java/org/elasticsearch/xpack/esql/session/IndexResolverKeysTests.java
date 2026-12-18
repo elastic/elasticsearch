@@ -17,13 +17,18 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
+import org.elasticsearch.xpack.esql.index.EsIndex;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * A name the query uses under a {@code flattened} field is the {@code keyword} key of that name, unless an index maps it as a leaf.
@@ -88,6 +93,50 @@ public class IndexResolverKeysTests extends ESTestCase {
         assertThat(mapping.get("attrs").getProperties().get("bar").getDataType(), equalTo(DataType.KEYWORD));
     }
 
+    public void testFlattenedKeysIncludesKeyUnderUnsupportedParent() {
+        EsIndex resolved = resolveIndex(
+            TransportVersion.current(),
+            new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()),
+            false,
+            index("flat", field("attrs", "flattened")),
+            index("unsup", field("attrs", "completion"))
+        );
+        EsField key = resolved.mapping().get("attrs").getProperties().get("bar");
+        assertThat(key.getDataType(), equalTo(DataType.UNSUPPORTED));
+        assertThat(resolved.flattenedKeys(), contains(sameInstance(key)));
+    }
+
+    public void testFlattenedKeysExcludesMappedKeywordField() {
+        EsIndex resolved = resolveIndex(
+            TransportVersion.current(),
+            new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()),
+            false,
+            index("flat", field("attrs", "flattened")),
+            index("kw", field("attrs", "object"), field("attrs.bar", "keyword"))
+        );
+        assertThat(resolved.mapping().get("attrs").getProperties().get("bar").getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(resolved.flattenedKeys(), empty());
+    }
+
+    public void testFlattenedKeysIncludesNestedKeyAndExcludesMappedNestedField() {
+        EsIndex resolved = resolveIndex(
+            TransportVersion.current(),
+            new IndexResolver.NamedFields(Set.of("items.attrs.bar", "items.sku"), Set.of()),
+            true,
+            index("nested_flat", field("items", "nested"), field("items.attrs", "flattened"), field("items.sku", "keyword"))
+        );
+        EsField nestedBar = resolved.mapping()
+            .get(NestedScopeField.NAMESPACE)
+            .getProperties()
+            .get("items")
+            .getProperties()
+            .get("attrs")
+            .getProperties()
+            .get("bar");
+        assertThat(nestedBar.getDataType(), equalTo(DataType.KEYWORD));
+        assertThat(resolved.flattenedKeys(), contains(sameInstance(nestedBar)));
+    }
+
     private static Map<String, EsField> resolve(TransportVersion minimumVersion, FieldCapabilitiesIndexResponse... indices) {
         return resolve(minimumVersion, new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()), indices);
     }
@@ -101,14 +150,23 @@ public class IndexResolverKeysTests extends ESTestCase {
         IndexResolver.NamedFields namedFields,
         FieldCapabilitiesIndexResponse... indices
     ) {
+        return resolveIndex(minimumVersion, namedFields, false, indices).mapping();
+    }
+
+    private static EsIndex resolveIndex(
+        TransportVersion minimumVersion,
+        IndexResolver.NamedFields namedFields,
+        boolean nestedScope,
+        FieldCapabilitiesIndexResponse... indices
+    ) {
         FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder().withIndexResponses(List.of(indices)).build();
         return IndexResolver.mergedMappings(
             "*",
             false,
-            new IndexResolver.FieldsInfo(caps, minimumVersion, false, false, false, false, false, false, true, namedFields, false),
+            new IndexResolver.FieldsInfo(caps, minimumVersion, false, false, false, false, false, false, true, namedFields, nestedScope),
             false,
             IndexResolver.DO_NOT_GROUP
-        ).get().mapping();
+        ).get();
     }
 
     private static IndexFieldCapabilities field(String name, String type) {

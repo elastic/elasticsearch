@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 /**
  * Analysis-only schema for fields under a mapped {@code nested} object. It is requested only by a query that uses
@@ -233,13 +234,9 @@ public final class NestedScopeField extends EsField {
      */
     @Nullable
     public static EsField namespace(List<FieldCapabilitiesIndexResponse> responses, LeafMerger merger) {
-        return namespace(responses, merger, Set.of(), (name, fields) -> null);
+        return namespace(responses, merger, Set.of(), (name, fields) -> null, field -> {});
     }
 
-    /**
-     * As {@link #namespace(List, LeafMerger)}, with each of {@code keyNames} that {@code keys} reports as a key of a field in nested
-     * scope, in an index, a child of the collection that field is in.
-     */
     @Nullable
     public static EsField namespace(
         List<FieldCapabilitiesIndexResponse> responses,
@@ -247,11 +244,26 @@ public final class NestedScopeField extends EsField {
         Set<String> keyNames,
         KeyResolver keys
     ) {
+        return namespace(responses, merger, keyNames, keys, field -> {});
+    }
+
+    /**
+     * As {@link #namespace(List, LeafMerger)}, with each of {@code keyNames} that {@code keys} reports as a key of a field in nested
+     * scope, in an index, a child of the collection that field is in. Calls {@code onSynthesizedKey} for each synthesized key field.
+     */
+    @Nullable
+    public static EsField namespace(
+        List<FieldCapabilitiesIndexResponse> responses,
+        LeafMerger merger,
+        Set<String> keyNames,
+        KeyResolver keys,
+        Consumer<EsField> onSynthesizedKey
+    ) {
         MappingFacts facts = MappingFacts.collect(distinctMappings(responses), keyNames, keys);
         if (facts.scoped.isEmpty()) {
             return null;
         }
-        return tree(resolve(facts, merger));
+        return tree(resolve(facts, merger), facts.synthesizedKeys, onSynthesizedKey);
     }
 
     /** The responses in index name order, leaving out each one whose mapping hash an earlier response already has. */
@@ -294,6 +306,8 @@ public final class NestedScopeField extends EsField {
         final Map<String, ScopedMapping> scoped = new TreeMap<>();
         /** For each nested path, the first index that maps it as something other than {@code nested}. */
         final Map<String, OtherMapping> otherMappings = new HashMap<>();
+        /** Full names present in {@link #scoped} only from synthesized flattened keys. */
+        final Set<String> synthesizedKeys = new HashSet<>();
 
         static MappingFacts collect(List<FieldCapabilitiesIndexResponse> responses, Set<String> keyNames, KeyResolver keys) {
             MappingFacts facts = new MappingFacts();
@@ -323,10 +337,14 @@ public final class NestedScopeField extends EsField {
             }
             // A name that an index maps as a field is that field in the indices where it is a key: they read the key as its type
             Set<String> mappedNames = new HashSet<>();
+            Set<String> collectionNames = new HashSet<>();
             for (var entry : facts.scoped.entrySet()) {
-                if (entry.getValue().caps.stream()
-                    .anyMatch(fc -> fc.type().equals("object") == false && fc.type().equals("nested") == false)) {
-                    mappedNames.add(entry.getKey());
+                for (var fc : entry.getValue().caps) {
+                    if (fc.type().equals("nested")) {
+                        collectionNames.add(entry.getKey());
+                    } else if (fc.type().equals("object") == false) {
+                        mappedNames.add(entry.getKey());
+                    }
                 }
             }
             for (var response : responses) {
@@ -335,6 +353,9 @@ public final class NestedScopeField extends EsField {
                     IndexFieldCapabilities key = mappedNames.contains(name) ? null : keys.key(name, fields);
                     if (key == null) {
                         continue;
+                    }
+                    if (collectionNames.contains(name) == false) {
+                        facts.synthesizedKeys.add(name);
                     }
                     String path = pathFor(name, fields);
                     ScopedMapping mapping = facts.scoped.computeIfAbsent(name, k -> new ScopedMapping(path, response.getIndexName()));
@@ -439,7 +460,7 @@ public final class NestedScopeField extends EsField {
         );
     }
 
-    private static EsField tree(List<ResolvedField> fields) {
+    private static EsField tree(List<ResolvedField> fields, Set<String> synthesizedKeys, Consumer<EsField> onSynthesizedKey) {
         Map<String, EsField> roots = new TreeMap<>();
         for (ResolvedField field : fields) {
             Map<String, EsField> parent = roots;
@@ -453,19 +474,20 @@ public final class NestedScopeField extends EsField {
             }
             String name = parts[parts.length - 1];
             Map<String, EsField> properties = parent.containsKey(name) ? parent.get(name).getProperties() : new TreeMap<>();
-            parent.put(
+            NestedScopeField nestedField = new NestedScopeField(
                 name,
-                new NestedScopeField(
-                    name,
-                    field.type(),
-                    properties,
-                    field.path(),
-                    field.kind(),
-                    field.conflict(),
-                    field.leaf(),
-                    field.parentRuntimeFields()
-                )
+                field.type(),
+                properties,
+                field.path(),
+                field.kind(),
+                field.conflict(),
+                field.leaf(),
+                field.parentRuntimeFields()
             );
+            parent.put(name, nestedField);
+            if (synthesizedKeys.contains(field.fullName()) && field.kind() == Kind.VALUE) {
+                onSynthesizedKey.accept(nestedField);
+            }
         }
         return new EsField(NAMESPACE, DataType.OBJECT, roots, false, TimeSeriesFieldType.NONE);
     }

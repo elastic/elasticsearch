@@ -466,17 +466,97 @@ f1         | "{""env"":""prod"",""host"":""a""}"    | a
 f2         | "{""host"":""c""}"                     | c
 ;
 
-keyNamedAfterJoinComesFromSubquery
+keyNamedInsideJoinSubqueryComesFromSubquery
 required_capability: flattened_keys_subquery_scope
 required_capability: join_on_subquery
 
 ROW id = "f2"
-| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| LEFT OUTER JOIN (FROM flattened_paths_mapped | KEEP id, attributes.host) ON id
 | KEEP attributes.host
 ;
 
 attributes.host:keyword
 c
+;
+
+leftColumnNotOverwrittenByRightFlattenedBeforeJoin
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys_subquery_scope
+required_capability: join_on_subquery
+
+FROM flattened_paths_keyword
+| WHERE attributes.host == "k"
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | k
+;
+
+leftColumnNotOverwrittenByRightFlattenedAfterJoin
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys_subquery_scope
+required_capability: join_on_subquery
+
+FROM flattened_paths_keyword
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+k1         | k
+;
+
+droppedKeyBeforeJoinDoesNotLeakFromRightFlattened
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: flattened_keys_subquery_scope
+required_capability: join_on_subquery
+
+FROM flattened_paths_mapped
+| WHERE attributes.host == "a"
+| KEEP id
+| LEFT OUTER JOIN (FROM flattened_paths_mapped) ON id
+| KEEP id, attributes*
+;
+
+id:keyword | attributes:flattened
+f1         | "{""env"":""prod"",""host"":""a""}"
+;
+
+keyOnlyNamedInFromSubquerySort
+required_capability: flattened_keys_subquery_scope
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_mapped, (
+    FROM flattened_paths_keyword
+    | SORT attributes.host
+    | KEEP id
+  )
+| KEEP id, attributes*
+| SORT id
+;
+
+id:keyword | attributes:flattened
+f1         | "{""env"":""prod"",""host"":""a""}"
+f2         | "{""host"":""c""}"
+k1         | null
+;
+
+keyOnlyNamedInOneForkBranch
+required_capability: flattened_keys_subquery_scope
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| FORK (WHERE attributes.host == "a" | KEEP id) (KEEP id, attributes*)
+| KEEP _fork, id, attributes*
+| SORT _fork, id
+;
+
+_fork:keyword | id:keyword | attributes:flattened
+fork1         | f1         | null
+fork2         | f1         | "{""env"":""prod"",""host"":""a""}"
+fork2         | f2         | "{""host"":""c""}"
 ;
 
 keyOnlyNamedInMembershipSubquery

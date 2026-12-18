@@ -10,24 +10,26 @@ package org.elasticsearch.xpack.esql.analysis.rules;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
-import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.IndexNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
+import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -44,8 +46,8 @@ import java.util.Set;
  * leaves the plan without them, as it is written to other nodes.
  * <p>
  * This is transitional: once the column holds the nested objects of its row as its value, it is read and returned like any other
- * column, and only the stripping of the children is left. An index's nested parent and a dataset's list of structs are both
- * collections, see {@link Attribute#isCollection}; only the index is covered yet, see {@link #readsACollection}.
+ * column, and only the stripping of the children is left. Which collections it covers is decided by their type, see
+ * {@link #isCollectionColumn}, and not by their source.
  */
 public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static final String NOT_A_VALUE = "[{}] is a nested collection [{}]; read it with NESTED_EXPAND or NESTED_ANY";
@@ -70,25 +72,21 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
         return withoutCarriedChildren(withoutCollections(written, collections));
     }
 
-    /**
-     * Whether {@code plan} reads an index that maps a nested parent, the source whose collection columns this rule covers. The rule
-     * itself only asks {@link Attribute#isCollection}, so a dataset's list of structs joins it here once datasets are wired in.
-     */
+    /** Whether {@code plan} reads a source that has a collection column, whichever source it is. */
     public static boolean readsACollection(LogicalPlan plan) {
-        return plan.anyMatch(
-            p -> p instanceof EsRelation relation && relation.output().stream().anyMatch(NestedColumnBoundary::isMappedParent)
-        );
+        return plan.anyMatch(p -> p instanceof LeafPlan && p.output().stream().anyMatch(NestedColumnBoundary::isCollectionColumn));
     }
 
     /**
-     * Whether the expression is the column of a nested collection: the mapped parent, a copy of it, or a column of a merge of such
-     * columns, see {@link Attribute#isCollection}.
+     * Whether the expression is a collection column that no result can hold, see {@link Attribute#isCollection}: the mapped parent, a
+     * copy of it, or a column of a merge of such columns. A collection of a type a result can hold, such as the unsupported column of
+     * a dataset's list of structs or of a parent where a node does not know the nested type yet, is an unsupported column like any
+     * other, which is returned as null and read as no value.
      */
     public static boolean isCollectionColumn(Expression expression) {
-        // TODO: drop the dataset exception once datasets are wired in, https://github.com/elastic/elasticsearch/pull/170986
         return expression instanceof Attribute attribute
             && attribute.isCollection()
-            && attribute instanceof DatasetNestedAttribute == false;
+            && DataType.isRepresentableInOutput(attribute.dataType()) == false;
     }
 
     /**
@@ -146,7 +144,12 @@ public final class NestedColumnBoundary extends Rule<LogicalPlan, LogicalPlan> {
     private static Set<NameId> collectionColumns(LogicalPlan plan, Map<NameId, String> paths) {
         Set<NameId> ids = new HashSet<>();
         plan.forEachUp(p -> {
-            for (Attribute column : p.output()) {
+            List<Attribute> columns = new ArrayList<>(p.output());
+            // An alias that a later one of the same EVAL shadows is no output column, but the later ones may read it
+            if (p instanceof Eval eval) {
+                eval.fields().forEach(field -> columns.add(field.toAttribute()));
+            }
+            for (Attribute column : columns) {
                 if (isCollectionColumn(column)) {
                     ids.add(column.id());
                     NestedAttribute<?> nested = NestedAttribute.of(column);

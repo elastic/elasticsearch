@@ -183,9 +183,18 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
-    public void testDescribeLeavesOutTheCollectionColumnWhereNoNodeKnowsTheNestedTypeYet() {
-        LogicalPlan plan = analyzerWithoutTheNestedType().statement("FROM nm | NESTED_EXPAND items | DESCRIBE");
-        assertThat(describedColumns(plan.collect(LocalRelation.class).getFirst()), equalTo(List.of("id", "items.qty", "items.sku")));
+    /**
+     * Where a node does not know the nested type yet, the parent is an unsupported column, which a result can hold, so it stays like
+     * any other unsupported column and is read as no value.
+     */
+    public void testTheParentIsAnUnsupportedColumnWhereNoNodeKnowsTheNestedTypeYet() {
+        TestAnalyzer analyzer = analyzerWithoutTheNestedType();
+        LogicalPlan plan = analyzer.statement("FROM nm | NESTED_EXPAND items | DESCRIBE");
+        assertThat(
+            describedColumns(plan.collect(LocalRelation.class).getFirst()),
+            equalTo(List.of("id", "items", "items.qty", "items.sku"))
+        );
+        analyzer.error("FROM nm | WHERE items IS NOT NULL", containsString("Cannot use field [items] with unsupported type [nested]"));
     }
 
     public void testDescribeLeavesOutACollectionAlias() {
@@ -262,7 +271,7 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             List<NestedPredicate> found = new ArrayList<>();
             plan.forEachExpressionDown(NestedPredicate.class, found::add);
             assertThat(query, found, hasSize(1));
-            assertThat(query, names(plan), equalTo(List.of("id")));
+            assertThat(query, names(plan), equalTo(List.of("id", "items")));
         }
     }
 
@@ -316,6 +325,14 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
     public void testAnAliasOfTheParentIsNotAValue() {
         nestedAnalyzer().error("FROM ne | EVAL o = items | EVAL s = TO_STRING(o)", containsString("found value [o] type [nested]"));
         nestedAnalyzer().error("FROM ne | RENAME items AS i | WHERE i IS NOT NULL", containsString(COLUMN_ERROR));
+    }
+
+    /** A copy that a later alias of the same {@code EVAL} shadows is no output column, but reading it is still reading the collection. */
+    public void testAShadowedCopyOfTheParentIsNotAValue() {
+        nestedAnalyzer().error(
+            "FROM ne | WHERE NESTED_ANY(items, items.qty > 1) | EVAL c = items, c = c IS NULL | KEEP c",
+            containsString("[c] is a nested collection [items]")
+        );
     }
 
     public void testACopyOfACopyOfTheParentIsNotAValue() {

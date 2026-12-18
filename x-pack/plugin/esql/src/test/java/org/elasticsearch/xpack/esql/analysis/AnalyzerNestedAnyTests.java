@@ -429,24 +429,24 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate.inputs(), hasSize(1));
     }
 
-    public void testEvalColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\" | WHERE NESTED_ANY(items.sku == \"z\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testRenamedColumnNamedLikeAChildReplacesIt() {
-        nestedAnalyzer().error(
-            "FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testRenamedColumnNamedLikeAChildDoesNotReplaceIt() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | RENAME id AS items.sku | WHERE NESTED_ANY(items.sku == \"a\")")).path(),
+            equalTo("items")
         );
     }
 
-    public void testEvalColumnNamedLikeAChildInTheEvalForm() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0)",
-            containsString("NESTED_ANY cannot use [items.qty]: a column of that name replaces it here")
+    public void testEvalColumnNamedLikeAChildDoesNotReplaceItInTheEvalForm() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.qty = 1 | EVAL h = NESTED_ANY(items.qty > 0) | KEEP id, h")).path(),
+            equalTo("items")
         );
     }
 
@@ -508,10 +508,11 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testAssignmentEarlierInTheSameEvalReplacesTheChild() {
-        nestedAnalyzer().error(
-            "FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h",
-            containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+    public void testAssignmentEarlierInTheSameEvalDoesNotReplaceTheChild() {
+        assertThat(
+            predicate(nestedAnalyzer().statement("FROM ne | EVAL items.sku = \"z\", h = NESTED_ANY(items.sku == \"z\") | KEEP id, h"))
+                .path(),
+            equalTo("items")
         );
     }
 
@@ -682,12 +683,13 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(disjunctions, is(empty()));
     }
 
-    public void testChildNameLoadedFromTheParentStillReplacesTheChild() {
+    public void testChildNameLoadedFromTheParentDoesNotReplaceTheChildInsideNestedAny() {
         for (String mode : List.of("load", "load_all")) {
-            nestedAnalyzer().statementError(
-                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id",
-                containsString("NESTED_ANY cannot use [items.sku]: a column of that name replaces it here")
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "SET unmapped_fields=\"" + mode + "\"; FROM ne | EVAL e = items.sku | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id"
             );
+            assertThat(mode, predicate(plan).path(), equalTo("items"));
+            assertThat(mode, predicate(plan).relativePaths(), equalTo(List.of("sku")));
         }
     }
 
@@ -698,10 +700,10 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(predicate(plan).relativePaths(), equalTo(List.of("sku")));
     }
 
-    public void testEvalStillReplacesANameThatIsAlsoARuntimeField() {
+    public void testAMemberThatIsARuntimeFieldInSomeIndicesIsRejectedWhateverTheColumnsAreCalled() {
         nestedAnalyzer().error(
             "FROM ne_rt_mix | EVAL items.calc = 1 | WHERE NESTED_ANY(items.calc == 1)",
-            containsString("NESTED_ANY cannot use [items.calc]: a column of that name replaces it here")
+            containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices")
         );
     }
 

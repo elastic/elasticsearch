@@ -255,7 +255,7 @@ public class AnalyzerNestedExpandDatasetTests extends AnalyzerTestCase {
         }
     }
 
-    /** The list is a column, so unlike an index's nested field it can be renamed, and its elements go by the new name. */
+    /** The list is a column, so it can be renamed like an index's nested collection, and its elements go by the new name. */
     public void testRenamedList() {
         LogicalPlan plan = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | KEEP id, i.sku, i.dims.w");
         DatasetNestedExpand expand = expand(plan);

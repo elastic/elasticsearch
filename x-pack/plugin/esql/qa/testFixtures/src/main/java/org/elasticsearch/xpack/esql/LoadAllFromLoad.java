@@ -70,7 +70,12 @@ public final class LoadAllFromLoad {
     }
 
     private static final Set<String> COMMAND_UNSUPPORTED_BY_LOAD_ALL = Set.of(
-        "nested_expand.parentColumnIsNotInTheOutputWhenUnmappedFieldsAreLoaded"
+        "nested_expand.expandThroughARenameWhenUnmappedFieldsAreLoaded",
+        "nested_expand.keptCollectionColumnBesideAWildcardWhenUnmappedFieldsAreLoaded",
+        "nested_expand.droppedCollectionColumnWhenUnmappedFieldsAreLoaded",
+        "nested_expand.parentColumnIsNotInTheOutputWhenUnmappedFieldsAreLoaded",
+        "nested_expand.copyOfTheParentExpandsWhenUnmappedFieldsAreLoaded",
+        "nested_expand.expandAfterKeepingTheMappedParentWhenUnmappedFieldsAreLoaded"
     );
 
     /** Why the test is not run with {@code LOAD_ALL}, or {@code null} if it is. */

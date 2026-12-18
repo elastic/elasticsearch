@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExpandedColumnsFixtures;
+import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -91,8 +93,9 @@ import static org.hamcrest.Matchers.not;
  * of the coordinator's optimized plan. It is mapped by {@link LocalMapper} and runs through the whole local physical
  * optimizer, whose last rule is the one under test.
  * <p>
- * Each plan the coordinator refuses is also checked on a node: the rule leaves the expansion in it. That keeps the two lists
- * of refused plans the same.
+ * Most plans the coordinator refuses are also checked on a node, with {@link #assertRefused}: the rule leaves the expansion
+ * in it. That keeps the two lists of refused plans the same. A few are checked on the coordinator alone, with
+ * {@link #assertCoordinatorRefuses}.
  */
 public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOptimizerTests {
 
@@ -383,8 +386,24 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
      * as it is.
      */
     public void testScanThatAlreadyExpandsIsLeftAlone() {
+        ExternalSourceExec scan = scanExpandingTags();
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        assertSame(plan, applyRule(plan));
+    }
+
+    /** The same with a projection between the expansion and the scan. The projection is not rebuilt either. */
+    public void testScanThatAlreadyExpandsBelowAProjectionIsLeftAlone() {
+        ExternalSourceExec scan = scanExpandingTags();
+        List<Attribute> kept = scan.output().stream().filter(a -> a.name().equals("tags.code") == false).toList();
+        ProjectExec project = new ProjectExec(Source.EMPTY, scan, kept);
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(project), literal(5), null);
+        assertSame(plan, applyRule(plan));
+    }
+
+    /** A scan of {@code id} and {@code items} that already expands {@code tags}. */
+    private static ExternalSourceExec scanExpandingTags() {
         DatasetField tags = ExpandedColumnsFixtures.listOfStructs("tags", "code", DataType.KEYWORD);
-        ExternalSourceExec scan = new ExternalSourceExec(
+        return new ExternalSourceExec(
             Source.EMPTY,
             "file:///ds.parquet",
             "parquet",
@@ -397,8 +416,37 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
             Map.of(),
             null
         ).withExpandedColumns(List.of(tags));
-        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
-        assertSame(plan, applyRule(plan));
+    }
+
+    /**
+     * A filter given to the reader reads a top-level file column whose name is below {@code items}, and the scan no longer
+     * outputs that column. The reader would match the filter against the file row, so the expansion stays out of the scan.
+     * Without a schema the walk sees only the scan's columns. With one, a name that is no element path passes the walk.
+     */
+    public void testPushedFilterReadingBelowTheExpandedColumnIsLeftAlone() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///ds.parquet",
+            "parquet",
+            List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD), DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            null
+        );
+        ExternalSchema schema = new ExternalSchema(
+            List.of(
+                DatasetField.value("id", DataType.KEYWORD, true),
+                DatasetExpansionFixtures.ITEMS,
+                DatasetField.value("items.other", DataType.LONG, true)
+            )
+        );
+        Map<String, ExternalSourceExec> scans = Map.of("items.qty", scan, "items.other", scan.withUnifiedSchema(schema));
+        scans.forEach((name, unfiltered) -> {
+            Attribute below = new ReferenceAttribute(Source.EMPTY, name, DataType.LONG);
+            ExternalSourceExec filtered = unfiltered.withPushedFilterAndExpressions("f", List.of(new IsNotNull(Source.EMPTY, below)));
+            PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(filtered), literal(5), null);
+            assertSame(name, plan, applyRule(plan));
+        });
     }
 
     /**
@@ -436,6 +484,11 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         assertRefused(analyze("FROM ds | LIMIT 10 | NESTED_EXPAND items | WHERE items.qty > 1 | LIMIT 5"), "[LIMIT 10] cannot run before");
         // The filter between the two limits can drop some of the ten rows
         assertRefused(analyze("FROM ds | LIMIT 10 | WHERE id == \"1\" | NESTED_EXPAND items | LIMIT 5"), "[LIMIT 10] cannot run before");
+        // Nothing limits the rows above the expansion, so even the largest limit before it is refused
+        assertRefused(
+            analyze("FROM ds | LIMIT 2147483647 | NESTED_EXPAND items | STATS c = COUNT(*)"),
+            "[LIMIT 2147483647] cannot run before [NESTED_EXPAND items] on a dataset"
+        );
     }
 
     public void testOtherCommandsBeforeAreRefused() {

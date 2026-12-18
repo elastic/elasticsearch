@@ -96,6 +96,11 @@ public final class DrainSimulatingStorageObject {
             }
 
             @Override
+            public long knownLength() {
+                return bytes.length;
+            }
+
+            @Override
             public Instant lastModified() {
                 return Instant.EPOCH;
             }

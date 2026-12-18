@@ -38,6 +38,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags.FetchPhaseMode;
+import org.elasticsearch.xpack.esql.plugin.QuerySnapshots;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
@@ -111,6 +112,10 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // the query still runs, eagerly, also when it asks for the fetch phase
             return declined(plan, "a node of the cluster can't read fetch requests");
         }
+        if (QuerySnapshots.needed(plan, context.minimumVersion())) {
+            // the fetch phase keeps reader contexts of its own
+            return declined(plan, "the query reads a snapshot");
+        }
         Shape shape = shape(plan);
         if (mode == FetchPhaseMode.AUTO && shape instanceof Candidate candidate) {
             shape = paysOff(candidate);
@@ -122,17 +127,13 @@ public final class PlanFetch extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * The mode the rule plans a query with. A build without the fetch phase plans none, whatever the {@code fetch_phase}
-     * pragma says. Otherwise the pragma decides when the query sets it: {@code true} plans the fetch for every plan that
-     * can use it, {@code false} for none. Without the pragma the mode of the cluster decides.
+     * The mode the rule plans a query with. The pragma decides when the query sets it: {@code true} plans the fetch for
+     * every plan that can use it, {@code false} for none. Without the pragma the mode of the cluster decides.
      *
-     * @param clusterMode the mode the build and the cluster give, see {@link EsqlFlags#fetchPhaseMode()}
+     * @param clusterMode the mode the cluster setting gives, see {@link EsqlFlags#fetchPhaseMode()}
      * @param pragma      the {@code fetch_phase} pragma, {@code null} when the query does not set it
      */
     static FetchPhaseMode mode(FetchPhaseMode clusterMode, @Nullable Boolean pragma) {
-        if (clusterMode == FetchPhaseMode.UNAVAILABLE) {
-            return FetchPhaseMode.DISABLED;
-        }
         if (pragma != null) {
             return pragma ? FetchPhaseMode.ALWAYS : FetchPhaseMode.DISABLED;
         }

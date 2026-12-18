@@ -81,13 +81,21 @@ public class GeometryConnectivityWriter {
     /**
      * Writes connectivity for a list of geometries, appending their vertices to the given lookup table
      * builder in geometry order. This must be called before the triangle tree is built, so the geometry
-     * vertices take the first ordinals. The original (pre-normalization) geometries are used so that
-     * reconstruction produces output as close to the source as possible. This should only differ
-     * from normalized geometries when crossing the dateline, in which case the normalization
-     * splits the geometry before we create and store the triangle tree. For these cases,
-     * the vertex table will contain some additional vertices only referenced by the triangle tree.
-     * Lines with coordinates out of range are the exception: they are stored split at the dateline,
-     * as the indexer splits them, since their original path cannot be encoded.
+     * vertices take the first ordinals.
+     *
+     * <p>Callers must pass geographic geometries as normalized by the indexer, as field mappers do, so that
+     * the reconstructed geometries are those that were indexed and that fetching from source returns. Each
+     * vertex is normalized on its own when encoded, so a polygon with coordinates out of range would not be
+     * reconstructed as indexed: {@code POLYGON ((170 0, 170 10, 190 10, 190 0, 170 0))} comes back spanning
+     * 340°, and the indexer reads it as the rest of the globe unless its winding disagrees with the orientation.
+     * Reconstructed geometries must not be normalized again either, since normalization is not idempotent:
+     * {@code POLYGON ((530 0, 530 10, 550 10, 550 0, 530 0))} normalizes to a 340° band, which normalizes again
+     * to a 20° strip across the dateline.
+     *
+     * <p>A geometry that was not normalized but crosses the dateline is split only in the triangle tree, so the
+     * vertex table then contains some additional vertices only referenced by the triangle tree. Lines with
+     * coordinates out of range, which normalized geometries never have, are stored split at the dateline, as
+     * the indexer splits them, since their original path cannot be encoded.
      */
     public static void writeTo(
         StreamOutput out,
@@ -172,8 +180,9 @@ public class GeometryConnectivityWriter {
         /**
          * Whether a geographic line has coordinates out of range, which the indexer reads as crossing the dateline. Each
          * vertex is normalized on its own when encoded, which loses that path, so such a line is split at the dateline
-         * as the indexer splits it. Polygons and rectangles keep their original form, since normalizing their vertices
-         * gives the same shape when indexed again.
+         * as the indexer splits it. Polygons are written as given, so callers must normalize those with coordinates out
+         * of range, see {@link #writeTo}. Rectangles keep their original form, since normalizing their corners gives the
+         * same shape when indexed again.
          */
         private boolean needsSplitting(Line line) {
             return encoder == CoordinateEncoder.GEO && GeometryNormalizer.needsNormalize(Orientation.CCW, line);

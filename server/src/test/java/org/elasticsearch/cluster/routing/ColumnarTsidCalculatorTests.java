@@ -32,6 +32,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.cluster.metadata.IndexMetadata.SETTING_INDEX_VERSION_CREATED;
 import static org.hamcrest.Matchers.equalTo;
@@ -285,6 +286,84 @@ public class ColumnarTsidCalculatorTests extends ESTestCase {
         }
         // Mix null and value rows so dim.x becomes UNION with a NULL entry in one row.
         assertColumnarMatchesSourceParser(List.of(withNull, withValue), strategy);
+    }
+
+    /**
+     * Computes the tsids of the rows of {@code sources} other than {@code invalidRow}, whose dimension value is one that no row can
+     * route with, and checks them against the tsids of those rows alone. A row outside the requested subset must not influence the
+     * result, even then: the rows of a pre-built batch whose items were dropped before routing are in that position, and the items
+     * that remain must still be routed.
+     */
+    private static void assertRowOutsideSubsetIsNotValidated(List<BytesReference> sources, XContentType type, int invalidRow)
+        throws IOException {
+        var strategy = forIndexDimensions("dim.*");
+        EscfBatch batch = EscfEncoder.encode(sources, type);
+
+        int[] rows = IntStream.range(0, sources.size()).filter(row -> row != invalidRow).toArray();
+        BytesRef[] actual = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout, rows);
+
+        assertThat(actual.length, equalTo(rows.length));
+        for (int k = 0; k < rows.length; k++) {
+            assertThat("tsid mismatch at row " + rows[k], actual[k], equalTo(strategy.buildTsid(type, sources.get(rows[k]))));
+        }
+    }
+
+    public void testRowsOutsideSubsetAreNotValidated() throws IOException {
+        // dim.x is a UNION column (string, empty object, long); an empty object is encoded as a KEY_VALUE, which is not a valid
+        // dimension value.
+        assertRowOutsideSubsetIsNotValidated(
+            List.of(
+                toJson(Map.of("dim.x", "hello", "dim.y", "anchor")),
+                toJson(Map.of("dim.x", Map.of(), "dim.y", "anchor")),
+                toJson(Map.of("dim.x", 42, "dim.y", "anchor"))
+            ),
+            XContentType.JSON,
+            1
+        );
+    }
+
+    public void testUnsupportedArrayElementOutsideSubsetIsNotValidated() throws IOException {
+        // An empty object is not a valid dimension value as an element of an array either.
+        assertRowOutsideSubsetIsNotValidated(
+            List.of(
+                toJson(Map.of("dim.x", List.of("a", "b"), "dim.y", "anchor")),
+                toJson(Map.of("dim.x", List.of("a", Map.of()), "dim.y", "anchor")),
+                toJson(Map.of("dim.x", 42, "dim.y", "anchor"))
+            ),
+            XContentType.JSON,
+            1
+        );
+    }
+
+    /**
+     * Only the rows of the subset contribute, and the tsid of one is what it is when every row does: the subset only chooses which
+     * rows are calculated, so a tsid does not depend on the rows around it, nor on how the rows are numbered in the result.
+     */
+    public void testSubsetTsidsMatchTheTsidsOfAllRows() throws IOException {
+        var strategy = forIndexDimensions("dim.*");
+        int numDocs = randomIntBetween(2, 30);
+        List<BytesReference> sources = new ArrayList<>();
+        for (int i = 0; i < numDocs; i++) {
+            sources.add(
+                toJson(Map.of("dim.host", "host-" + randomIntBetween(0, 5), "dim.n", randomLongBetween(0, 3), "dim.b", randomBoolean()))
+            );
+        }
+        EscfBatch batch = EscfEncoder.encode(sources, XContentType.JSON);
+
+        BytesRef[] all = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout);
+        int[] everyRow = IntStream.range(0, numDocs).toArray();
+        BytesRef[] explicitAll = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout, everyRow);
+        assertThat(explicitAll, equalTo(all));
+
+        int[] subset = IntStream.range(0, numDocs).filter(row -> randomBoolean()).toArray();
+        if (subset.length == 0) {
+            subset = new int[] { randomIntBetween(0, numDocs - 1) };
+        }
+        BytesRef[] actual = ColumnarTsidCalculator.computeTsids(batch, strategy::matchesField, strategy.tsidLayout, subset);
+        assertThat(actual.length, equalTo(subset.length));
+        for (int k = 0; k < subset.length; k++) {
+            assertThat("tsid mismatch at row " + subset[k], actual[k], equalTo(all[subset[k]]));
+        }
     }
 
     public void testSingleRowBatch() throws IOException {

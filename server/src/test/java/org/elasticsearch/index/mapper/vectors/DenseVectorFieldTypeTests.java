@@ -18,6 +18,7 @@ import org.apache.lucene.search.join.BitSetProducer;
 import org.apache.lucene.search.join.DiversifyingChildrenByteKnnVectorQuery;
 import org.apache.lucene.search.join.DiversifyingChildrenFloatKnnVectorQuery;
 import org.apache.lucene.search.knn.KnnSearchStrategy;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.IndexSettings;
@@ -27,6 +28,7 @@ import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.mapper.FieldTypeTestCase;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorSimilarity;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -1088,13 +1090,16 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             createHnswFieldType(FLOAT),
             createHnswFieldType(BYTE)
         )) {
-            IllegalArgumentException e = expectThrows(
-                IllegalArgumentException.class,
+            SearchSliceMissingException e = expectThrows(
+                SearchSliceMissingException.class,
                 () -> createSliceAwareKnnQuery(fieldType, null, null, true, SliceSelection.UNSPECIFIED)
             );
             assertThat(
                 e.getMessage(),
-                equalTo("to perform knn search on field [f], the slices to search must be selected by name: its index is slice-enabled")
+                equalTo(
+                    "[_slice] is required when [index.slice.enabled] is true for knn search on field [f]: "
+                        + "at least one targeted index is slice-enabled"
+                )
             );
         }
     }
@@ -1155,7 +1160,6 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
      */
     private static SearchExecutionContext sliceContext(boolean sliceEnabled, SliceSelection slices) {
         if (sliceEnabled) {
-            assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         }
         SearchExecutionContext context = mock(SearchExecutionContext.class);
         Settings settings = Settings.builder().put(IndexSettings.SLICE_ENABLED.getKey(), sliceEnabled).build();
@@ -1208,6 +1212,37 @@ public class DenseVectorFieldTypeTests extends FieldTypeTestCase {
             indexOptions,
             Collections.emptyMap(),
             false
+        );
+    }
+
+    /**
+     * Before any vector is indexed the field loads as all nulls. That is the right answer for a similarity, but not for
+     * presence, which must be false rather than null.
+     */
+    public void testLoaderConfigSupportWithNoVectorsIndexed() {
+        DenseVectorFieldType ft = new DenseVectorFieldType(
+            "f",
+            IndexVersion.current(),
+            FLOAT,
+            null,
+            indexed,
+            VectorSimilarity.COSINE,
+            indexed ? randomIndexOptionsAll() : null,
+            Collections.emptyMap(),
+            false
+        );
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+        assertTrue(
+            ft.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.V_COSINE),
+                preference
+            )
+        );
+        assertFalse(
+            ft.supportsBlockLoaderConfig(
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.IS_NOT_NULL),
+                preference
+            )
         );
     }
 

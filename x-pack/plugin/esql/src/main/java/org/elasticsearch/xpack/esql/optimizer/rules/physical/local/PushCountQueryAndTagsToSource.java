@@ -253,7 +253,8 @@ public class PushCountQueryAndTagsToSource extends PhysicalOptimizerRules.Optimi
 
     /**
      * If the query specifies an impossible range (e.g., from > to), returns {@link Optional#empty()}; if from == to and both ends are
-     * inclusive, returns a {@link TermQueryBuilder}; otherwise returns the original range.
+     * inclusive and the range has neither a format nor a time zone, returns a {@link TermQueryBuilder}; otherwise returns the original
+     * range.
      */
     private static Optional<EsQueryExec.QueryBuilderAndTags> trySimplifyRange(EsQueryExec.QueryBuilderAndTags qbt) {
         if (qbt.query() instanceof SingleValueQuery.AbstractBuilder single) {
@@ -275,10 +276,16 @@ public class PushCountQueryAndTagsToSource extends PhysicalOptimizerRules.Optimi
                 // from > to, can remove the query entry.
                 return Optional.empty();
             } else if (comparison == 0) {
-                // from == to should be kept only if both ends are inclusive, and then we can replace the range with a term query.
-                return rqb.includeLower() && rqb.includeUpper()
-                    ? Optional.of(qbt.withQuery(new TermQueryBuilder(rqb.fieldName(), rqb.from())))
-                    : Optional.empty();
+                // from == to should be kept only if both ends are inclusive.
+                if (rqb.includeLower() == false || rqb.includeUpper() == false) {
+                    return Optional.empty();
+                }
+                // A term query has no format or time zone, so the value would be parsed with the format of the field instead of the
+                // one of the range. Only replace the range with a term query when it does not depend on either.
+                if (rqb.format() != null || rqb.timeZone() != null) {
+                    return Optional.of(qbt);
+                }
+                return Optional.of(qbt.withQuery(new TermQueryBuilder(rqb.fieldName(), rqb.from())));
             }
             return Optional.of(qbt); // valid range, keep as is.
 

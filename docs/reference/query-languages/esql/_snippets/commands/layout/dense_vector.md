@@ -48,8 +48,9 @@ DENSE_VECTOR suffix = "<suffix>" ON <input_column> [, <input_column>, ...] [WITH
     input is a base64 data URI embedded through a multimodal endpoint.
 
 `timeout`
-:   (Optional) Timeout for the inference request (for example, `"30s"`, `"1m"`).
-    If not specified, the default inference timeout applies.
+:   (Optional) Timeout for each inference request (for example, `"30s"`, `"1m"`).
+    The timeout applies to each request that the command sends, not to the
+    whole query. If not specified, the default inference timeout applies.
 
 ## Description
 
@@ -60,6 +61,32 @@ index or columns computed earlier in the query, for example with `EVAL`.
 Use the generated vectors with vector similarity functions such as
 [`V_COSINE`](/reference/query-languages/esql/functions-operators/dense-vector-functions.md)
 or commands such as [`MMR`](/reference/query-languages/esql/commands/mmr.md).
+To search the generated vectors, use
+[`KNN`](/reference/query-languages/esql/functions-operators/dense-vector-functions/knn.md),
+which runs an exact search on vectors that aren't backed by an index. Refer to
+[`KNN` on `dense_vector` expressions](/reference/query-languages/esql/esql-runtime-search.md#esql-runtime-search-knn).
+
+`DENSE_VECTOR` embeds at most `esql.command.dense_vector.limit` rows, 1,000 by
+default. Rows past the limit are dropped from the results before the command
+runs, so a search on the generated vectors only considers the rows that remain.
+To control which rows are embedded, filter, sort, or
+[`SAMPLE`](/reference/query-languages/esql/commands/sample.md) the rows before
+`DENSE_VECTOR`. Refer to [Resource controls](#resource-controls).
+
+A `LIMIT` in the query can lower this cap but can't raise it:
+
+```esql
+FROM books
+| DENSE_VECTOR v = title <1>
+| LIMIT 5000 <2>
+```
+
+1. Embeds at most 1,000 rows, the default `esql.command.dense_vector.limit`. To
+   embed more rows, raise the setting.
+2. Returns at most 1,000 rows. A `LIMIT` larger than the cap doesn't raise it.
+
+If an inference request fails, the query doesn't fail. The rows in that request
+get `null` vectors, and the query returns a warning.
 
 :::{tip}
 Use `DENSE_VECTOR` to embed values that vary between rows. To embed a single
@@ -111,8 +138,8 @@ usage and availability:
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `esql.command.dense_vector.enabled` | `true` | Controls whether the command is available. |
-| `esql.command.dense_vector.limit` | `1000` | Sets the maximum number of input rows processed by the command. |
-| `esql.command.dense_vector.batch_size` | `20` | Sets the maximum number of inputs combined in one inference request. Accepts values from `1` to `1000`. |
+| `esql.command.dense_vector.limit` | `1000` | Sets the maximum number of input rows processed by the command. Rows past the limit are dropped from the results. |
+| `esql.command.dense_vector.batch_size` | Not set | Sets the maximum number of inputs combined in one inference request. Accepts values from `1` to `1000`. When not set, the batch size depends on the endpoint: `10` for `.multilingual-e5-small-elasticsearch` and `16` for any other endpoint. |
 | `esql.command.dense_vector.default_inference_id` | Not set | Selects a default endpoint when a query omits `inference_id`. When not set, the command selects a built-in endpoint as described in [Requirements](#requirements). |
 
 ## Limitations

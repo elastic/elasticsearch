@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.eql.session;
 
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 
 import java.util.List;
 
@@ -32,4 +35,13 @@ public interface Payload {
     List<?> values();
 
     List<ShardSearchFailure> shardFailures();
+
+    default List<EqlClusterShards> clusterShards() {
+        return List.of();
+    }
+
+    @Nullable
+    default Releasable takeFetchCharge() {
+        return null;
+    }
 }

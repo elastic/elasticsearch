@@ -12,13 +12,14 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
 
@@ -43,13 +44,17 @@ public class StatelessCommitServiceTestUtils {
         return statelessCommitService.getAllSearchNodesRetainingCommitsForShard(shardId);
     }
 
+    public static ClusterSettings commitCleanerClusterSettings() {
+        return new ClusterSettings(Settings.EMPTY, Set.of(StatelessCommitCleaner.DELETED_INDEX_BLOB_DELETION_DELAY_SETTING));
+    }
+
     public static StatelessCommitCleaner getStatelessCommitCleaner(StatelessCommitService statelessCommitService) {
         return statelessCommitService.getCommitCleaner();
     }
 
     public static void logBlobReferences(StatelessCommitService statelessCommitService, ShardId shardId, Level logLevel) {
         final var commitState = statelessCommitService.getSafe(shardId);
-        logger.log(logLevel, "blob references of shard [{}]: {}", shardId, commitState.getPrimaryTermAndGenToBlobReferences());
+        logger.log(logLevel, "blob references of shard [{}]: {}", shardId, commitState.getBlobReferenceMap());
     }
 
     /**
@@ -85,11 +90,10 @@ public class StatelessCommitServiceTestUtils {
         }
 
         @Override
-        protected @Nullable TimestampFieldValueRange readTimestampFieldValueRange(
-            ShardCommitState commitState,
-            StatelessCommitRef reference
-        ) {
-            return hasTimestamps.get() ? super.readTimestampFieldValueRange(commitState, reference) : null;
+        protected LuceneSegmentsMetadata readLuceneSegmentsMetadata(ShardCommitState commitState, StatelessCommitRef reference) {
+            var infos = super.readLuceneSegmentsMetadata(commitState, reference);
+            // simulate legacy compound commits that lack a timestamp range by dropping it while keeping the merged segments infos
+            return hasTimestamps.get() ? infos : new LuceneSegmentsMetadata(null, infos.mergedSegmentSizesInBytes());
         }
 
         public void disableTimestamps() {

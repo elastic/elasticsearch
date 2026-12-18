@@ -203,7 +203,7 @@ public final class BytesRefArrowBufBlock extends AbstractArrowBufBlock<BytesRefV
         int start = valueOffsetsBuffer.getInt((long) valueIndex * Integer.BYTES);
         int end = valueOffsetsBuffer.getInt((long) (valueIndex + 1) * Integer.BYTES);
         int length = end - start;
-        byte[] buf = new byte[length];
+        byte[] buf = scratch.scratchBytes(length);
         valueBuffer.getBytes(start, buf, 0, length);
         scratch.init(buf, 0, length);
         return scratch;

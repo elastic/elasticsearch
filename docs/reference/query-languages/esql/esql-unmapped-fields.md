@@ -11,6 +11,8 @@ description: How ES|QL queries fields that aren't in the index mapping, using th
 {{esql}} can query fields that are not defined in your index mapping, with no reindex and no change to the mapping. The [`SET unmapped_fields`](directives/set.md#esql-unmapped_fields) directive controls how each query handles them.
 
 An unmapped field is a field in indexed documents that the index' mapping does not define. By default, {{esql}} treats such fields as `null` and returns an error if a referenced field is not mapped in any index.
+The same applies when a wildcard index pattern matches no indices: `FROM` alone returns no rows, but a query that references a field fails with an `Unknown column` error.
+To return no rows instead of an error, set `unmapped_fields` to `NULLIFY`.
 
 For more about how `NULL` behaves in expressions, filters, sorting, and aggregation, refer to [Working with NULL values in {{esql}}](/reference/query-languages/esql/esql-null-values.md).
 
@@ -94,7 +96,7 @@ Mapped fields are returned as columns as usual. Every unmapped field is returned
 - **Partially mapped fields behave as in `LOAD`.** Where a field is mapped in some of the queried indices only, {{esql}} reads it from the mapping where it exists and from `_source` where it doesn't, as long as the value can be converted to the type of the field. For a field whose type has no implicit conversion from `keyword`, such as `text`, the column is `null` for the documents of an index that doesn't map it, and a warning says so. For the documents of an index that doesn't map the field, the field stays part of `_unmapped_fields` either way, with its value from `_source`.
 
 :::{note}
-`_unmapped_fields` isn't a reserved name. If your query refers to or creates a column named `_unmapped_fields`, that column is used instead and the unmapped fields aren't returned in it.
+`_unmapped_fields` isn't a reserved name. If your query already has a column with that name (because the query references or creates it, a view outputs it, or an index maps it), {{esql}} uses that column instead and omits the unmapped fields. A mapped `_unmapped_fields` field suppresses unmapped fields for every index in the same `FROM`, and renaming the column doesn't restore them.
 :::
 
 `LOAD_ALL` is a technical preview. For what it doesn't support yet, and what it costs, refer to [Limitations specific to `LOAD_ALL`](#esql-unmapped-fields-load-all-limitations).
@@ -138,6 +140,8 @@ In both cases, {{esql}} cannot use a Lucene index on `unmapped`, so it must read
 
 For example, with `"dynamic": false`, a field `f` that is first read with `LOAD` returns its values for every document. After you map `f` as `keyword`, the same query returns `null` for the documents that were indexed before the mapping, and the real value only for newer documents. If the query uses `LOAD_ALL`, the old value is also missing from the `_unmapped_fields` column, because `f` is no longer an unmapped field.
 
+The same applies to the keys of an object that you map afterwards as a field whose type takes an object as its value, such as `geo_point`, a range type, or `histogram`. With `"dynamic": false`, a document holding `{"location": {"lat": 1.5, "lon": 2.5}}` returns `1.5` and `2.5` for `location.lat` and `location.lon` while `location` is unmapped. After you map `location` as `geo_point`, {{esql}} no longer loads `location.lat` and `location.lon` from `_source`. They are `null`, also for the documents that were indexed before the mapping, even though `_source` still contains them.
+
 The value is not lost. It remains in `_source`, and the [get API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-get) still returns it. To make the older documents readable through the mapped field, rewrite them, for example with the [update by query API](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-update-by-query) or by [reindexing](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-reindex) into an index with the new mapping.
 
 ### Other restrictions [esql-unmapped-fields-other-restrictions]
@@ -171,8 +175,12 @@ serverless: preview
 In addition to the restrictions above, `LOAD_ALL` has these limitations:
 
 - It supports most commands, and a query that uses another command fails with an error that lists the supported ones.
-- It doesn't apply inside [views](/reference/query-languages/esql/esql-views.md). The setting stops at a view's boundary: a view doesn't return an `_unmapped_fields` column, and the query returns `null` with a warning for an unmapped field that the view doesn't output. To load such fields, the view definition must itself `SET unmapped_fields="load"` and reference them. A view definition can't use `LOAD_ALL`. Indices and subqueries next to a view are loaded as usual.
+- It doesn't apply inside [views](/reference/query-languages/esql/esql-views.md). The setting stops at a view's boundary: `LOAD_ALL` doesn't add an `_unmapped_fields` column to a view, and the query returns `null` with a warning for an unmapped field that the view doesn't output. To load such fields, the view definition must itself `SET unmapped_fields="load"` and reference them. A view definition can't use `LOAD_ALL`. Indices and subqueries next to a view are loaded as usual, with one exception:
+  - A view can output a column named `_unmapped_fields` of its own. As for any column of that name in the query, that column is used and no `_unmapped_fields` column is generated, so the indices and subqueries next to the view don't return their unmapped fields in it. Fields that the query names are still loaded as usual.
+- Because `_unmapped_fields` keys are flattened, a dotted path such as `obj.hid` is a single key name. With `filter_path`, match the full key using a wildcard such as `values.obj*`, because `values.obj.hid` doesn't match.
+- An index pattern that matches no indices returns an empty `_unmapped_fields` column (zero rows), whereas `LOAD` returns `<no-fields>`. Don't rely on the returned column name or type when no indices match.
 - Reading every unmapped field uses more memory than `LOAD`, especially on documents with many fields or large arrays. If you know which fields you need, name them and use `LOAD`.
+- The `_unmapped_fields` column can be larger than the `_source` it comes from. {{esql}} parses `_source` and rebuilds it in the flattened shape, so that `KEEP` and `DROP` can decide what the column holds, and every field of a nested object repeats the full dotted path of its parents. The more deeply nested the documents are, the larger the column is compared with `_source`, and the more it costs to build. To make the column smaller, narrow it with `KEEP` or `DROP`. If you need the document as it is, use [`METADATA _source`](/reference/query-languages/esql/esql-metadata-fields.md).
 
 ## Unmapped fields and runtime fields [esql-unmapped-fields-vs-runtime-fields]
 

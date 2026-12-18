@@ -10,8 +10,13 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.common.util.concurrent.FutureUtils;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.CheckedSupplier;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
 
+import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -81,10 +86,12 @@ import java.util.function.BooleanSupplier;
  */
 public final class StorageRetryCancellation {
 
+    private static final Logger logger = LogManager.getLogger(StorageRetryCancellation.class);
     private static final ThreadLocal<BooleanSupplier> CURRENT = new ThreadLocal<>();
+    private static final ThreadLocal<List<Releasable>> CANCEL_HOOKS = new ThreadLocal<>();
 
     /** Message used for the {@link TaskCancelledException} thrown when a backoff sleep is cut short by cancellation. */
-    static final String CANCELLED_MESSAGE = "ES|QL storage retry cancelled";
+    public static final String CANCELLED_MESSAGE = "ES|QL storage retry cancelled";
 
     /**
      * Granularity of the cancellation-aware sleep: the requested delay is consumed in chunks no larger
@@ -143,6 +150,51 @@ public final class StorageRetryCancellation {
      */
     public static BooleanSupplier current() {
         return CURRENT.get();
+    }
+
+    /** Runs {@code body} with {@code hooks} bound for cancel-hook registration. */
+    public static <T, E extends Exception> T callWithCancelHooks(List<Releasable> hooks, CheckedSupplier<T, E> body) throws E {
+        List<Releasable> previous = CANCEL_HOOKS.get();
+        CANCEL_HOOKS.set(hooks);
+        try {
+            return body.get();
+        } finally {
+            if (previous == null) {
+                CANCEL_HOOKS.remove();
+            } else {
+                CANCEL_HOOKS.set(previous);
+            }
+        }
+    }
+
+    /** Registers an abort hook on the active cancel list, returning an unregister handle. */
+    public static Releasable registerCancel(Releasable cancel) {
+        List<Releasable> hooks = CANCEL_HOOKS.get();
+        if (hooks == null || cancel == null) {
+            return () -> {};
+        }
+        hooks.add(cancel);
+        if (isCancelled() && hooks.remove(cancel)) {
+            closeAbortBestEffort(cancel);
+            return () -> {};
+        }
+        return () -> hooks.remove(cancel);
+    }
+
+    /**
+     * Closes an abort hook best-effort: logs and absorbs {@link RuntimeException} so cleanup
+     * (reservation refunds, waiter notifications, sibling hooks) always completes, while letting
+     * {@link Error} propagate.
+     */
+    static void closeAbortBestEffort(@Nullable Releasable cancel) {
+        if (cancel == null) {
+            return;
+        }
+        try {
+            cancel.close();
+        } catch (RuntimeException e) {
+            logger.debug("Ignoring exception while closing abort hook", e);
+        }
     }
 
     /**

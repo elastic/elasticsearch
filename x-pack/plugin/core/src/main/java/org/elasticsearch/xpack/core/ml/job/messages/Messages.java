@@ -19,15 +19,17 @@ public final class Messages {
 
     public static final String DATAFEED_AGGREGATIONS_REQUIRES_JOB_WITH_SUMMARY_COUNT_FIELD =
         "A job configured with a datafeed with aggregations must set summary_count_field_name; use doc_count or suitable alternative";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD =
-        "A job configured with an ES|QL datafeed and delayed_data_check_config enabled must set "
-            + "summary_count_field_name; the field must be produced as a column by the esql_query";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN =
-        "The ES|QL query must produce the summary_count_field_name [{0}] as a numeric count column when delayed-data checking is "
-            + "enabled; produce a numeric count column and set summary_count_field_name, or disable delayed-data checking";
-    public static final String DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER =
-        "The summary_count_field_name column [{0}] has type [{1}]. When delayed-data checking is enabled, this column must have type "
-            + "long or integer. Use COUNT(*) to produce the column, or disable delayed-data checking";
+    public static final String DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD =
+        "{0} time column [{1}] is bucketed, so the datafeed treats its rows as aggregated. The job must set "
+            + "summary_count_field_name. Use a column that holds the number of documents in each row, for example "
+            + "doc_count = COUNT(*). For rows that are not aggregated, use a column with the value 1.";
+    public static final String DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN =
+        "The ES|QL query must output the summary_count_field_name column [{0}]. Add the column to the esql_query. "
+            + "To fix an existing datafeed, delete it and create it again with the new query. A job cannot change its "
+            + "summary_count_field_name.";
+    public static final String DATAFEED_ESQL_SUMMARY_COUNT_NOT_INTEGER =
+        "The summary_count_field_name column [{0}] has type [{1}]. This column must have type long or integer. "
+            + "Use COUNT(*) to produce the column. To fix an existing datafeed, delete it and create it again with the new query.";
     public static final String DATAFEED_CANNOT_DELETE_IN_CURRENT_STATE = "Cannot delete datafeed [{0}] while its status is {1}";
     public static final String DATAFEED_CANNOT_UPDATE_IN_CURRENT_STATE = "Cannot update datafeed [{0}] while its status is {1}";
     public static final String DATAFEED_CONFIG_CANNOT_USE_SCRIPT_FIELDS_WITH_AGGS =
@@ -41,6 +43,15 @@ public final class Messages {
     public static final String DATAFEED_CONFIG_AGG_BAD_FORMAT = "Datafeed aggregations are not parsable";
     public static final String DATAFEED_CONFIG_ESQL_INCOMPATIBLE_WITH_FIELD = "{0} cannot be used in combination with esql_query";
     public static final String DATAFEED_CONFIG_FIELD_REQUIRES_ESQL_QUERY = "{0} can only be set when esql_query is configured";
+    public static final String DATAFEED_PROJECT_ROUTING_ACTION_FAILED = "Cannot {0} datafeed [{1}].";
+    public static final String DATAFEED_PROJECT_ROUTING_RUN_FAILED = "Datafeed [{0}] search failed at run time.";
+    public static final String DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES = "No project matches the search scope ({0}).";
+    public static final String DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT =
+        "Link the missing project in Elastic Cloud project settings. Or correct the project name in the query or the indices.";
+    public static final String DATAFEED_PROJECT_ROUTING_EXCLUDES_PROJECT =
+        "Link the missing project in Elastic Cloud project settings. Or change the project routing so that it includes the project. "
+            + "Or correct the project name in the query or the indices.";
+    public static final String DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING = "Correct the project routing that the search uses.";
     /** Arg {0} of the ES|QL datafeed messages below: the subject without and with the datafeed id. */
     public static final String DATAFEED_ESQL_SUBJECT = "ES|QL datafeed";
     public static final String DATAFEED_ESQL_SUBJECT_WITH_ID = "ES|QL datafeed [{0}]";
@@ -68,7 +79,7 @@ public final class Messages {
     private static final String DATAFEED_ESQL_EMITTED_TIME_FAILED = "Job [{0}] ES|QL extraction failed for emitted time field [{1}].";
     private static final String DATAFEED_ESQL_EMITTED_TIME_WINDOW = "Source window is [{2,number,#}, {3,number,#}).";
     private static final String DATAFEED_ESQL_EMITTED_TIME_ALIGNMENT =
-        "Check grouping alignment so emitted timestamps fall within the queried source range.";
+        "Check the bucket alignment of the time column so emitted timestamps fall within the queried source range.";
     public static final String DATAFEED_ESQL_EMITTED_TIME_NULL = DATAFEED_ESQL_EMITTED_TIME_FAILED
         + " "
         + "The value is null. "
@@ -131,13 +142,13 @@ public final class Messages {
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
-        "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit. "
-            + "Rows beyond the limit were not retrieved and will not be extracted again. "
-            + "Use a smaller grouping interval in esql_query. "
-            + "Aggregate the data or add a filter to reduce the number of rows per chunk.";
+        "Within [{0}, {1}) at least one ES|QL datafeed query returned {2,number,#} rows, which is its row limit. "
+            + "Rows beyond the limit were not retrieved. Add a WHERE filter to reduce the rows per window. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
-        "ES|QL datafeeds require chunking to remain enabled; grouping-interval alignment and truncation detection "
-            + "depend on it; do not set chunking_config.mode to off";
+        "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
+            + "depend on it, so do not set chunking_config.mode to off.";
 
     public static final String DATAFEED_DOES_NOT_SUPPORT_JOB_WITH_LATENCY = "A job configured with datafeed cannot support latency";
     public static final String DATAFEED_NOT_FOUND = "No datafeed with id [{0}] exists";

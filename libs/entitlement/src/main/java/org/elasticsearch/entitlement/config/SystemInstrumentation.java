@@ -9,11 +9,13 @@
 
 package org.elasticsearch.entitlement.config;
 
+import org.elasticsearch.entitlement.bridge.SystemPropertiesView;
 import org.elasticsearch.entitlement.rules.EntitlementRulesBuilder;
 import org.elasticsearch.entitlement.rules.Policies;
 import org.elasticsearch.entitlement.rules.TypeToken;
 import org.elasticsearch.entitlement.runtime.registry.InternalInstrumentationRegistry;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
@@ -44,11 +46,25 @@ public class SystemInstrumentation implements InstrumentationConfig {
                 .enforce((_, path) -> Policies.fileRead(Path.of(path)).and(Policies.loadingNativeLibraries()))
                 .elseThrowNotEntitled();
             rule.callingVoid(Runtime::loadLibrary, String.class).enforce(Policies::loadingNativeLibraries).elseThrowNotEntitled();
+            rule.calling(Runtime::exec, String.class).enforce(Policies::startProcess).elseThrow(IOException::new);
+            rule.calling(Runtime::exec, String.class, String[].class).enforce(Policies::startProcess).elseThrow(IOException::new);
+            rule.calling(Runtime::exec, String.class, String[].class, File.class)
+                .enforce(Policies::startProcess)
+                .elseThrow(IOException::new);
+            rule.calling(Runtime::exec, String[].class).enforce(Policies::startProcess).elseThrow(IOException::new);
+            rule.calling(Runtime::exec, String[].class, String[].class).enforce(Policies::startProcess).elseThrow(IOException::new);
+            rule.calling(Runtime::exec, String[].class, String[].class, File.class)
+                .enforce(Policies::startProcess)
+                .elseThrow(IOException::new);
         });
 
         builder.on(System.class, rule -> {
             rule.callingVoidStatic(System::exit, Integer.class).enforce(Policies::exitVM).elseThrowNotEntitled();
             rule.callingStatic(System::setProperty, String.class, String.class).enforce(Policies::writeProperty).elseReturn(null);
+            // the returned object is live, so code that may not write all system properties gets a read-only view
+            rule.callingStatic(System::getProperties)
+                .enforce(Policies::writeAllSystemProperties)
+                .elseReturn(new SystemPropertiesView(System::getProperties));
             rule.callingVoidStatic(System::setProperties, Properties.class).enforce(Policies::changeJvmGlobalState).elseThrowNotEntitled();
             rule.callingStatic(System::clearProperty, String.class).enforce(Policies::writeProperty).elseReturn(null);
             rule.callingVoidStatic(System::setIn, InputStream.class).enforce(Policies::changeJvmGlobalState).elseThrowNotEntitled();

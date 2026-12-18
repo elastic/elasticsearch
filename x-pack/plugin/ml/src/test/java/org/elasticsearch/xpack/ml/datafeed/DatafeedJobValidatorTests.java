@@ -296,38 +296,18 @@ public class DatafeedJobValidatorTests extends ESTestCase {
         return builder;
     }
 
-    public void testVerifyEsqlQueryWithDelayedDataEnabledAndNoSummaryCountFieldShouldThrow() {
-        Job.Builder jobBuilder = buildJobBuilder("esql-job");
-        AnalysisConfig.Builder ac = createAnalysisConfig();
-        ac.setBucketSpan(TimeValue.timeValueSeconds(60));
-        ac.setSummaryCountFieldName(null);
-        jobBuilder.setAnalysisConfig(ac);
-        Job job = jobBuilder.build(new Date());
+    public void testVerifyEsqlQueryWithDelayedDataEnabledAndNoSummaryCountFieldShouldSucceed() {
+        // A raw ES|QL datafeed counts rows, as a DSL datafeed without aggregations. The aggregated case is checked against DESCRIBE.
+        for (String summaryCountField : new String[] { null, "" }) {
+            Job.Builder jobBuilder = buildJobBuilder("esql-job");
+            AnalysisConfig.Builder ac = createAnalysisConfig();
+            ac.setBucketSpan(TimeValue.timeValueSeconds(60));
+            ac.setSummaryCountFieldName(summaryCountField);
+            jobBuilder.setAnalysisConfig(ac);
+            Job job = jobBuilder.build(new Date());
 
-        DatafeedConfig datafeedConfig = createEsqlDatafeedWithDelayedData();
-
-        ElasticsearchStatusException e = ESTestCase.expectThrows(
-            ElasticsearchStatusException.class,
-            () -> DatafeedJobValidator.validate(datafeedConfig, job, xContentRegistry())
-        );
-        assertEquals(Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD), e.getMessage());
-    }
-
-    public void testVerifyEsqlQueryWithDelayedDataEnabledAndEmptySummaryCountFieldShouldThrow() {
-        Job.Builder jobBuilder = buildJobBuilder("esql-job");
-        AnalysisConfig.Builder ac = createAnalysisConfig();
-        ac.setBucketSpan(TimeValue.timeValueSeconds(60));
-        ac.setSummaryCountFieldName("");
-        jobBuilder.setAnalysisConfig(ac);
-        Job job = jobBuilder.build(new Date());
-
-        DatafeedConfig datafeedConfig = createEsqlDatafeedWithDelayedData();
-
-        ElasticsearchStatusException e = ESTestCase.expectThrows(
-            ElasticsearchStatusException.class,
-            () -> DatafeedJobValidator.validate(datafeedConfig, job, xContentRegistry())
-        );
-        assertEquals(Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_REQUIRES_SUMMARY_COUNT_FIELD), e.getMessage());
+            DatafeedJobValidator.validate(createEsqlDatafeedWithDelayedData(), job, xContentRegistry());
+        }
     }
 
     public void testVerifyEsqlQueryWithDelayedDataEnabledAndSummaryCountFieldSetShouldSucceed() {

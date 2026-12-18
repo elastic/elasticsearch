@@ -126,8 +126,16 @@ public class VersionFieldMapper extends MetadataFieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return true;
+    }
+
+    @Override
+    public void postColumnarParseNested(BatchMappingContext nestedChildren) {
+        // Like postParse: a nested document has the version of its root document.
+        nestedChildren.addColumn(
+            MappedColumns.longColumn(nestedChildren.versions(), NAME, VERSION_COLUMN_FIELD_TYPE, LongColumn.NumericKind.LONG)
+        );
     }
 
     @Override

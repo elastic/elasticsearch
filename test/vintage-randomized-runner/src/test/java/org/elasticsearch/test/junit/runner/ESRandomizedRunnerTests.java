@@ -17,6 +17,7 @@ import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 import com.carrotsearch.randomizedtesting.annotations.TestMethodProviders;
 
 import org.elasticsearch.core.SuppressForbidden;
+import org.elasticsearch.test.junit.listener.ReproduceInfoPrinter;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -29,6 +30,10 @@ import org.junit.runner.notification.RunListener;
 import org.junit.runner.notification.RunNotifier;
 import org.junit.runner.notification.StoppedByUserException;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.reflect.Constructor;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -46,7 +51,10 @@ import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTCLASS;
 import static com.carrotsearch.randomizedtesting.SysGlobals.SYSPROP_TESTMETHOD;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.not;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -257,9 +265,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
 
     /** What {@code --tests Class.method -Dtests.iters=N} does for a test without parameters. */
     public void testSelectingAMethodWorksWithIterations() throws Exception {
-        ESRandomizedRunner runner = withIterations(3, () -> new ESRandomizedRunner(PlainFixture.class, VINTAGE_SELECTING_FILTER_PREFIX));
-
-        runner.filter(new VintageLikeSelectingFilter("testOne"));
+        ESRandomizedRunner runner = withIterations(3, () -> {
+            ESRandomizedRunner r = new ESRandomizedRunner(PlainFixture.class, VINTAGE_SELECTING_FILTER_PREFIX);
+            r.filter(new VintageLikeSelectingFilter("testOne"));
+            return r;
+        });
 
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne"));
         assertThat(runner.getDescription().getChildren().size(), equalTo(3));
@@ -267,12 +277,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
 
     /** The same for one variant of a parameterized test: the other variants of the method must not run. */
     public void testSelectingAMethodOfAParameterizedClassWorksWithIterations() throws Exception {
-        ESRandomizedRunner runner = withIterations(
-            3,
-            () -> new ESRandomizedRunner(ParameterizedFixture.class, VINTAGE_SELECTING_FILTER_PREFIX)
-        );
-
-        runner.filter(new VintageLikeSelectingFilter("testOne {p=a}"));
+        ESRandomizedRunner runner = withIterations(3, () -> {
+            ESRandomizedRunner r = new ESRandomizedRunner(ParameterizedFixture.class, VINTAGE_SELECTING_FILTER_PREFIX);
+            r.filter(new VintageLikeSelectingFilter("testOne {p=a}"));
+            return r;
+        });
 
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder("testOne {p=a}"));
         assertThat(runner.getDescription().getChildren().size(), equalTo(3));
@@ -317,6 +326,212 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         } catch (NoTestsRemainException ignored) {}
 
         assertThat(leafNames(runner.getDescription()), containsInAnyOrder());
+    }
+
+    /**
+     * Stands in for the filter the Vintage engine builds for every test it removes from its descriptor tree, which is how Gradle's
+     * {@code excludeTestsMatching} takes effect: it rejects exactly one description and remembers whether it was asked about it.
+     */
+    public static final class ExcludeDescriptionFilter extends Filter {
+        private final Description excluded;
+        private boolean successful;
+        private int calls;
+
+        ExcludeDescriptionFilter(Description excluded) {
+            this.excluded = excluded;
+        }
+
+        @Override
+        public boolean shouldRun(Description description) {
+            calls++;
+            boolean equal = excluded.equals(description);
+            if (equal) {
+                successful = true;
+            }
+            return equal == false;
+        }
+
+        @Override
+        public String describe() {
+            return "exclude " + excluded;
+        }
+    }
+
+    private static final String VINTAGE_EXCLUDE_FILTER_PREFIX = ESRandomizedRunnerTests.class.getName() + "$ExcludeDescription";
+
+    /** Many variants of one method, so that the cost of removing them one at a time shows. */
+    @TestMethodProviders({ JUnit3MethodProvider.class })
+    public static class ManyVariantsFixture {
+
+        static final int VARIANTS = 200;
+
+        public ManyVariantsFixture(@Name("p") int p) {}
+
+        @ParametersFactory
+        public static Iterable<Object[]> parameters() {
+            List<Object[]> parameters = new ArrayList<>();
+            for (int i = 0; i < VARIANTS; i++) {
+                parameters.add(new Object[] { i });
+            }
+            return parameters;
+        }
+
+        public void testOne() {}
+    }
+
+    public void testTestsExcludedOneAtATimeAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+
+        assertTrue(exclude(runner, "testOne {p=b}"));
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=b}");
+    }
+
+    /** Vintage removes tests in the order of the description, but nothing depends on it. */
+    public void testTestsExcludedOutOfOrderAreRemoved() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+
+        assertTrue(exclude(runner, "testTwo {p=b}"));
+        assertTrue(exclude(runner, "testOne {p=a}"));
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=b}");
+    }
+
+    public void testExcludingATestThatIsNotThereRemovesNothing() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne {p=b}"));
+
+        ExcludeDescriptionFilter again = new ExcludeDescriptionFilter(
+            Description.createTestDescription(ParameterizedFixture.class, "testOne {p=b}")
+        );
+        filterWithoutIterations(runner, again);
+
+        assertFalse(again.successful);
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=a}", "testTwo {p=b}");
+    }
+
+    public void testTestsCanBeExcludedAfterTheDescriptionWasRead() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne {p=b}"));
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=a}", "testTwo {p=b}");
+
+        assertTrue(exclude(runner, "testTwo {p=a}"));
+
+        assertFlatChildren(runner.getDescription(), "testOne {p=a}", "testTwo {p=b}");
+    }
+
+    public void testExcludingTheLastTestLeavesNoTests() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(PlainFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne"));
+        assertTrue(exclude(runner, "testTwo"));
+
+        try {
+            exclude(runner, "testThree");
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        assertThat(leafNames(runner.getDescription()), empty());
+    }
+
+    /** A filter that comes after the Vintage filters removed every test must not bring back the tests they removed. */
+    public void testFilterAfterNoTestsRemainKeepsNoTests() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(PlainFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        assertTrue(exclude(runner, "testOne"));
+        assertTrue(exclude(runner, "testTwo"));
+        try {
+            exclude(runner, "testThree");
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        try {
+            runner.filter(new OtherFilter("testOne"));
+            Assert.fail("expected " + NoTestsRemainException.class + " to be thrown");
+        } catch (NoTestsRemainException ignored) {}
+
+        assertThat(leafNames(runner.getDescription()), empty());
+    }
+
+    /**
+     * Smart retry and {@code --tests} exclude whole suites, which Vintage does one test at a time. Asking every filter about every
+     * remaining test made that quadratic: hours for the suites with tens of thousands of tests.
+     */
+    public void testExcludingEveryTestOneAtATimeIsLinear() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(ManyVariantsFixture.class, VINTAGE_EXCLUDE_FILTER_PREFIX);
+        List<Description> tests = new ArrayList<>(runner.getDescription().getChildren());
+        assertThat(tests.size(), equalTo(ManyVariantsFixture.VARIANTS));
+
+        int calls = 0;
+        for (int i = 0; i < tests.size(); i++) {
+            ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(tests.get(i));
+            try {
+                filterWithoutIterations(runner, filter);
+            } catch (NoTestsRemainException e) {
+                assertThat(i, equalTo(tests.size() - 1));
+            }
+            assertTrue(filter.successful);
+            calls += filter.calls;
+            // Reading the description in between does not filter RandomizedRunner, which goes through all of its tests
+            assertThat(runner.getDescription().getChildren().size(), equalTo(tests.size() - i - 1));
+        }
+
+        assertThat("calls to the filters: " + calls, calls <= 2 * tests.size(), equalTo(true));
+        // Once, by the filter that removed the last test
+        assertThat(runner.acceptedApplications(), equalTo(1));
+    }
+
+    /**
+     * The runner relies on the filter Vintage builds for each removed test being found by its simple name and rejecting exactly one
+     * description. This checks both against the Vintage engine on the classpath, so an upgrade that changes either fails here.
+     */
+    @SuppressForbidden(reason = "the Vintage filter is package-private, and only the engine creates it")
+    public void testVintageExcludeFilterRejectsExactlyOneDescription() throws Exception {
+        Class<?> vintageFilterClass = Class.forName("org.junit.vintage.engine.descriptor.RunnerTestDescriptor$ExcludeDescriptionFilter");
+        assertThat(vintageFilterClass.getSimpleName(), equalTo(ESRandomizedRunner.EXCLUDE_DESCRIPTION_FILTER_NAME));
+        Constructor<?> constructor = vintageFilterClass.getDeclaredConstructor(Description.class);
+        constructor.setAccessible(true);
+
+        ESRandomizedRunner runner = runnerWithoutIterations(ParameterizedFixture.class, "org.junit.vintage.engine.");
+        List<Description> tests = new ArrayList<>(runner.getDescription().getChildren());
+        Description excluded = tests.get(1);
+        Filter filter = (Filter) constructor.newInstance(excluded);
+
+        for (Description test : tests) {
+            assertThat(test.toString(), filter.shouldRun(test), equalTo(test.equals(excluded) == false));
+        }
+        assertTrue(filter.shouldRun(runner.getDescription()));
+        assertTrue(filter.shouldRun(Description.createTestDescription(ParameterizedFixture.class, excluded.getMethodName() + "x")));
+
+        filterWithoutIterations(runner, filter);
+        List<Description> remaining = new ArrayList<>(tests);
+        remaining.remove(excluded);
+        assertThat(runner.getDescription().getChildren(), equalTo(remaining));
+    }
+
+    /** Excludes a test the way Vintage does, by its description in the tree the runner exposes, and says if the filter was used. */
+    private static boolean exclude(ESRandomizedRunner runner, String methodName) throws Exception {
+        Description test = runner.getDescription()
+            .getChildren()
+            .stream()
+            .filter(d -> d.getMethodName().equals(methodName))
+            .findFirst()
+            .orElseThrow();
+        ExcludeDescriptionFilter filter = new ExcludeDescriptionFilter(test);
+        filterWithoutIterations(runner, filter);
+        return filter.successful;
+    }
+
+    /**
+     * The first filter creates the {@link RandomizedRunner} that is filtered, which reads {@code tests.iters}. The tests that exclude
+     * the descriptions they read from the runner need it to have the iterations of the runner they were read from, also when the
+     * build runs this class with {@code tests.iters}.
+     */
+    private static void filterWithoutIterations(ESRandomizedRunner runner, Filter filter) throws Exception {
+        withIterations(1, () -> {
+            runner.filter(filter);
+            return null;
+        });
     }
 
     public void testDescriptionOfTestsWithoutParametersIsFlat() throws Exception {
@@ -367,7 +582,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
             }
         });
 
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
 
         Map<String, Long> discovered = countByName(root.getChildren());
         List<Description> failed = failures.stream().map(Failure::getDescription).toList();
@@ -435,7 +650,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(3, runner, notifier);
 
         // 3 methods, 2 variants each, 3 iterations
         assertThat(root.getChildren().size(), equalTo(18));
@@ -462,7 +677,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
 
         assertThat(events.started.size(), equalTo(6));
         assertThat(new HashSet<>(events.started), equalTo(new HashSet<>(runner.getDescription().getChildren())));
@@ -514,7 +729,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         CancellingNotifier notifier = new CancellingNotifier(2);
 
         try {
-            runner.run(notifier);
+            runWithIterations(3, runner, notifier);
         } catch (StoppedByUserException ignored) {
             // may propagate out of the run, as it does out of a plain RandomizedRunner
         }
@@ -522,6 +737,52 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         // 3 methods and 3 iterations make 9 tests
         assertThat(notifier.started.size(), equalTo(2));
         assertThat(EXECUTED_TESTS.get(), equalTo(2));
+    }
+
+    /** The runner adds the {@link ReproduceInfoPrinter} itself, so no test class has to register it. */
+    public void testReproduceLineIsPrintedOnceForEveryFailedTest() throws Exception {
+        ESRandomizedRunner runner = runnerWithoutIterations(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX);
+
+        String printed = captureStandardError(() -> runWithIterations(1, runner, new RunNotifier()));
+
+        // testFails has two variants
+        assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(2));
+        assertThat(printed, containsString("--tests \"" + FailingFixture.class.getName() + ".testFails {p=a}\""));
+        assertThat(printed, containsString("--tests \"" + FailingFixture.class.getName() + ".testFails {p=b}\""));
+    }
+
+    /** With {@code tests.iters} the line of a failed iteration has the seed of the iteration, and a name that Gradle can select. */
+    public void testReproduceLineOfAnIterationHasItsSeed() throws Exception {
+        ESRandomizedRunner runner = withIterations(2, () -> new ESRandomizedRunner(FailingFixture.class, VINTAGE_LIKE_FILTER_PREFIX));
+
+        String printed = captureStandardError(() -> runWithIterations(2, runner, new RunNotifier()));
+
+        // 2 variants, 2 iterations
+        assertThat(countOccurrences(printed, "REPRODUCE WITH:"), equalTo(4));
+        assertThat(printed, not(containsString("{seed=")));
+        assertThat(printed, not(containsString(" seed=[")));
+        assertThat(countOccurrences(printed, "-Dtests.seed="), equalTo(4));
+    }
+
+    @SuppressForbidden(reason = "the repro line is printed to the standard error")
+    private static String captureStandardError(ThrowingRunnable body) throws Exception {
+        PrintStream originalErr = System.err;
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+        try {
+            body.run();
+        } finally {
+            System.setErr(originalErr);
+        }
+        return captured.toString(StandardCharsets.UTF_8);
+    }
+
+    private static int countOccurrences(String text, String part) {
+        int count = 0;
+        for (int index = text.indexOf(part); index >= 0; index = text.indexOf(part, index + part.length())) {
+            count++;
+        }
+        return count;
     }
 
     /** Registered with {@code @Listeners}, and rejects every test it is told about. */
@@ -653,7 +914,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         assertThat(List.copyOf(RECORDED_ORDER), equalTo(plainOrder));
     }
 
-    private static List<Failure> runAndCollectFailures(Runner runner) {
+    private static List<Failure> runAndCollectFailures(Runner runner) throws Exception {
         RecordedEvents events = new RecordedEvents();
         List<Failure> failures = new ArrayList<>();
         RunNotifier notifier = new RunNotifier();
@@ -664,7 +925,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
                 failures.add(failure);
             }
         });
-        runner.run(notifier);
+        runWithIterations(1, runner, notifier);
         return failures;
     }
 
@@ -695,7 +956,7 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
         RunNotifier notifier = new RunNotifier();
         notifier.addListener(events);
 
-        runner.run(notifier);
+        runWithIterations(3, runner, notifier);
 
         assertThat(LISTENED_NAMES.size(), equalTo(3));
         for (String name : LISTENED_NAMES) {
@@ -795,6 +1056,14 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
 
     private static final String VINTAGE_SELECTING_FILTER_PREFIX = ESRandomizedRunnerTests.class.getName() + "$VintageLikeSelecting";
 
+    /** The runner creates its {@link RandomizedRunner} again to run, which reads {@code tests.iters} again. */
+    private static void runWithIterations(int iters, Runner runner, RunNotifier notifier) throws Exception {
+        withIterations(iters, () -> {
+            runner.run(notifier);
+            return null;
+        });
+    }
+
     @SuppressForbidden(reason = "tests.iters is read from the system properties when a runner is created")
     private static <T> T withIterations(int iters, ThrowingSupplier<T> body) throws Exception {
         String key = "tests.iters";
@@ -809,6 +1078,11 @@ public class ESRandomizedRunnerTests extends RandomizedTest {
                 System.setProperty(key, previous);
             }
         }
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
     }
 
     @FunctionalInterface

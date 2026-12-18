@@ -53,6 +53,7 @@ from books metadata _score
 | eval _score::long
 | keep book_no, title, _score
 | limit 3;
+warningRegex:Column name \[_score::long\] starts with \[_\], which is reserved for internal columns
 
 book_no:keyword | title:text                                                                                  | _score:double
 2675            | The Lord of the Rings - Boxed Set                                                           | 1.9618241786956787
@@ -316,6 +317,7 @@ from books metadata _score
 | keep book_no, title, _score
 | limit 10
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 book_no:keyword | title:text                                                                                                                     | _score:double
@@ -333,6 +335,7 @@ from books metadata _score
 | keep book_no, title, _score 
 | limit 10
 ;
+warningRegex:Column name \[_score\] starts with \[_\], which is reserved for internal columns
 ignoreOrder:true
 
 book_no:keyword | title:text                                                                                                                     | _score:keyword

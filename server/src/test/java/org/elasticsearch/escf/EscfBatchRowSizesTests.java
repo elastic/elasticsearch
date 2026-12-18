@@ -91,6 +91,10 @@ public class EscfBatchRowSizesTests extends ESTestCase {
         assertKnownSize("{}", 0);
         assertKnownSize("{\"a\":[1,2,3]}", 24);
         assertKnownSize("{\"a\":[1.5,2.5]}", 16);
+        // Every element spelled: still a fixed array, so a columnar DOUBLE child that sizes 8 per element.
+        assertKnownSize("{\"a\":[1.50,2.50]}", 16);
+        // A spelled element next to a plain one is still a fixed array of doubles; the spelling lives in the child's sidecar.
+        assertKnownSize("{\"a\":[1.50,2.5]}", 16);
         assertKnownSize("{\"a\":[\"a\",\"\",\"日本\"]}", 7);
         assertKnownSize("{\"o\":{\"k\":7,\"s\":\"ab\",\"i\":{\"z\":2.5}}}", 8 + 2 + 8);
     }

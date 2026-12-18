@@ -15,7 +15,8 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
 /**
  * What a dotted name that no column has means under a map-like column, see {@link MapLike}: an expression on the most specific
- * map-like column in scope whose name is a prefix of it, which is what {@link Scope#meaning} finds. {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key
+ * map-like column in scope whose name is a prefix of it, which is what {@link Scope#meaning} finds.
+ * {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key
  * {@code host} of {@code a}.
  * <p>
  * {@link Analyzer.ResolveRefs} asks for the read where a command takes an expression and no column has the name. A command that

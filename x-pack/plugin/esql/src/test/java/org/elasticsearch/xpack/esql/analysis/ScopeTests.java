@@ -179,6 +179,9 @@ public class ScopeTests extends ESTestCase {
         Scope last = Scope.ofAggregates(List.of(grouping, alias("g", unresolved("missing"))), input);
         assertThat(last.defined(), empty());
         assertThat(last.meaning(unresolved("g"), false), instanceOf(Scope.Pending.class));
+        Scope lastIsResolved = Scope.ofAggregates(List.of(alias("g", unresolved("missing")), grouping), input);
+        assertThat(lastIsResolved.defined(), contains(grouping.toAttribute()));
+        assertThat(lastIsResolved.meaning(unresolved("g"), false), equalTo(new Scope.Column(grouping.toAttribute())));
     }
 
     public void testAFieldOfAnEvalSeesTheInputAndTheFieldsBeforeIt() {

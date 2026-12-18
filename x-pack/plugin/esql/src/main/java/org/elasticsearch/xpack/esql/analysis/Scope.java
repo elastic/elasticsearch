@@ -101,7 +101,7 @@ public final class Scope {
                     if (unresolved.contains(grouping.name()) == false) {
                         resolved.add(grouping);
                     }
-                } else {
+                } else if (resolved.stream().noneMatch(later -> later.name().equals(grouping.name()))) {
                     unresolved.add(grouping.name());
                 }
             }

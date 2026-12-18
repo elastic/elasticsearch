@@ -657,7 +657,8 @@ final class ListExpander implements Releasable {
 
     /**
      * Takes the levels of the batch out of the pages of {@code child}, which gives its entries their bits, and compares them
-     * with the reference's. The pages are the ones its values are decoded from afterwards: the levels are not read twice.
+     * with the reference's. The pages are the ones its values are decoded from afterwards, which read the definition levels
+     * again; the repetition levels are read only here.
      */
     private void checkLevels(Child child) {
         int known = child.pages.rowStarts().size();

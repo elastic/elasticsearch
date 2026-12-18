@@ -1186,6 +1186,20 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A boolean page without the bytes of its values runs off the buffer by position, not by a read. */
+    public void testTruncatedBooleansNameTheChildAndTheFile() throws IOException {
+        MessageType schema = MessageTypeParser.parseMessageType(items("optional boolean ok;"));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("ok", DataType.BOOLEAN)), FILE).plan();
+        BytesInput reps = levels(reps(0), 1);
+        BytesInput defs = levels(defs(VALUE), 3);
+        BytesInput bytes = BytesInput.copy(
+            BytesInput.concat(BytesInput.fromInt((int) reps.size()), reps, BytesInput.fromInt((int) defs.size()), defs)
+        );
+        DataPage cut = new DataPageV1(bytes, 1, (int) bytes.size(), statistics(), Encoding.RLE, Encoding.RLE, Encoding.PLAIN);
+        Exception e = expectThrows(IllegalArgumentException.class, () -> expand(plan, name -> pages(cut), 1, 0, 64, blockFactory));
+        assertThat(e.getMessage(), containsString("Failed to read Parquet column [items.ok] in file [" + FILE + "]"));
+    }
+
     // ---- Reading, as the iterator does ----
 
     /** Reads every batch, following the columns outside the list by their file row: {@code "row: [children]"}. */

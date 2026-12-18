@@ -6569,8 +6569,11 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                         }
                     }
                     assertTrue("close throw must attach as suppressed", foundCloseSuppressed);
-                    assertEquals(0L, run.held());
-                    assertEquals(0L, breaker.getUsed());
+                    // The part=1 slot lists in parallel and close does not wait for it, so its page refunds after the failure.
+                    assertBusy(() -> {
+                        assertEquals(0L, run.held());
+                        assertEquals(0L, breaker.getUsed());
+                    });
                 } finally {
                     Releasables.close(run, res);
                 }

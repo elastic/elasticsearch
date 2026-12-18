@@ -588,11 +588,6 @@ tests:
 - class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
   tasks:
   - :x-pack:plugin:esql:test
-  method: testFanOutCoordinatorCloseThrowAtEofAndFailureCompletesListenerOnce
-  issue: https://github.com/elastic/elasticsearch/issues/170992
-- class: org.elasticsearch.xpack.esql.datasources.FileSplitProviderPagedListingTests
-  tasks:
-  - :x-pack:plugin:esql:test
   method: testParquetAndOrcSafeLimitShapesPageAndDropResumeOnCoveredPageOne
   issue: https://github.com/elastic/elasticsearch/issues/171004
 - class: org.elasticsearch.xpack.esql.action.IntoIT

@@ -12,12 +12,19 @@ package org.elasticsearch.search.aggregations.bucket.histogram;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.aggregations.Aggregation;
+import org.elasticsearch.search.aggregations.AggregationReduceContext;
+import org.elasticsearch.search.aggregations.AggregatorFactories;
 import org.elasticsearch.search.aggregations.AggregatorTestCase;
 import org.elasticsearch.search.aggregations.InternalAggregation;
+import org.elasticsearch.search.aggregations.InternalAggregations;
 import org.elasticsearch.search.aggregations.InternalMultiBucketAggregation;
 import org.elasticsearch.search.aggregations.MultiBucketConsumerService.MultiBucketConsumer;
 import org.elasticsearch.search.aggregations.PipelineAggregationBuilder;
@@ -29,6 +36,7 @@ import org.elasticsearch.search.aggregations.pipeline.SimpleValue;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
@@ -72,6 +80,54 @@ public class NestedEmptyBucketsReduceTests extends AggregatorTestCase {
         SimpleValue cumulativeSum = inner.getBuckets().getLast().getAggregations().get("cumulative_sum");
         assertThat(cumulativeSum.value(), equalTo(1.0));
         assertEquals(DISTINCT_BUCKETS, countDistinctBuckets(histogram));
+    }
+
+    /**
+     * Six nested histograms of 100, 200, 1, 400, 100 and 200 keys without a pipeline aggregation, over one document. The reduced result
+     * stands for about 160 billion buckets, and a copy of the sub-aggregations of every bucket of the five outer levels would be about
+     * 800 million buckets. This doesn't use {@link #searchAndReduce}, which serializes the result one bucket at a time.
+     */
+    public void testSixNestedHistogramsStayShared() throws IOException {
+        int[] keys = { 100, 200, 1, 400, 100, 200 };
+        HistogramAggregationBuilder histograms = null;
+        MappedFieldType[] fieldTypes = new MappedFieldType[keys.length];
+        Document doc = new Document();
+        for (int level = keys.length - 1; level >= 0; level--) {
+            String name = "l" + level;
+            HistogramAggregationBuilder histogram = new HistogramAggregationBuilder(name).field(name)
+                .interval(1)
+                .minDocCount(0)
+                .extendedBounds(0, keys[level] - 1);
+            histograms = histograms == null ? histogram : histogram.subAggregation(histograms);
+            fieldTypes[level] = longField(name);
+            doc.add(new SortedNumericDocValuesField(name, 0));
+        }
+        AggregatorFactories.Builder builders = new AggregatorFactories.Builder().addAggregator(histograms);
+        // A level is built once on the path of the document, and once below the empty buckets of each level above that has any.
+        int distinctBuckets = 0;
+        int timesBuilt = 1;
+        for (int levelKeys : keys) {
+            distinctBuckets += levelKeys * timesBuilt;
+            if (levelKeys > 1) {
+                timesBuilt++;
+            }
+        }
+        int expectedDistinctBuckets = distinctBuckets;
+
+        withAggregator(histograms, Queries.ALL_DOCS_INSTANCE, w -> w.addDocument(doc), (reader, aggregator) -> {
+            aggregator.preCollection();
+            new IndexSearcher(reader).search(Queries.ALL_DOCS_INSTANCE, singleThreadedCollectorManager(aggregator.asCollector()));
+            aggregator.postCollection();
+            InternalAggregations shardResult = InternalAggregations.from(aggregator.buildTopLevel());
+
+            InternalAggregations reduced = InternalAggregations.topLevelReduce(
+                List.of(shardResult),
+                new AggregationReduceContext.ForFinal(BigArrays.NON_RECYCLING_INSTANCE, null, () -> false, builders, b -> {}, null)
+            );
+            InternalHistogram outermost = reduced.get("l0");
+            assertThat(outermost.getBuckets(), hasSize(keys[0]));
+            assertEquals(expectedDistinctBuckets, countDistinctBuckets(outermost));
+        }, fieldTypes);
     }
 
     /**

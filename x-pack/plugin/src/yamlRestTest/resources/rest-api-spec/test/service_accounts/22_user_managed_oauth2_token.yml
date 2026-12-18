@@ -27,6 +27,7 @@ setup:
 teardown:
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: oauth2_worker
         name: exchange-token
@@ -34,6 +35,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: fleet-server
         name: builtin-exchange-token
@@ -41,6 +43,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: oauth2_worker
         force: true
@@ -48,6 +51,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: oauth2_self_minter
         name: self-mint-token
@@ -55,6 +59,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: oauth2_self_minter
         force: true
@@ -62,21 +67,25 @@ teardown:
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_oauth2_monitor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_oauth2_manage_token"
         ignore: 404
 
   - do:
       security.delete_user:
+        refresh: true
         username: "umsa_oauth2_broker"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_oauth2_broker"
         ignore: 404
 

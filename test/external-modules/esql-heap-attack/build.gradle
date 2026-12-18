@@ -62,12 +62,40 @@ tasks.named('compileJavaRestTestJava').configure {
 
 // Captured at configuration time: the configuration cache detaches onlyIf closures from the build script.
 def isSnapshotBuild = buildParams.snapshotBuild
+
+// The longest suites, ~4.5 to ~9.5 min each in CI. They run in their own task with a fork each, alongside javaRestTest,
+// so the project's tests finish in about the time of the longest suite. Gradle hands classes to forks in a fixed order
+// rather than to whichever fork is free, so running them in javaRestTest would leave some forks with two long suites.
+// Every suite starts its own cluster, so the forks share nothing.
+def longSuites = [
+  'HeapAttackFieldsIT',
+  'HeapAttackFirstLastValuesIT',
+  'HeapAttackIT',
+  'HeapAttackInSubqueryIT',
+  'HeapAttackLookupJoinIT',
+  'HeapAttackNestedSubqueryIT',
+  'HeapAttackSubqueryIT',
+]
+def javaRestTestLongSuites = restTests.register('javaRestTestLongSuites') {
+  usesDefaultDistribution("to be triaged")
+  it.onlyIf("snapshot build") { isSnapshotBuild }
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  longSuites.each { include "**/${it}.class" }
+  maxParallelForks = longSuites.size()
+}
+tasks.named('check').configure { dependsOn javaRestTestLongSuites }
+
 tasks.named('javaRestTest') {
   usesDefaultDistribution("to be triaged")
   it.onlyIf("snapshot build") { isSnapshotBuild }
   // HeapAttackExternalIT materializes payloads (multi-GB Parquet/NDJSON/CSV byte arrays)
   // inside the test JVM before pushing them into the in-memory S3 fixture.
   maxHeapSize = '4G'
+  // Run by javaRestTestLongSuites.
+  longSuites.each { exclude "**/${it}.class" }
+  // The remaining ~14 suites take ~23 min in all.
+  maxParallelForks = 4
   // HeapAttackFillNullSweepIT is a manual benchmark; excluding it avoids starting a cluster only to skip it.
   def runsSweep = providers.systemProperty('tests.heap_attack.fillnull.sweep').getOrElse('false') == 'true'
   if (runsSweep == false) {

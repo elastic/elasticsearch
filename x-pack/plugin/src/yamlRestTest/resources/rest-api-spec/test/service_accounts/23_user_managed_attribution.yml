@@ -63,6 +63,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: attributed
         service: worker_1
         force: true
@@ -70,6 +71,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: attributed
         service: worker_2
         force: true
@@ -77,21 +79,25 @@ teardown:
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_creator"
         ignore: 404
 
   - do:
       security.delete_user:
+        refresh: true
         username: "sa_editor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "attribution_monitor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "attribution_manager"
         ignore: 404
 

@@ -23,6 +23,7 @@ buildParams.bwcVersions.withLatestReadOnlyIndexCompatible { bwcVersion ->
 }
 
 tasks.withType(Test).configureEach {
-  // CI doesn't like it when there's multiple clusters running at once
-  maxParallelForks = 1
+  // Each suite starts its own 3-node cluster with its own repository folder, so forks share nothing. The six suites take
+  // ~2 to ~3.7 min each in CI; three forks run up to three such clusters (9 nodes) at once.
+  maxParallelForks = 3
 }

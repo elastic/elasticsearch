@@ -58,6 +58,7 @@ setup:
 teardown:
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: kibana_grant_worker
         name: kibana-grant-token
@@ -65,6 +66,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: kibana_grant_worker
         force: true
@@ -72,6 +74,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: kibana
         name: umsa-grant-kibana-token
@@ -84,6 +87,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: grant_worker
         name: grant-token
@@ -91,6 +95,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: grant_worker
         force: true
@@ -98,6 +103,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: apps
         service: grant_disabled_worker
         name: grant-disabled-token
@@ -105,6 +111,7 @@ teardown:
 
   - do:
       security.delete_user_managed_service_account:
+        refresh: true
         namespace: apps
         service: grant_disabled_worker
         force: true
@@ -112,6 +119,7 @@ teardown:
 
   - do:
       security.delete_service_token:
+        refresh: true
         namespace: elastic
         service: fleet-server
         name: grant-builtin-token
@@ -119,21 +127,25 @@ teardown:
 
   - do:
       security.delete_user:
+        refresh: true
         username: "umsa_grant_granter"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_grant_granter"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_grant_monitor"
         ignore: 404
 
   - do:
       security.delete_role:
+        refresh: true
         name: "umsa_grant_reader"
         ignore: 404
 

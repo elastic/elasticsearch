@@ -20,7 +20,7 @@ import java.util.TreeMap;
  * A list: its one child is its {@code element}, which is held under the name {@link DatasetField#ELEMENT_NAME} whatever
  * it was given as. Elasticsearch has no type for a list, so it is {@link DataType#UNSUPPORTED}.
  */
-public record ListDatasetField(String name, boolean nullable, DatasetField element) implements DatasetField {
+public record ListDatasetField(String name, boolean nullable, DatasetField element) implements NestedDatasetField {
 
     public ListDatasetField {
         element = element.withName(ELEMENT_NAME);

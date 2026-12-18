@@ -36,8 +36,8 @@ public class ExpansionRequestTests extends ESTestCase {
     }
 
     public void testOnlyAListOfStructsIsExpanded() {
-        DatasetField map = DatasetField.map("items", true, DatasetField.value("k", DataType.KEYWORD, true), QTY);
-        for (DatasetField column : List.of(QTY, map, DatasetField.list("items", true, QTY))) {
+        NestedDatasetField map = DatasetField.map("items", true, DatasetField.value("k", DataType.KEYWORD, true), QTY);
+        for (NestedDatasetField column : List.of(map, DatasetField.list("items", true, QTY))) {
             Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
             assertEquals("cannot expand [" + column.name() + "]: only a list of structs can be expanded", e.getMessage());
         }
@@ -47,7 +47,7 @@ public class ExpansionRequestTests extends ESTestCase {
         DatasetField tags = DatasetField.list("tags", true, DatasetField.value("element", DataType.KEYWORD, true));
         DatasetField map = DatasetField.map("tags", true, DatasetField.value("k", DataType.KEYWORD, true), QTY);
         for (DatasetField child : List.of(tags, map)) {
-            DatasetField column = listOf(Map.of("tags", child));
+            NestedDatasetField column = listOf(Map.of("tags", child));
             Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
             assertEquals("cannot expand [orders.items]: [orders.items.tags] is a list or a map", e.getMessage());
         }
@@ -55,12 +55,12 @@ public class ExpansionRequestTests extends ESTestCase {
 
     public void testTwoChildrenOfOnePathAreRefused() {
         DatasetField a = DatasetField.struct("a", true, Map.of("b", DatasetField.value("b", DataType.LONG, true)));
-        DatasetField column = listOf(Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
+        NestedDatasetField column = listOf(Map.of("a", a, "a.b", DatasetField.value("a.b", DataType.LONG, true)));
         Exception e = expectThrows(IllegalArgumentException.class, () -> ExpansionRequest.of(column));
         assertEquals("cannot expand [orders.items]: more than one field has the path [orders.items.a.b]", e.getMessage());
     }
 
-    private static DatasetField listOf(Map<String, DatasetField> children) {
+    private static ListDatasetField listOf(Map<String, DatasetField> children) {
         return DatasetField.list("orders.items", true, DatasetField.struct("element", true, children));
     }
 }

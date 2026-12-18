@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.NestedEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.datasources.spi.ListDatasetField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.map.MapLike;
 
 import java.util.ArrayList;
@@ -92,7 +93,7 @@ public class NestedAttributeTests extends ESTestCase {
 
     /** A copy of a dataset's column stays the attribute of a dataset, so its commands read a {@link DatasetField} from it. */
     public void testACopyStaysTheAttributeOfItsSource() {
-        DatasetField answers = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
+        ListDatasetField answers = DatasetField.list("answers", true, DatasetField.value("e", DataType.KEYWORD, true));
         DatasetNestedAttribute column = new DatasetNestedAttribute(
             Source.EMPTY,
             null,

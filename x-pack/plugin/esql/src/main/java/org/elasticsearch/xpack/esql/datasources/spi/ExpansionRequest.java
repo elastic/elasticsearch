@@ -27,7 +27,7 @@ public final class ExpansionRequest {
      * @throws IllegalArgumentException when {@code list} is not a list of structs, a child is itself a list or a map, or two
      *                                  children have the same path
      */
-    public static ExpansionRequest of(DatasetField list) {
+    public static ExpansionRequest of(NestedDatasetField list) {
         if (list.isListOfStructs() == false) {
             throw new IllegalArgumentException("cannot expand [" + list.name() + "]: only a list of structs can be expanded");
         }

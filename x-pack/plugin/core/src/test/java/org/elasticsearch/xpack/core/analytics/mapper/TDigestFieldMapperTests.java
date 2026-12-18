@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.core.analytics.mapper;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.mapper.DocumentMapper;
@@ -81,6 +82,24 @@ public class TDigestFieldMapperTests extends MapperTestCase {
             source(b -> b.startObject("field").field("centroids", new double[] { 2, 3 }).field("counts", new int[] { 0, 4 }).endObject())
         );
         assertThat(doc.rootDoc().getField("field"), notNullValue());
+    }
+
+    /**
+     * What {@link TDigestEscfSchema} writes is a digest for this mapper, wherever it was written to, with or without its optional
+     * fields.
+     */
+    public void testParseWhatTheEscfSchemaWrites() throws Exception {
+        DocumentMapper mapper = createDocumentMapper(fieldMapping(this::minimalMapping));
+        BytesRef centroids = EncodedTDigest.encodeCentroids(List.of(2.0, 3.5), List.of(1L, 4L));
+        boolean optional = randomBoolean();
+        double min = optional ? 2 : Double.NaN;
+        double max = optional ? 3.5 : Double.NaN;
+        double sum = optional ? 16 : Double.NaN;
+        TDigestEscfSchema.Writer writer = new TDigestEscfSchema.Writer();
+        for (SourceToParse source : sourcesOfWrittenObject("field", sink -> writer.write(sink, centroids, min, max, sum))) {
+            ParsedDocument doc = mapper.parse(source);
+            assertThat(doc.rootDoc().getField("field"), notNullValue());
+        }
     }
 
     /** {@link TDigestEscfSchema} writes digests without this mapper, so its fields must be the ones this mapper parses. */

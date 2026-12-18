@@ -411,9 +411,9 @@ final class ListExpander implements Releasable {
 
     /**
      * Moves to the next batch, of {@code maxEntries} entries or fewer; {@code false} after the last. It has fewer to end
-     * where a row does, or where a page of the leaf that drives the batches does, since no page is read before the values
-     * of the one before are decoded. A row is split over batches when it has more entries than that, or goes on in the
-     * next page.
+     * where a row does, or where a page of any child that is read does: the levels of every child are compared before a
+     * value is decoded, and no page is read before the values of the one before are decoded. A row is split over batches
+     * when it has more entries than that, or goes on in the next page of a child.
      */
     boolean nextBatch(int maxEntries) {
         assert maxEntries > 0;
@@ -492,6 +492,7 @@ final class ListExpander implements Releasable {
                 try {
                     leaf.readOn();
                 } catch (RuntimeException e) {
+                    readFailed = true;
                     throw leaf.readFailure(e);
                 }
             }

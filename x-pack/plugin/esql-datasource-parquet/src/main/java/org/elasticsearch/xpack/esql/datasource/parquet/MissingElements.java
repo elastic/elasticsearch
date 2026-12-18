@@ -93,6 +93,11 @@ final class MissingElements implements Releasable {
         }
     }
 
+    /** Whether the levels are read for a list inside the element, which a leaf in one needs. */
+    boolean knowsInnerList() {
+        return innerList >= 0;
+    }
+
     /**
      * Of the {@code word}th 64 levels of the chunk, those where the list inside the element has no entry: where it or
      * something above it is null, or it is empty. None when the leaf is in no such list.

@@ -32,6 +32,7 @@ import org.elasticsearch.columnar.numeric.ColumnarNumericBinaryDocValues;
 import org.elasticsearch.columnar.numeric.NumericColumnMetadata;
 import org.elasticsearch.columnar.numeric.NumericColumnReader;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
+import org.elasticsearch.columnar.string.MembershipFilterRegion;
 import org.elasticsearch.columnar.string.StringColumnMetadata;
 import org.elasticsearch.columnar.string.StringColumnReader;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
@@ -259,6 +260,12 @@ final class ColumNARDocValuesProducer extends DocValuesProducer implements DocVa
         return new UnsupportedOperationException(
             "ColumNAR is a binary doc-values format and does not serve " + shape + " doc values; read the column at getBinary"
         );
+    }
+
+    @Override
+    public long bloomFilterBytes(FieldInfo field) throws IOException {
+        final Column column = columns.get(field.number);
+        return column != null && column.metadata() instanceof StringColumnMetadata string ? MembershipFilterRegion.bytes(string) : 0L;
     }
 
     @Override

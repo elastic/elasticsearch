@@ -115,8 +115,15 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
         return switch (randomInt(20)) {
             case 0, 1 -> createRandomDisjunction(depth, useScripts);
             case 2, 3 -> createRandomCombine(depth, useScripts);
+            case 4 -> createRandomBetween(depth, useScripts);
             default -> createRandomMatch(depth + 1, useScripts);
         };
+    }
+
+    static IntervalsSourceProvider.Between createRandomBetween(int depth, boolean useScripts) {
+        Integer start = randomBoolean() ? randomIntBetween(0, 50) : null;
+        Integer end = start == null || randomBoolean() ? randomIntBetween(start == null ? 0 : start, 100) : null;
+        return new IntervalsSourceProvider.Between(createRandomSource(depth + 1, useScripts), start, end);
     }
 
     static IntervalsSourceProvider.Disjunction createRandomDisjunction(int depth, boolean useScripts) {
@@ -521,6 +528,126 @@ public class IntervalQueryBuilderTests extends AbstractQueryTestCase<IntervalQue
             )
         );
         assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testBetweenInterval() throws IOException {
+        String json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "between": {
+                    "end_position": 3,
+                    "intervals": {
+                      "match": {
+                        "query": "Hello world",
+                        "ordered": true
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        IntervalQueryBuilder builder = (IntervalQueryBuilder) parseQuery(json);
+        Query expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            new IntervalsSourceProvider.BetweenIntervalsSource(Intervals.ordered(Intervals.term("hello"), Intervals.term("world")), 0, 3)
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // any rule can be restricted, and a restricted rule can be combined with others
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "all_of": {
+                    "ordered": true,
+                    "intervals": [
+                      { "between": { "start_position": 2, "intervals": { "prefix": { "prefix": "hel" } } } },
+                      { "match": { "query": "world" } }
+                    ]
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.ordered(
+                new IntervalsSourceProvider.BetweenIntervalsSource(
+                    Intervals.prefix(new BytesRef("hel"), IndexSearcher.getMaxClauseCount()),
+                    2,
+                    Integer.MAX_VALUE
+                ),
+                Intervals.term("world")
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+
+        // a restricted rule can be a filter
+        json = Strings.format("""
+            {
+              "intervals": {
+                "%s": {
+                  "match": {
+                    "query": "world",
+                    "filter": {
+                      "contained_by": {
+                        "between": {
+                          "start_position": 1,
+                          "end_position": 5,
+                          "intervals": { "match": { "query": "hello world", "max_gaps": 2 } }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }""", TEXT_FIELD_NAME);
+        builder = (IntervalQueryBuilder) parseQuery(json);
+        expected = expectedQuery(
+            TEXT_FIELD_NAME,
+            Intervals.containedBy(
+                Intervals.term("world"),
+                new IntervalsSourceProvider.BetweenIntervalsSource(
+                    Intervals.maxgaps(2, Intervals.unordered(Intervals.term("hello"), Intervals.term("world"))),
+                    1,
+                    5
+                )
+            )
+        );
+        assertEquals(expected, builder.toQuery(createSearchExecutionContext()));
+    }
+
+    public void testBetweenIntervalParsing() {
+        assertBetweenParseError(
+            "{ \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[between] requires at least one of [start_position] and [end_position]"
+        );
+        assertBetweenParseError("{ \"end_position\": 2 }", "[intervals]");
+        int negative = randomIntBetween(-10, -1);
+        assertBetweenParseError(
+            "{ \"start_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[start_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"end_position\": " + negative + ", \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= 0, got [" + negative + "]"
+        );
+        assertBetweenParseError(
+            "{ \"start_position\": 3, \"end_position\": 2, \"intervals\": { \"match\": { \"query\": \"hello\" } } }",
+            "[end_position] of the [between] rule must be >= [start_position], got [2] and [3]"
+        );
+    }
+
+    private void assertBetweenParseError(String between, String expectedMessage) {
+        String json = Strings.format("""
+            { "intervals": { "%s": { "between": %s } } }""", TEXT_FIELD_NAME, between);
+        Exception e = expectThrows(Exception.class, () -> parseQuery(json));
+        StringBuilder messages = new StringBuilder();
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            messages.append(t.getMessage()).append('\n');
+        }
+        assertThat(messages.toString(), containsString(expectedMessage));
     }
 
     public void testNonIndexedFields() throws IOException {

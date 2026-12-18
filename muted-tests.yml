@@ -301,6 +301,8 @@ tests:
     - testThePlainSkipperIsPersistedOnlyForAPrimarySort
     - testAnIndexCreatedBeforeThePlainSkipperKeepsTheBaselineLayout
     - testAnIndexThatDropsNullsWritesNoNullSlots
+    - testAKeywordFieldWithoutAnIndexWritesFiltersAndKeepsTermQueriesExact
+    - testAnIpFieldWithoutPointsWritesFiltersAndKeepsTermQueriesExact
   issue: https://github.com/elastic/elasticsearch/issues/163164
 # Lucene 11 Dutch default is Kraaij-Pohlmann. Existing dutch names must keep
 # Porter stems (#163610). Yaml still asserts Lucene 10 tokens.
@@ -420,11 +422,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testCancelTailRequest
-  issue: https://github.com/elastic/elasticsearch/issues/153203
 - class: org.elasticsearch.xpack.stateless.commits.StatelessStateNotRecoveredFileDeletionIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -471,16 +468,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testTranslogStressRecoveryTest
   issue: https://github.com/elastic/elasticsearch/issues/166061
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsRemoteOnlyMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166258
-- class: org.elasticsearch.search.ccs.CrossClusterSearchDirectoryMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDirectoryMetricsLocalAndRemoteMinimizeRoundtripsTrue
-  issue: https://github.com/elastic/elasticsearch/issues/166260
 - class: org.elasticsearch.join.heappressure.HasChildHeapPressureIT
   method: testHasChildClausesWithoutScores
   issue: https://github.com/elastic/elasticsearch/issues/166396
@@ -626,16 +613,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/156415
-- class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
-  tasks:
-  - :x-pack:plugin:slm:javaRestTest
-  method: testPolicyManualExecution
-  issue: https://github.com/elastic/elasticsearch/issues/169983
-- class: org.elasticsearch.xpack.esql.action.ExternalDataNodeAdmissionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testAsyncStopWhileParkedCompletesGracefullyWithout429
-  issue: https://github.com/elastic/elasticsearch/issues/170158
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*root_dynamic=true,*subobject_dynamic=none,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
@@ -657,25 +634,20 @@ tests:
 - class: org.elasticsearch.index.mapper.coveringarray.SourceRoundTripCoveringArrayTests
   method: "testSourceRoundTrip {*source_mode=synthetic,type=text,*subobject_dynamic=true,*field.on_failure=ignore,*index.on_failure=fail*}"
   issue: https://github.com/elastic/elasticsearch/issues/167980
+# No issue on the entry below: the batch path for long fields stored as ColumNAR columns is tracked separately.
+- class: org.elasticsearch.index.mapper.coveringarray.BatchPathParityCoveringArrayTests
+  method: "testBatchPathParitySingle {*type=long,*index.binary_numeric_doc_values=true*}"
+  issue: ""
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
   method: testPolicyFailure
   issue: https://github.com/elastic/elasticsearch/issues/170273
-- class: org.elasticsearch.escf.EscfEncoderMapTests
-  tasks:
-  - :server:test
-  issue: https://github.com/elastic/elasticsearch/issues/170276
 - class: org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsEscfComparisonRestIT
   tasks:
   - :x-pack:plugin:otel-data:javaRestTest
   method: testKillSwitchBypassesBatchIndexing
   issue: https://github.com/elastic/elasticsearch/issues/170310
-- class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
-  tasks:
-  - :test:external-modules:test-esql-heap-attack:javaRestTest
-  method: testConcurrentWideQueriesCircuitBreakAndEveryNodeStillAnswers
-  issue: https://github.com/elastic/elasticsearch/issues/168351
 - class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -701,18 +673,13 @@ tests:
   - :qa:smoke-test-multinode:yamlRestTest
   method: test {yaml=mapping/80_columnar_unmapped_fields/the sink absorbs nothing without dynamic flattened}
   issue: https://github.com/elastic/elasticsearch/issues/170644
-- class: org.elasticsearch.xpack.esql.action.TransportEsqlStreamQueryActionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testConsumerFailureAfterTheQueryFinishedFailsTheAction
-  issue: https://github.com/elastic/elasticsearch/issues/170706
-- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFileMetadataHintPagesAndStartsGetBeforePageTwoList
-  issue: https://github.com/elastic/elasticsearch/issues/170716
 - class: org.elasticsearch.xpack.slm.SnapshotLifecycleRestIT
   tasks:
   - :x-pack:plugin:slm:javaRestTest
   method: testStartStopStatus
   issue: https://github.com/elastic/elasticsearch/issues/170740
+- class: org.elasticsearch.xpack.searchablesnapshots.heappressure.PartiallyMountedRequestCacheHitHeapPressureIT
+  tasks:
+  - :x-pack:plugin:searchable-snapshots:heapPressureTest
+  method: testHeldRequestCacheHitsDoNotKillTheDataNode
+  issue: https://github.com/elastic/elasticsearch/issues/170726

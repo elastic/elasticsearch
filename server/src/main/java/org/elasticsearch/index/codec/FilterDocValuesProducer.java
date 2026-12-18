@@ -68,6 +68,11 @@ public abstract class FilterDocValuesProducer extends DocValuesProducer implemen
     }
 
     @Override
+    public long bloomFilterBytes(FieldInfo field) throws IOException {
+        return in instanceof DocValuesDiskUsage diskUsage ? diskUsage.bloomFilterBytes(field) : 0L;
+    }
+
+    @Override
     public void checkIntegrity(MergePolicy.OneMerge merge) throws IOException {
         in.checkIntegrity(merge);
     }

@@ -1,6 +1,7 @@
 apply plugin: 'elasticsearch.internal-cluster-test'
 apply plugin: 'elasticsearch.internal-es-plugin'
 apply plugin: 'elasticsearch.internal-test-artifact'
+apply plugin: 'elasticsearch.internal-heap-pressure-test'
 
 esplugin {
   name = 'searchable-snapshots'
@@ -23,9 +24,20 @@ dependencies {
   internalClusterTestImplementation(project(path: xpackModule('snapshot-based-recoveries')))
   internalClusterTestImplementation(project(path: ':modules:reindex'))
   internalClusterTestImplementation(project(path: ':modules:reindex-management'))
+
+  heapPressureTestImplementation project(':test:framework')
+  heapPressureTestImplementation project(':test:test-clusters')
+  // The pausable field the heap pressure tests use to hold requests in flight.
+  clusterModules project(':test:external-modules:test-pausable-field')
 }
 
 addQaCheckDependencies(project)
+
+def isSnapshotBuild = buildParams.snapshotBuild
+tasks.named('heapPressureTest') {
+  // test-pausable-field is a test-* module, which release builds refuse to load
+  it.onlyIf("snapshot build") { isSnapshotBuild }
+}
 
 tasks.named("internalClusterTest").configure {
   // Reduce the buffer size per cache-fetch thread to keep direct memory usage under control.

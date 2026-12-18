@@ -80,14 +80,7 @@ public final class Shapes {
             add(shapes, numeric(type.typeName).values(small, kind).fields(4).build(type.typeName + ".dense.small"));
             add(shapes, numeric(type.typeName).values(ValueDist.RANDOM_FULL, kind).fields(4).build(type.typeName + ".dense.full"));
             add(shapes, numeric(type.typeName).values(small, kind).fields(4).absentEvery(10).build(type.typeName + ".absent10"));
-            add(
-                shapes,
-                numeric(type.typeName).values(small, kind)
-                    .fields(4)
-                    .multi(1, 4)
-                    .expect(type.floating ? Expect.FALLBACK_MAP : Expect.COLUMN)
-                    .build(type.typeName + ".mv1to4")
-            );
+            add(shapes, numeric(type.typeName).values(small, kind).fields(4).multi(1, 4).build(type.typeName + ".mv1to4"));
         }
         add(shapes, numeric("long").values(ValueDist.SMALL_INTS, JsonKind.STRING).fields(4).build("long.str"));
         add(shapes, numeric("long").values(ValueDist.SMALL_INTS, JsonKind.DOUBLE).fields(4).build("long.dbl"));
@@ -106,7 +99,6 @@ public final class Shapes {
                 .values(ValueDist.FRACTIONAL, JsonKind.DOUBLE)
                 .fields(4)
                 .multi(1, 4)
-                .expect(Expect.FALLBACK_MAP)
                 .build("scaled_float.mv1to4")
         );
         add(

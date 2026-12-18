@@ -179,7 +179,7 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
                             order.nullsPosition()
                         )
                     );
-                } else if (LucenePushdownPredicates.isPushableMetadataAttribute(order.child())) {
+                } else if (MetadataAttribute.isScoreAttribute(order.child())) {
                     pushableSorts.add(new EsQueryExec.ScoreSort(order.direction()));
                 } else if (order.child() instanceof ReferenceAttribute referenceAttribute) {
                     Attribute resolvedAttribute = aliasReplacedBy.resolve(referenceAttribute, referenceAttribute);

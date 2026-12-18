@@ -19,6 +19,7 @@ This README covers how the ES|QL docs are structured, what's hand-written vs. au
 **Reference:**
 - [Regenerate content](#regenerate-content)
 - [Understand how generated content works](#understand-how-generated-content-works)
+- [Docs checks](#docs-checks)
 - [PromQL docs](#generate-promql-definitions)
 
 **Learn about the docs system**
@@ -308,13 +309,15 @@ For example, the second item in this list is in technical preview as of version 
 List entries in [`_snippets/lists/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/lists) are always maintained by hand — they are never auto-generated. Each entry can carry inline `{applies_to}` tags.
 
 > [!IMPORTANT]
-> `stack` tags are cumulative — never remove a `stack: preview` tag when adding a `stack: ga` tag. The `serverless: preview` tag is different: drop it when the feature becomes GA.
+> `stack` tags are cumulative — never remove a `stack: preview` tag when adding a `stack: ga` tag. The `serverless: preview` tag is different: replace it with `serverless: ga` when the feature becomes GA.
 
-A few formatting rules:
-- Use `9.x` format, not `9.x.0` — strip the patch version
-- Omit `serverless: ga` — GA is the default on serverless
-- Drop `serverless: preview` only when the feature is GA, then add `stack: ga X.Y`
-- No tag needed for anything that was GA before 9.0
+Tag list entries as described in the [`applies_to` tagging skill](https://github.com/elastic/elastic-docs-skills/blob/main/skills/authoring/docs-applies-to-tagging/SKILL.md), which is the source of truth.
+
+Every entry names both `serverless` and `stack`, with `serverless` first, and the values match the page the entry links to. For example, write `` {applies_to}`serverless: ga` {applies_to}`stack: ga 9.4` ``. An entry that has been GA everywhere since 9.0 still gets `` {applies_to}`serverless: ga` {applies_to}`stack: ga` ``, so readers don't have to know that an untagged entry inherits from the page. If the entry isn't available on Serverless, use `serverless: unavailable`.
+
+Use `9.x` format, not `9.x.0`.
+
+`ListAppliesToDocsTests` checks these rules and fails when a list entry doesn't match the page it links to. Run it with `./gradlew :docs:test`. See [Docs checks](#docs-checks).
 
 #### Promote a feature to GA
 
@@ -336,17 +339,17 @@ A few formatting rules:
    ```
    ./gradlew :<module-path>:test -Dtests.class='MyFuncTests'
    ```
-3. Update the list entry to use the same operators in a single `{applies_to}` tag, and drop `serverless: preview`:
+3. Update the list entry to use the same operators in a single `{applies_to}` tag, and replace `serverless: preview` with `serverless: ga`:
    ```diff
-   - * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview 9.0` {applies_to}`serverless: preview`
-   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`stack: preview =9.0, ga 9.2+`
+   - * [`MY_FUNC`](path/to/my-func.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.0`
+   + * [`MY_FUNC`](path/to/my-func.md) {applies_to}`serverless: ga` {applies_to}`stack: preview =9.0, ga 9.2+`
    ```
 
 **Operators:**
 
 Operator reference pages in [`_snippets/operators/layout/`](https://github.com/elastic/elasticsearch/tree/main/docs/reference/query-languages/esql/_snippets/operators/layout) are hand-written and pull in generated snippets (types, examples) with `:::{include}`. The `@FunctionAppliesTo` annotation does not generate the operator page badge, so set the lifecycle by hand.
 
-1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Unlike list entries, the page-level badge states `serverless: ga` explicitly:
+1. Add or update the `{applies_to}` block directly after the heading in `_snippets/operators/layout/<operator>.md`. Like list entries, the badge names both `stack` and `serverless`:
 
    ````markdown
    ### My operator `<op>` [esql-my_operator]
@@ -363,12 +366,14 @@ Operator reference pages in [`_snippets/operators/layout/`](https://github.com/e
 1. Update the `applies_to` front matter in `_snippets/commands/layout/<my_command>.md`:
    ```diff
    - stack: preview 9.1.0
+   - serverless: preview
    + stack: preview 9.1.0, ga 9.3.0
+   + serverless: ga
    ```
 2. Update the list entry in [`_snippets/lists/processing-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/processing-commands.md) (or [`source-commands.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/lists/source-commands.md)):
    ```diff
-   - * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`serverless: preview`
-   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
+   - * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`serverless: preview` {applies_to}`stack: preview 9.1`
+   + * [`MY_COMMAND`](/reference/.../my-command.md) {applies_to}`serverless: ga` {applies_to}`stack: preview 9.1` {applies_to}`stack: ga 9.3`
    ```
 
 ## Publish your docs
@@ -517,6 +522,20 @@ To help differentiate between the static and generated content, the generated co
 ```
 % This is generated by ESQL's AbstractFunctionTestCase. Do no edit it. See ../README.md for how to regenerate it.
 ```
+
+## Docs checks
+
+These checks fail the build when the ES|QL docs drift from the code or break their own rules.
+Docs-only PRs run only the `docs-check` pipeline, so the checks in the `:x-pack:plugin:esql` test task don't run on them.
+Those checks run on PRs that change code, and on `main` after merge.
+
+| Check | What it catches | How to run it |
+| --- | --- | --- |
+| `ListAppliesToDocsTests` | A list entry in `_snippets/lists/` that has no tag or doesn't match the page it links to. It also catches a broken link or anchor and an include that doesn't resolve. See [Update list files](#update-list-files). Runs in `docs-check`. | `./gradlew :docs:test` |
+| Generated content in assert mode | Committed generated snippets that are out of date with the code. In CI the ES\|QL tests run with `generateDocs=assert` instead of writing the files. See [Regenerate content](#regenerate-content). | Regenerate locally, then commit the files |
+| `check-esql-generated-headers.sh` | A Markdown file without the "This is generated by ESQL" header in a directory the tests regenerate. The tests delete such files on the next run. Runs as a GitHub Actions workflow on PRs that touch `_snippets/`. | `.ci/scripts/check-esql-generated-headers.sh` |
+| `FileDataSourceValidatorDocCoverageTests` | A dataset setting the code accepts that has no entry and no `%` comment in `esql-data-federation-dataset-settings.md`. | `./gradlew :x-pack:plugin:esql:test --tests "*FileDataSourceValidatorDocCoverageTests"` |
+| `AbstractDataSourceSettingsDocCoverageTests` subclasses | A data source setting the provider accepts that has no entry in its section of `esql-data-federation-data-source-settings.md`. `S3DataSourceSettingsDocCoverageTests` is the first subclass. | Run the provider module's test task |
 
 ## Generate PromQL definitions
 

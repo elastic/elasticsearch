@@ -4334,4 +4334,90 @@ public class RetryableStorageObjectTests extends ESTestCase {
         }
     }
 
+    public void testDirectSchedulerInlineRetryThrowingCallbackDeliversOnceAndBalancesPermits() throws Exception {
+        ConcurrencyLimiter limiter = new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(2, false));
+        limiter.acquire();
+        assertEquals(1, limiter.availablePermits());
+
+        byte[] data = "abcd".getBytes(StandardCharsets.UTF_8);
+        AtomicInteger attempts = new AtomicInteger();
+        StorageObject leaf = new AbstractTestStorageObject() {
+            @Override
+            public StoragePath path() {
+                return StoragePath.of("s3://bucket/part.parquet");
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public long length() {
+                return data.length;
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int readBytes(long position, ByteBuffer target) throws IOException {
+                if (attempts.getAndIncrement() == 0) {
+                    throw new SocketTimeoutException("transient");
+                }
+                int n = Math.min(target.remaining(), data.length);
+                target.put(data, 0, n);
+                return n;
+            }
+        };
+
+        RecordingMeterRegistry registry = new RecordingMeterRegistry();
+        ExternalSourceMetrics metrics = new ExternalSourceMetrics(registry);
+        RetryableStorageObject obj = new RetryableStorageObject(
+            new ConcurrencyLimitedStorageObject(leaf, limiter),
+            new RetryPolicy(3, 1, 10),
+            RetryScheduler.DIRECT
+        );
+        obj.attachMetrics(metrics, "s3");
+        List<AtomicInteger> bufferCloses = new ArrayList<>();
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+        DirectBufferFactory countingFactory = len -> {
+            AtomicInteger closes = new AtomicInteger();
+            bufferCloses.add(closes);
+            return new DirectReadBuffer(ByteBuffer.allocate(len), closes::incrementAndGet);
+        };
+
+        obj.startReadBytesAsync(0, 4, countingFactory, Runnable::run, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buf) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("boom");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+
+        assertEquals(2, attempts.get());
+        assertEquals(1, responses.get());
+        assertEquals("throwing success callback must not fire failure after success", 0, failures.get());
+        assertThat(measurements(registry, InstrumentType.LONG_COUNTER, ExternalSourceMetrics.STORAGE_ERRORS_TOTAL), hasSize(0));
+        assertEquals(2, bufferCloses.size());
+        assertEquals(1, bufferCloses.get(0).get());
+        assertEquals(1, bufferCloses.get(1).get());
+        assertEquals(1, limiter.availablePermits());
+
+        limiter.release();
+        assertEquals(2, limiter.availablePermits());
+    }
 }

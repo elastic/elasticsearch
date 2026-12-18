@@ -12,6 +12,8 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.ExternalReadCounters;
 
 import java.io.Closeable;
@@ -258,6 +260,54 @@ public interface FormatReader extends Closeable {
      */
     default FormatReader withPushedFilter(Object pushedFilter) {
         return this;
+    }
+
+    /**
+     * Returns a format reader configured with optional metadata-only pruning conditions.
+     * Conditions are opportunistic and safely ignorable; readers that do not implement metadata
+     * pruning return {@code this}.
+     */
+    default FormatReader withPruningConditions(List<Expression> pruningConditions) {
+        return this;
+    }
+
+    /**
+     * Returns a reader that expands each of {@code columns} into one row per element. Each column holds a list of structs,
+     * such as {@code items}. The other columns repeat on every element's row.
+     * <p>
+     * Rows that carry no element:
+     * <ul>
+     *   <li>A null or empty list gives one row whose element fields are null. So does a null element.</li>
+     *   <li>A file without the column, or with another shape there, gives one row per file row with null element fields.</li>
+     * </ul>
+     * <p>
+     * The projection names an element field {@code <column>.<path>}, such as {@code items.qty}, as
+     * {@link ExpansionRequest#children()} lists them. It never names the column itself; a read whose projection does is refused with an
+     * {@link IllegalStateException}. A projected name below the column that {@code columns} does not describe, such as
+     * {@code items.sku} when only {@code qty} is asked for, is refused with an {@link IllegalStateException} too. A name
+     * below an expanded column never binds to a top-level file column of the same dotted name.
+     * <p>
+     * Batch sizes and row limits apply to the rows after expanding. A pushed filter reads the other columns only.
+     * <p>
+     * An element field's type comes from {@code columns}, not from {@link FormatReadContext#readSchema()}, which may or
+     * may not list the field.
+     * <p>
+     * An empty {@code columns} means no expansion: a reader that expands nothing returns {@code this}, and a reader that
+     * expands returns one that does not. A format that expands refuses more than one
+     * column with an {@link IllegalArgumentException}, since the first version expands only one. A later call replaces an
+     * earlier one. Every other setting applied to the returned reader keeps the expansion.
+     *
+     * @param columns the columns to expand, each with only the children to read and named by its full path
+     * @throws UnsupportedOperationException when this format cannot expand a column
+     * @throws IllegalArgumentException when {@code columns} has more than one column, or an {@link ExpansionRequest} cannot be
+     *                                  made of one
+     */
+    default FormatReader withExpansion(List<DatasetField> columns) {
+        if (columns.isEmpty()) {
+            return this;
+        }
+        List<String> names = columns.stream().map(DatasetField::name).toList();
+        throw new UnsupportedOperationException("format [" + formatName() + "] cannot expand [" + String.join(", ", names) + "]");
     }
 
     /**
@@ -587,6 +637,18 @@ public interface FormatReader extends Closeable {
      * the lazily created singleton. Default is a no-op; Parquet forwards it to the byte watermark.
      */
     default void bindAdmissionTracker(AdmissionTracker tracker) {}
+
+    /**
+     * Whether this reader supports coercing a column stored as {@code from} into an explicitly
+     * declared target type {@code to} at read time. Defaults to {@link DeclaredTypeCoercions#supports};
+     * formats with a format-specific read-time coercion beyond the shared ingest set override this
+     * without widening {@link DeclaredTypeCoercions#supports} for other formats or mapper parity
+     * (e.g., Parquet {@code UINT_32} widens to {@code LONG} and may carry IPv4 addresses, whereas
+     * ingest mappers and ORC signed {@code bigint -> ip} remain rejected).
+     */
+    default boolean supportsDeclaredCoercion(DataType from, DataType to) {
+        return DeclaredTypeCoercions.supports(from, to);
+    }
 
     /**
      * Returns this reader's {@link RowPositionStrategy} — the dispatcher applies it polymorphically

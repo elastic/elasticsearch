@@ -18,8 +18,10 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
@@ -31,6 +33,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import java.math.BigInteger;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -331,7 +334,7 @@ public class FillNullTests extends ESTestCase {
         for (DataType type : DataType.values()) {
             if (DataType.isRepresentableInOutput(type) == false
                 || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
-                || type == DataType.UNSUPPORTED      // FILLNULL does not yet report an unsupported-type column, tracked by #167575
+                || type == DataType.UNSUPPORTED      // only an UnsupportedAttribute, see testUnsupportedColumnIsReportedUnlessAlwaysNull
                 || type == DataType.SOURCE           // _source/_tsid: a bare `*` skips them by their underscore names and no mapped
                 || type == DataType.TSID_DATA_TYPE) {// field carries them; the renamed case is testRenamedSourceAndTsidColumnsAreReported
                 continue;
@@ -345,6 +348,32 @@ public class FillNullTests extends ESTestCase {
                 assertTrue(type + " has no DEFAULT, so DEFAULT must leave it unchanged", materialized.fillAliases().isEmpty());
                 assertEquals(type + " must be reported, not silently dropped", Set.of("c"), unfillableNames(materialized));
             }
+        }
+    }
+
+    /**
+     * An {@link UnsupportedAttribute} column has no type to fill it as, so it is never filled. One that may hold values, like a field the
+     * indices map to conflicting types, is reported as left unchanged; one that is {@link UnsupportedAttribute#isAlwaysNull() always
+     * null}, like a field of a type ES|QL does not support, holds nothing a fill would replace, so it is not.
+     */
+    public void testUnsupportedColumnIsReportedUnlessAlwaysNull() {
+        Attribute mayHoldValues = new UnsupportedAttribute(
+            Source.EMPTY,
+            "may_hold_values",
+            new UnsupportedEsField("may_hold_values", List.of("keyword", "long")),
+            "Cannot use field [may_hold_values] due to ambiguities being mapped as [2] incompatible types"
+        );
+        Attribute alwaysNull = UnsupportedAttribute.ofUnsupportedType(
+            Source.EMPTY,
+            "always_null",
+            new UnsupportedEsField("always_null", List.of("flattened"))
+        );
+        List<Attribute> output = List.of(mayHoldValues, alwaysNull);
+        for (Expression fill : Arrays.asList(null, keyword("x"), new Literal(Source.EMPTY, 0, DataType.INTEGER))) {
+            FillNull fillNull = new FillNull(Source.EMPTY, childWith(output), fill, List.of(), true);
+            FillNull materialized = materialize(fillNull, output, TEST_CFG);
+            assertTrue("an unsupported column is never filled", materialized.fillAliases().isEmpty());
+            assertEquals(Set.of("may_hold_values"), unfillableNames(materialized));
         }
     }
 

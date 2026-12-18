@@ -155,6 +155,7 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             blockFactoryProvider,
             new PlannerSettings.Holder(clusterService),
             cpsDecider,
+            null,
             null
         );
     }
@@ -224,18 +225,17 @@ public class PlanExecutorMetricsTests extends ESTestCase {
 
     public void testFailedMetric() throws Exception {
         IndexResolver indexResolver = mockIndexResolver();
-        String originHeader = randomFrom("", "kibana", "logstash-output-elasticsearch", "cloud", "beats");
+        String originHeader = "logstash-output-elasticsearch";
         RestOrigin origin = RestOrigin.fromHeader(originHeader);
         RestOrigin otherOrigin = randomValueOtherThan(origin, () -> randomFrom(RestOrigin.values()));
 
         try (DataSourceModule dataSourceModule = makeDataSourceModule(); var ignored = THREAD_CONTEXT.stashContext()) {
-            if (originHeader.isEmpty() == false) {
-                THREAD_CONTEXT.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, originHeader);
-            }
+            THREAD_CONTEXT.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, originHeader);
             var planExecutor = buildPlanExecutor(indexResolver, dataSourceModule);
             var enrichResolver = mockEnrichResolver();
 
             var request = new EsqlQueryRequest();
+            request.setDirectClient(DirectClient.CURL);
             // test a failed query: xyz field doesn't exist
             request.query("from test | stats m = max(xyz)");
             request.allowPartialResults(false);
@@ -284,6 +284,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("rest_origins." + origin + ".failed"));
             assertEquals(1, planExecutor.metrics().stats().get("rest_origins." + origin + ".total"));
             assertEquals(0, planExecutor.metrics().stats().get("rest_origins." + otherOrigin + ".total"));
+            assertEquals(1, planExecutor.metrics().stats().get("direct_clients.curl.failed"));
+            assertEquals(1, planExecutor.metrics().stats().get("direct_clients.curl.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("direct_clients.other.total"));
             assertEquals(0, planExecutor.metrics().stats().get("features.stats"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.total"));
@@ -330,6 +333,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("rest_origins." + origin + ".failed"));
             assertEquals(2, planExecutor.metrics().stats().get("rest_origins." + origin + ".total"));
             assertEquals(0, planExecutor.metrics().stats().get("rest_origins." + otherOrigin + ".total"));
+            assertEquals(1, planExecutor.metrics().stats().get("direct_clients.curl.failed"));
+            assertEquals(2, planExecutor.metrics().stats().get("direct_clients.curl.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("direct_clients.other.total"));
             assertEquals(1, planExecutor.metrics().stats().get("features.stats"));
             assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
             assertEquals(2, planExecutor.metrics().stats().get("source_commands.from.total"));

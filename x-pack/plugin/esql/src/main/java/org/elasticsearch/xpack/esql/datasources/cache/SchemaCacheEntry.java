@@ -7,38 +7,40 @@
 
 package org.elasticsearch.xpack.esql.datasources.cache;
 
-import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 
 /**
- * Cache entry for schema inference results. Stores raw schema data (names, types,
- * nullabilities) in arrays, the shape {@link #estimatedBytes()} weighs, instead of field objects.
- * Each call to {@link #toAttributes()} rebuilds the fields from them.
+ * Cache entry for schema inference results: the schema as the {@link DatasetField}s the source described, children
+ * included, together with what the resolve reported alongside it.
  * <p>
  * A class rather than a record so that {@link #estimatedBytes()} can be computed once. The shared
  * {@code Cache} runs its weigher TWICE on every hit that is not already at the LRU head:
  * {@code Cache.promote} sends an existing entry through {@code relinkAtHead}, whose {@code unlink}
  * subtracts {@code weigher.applyAsLong} from the running weight and whose {@code linkAtHead} adds it
- * back. The weight here is not a constant - it walks every column name, every warning, and both
+ * back. The weight here is not a constant - it walks every field, every warning, and both
  * metadata maps including the nested per-stripe maps - so recomputing it was the dominant cost of a warm
  * schema hit. The entry is immutable, so one computation in the constructor is exact; the enrichment
  * helper {@link #withSafeMetadata} builds a new entry and recomputes there.
  */
 public final class SchemaCacheEntry {
 
-    private final String[] columnNames;
-    private final DataType[] columnTypes;
-    private final boolean[] columnNullabilities;
+    /**
+     * Flat allowance for the entry object itself: its header, seven reference fields and the {@code long} weight.
+     * Not a measured size.
+     */
+    static final long FIXED_BYTES = 64L;
+    /** The schema list's reference to one field. */
+    static final long SLOT_BYTES = RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+
+    private final List<DatasetField> schema;
     private final String sourceType;
     private final String location;
     private final Map<String, Object> safeMetadata;
@@ -47,10 +49,12 @@ public final class SchemaCacheEntry {
     private final List<WidenedColumn> widenedColumns;
     private final long estimatedBytes;
 
+    /**
+     * @param warnings see {@link SourceMetadata#warnings()}; cached so a warm resolve replays them like a cold one.
+     * @param widenedColumns see {@link SourceMetadata#widenedColumns()}; cached for the same reason.
+     */
     public SchemaCacheEntry(
-        String[] columnNames,
-        DataType[] columnTypes,
-        boolean[] columnNullabilities,
+        List<DatasetField> schema,
         String sourceType,
         String location,
         Map<String, Object> safeMetadata,
@@ -58,12 +62,7 @@ public final class SchemaCacheEntry {
         List<String> warnings,
         List<WidenedColumn> widenedColumns
     ) {
-        if (columnNames.length != columnTypes.length || columnNames.length != columnNullabilities.length) {
-            throw new IllegalArgumentException("All column arrays must have the same length");
-        }
-        this.columnNames = columnNames;
-        this.columnTypes = columnTypes;
-        this.columnNullabilities = columnNullabilities;
+        this.schema = List.copyOf(schema);
         this.sourceType = sourceType;
         this.location = location;
         this.safeMetadata = safeMetadata != null ? Map.copyOf(safeMetadata) : Map.of();
@@ -73,16 +72,9 @@ public final class SchemaCacheEntry {
         this.estimatedBytes = computeEstimatedBytes();
     }
 
-    public String[] columnNames() {
-        return columnNames;
-    }
-
-    public DataType[] columnTypes() {
-        return columnTypes;
-    }
-
-    public boolean[] columnNullabilities() {
-        return columnNullabilities;
+    /** The cached columns, in order; the entry's own immutable list. */
+    public List<DatasetField> schema() {
+        return schema;
     }
 
     public String sourceType() {
@@ -110,47 +102,8 @@ public final class SchemaCacheEntry {
         return widenedColumns;
     }
 
-    /**
-     * Component-wise, which compares the three arrays by reference and not by content - the semantics a
-     * component-wise {@code Objects.equals} gives. Two entries holding equal column names in different arrays
-     * are therefore unequal.
-     * <p>
-     * Nothing in production or test compares two entries. This is written out so that the comparison is a
-     * decision on the page rather than a property of a declaration form.
-     */
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (o instanceof SchemaCacheEntry other) {
-            return columnNames == other.columnNames
-                && columnTypes == other.columnTypes
-                && columnNullabilities == other.columnNullabilities
-                && Objects.equals(sourceType, other.sourceType)
-                && Objects.equals(location, other.location)
-                && Objects.equals(safeMetadata, other.safeMetadata)
-                && Objects.equals(connectorConfig, other.connectorConfig)
-                && Objects.equals(warnings, other.warnings)
-                && Objects.equals(widenedColumns, other.widenedColumns);
-        }
-        return false;
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(
-            System.identityHashCode(columnNames),
-            System.identityHashCode(columnTypes),
-            System.identityHashCode(columnNullabilities),
-            sourceType,
-            location,
-            safeMetadata,
-            connectorConfig,
-            warnings,
-            widenedColumns
-        );
-    }
+    // No equals or hashCode: entries compare by identity. The cache evicts an entry by comparing its value with the one
+    // currently mapped, so two entries with equal content would let the eviction of one remove the other's mapping.
 
     /**
      * An identical entry whose {@code safeMetadata} is replaced with {@code metadata} — the schema-cache
@@ -158,17 +111,7 @@ public final class SchemaCacheEntry {
      * and swaps the whole entry.
      */
     public SchemaCacheEntry withSafeMetadata(Map<String, Object> metadata) {
-        return new SchemaCacheEntry(
-            columnNames,
-            columnTypes,
-            columnNullabilities,
-            sourceType,
-            location,
-            metadata,
-            connectorConfig,
-            warnings,
-            widenedColumns
-        );
+        return new SchemaCacheEntry(schema, sourceType, location, metadata, connectorConfig, warnings, widenedColumns);
     }
 
     public static SchemaCacheEntry from(
@@ -178,42 +121,7 @@ public final class SchemaCacheEntry {
         Map<String, Object> metadata,
         Map<String, Object> connectorConfig
     ) {
-        return from(schema, sourceType, location, metadata, connectorConfig, List.of(), List.of());
-    }
-
-    /**
-     * @param warnings see {@link SourceMetadata#warnings()}; cached so a warm resolve replays them like a cold one.
-     * @param widenedColumns see {@link SourceMetadata#widenedColumns()}; cached for the same reason.
-     */
-    public static SchemaCacheEntry from(
-        List<DatasetField> schema,
-        String sourceType,
-        String location,
-        Map<String, Object> metadata,
-        Map<String, Object> connectorConfig,
-        List<String> warnings,
-        List<WidenedColumn> widenedColumns
-    ) {
-        int size = schema.size();
-        String[] names = new String[size];
-        DataType[] types = new DataType[size];
-        boolean[] nullabilities = new boolean[size];
-        for (int i = 0; i < size; i++) {
-            DatasetField attr = schema.get(i);
-            names[i] = attr.name();
-            types[i] = attr.dataType();
-            nullabilities[i] = attr.nullable();
-        }
-        return new SchemaCacheEntry(names, types, nullabilities, sourceType, location, metadata, connectorConfig, warnings, widenedColumns);
-    }
-
-    /** The cached columns, in order. */
-    public List<DatasetField> toAttributes() {
-        List<DatasetField> result = new ArrayList<>(columnNames.length);
-        for (int i = 0; i < columnNames.length; i++) {
-            result.add(DatasetField.value(columnNames[i], columnTypes[i], columnNullabilities[i]));
-        }
-        return result;
+        return new SchemaCacheEntry(schema, sourceType, location, metadata, connectorConfig, List.of(), List.of());
     }
 
     /** Flattens a {@link SourceMetadata}'s stats into its metadata map. Replaces the
@@ -222,7 +130,15 @@ public final class SchemaCacheEntry {
         Map<String, Object> enrichedMeta = meta.statistics()
             .map(stats -> SourceStatisticsSerializer.embedStatistics(meta.sourceMetadata(), stats))
             .orElse(meta.sourceMetadata());
-        return from(meta.schema(), meta.sourceType(), meta.location(), enrichedMeta, meta.config(), meta.warnings(), meta.widenedColumns());
+        return new SchemaCacheEntry(
+            meta.schema(),
+            meta.sourceType(),
+            meta.location(),
+            enrichedMeta,
+            meta.config(),
+            meta.warnings(),
+            meta.widenedColumns()
+        );
     }
 
     /** The weight computed once at construction; see the class javadoc for why this is not computed per call. */
@@ -231,22 +147,17 @@ public final class SchemaCacheEntry {
     }
 
     private long computeEstimatedBytes() {
-        // object header + reference fields
-        long bytes = 64;
-        for (String name : columnNames) {
-            bytes += estimatedStringBytes(name);
+        long bytes = FIXED_BYTES;
+        for (DatasetField field : schema) {
+            bytes += SLOT_BYTES + HeapEstimates.fieldBytes(field);
         }
-        // enum references stored as pointers
-        bytes += columnTypes.length * (long) Long.BYTES;
-        // one byte per boolean
-        bytes += columnNullabilities.length;
-        bytes += estimatedStringBytes(sourceType);
-        bytes += estimatedStringBytes(location);
+        bytes += HeapEstimates.stringBytes(sourceType);
+        bytes += HeapEstimates.stringBytes(location);
         for (String warning : warnings) {
-            bytes += estimatedStringBytes(warning);
+            bytes += HeapEstimates.stringBytes(warning);
         }
         for (WidenedColumn widened : widenedColumns) {
-            bytes += estimatedStringBytes(widened.columnName()) + estimatedStringBytes(widened.value()) + 48;
+            bytes += HeapEstimates.stringBytes(widened.columnName()) + HeapEstimates.stringBytes(widened.value()) + 48;
         }
         // ~100B per map entry (key String + value Object) plus the payload of variable-width values
         // (keyword/text extrema as String or BytesRef). Nested maps (per-stripe stats under
@@ -255,10 +166,6 @@ public final class SchemaCacheEntry {
         bytes += HeapEstimates.mapBytes(safeMetadata);
         bytes += HeapEstimates.mapBytes(connectorConfig);
         return bytes;
-    }
-
-    static long estimatedStringBytes(@Nullable String s) {
-        return HeapEstimates.stringBytes(s);
     }
 
 }

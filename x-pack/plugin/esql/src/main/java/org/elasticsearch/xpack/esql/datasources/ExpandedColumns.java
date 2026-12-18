@@ -121,6 +121,7 @@ public final class ExpandedColumns {
      * {@link ExpansionRequest#of} accepts, so the reader can be asked for it: each element field it reads is a value, not a
      * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read
      * the column to expand itself as a column.
+     * Each element field's column has the field's type.
      * No column is expanded twice, and none lies below another, such as {@code items.sub} below {@code items}. No query asks
      * for those last two.
      * <p>
@@ -149,33 +150,6 @@ public final class ExpandedColumns {
         for (DatasetField expanded : expandedColumns) {
             check(expanded, columns, renames);
         }
-        for (DatasetField expanded : expandedColumns) {
-            checkElementColumns(expanded, columns, renames);
-        }
-    }
-
-    /** Fails when an element field's column does not have the field's type. */
-    private static void checkElementColumns(DatasetField expanded, List<Attribute> columns, Map<String, String> renames) {
-        Map<String, DatasetField> fields = ExpansionRequest.of(expanded).children();
-        for (Attribute column : columns) {
-            DatasetField field = fields.get(PhysicalNames.translate(column.name(), renames));
-            if (field == null) {
-                continue;
-            }
-            if (column.dataType() != field.dataType()) {
-                throw new IllegalStateException(
-                    "a scan that expands ["
-                        + expanded.name()
-                        + "] cannot read ["
-                        + column.name()
-                        + "] as ["
-                        + column.dataType().typeName()
-                        + "], the field is ["
-                        + field.dataType().typeName()
-                        + "]"
-                );
-            }
-        }
     }
 
     private static void check(DatasetField expanded, List<Attribute> columns, Map<String, String> renames) {
@@ -203,6 +177,20 @@ public final class ExpandedColumns {
         }
         for (Attribute column : columns) {
             String nameInFile = PhysicalNames.translate(column.name(), renames);
+            DatasetField field = request.children().get(nameInFile);
+            if (field != null && column.dataType() != field.dataType()) {
+                throw new IllegalStateException(
+                    "a scan that expands ["
+                        + expanded.name()
+                        + "] cannot read ["
+                        + column.name()
+                        + "] as ["
+                        + column.dataType().typeName()
+                        + "], the field is ["
+                        + field.dataType().typeName()
+                        + "]"
+                );
+            }
             if (isBelow(expanded, nameInFile) && request.children().containsKey(nameInFile) == false) {
                 String read = nameInFile.equals(column.name())
                     ? "[" + column.name() + "],"

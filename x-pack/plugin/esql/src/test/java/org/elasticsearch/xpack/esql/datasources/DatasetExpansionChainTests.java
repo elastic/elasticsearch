@@ -165,7 +165,8 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         DatasetNestedExpand expand = analyze("FROM ds | LIMIT 2 | NESTED_EXPAND items").collect(DatasetNestedExpand.class).getFirst();
         assertEquals(
             List.of(
-                "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the expansion, with no WHERE between the two limits"
+                "[LIMIT 2] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
+                    + "expansion, with no WHERE between the two limits"
             ),
             refusals(expand)
         );
@@ -179,7 +180,8 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
         );
         assertEquals(
             List.of(
-                "[Limit] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the expansion, with no WHERE between the two limits"
+                "[Limit] cannot run before [NESTED_EXPAND items] on a dataset unless a LIMIT of at most 2 comes right after the "
+                    + "expansion, with no WHERE between the two limits"
             ),
             refusals(plan)
         );

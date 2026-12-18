@@ -278,7 +278,8 @@ public class SharedBlobCacheWarmingService {
     private static final Logger logger = LogManager.getLogger(SharedBlobCacheWarmingService.class);
 
     /// The `recoveryCancelled` signal for warming that no search recovery waits on: there is no wait whose cancellation could stop it.
-    private static final BooleanSupplier NO_RECOVERY_WAIT_TO_CANCEL = () -> false;
+    // package-private for tests
+    static final BooleanSupplier NO_RECOVERY_WAIT_TO_CANCEL = () -> false;
 
     public static final String PREWARMING_RANGE_MINIMIZATION_STEP_SETTING_NAME = "stateless.blob_cache_warming.minimization_step";
     public static final Setting<ByteSizeValue> PREWARMING_RANGE_MINIMIZATION_STEP = new Setting<>(

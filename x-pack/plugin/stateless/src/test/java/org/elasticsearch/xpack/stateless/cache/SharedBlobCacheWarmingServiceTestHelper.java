@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectory;
 import java.util.Map;
 
 import static org.elasticsearch.test.NodeRoles.onlyRole;
+import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.NO_RECOVERY_WAIT_TO_CANCEL;
 
 /**
  * Test helper for {@link SharedBlobCacheWarmingService}.
@@ -83,6 +84,14 @@ public final class SharedBlobCacheWarmingServiceTestHelper {
         @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
         ActionListener<Void> listener
     ) {
-        warmingService.warmSearchCacheOffline(indexShard, commit, directory, warmingRatioProvider, endTargetsToWarm, () -> false, listener);
+        warmingService.warmSearchCacheOffline(
+            indexShard,
+            commit,
+            directory,
+            warmingRatioProvider,
+            endTargetsToWarm,
+            NO_RECOVERY_WAIT_TO_CANCEL,
+            listener
+        );
     }
 }

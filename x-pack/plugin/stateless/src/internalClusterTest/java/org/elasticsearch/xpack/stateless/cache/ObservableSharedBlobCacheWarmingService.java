@@ -85,11 +85,6 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
     /// Fired synchronously after each warming call returns (i.e. after the store ref is released).
     private volatile Runnable warmCacheReturnedCallback = null;
 
-    /// When set, runs on a generic thread once the recovery's wait on warming has ended and before the recovery resumes, so a test can keep
-    /// the recovery (and with it the shard and its store) alive for as long as it needs. Only honoured while
-    /// [#setAwaitWarmingForSearchRecovery] is on.
-    private volatile Runnable beforeSearchRecoveryResumesCallback = null;
-
     public ObservableSharedBlobCacheWarmingService(
         StatelessSharedBlobCacheService cacheService,
         ThreadPool threadPool,
@@ -108,10 +103,6 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
 
     public void setWarmCacheReturnedCallback(Runnable callback) {
         this.warmCacheReturnedCallback = callback;
-    }
-
-    public void setBeforeSearchRecoveryResumesCallback(Runnable callback) {
-        this.beforeSearchRecoveryResumesCallback = callback;
     }
 
     /// The blobs whose region 0 was prewarmed before reading BCC headers, one entry per prewarm.
@@ -260,13 +251,7 @@ public class ObservableSharedBlobCacheWarmingService extends SharedBlobCacheWarm
                     directory,
                     totalBytesToWarm(endTargetsToWarm),
                     recoveryCancelled,
-                    ActionListener.runBefore(fullWarmingListener, () -> {
-                        final var beforeResumes = beforeSearchRecoveryResumesCallback;
-                        if (beforeResumes != null) {
-                            beforeResumes.run();
-                        }
-                        shardOpenReadyListener.onResponse(null);
-                    })
+                    ActionListener.runBefore(fullWarmingListener, () -> shardOpenReadyListener.onResponse(null))
                 )
             );
         } else {

@@ -1041,15 +1041,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
         }
-        final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
-        assertThat(measurements, hasSize(1));
-        assertSearchRecoveryAttributes(
-            measurements.getFirst(),
-            SearchRecoveryWaitOutcome.RECOVERY_CANCELLED,
-            TimeoutContext.RESHARD_SPLIT_TARGET,
-            "<=100MiB"
-        );
+        assertSingleWaitOutcome(meterRegistry, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED, TimeoutContext.RESHARD_SPLIT_TARGET);
     }
 
     /// If the shard closed before the wait was registered, [SharedBlobCacheWarmingService#onShardClosing] found nothing to end. The wait
@@ -1129,15 +1121,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             warmingListener.onResponse(null);
             threadPool.scheduledCommand.get().run();
         }
-        final List<Measurement> measurements = meterRegistry.getRecorder()
-            .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SharedBlobCacheWarmingService.SEARCH_RECOVERY_WAIT_DURATION_METRIC);
-        assertThat(measurements, hasSize(1));
-        assertSearchRecoveryAttributes(
-            measurements.getFirst(),
-            SearchRecoveryWaitOutcome.RECOVERY_CANCELLED,
-            TimeoutContext.RESHARD_SPLIT_TARGET,
-            "<=100MiB"
-        );
+        assertSingleWaitOutcome(meterRegistry, SearchRecoveryWaitOutcome.RECOVERY_CANCELLED, TimeoutContext.RESHARD_SPLIT_TARGET);
     }
 
     /// A cancellation that arrives once the wait has ended by any other outcome than a cancellation finds nothing to end, and does not
@@ -1172,6 +1156,33 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
             service.onRecoveryCancellationRequested(indexShard);
 
             assertThat(recoveryCancelled.get(), is(false));
+        }
+    }
+
+    /// When the recovery is cancelled while it waits for warming, the warming should stop too, instead of reading from the object store
+    /// for a recovery that is going to fail. The wait ending does not stop it: the wait sets a "recovery cancelled" signal, and the warming
+    /// checks that signal. This test checks that [SharedBlobCacheWarmingService#warmCacheForSearchShardRecovery] gives both warmings the
+    /// signal that the wait sets, and not some other one.
+    public void testRecoveryCancellationRequestSignalsAllWarmingTheRecoveryWaitsOn() {
+        try (var fixture = new TwoPhaseWarmingFixture(getTestName())) {
+            fixture.start();
+            final var warmForShardOpenSignal = fixture.warmForShardOpenRecoveryCancelled.get();
+            final var warmOfflineSignal = fixture.warmOfflineRecoveryCancelled.get();
+            assertThat(warmForShardOpenSignal.getAsBoolean(), is(false));
+            assertThat(warmOfflineSignal.getAsBoolean(), is(false));
+
+            fixture.service.onRecoveryCancellationRequested(fixture.indexShard);
+
+            safeGet(fixture.fullWarming);
+            assertThat(warmForShardOpenSignal.getAsBoolean(), is(true));
+            assertThat(warmOfflineSignal.getAsBoolean(), is(true));
+
+            // the warmings that lost the race complete afterwards: they must not change the outcome of the wait that the cancellation
+            // ended, and the warm duration, recorded only once they are both done, takes that outcome too
+            fixture.warmForShardOpenListener().onResponse(null);
+            fixture.warmOfflineListener().onResponse(null);
+            fixture.assertSingleWaitOutcome(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
+            fixture.assertSingleWarmDurationOutcome(SearchRecoveryWaitOutcome.RECOVERY_CANCELLED);
         }
     }
 
@@ -2424,6 +2435,9 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
         final IndexShard indexShard;
         final AtomicReference<ActionListener<Void>> warmForShardOpenListener = new AtomicReference<>();
         final AtomicReference<ActionListener<Void>> warmOfflineListener = new AtomicReference<>();
+        // the signal that each of the two warmings is given to stop early when the recovery that waits on it is cancelled
+        final AtomicReference<BooleanSupplier> warmForShardOpenRecoveryCancelled = new AtomicReference<>();
+        final AtomicReference<BooleanSupplier> warmOfflineRecoveryCancelled = new AtomicReference<>();
         final AtomicReference<String> shardOpenReadyExecutor = new AtomicReference<>();
         final AtomicReference<String> fullWarmingExecutor = new AtomicReference<>();
         final AtomicInteger shardOpenReadyCalls = new AtomicInteger();
@@ -2501,6 +2515,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                     BooleanSupplier recoveryCancelled,
                     ActionListener<Void> listener
                 ) {
+                    warmForShardOpenRecoveryCancelled.set(recoveryCancelled);
                     assertTrue(
                         "expected a single warmCacheForShardOpen call, but it was called more than once",
                         warmForShardOpenListener.compareAndSet(null, listener)
@@ -2521,6 +2536,7 @@ public class SearchShardRecoveryWarmingTests extends ESTestCase {
                         "expected warmCacheForShardOpen to be called before warmSearchCacheOffline, but it had not been called",
                         warmForShardOpenListener.get()
                     );
+                    warmOfflineRecoveryCancelled.set(recoveryCancelled);
                     assertTrue(
                         "expected a single warmSearchCacheOffline call, but it was called more than once",
                         warmOfflineListener.compareAndSet(null, listener)

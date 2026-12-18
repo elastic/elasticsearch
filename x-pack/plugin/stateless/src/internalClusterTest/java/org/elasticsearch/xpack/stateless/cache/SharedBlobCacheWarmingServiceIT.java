@@ -30,7 +30,6 @@ import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
-import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
@@ -156,7 +155,6 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -1584,149 +1582,6 @@ public class SharedBlobCacheWarmingServiceIT extends AbstractStatelessPluginInte
             assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
         } finally {
             // only now, so that nothing is left held back
-            warmingService.setScheduleWarmingTaskInterceptor(null);
-            warmingService.setAwaitWarmingForSearchRecovery(false);
-            for (var task : capturedTasks) {
-                task.onResponse(() -> {});
-            }
-        }
-    }
-
-    /// A request to cancel a search shard's recovery stops the offline warming that the recovery waits on from fetching more regions from
-    /// the object store. The recovery is held back once its wait has ended, so its shard and store stay open: the cancellation is then the
-    /// only thing that can stop the warming, as a closing store would stop it too. A fetch that is already running is not interrupted, but
-    /// none of the regions queued behind it is fetched.
-    public void testDirectCancellationStopsOfflineWarmingFetchesWhileShardIsStillRecovering() throws Exception {
-        final var masterNode = startMasterOnlyNode();
-
-        final Settings nodeSettings = Settings.builder()
-            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), CACHE_SIZE.getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE.getStringRep())
-            // Offline warming only happens on the internal replicated-files path, and the suite randomises it, so force it on. The
-            // warming ratio defaults to zero, which would leave nothing for the byte-range warmer to warm.
-            .put(STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT.getKey(), true)
-            .put(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING.getKey(), 1.0d)
-            // Regions are fetched in blob order and one at a time, so that a fetch held back keeps the regions behind it from starting.
-            .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), true)
-            .put(SharedBlobCacheWarmingService.WARM_BYTE_RANGE_THROTTLE_RATIO_SETTING.getKey(), 0.0)
-            .put(disableIndexingDiskAndMemoryControllersNodeSettings())
-            .build();
-        startIndexNode(nodeSettings);
-        final String searchNode = startSearchNode(nodeSettings);
-        ensureStableCluster(3);
-
-        final String indexName = randomIdentifier();
-        createIndex(indexName, indexSettings(1, 0).build());
-        // Big enough documents for the commit blob to span several cache regions.
-        indexDocs(indexName, 100, bulk -> bulk, null, () -> Map.of("field", randomAlphaOfLength(1_000)));
-        // Flush, so that the commit is uploaded and the search shard fetches it from the object store, not from the indexing node.
-        flush(indexName);
-
-        // Hold the offline warming tasks back so that the recovery stays blocked waiting for warming, and make sure it does wait.
-        final var capturedTasks = new CopyOnWriteArrayList<ActionListener<Releasable>>();
-        final var warmCacheReturnedLatch = new CountDownLatch(1);
-        final var resumeRecoveryGate = new CountDownLatch(1);
-        final var warmingService = getSharedBlobCacheWarmingService(searchNode);
-        warmingService.setAwaitWarmingForSearchRecovery(true);
-        warmingService.setScheduleWarmingTaskInterceptor(capturedTasks::add);
-        warmingService.setWarmCacheReturnedCallback(warmCacheReturnedLatch::countDown);
-        // Once the wait has ended, keep the recovery from resuming, and so from failing and closing the shard, until the test says so.
-        warmingService.setBeforeSearchRecoveryResumesCallback(() -> safeAwait(resumeRecoveryGate, TimeValue.timeValueSeconds(60)));
-
-        setReplicaCount(1, indexName);
-        safeAwait(warmCacheReturnedLatch);
-        final var byteRangeTasks = capturedTasks.stream()
-            .filter(SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask.class::isInstance)
-            .map(SharedBlobCacheWarmingService.AbstractWarmer.WarmBlobByteRangeTask.class::cast)
-            .toList();
-        assertThat(
-            "expect offline byte-range warming tasks to have been enqueued, got " + capturedTasks,
-            byteRangeTasks.isEmpty(),
-            is(false)
-        );
-        assertThat(
-            "expect a range that spans several cache regions, so that there are regions left to skip",
-            byteRangeTasks.stream().mapToLong(task -> task.byteRangeToWarm.length()).max().orElseThrow(),
-            greaterThan(2 * REGION_SIZE.getBytes())
-        );
-
-        final var shardId = new ShardId(resolveIndex(indexName), 0);
-        final var searchShard = findSearchShard(indexName);
-        assertThat(searchShard.state(), equalTo(IndexShardState.RECOVERING));
-
-        // The failed copy stays unassigned: a new recovery would read the same blobs and blur what this test counts.
-        updateIndexSettings(
-            Settings.builder().put(EnableAllocationDecider.INDEX_ROUTING_ALLOCATION_ENABLE_SETTING.getKey(), "none"),
-            indexName
-        );
-
-        // Hold the first fetch from the object store. The mock repository cannot record the fetches, so they are counted by the writes
-        // that they make to the cache: one per region, as the range size equals the region size.
-        final var mockRepository = getObjectStoreMockRepository(getObjectStoreService(searchNode));
-        final var cacheService = internalCluster().getInstance(StatelessPlugin.SharedBlobCacheServiceSupplier.class, searchNode).get();
-        mockRepository.setBlockOnAnyFiles();
-
-        final var shardFailureReceived = new CountDownLatch(1);
-        MockTransportService.getInstance(masterNode)
-            .addRequestHandlingBehavior(ShardStateAction.SHARD_FAILED_ACTION_NAME, (handler, request, channel, task) -> {
-                if (request instanceof FailedShardEntry failedShard
-                    && failedShard.getShardId().equals(shardId)
-                    && ExceptionsHelper.unwrap(failedShard.getFailure(), RecoveryCancelledException.class) != null) {
-                    shardFailureReceived.countDown();
-                }
-                handler.messageReceived(request, channel, task);
-            });
-
-        try {
-            // Let the offline byte-range warming start, and wait until it is in the middle of its first fetch.
-            for (var task : byteRangeTasks) {
-                task.onResponse(() -> {});
-            }
-            capturedTasks.removeAll(byteRangeTasks);
-            assertBusy(() -> assertTrue("expect the first fetch to be held back", mockRepository.blocked()));
-            final long writesBeforeCancellation = cacheService.getStats().writeCount();
-
-            final var clusterService = internalCluster().getInstance(ClusterService.class, searchNode);
-            client(searchNode).execute(
-                CancelRecoveriesAction.TYPE,
-                new CancelRecoveriesAction.Request(
-                    clusterService.state().term(),
-                    clusterService.state().version(),
-                    List.of(new ShardRecoveryCancellation(shardId, searchShard.routingEntry().allocationId().getId(), true))
-                )
-            ).get();
-
-            // The recovery is held back: its shard is still recovering, and its store is open.
-            assertThat(searchShard.state(), equalTo(IndexShardState.RECOVERING));
-            assertFalse("the store must still be open, or it would stop the warming by itself", searchShard.store().isClosing());
-
-            // Let the fetch that was running finish, and wait until the prewarm threads have nothing left to run or to skip.
-            mockRepository.unblock();
-            final var threadPool = internalCluster().getInstance(ThreadPool.class, searchNode);
-            assertBusy(() -> {
-                for (var stats : threadPool.stats()) {
-                    if (stats.name().equals(StatelessThreadPools.PREWARM_THREAD_POOL)) {
-                        assertThat(stats.active(), equalTo(0));
-                        assertThat(stats.queue(), equalTo(0));
-                    }
-                }
-            });
-            assertThat(
-                "only the fetch that was running is expected to complete, not the regions queued behind it",
-                cacheService.getStats().writeCount() - writesBeforeCancellation,
-                equalTo(1L)
-            );
-
-            // Now let the recovery go on: it has to fail on the cancellation.
-            resumeRecoveryGate.countDown();
-            safeAwait(shardFailureReceived);
-            assertThat(searchShard.state(), equalTo(IndexShardState.CLOSED));
-        } finally {
-            // so that nothing is left held back
-            resumeRecoveryGate.countDown();
-            mockRepository.unblock();
-            warmingService.setBeforeSearchRecoveryResumesCallback(null);
             warmingService.setScheduleWarmingTaskInterceptor(null);
             warmingService.setAwaitWarmingForSearchRecovery(false);
             for (var task : capturedTasks) {

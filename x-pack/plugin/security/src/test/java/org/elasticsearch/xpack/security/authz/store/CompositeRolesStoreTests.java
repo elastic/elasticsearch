@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.security.authz.store;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.elasticsearch.ElasticsearchSecurityException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -41,15 +42,20 @@ import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.logging.DeprecatedMessage;
+import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.index.IndexVersion;
@@ -57,9 +63,11 @@ import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.license.LicenseStateListener;
 import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.license.XPackLicenseState;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.EmptyRequest;
 import org.elasticsearch.transport.TransportRequest;
@@ -149,10 +157,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -180,6 +193,7 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.emptyArray;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasItems;
@@ -201,6 +215,7 @@ import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -213,6 +228,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
 
     private static final TransportVersion VERSION_7_0_0 = TransportVersion.fromId(7_00_00_99);
     private static final Settings SECURITY_ENABLED_SETTINGS = Settings.builder().put(XPackSettings.SECURITY_ENABLED.getKey(), true).build();
+    private static final RoleDescriptor SHARED_ROLE = new RoleDescriptor("shared-role", new String[] { "monitor" }, null, null);
 
     private final FieldPermissionsCache cache = new FieldPermissionsCache(Settings.EMPTY);
     private final String concreteSecurityIndexName = randomFrom(
@@ -527,6 +543,98 @@ public class CompositeRolesStoreTests extends ESTestCase {
         Consumer<ActionListener<RoleRetrievalResult>> rolesHandler,
         Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler
     ) {
+        return setupRolesStore(SECURITY_ENABLED_SETTINGS, new ThreadContext(SECURITY_ENABLED_SETTINGS), rolesHandler, privilegesHandler);
+    }
+
+    private CompositeRolesStore setupRolesStore(
+        Settings settings,
+        ThreadContext threadContext,
+        Consumer<ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler
+    ) {
+        return setupRolesStore(settings, threadContext, rolesHandler, privilegesHandler, mock(ApiKeyService.class));
+    }
+
+    private CompositeRolesStore setupRolesStore(
+        Settings settings,
+        ThreadContext threadContext,
+        Consumer<ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler,
+        ApiKeyService apiKeyService
+    ) {
+        return setupRolesStoreForRequestedNames(
+            settings,
+            threadContext,
+            (requestedNames, listener) -> rolesHandler.accept(listener),
+            privilegesHandler,
+            apiKeyService
+        );
+    }
+
+    /** The store completes pending lookup subscribers on the generic pool. Running it inline keeps other tests synchronous. */
+    private static ThreadPool threadPoolWithInlineGenericExecutor() {
+        final ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.generic()).thenReturn(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        return threadPool;
+    }
+
+    private static ClusterService mockClusterService(ThreadPool threadPool) {
+        final ClusterService clusterService = mock(ClusterService.class);
+        when(clusterService.threadPool()).thenReturn(threadPool);
+        return clusterService;
+    }
+
+    private static ClusterService mockClusterService() {
+        return mockClusterService(threadPoolWithInlineGenericExecutor());
+    }
+
+    /** Like {@code setupRolesStore}, but the native role source also sees which role names are requested. */
+    private CompositeRolesStore setupRolesStoreForRequestedNames(
+        Settings settings,
+        ThreadContext threadContext,
+        BiConsumer<Set<String>, ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler,
+        ApiKeyService apiKeyService
+    ) {
+        return setupRolesStoreForRequestedNames(
+            settings,
+            threadContext,
+            rolesHandler,
+            privilegesHandler,
+            apiKeyService,
+            threadPoolWithInlineGenericExecutor()
+        );
+    }
+
+    private CompositeRolesStore setupRolesStoreForRequestedNames(
+        Settings settings,
+        ThreadContext threadContext,
+        BiConsumer<Set<String>, ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler,
+        ApiKeyService apiKeyService,
+        ThreadPool threadPool
+    ) {
+        return setupRolesStoreForRequestedNames(
+            settings,
+            threadContext,
+            rolesHandler,
+            privilegesHandler,
+            apiKeyService,
+            threadPool,
+            CompositeRolesStore.DEFAULT_LOOKUP_TIMEOUT
+        );
+    }
+
+    private CompositeRolesStore setupRolesStoreForRequestedNames(
+        Settings settings,
+        ThreadContext threadContext,
+        BiConsumer<Set<String>, ActionListener<RoleRetrievalResult>> rolesHandler,
+        Consumer<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privilegesHandler,
+        ApiKeyService apiKeyService,
+        ThreadPool threadPool,
+        TimeValue lookupTimeout
+    ) {
+        // Control async callbacks without starting security-index or file-watcher infrastructure.
         final FileRolesStore fileRolesStore = mock(FileRolesStore.class);
         doCallRealMethod().when(fileRolesStore).accept(anySet(), anyActionListener());
         when(fileRolesStore.roleDescriptors(anySet())).thenReturn(Collections.emptySet());
@@ -534,35 +642,36 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final NativeRolesStore nativeRolesStore = mock(NativeRolesStore.class);
         doCallRealMethod().when(nativeRolesStore).accept(anySet(), anyActionListener());
         doAnswer((invocationOnMock) -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<RoleRetrievalResult> callback = (ActionListener<RoleRetrievalResult>) invocationOnMock.getArguments()[1];
-            rolesHandler.accept(callback);
+            rolesHandler.accept(invocationOnMock.getArgument(0), invocationOnMock.getArgument(1));
             return null;
         }).when(nativeRolesStore).getRoleDescriptors(isASet(), anyActionListener());
 
         final ReservedRolesStore reservedRolesStore = spy(new ReservedRolesStore());
         final NativePrivilegeStore nativePrivilegeStore = mock(NativePrivilegeStore.class);
         doAnswer((invocationOnMock) -> {
-            @SuppressWarnings("unchecked")
-            ActionListener<Collection<ApplicationPrivilegeDescriptor>> callback = (ActionListener<
-                Collection<ApplicationPrivilegeDescriptor>>) invocationOnMock.getArguments()[3];
-            privilegesHandler.accept(callback);
+            privilegesHandler.accept(invocationOnMock.getArgument(3));
             return null;
         }).when(nativePrivilegeStore).getPrivileges(anySet(), anySet(), eq(false), anyActionListener());
 
-        final CompositeRolesStore compositeRolesStore = buildCompositeRolesStore(
-            SECURITY_ENABLED_SETTINGS,
-            fileRolesStore,
-            nativeRolesStore,
-            reservedRolesStore,
+        final XPackLicenseState licenseState = new XPackLicenseState(() -> 0);
+        return new CompositeRolesStore(
+            settings,
+            mockClusterService(threadPool),
+            buildRolesProvider(fileRolesStore, nativeRolesStore, reservedRolesStore, null, licenseState),
             nativePrivilegeStore,
-            null,
-            null,
-            null,
-            null,
-            null
+            threadContext,
+            licenseState,
+            cache,
+            apiKeyService,
+            mock(ServiceAccountService.class),
+            TestProjectResolvers.singleProject(ProjectId.DEFAULT),
+            buildBitsetCache(),
+            TestRestrictedIndices.RESTRICTED_INDICES,
+            mockRoleBuildingExecutor,
+            descriptors -> {},
+            List.of(),
+            lookupTimeout
         );
-        return compositeRolesStore;
     }
 
     private void trySuccessfullyLoadSuperuserRole(CompositeRolesStore compositeRolesStore) {
@@ -607,6 +716,716 @@ public class CompositeRolesStoreTests extends ESTestCase {
         getRoleForRoleNames(compositeRolesStore, roles, future);
         final Exception exception = expectThrows(Exception.class, future::actionGet);
         assertThat(exception, exceptionMatcher);
+    }
+
+    /** Concurrent lookups share one load and reuse its completed role. */
+    public void testConcurrentRoleLookupsShareResolution() {
+        final AtomicInteger retrievals = new AtomicInteger();
+        final AtomicReference<ActionListener<RoleRetrievalResult>> retrieval = new AtomicReference<>();
+        final AtomicReference<ActionListener<Collection<ApplicationPrivilegeDescriptor>>> privileges = new AtomicReference<>();
+        final CompositeRolesStore store = setupRolesStore(listener -> {
+            retrievals.incrementAndGet();
+            assertTrue(retrieval.compareAndSet(null, listener));
+        }, listener -> assertTrue(privileges.compareAndSet(null, listener)));
+        final List<PlainActionFuture<Role>> futures = new ArrayList<>();
+        for (int i = randomIntBetween(2, 8); i > 0; i--) {
+            futures.add(new PlainActionFuture<>());
+        }
+
+        startInParallel(futures.size(), i -> getRoleForRoleNames(store, Set.of("shared-role"), futures.get(i)));
+        assertEquals(1, retrievals.get());
+        futures.forEach(future -> assertFalse(future.isDone()));
+
+        retrieval.get().onResponse(RoleRetrievalResult.success(Set.of(roleWithApplicationPrivilege("shared-role", "app", "read"))));
+        futures.forEach(future -> assertFalse(future.isDone()));
+        final PlainActionFuture<Role> duringBuild = startRoleLookup(store, Set.of("shared-role"));
+        assertFalse(duringBuild.isDone());
+        privileges.get().onResponse(List.of());
+
+        final Role role = duringBuild.actionGet();
+        futures.forEach(future -> assertSame(role, future.actionGet()));
+        assertSame(role, getRoleForRoleNames(store, "shared-role"));
+        assertEquals(1, retrievals.get());
+        verify(mockRoleBuildingExecutor).execute(any(Runnable.class));
+    }
+
+    /**
+     * Subscribers of a pending lookup are completed on the completion executor, not one after another on the thread that completes the
+     * lookup, and they do not inherit response headers from that thread.
+     */
+    public void testPendingLookupSubscribersAreCompletedOnTheCompletionExecutor() throws Exception {
+        final ThreadPool threadPool = new TestThreadPool(getTestName());
+        final ThreadContext threadContext = threadPool.getThreadContext();
+        try {
+            final AtomicReference<ActionListener<RoleRetrievalResult>> retrieval = new AtomicReference<>();
+            final CompositeRolesStore store = setupRolesStoreForRequestedNames(
+                SECURITY_ENABLED_SETTINGS,
+                threadContext,
+                (requestedNames, listener) -> assertTrue(retrieval.compareAndSet(null, listener)),
+                listener -> listener.onResponse(List.of()),
+                mock(ApiKeyService.class),
+                threadPool
+            );
+            final int subscribers = between(3, 6);
+            final CountDownLatch othersDone = new CountDownLatch(subscribers - 1);
+            final CountDownLatch allDone = new CountDownLatch(subscribers);
+            final Set<String> completionThreads = ConcurrentCollections.newConcurrentSet();
+            final AtomicBoolean sawCompletingThreadsHeader = new AtomicBoolean();
+            for (int i = 0; i < subscribers; i++) {
+                final boolean slow = i == 0;
+                getRoleForRoleNames(store, Set.of("shared-role"), ActionListener.wrap(role -> {
+                    completionThreads.add(Thread.currentThread().getName());
+                    if (threadContext.getResponseHeaders().containsKey("Warning")) {
+                        sawCompletingThreadsHeader.set(true);
+                    }
+                    if (slow) {
+                        // Stands in for a slow continuation, which must not hold up the other subscribers.
+                        safeAwait(othersDone);
+                    } else {
+                        othersDone.countDown();
+                    }
+                    allDone.countDown();
+                }, e -> fail(e)));
+            }
+
+            threadContext.addResponseHeader("Warning", "added on the completing thread");
+            retrieval.get().onResponse(RoleRetrievalResult.success(Set.of(roleDescriptorForVersion(0))));
+            safeAwait(allDone);
+
+            assertThat(completionThreads, not(hasItem(Thread.currentThread().getName())));
+            assertFalse("subscribers must not inherit response headers of the completing thread", sawCompletingThreadsHeader.get());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    /** Only subscribers that have to wait are forked; a role that is already cached is answered on the calling thread. */
+    public void testCachedRoleIsAnsweredInlineOnTheCallingThread() {
+        final ThreadPool threadPool = new TestThreadPool(getTestName());
+        try {
+            final CompositeRolesStore store = setupRolesStoreForRequestedNames(
+                SECURITY_ENABLED_SETTINGS,
+                threadPool.getThreadContext(),
+                (requestedNames, listener) -> listener.onResponse(RoleRetrievalResult.success(Set.of(roleDescriptorForVersion(0)))),
+                listener -> listener.onResponse(List.of()),
+                mock(ApiKeyService.class),
+                threadPool
+            );
+            // The first lookup resolves and caches the role; its own subscriber is completed on the executor.
+            getRoleForRoleNames(store, "shared-role");
+
+            final AtomicReference<String> answeredOn = new AtomicReference<>();
+            getRoleForRoleNames(
+                store,
+                Set.of("shared-role"),
+                ActionListener.wrap(role -> answeredOn.set(Thread.currentThread().getName()), e -> fail(e))
+            );
+            assertEquals(
+                "a cached role must be answered on the calling thread, before getRole returns",
+                Thread.currentThread().getName(),
+                answeredOn.get()
+            );
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    /**
+     * A lookup that read the role source before a role was created must not cache that role as missing once the creation has
+     * invalidated it, even if the lookup only finishes afterwards.
+     */
+    public void testMissingRoleFromLookupOverlappingInvalidationIsNotCached() {
+        final AtomicBoolean lateRoleExists = new AtomicBoolean();
+        final List<Runnable> pendingResponses = new ArrayList<>();
+        final CompositeRolesStore store = setupRolesStoreForRequestedNames(
+            SECURITY_ENABLED_SETTINGS,
+            new ThreadContext(SECURITY_ENABLED_SETTINGS),
+            (requestedNames, listener) -> {
+                // The answer is fixed when the source is read, but delivered later, like a search response.
+                final Set<RoleDescriptor> found = new HashSet<>();
+                if (requestedNames.contains("shared-role")) {
+                    found.add(roleDescriptorForVersion(0));
+                }
+                if (requestedNames.contains("late-role") && lateRoleExists.get()) {
+                    found.add(lateRoleDescriptor());
+                }
+                pendingResponses.add(() -> listener.onResponse(RoleRetrievalResult.success(found)));
+            },
+            listener -> listener.onResponse(List.of()),
+            mock(ApiKeyService.class)
+        );
+
+        final PlainActionFuture<Role> overlapping = startRoleLookup(store, Set.of("shared-role", "late-role"));
+        assertThat(pendingResponses, hasSize(1));
+        // The role is created and invalidated while the first lookup is still waiting for the source.
+        lateRoleExists.set(true);
+        store.invalidate("late-role");
+        pendingResponses.remove(0).run();
+        assertFalse("the overlapping lookup read the source before the role existed", hasLateRole(overlapping.actionGet()));
+
+        final PlainActionFuture<Role> afterInvalidation = startRoleLookup(store, Set.of("shared-role", "late-role"));
+        assertThat("a stale missing-role entry would have filtered late-role out of the request", pendingResponses, hasSize(1));
+        pendingResponses.remove(0).run();
+        assertTrue(hasLateRole(afterInvalidation.actionGet()));
+    }
+
+    /**
+     * Lookups racing with invalidations must all complete exactly once and must never return, or leave cached, a role older than the
+     * last invalidation that completed before the lookup started. The role source stands in for the security index: the invalidating
+     * thread updates it before invalidating, as a real role change does. One of the two requested roles only exists from some version
+     * on, so a stale negative-lookup entry would show up as a missing privilege.
+     */
+    public void testConcurrentLookupsAndInvalidationsNeverReturnStaleRoles() {
+        final int invalidations = between(20, 50);
+        final int lateRoleFromVersion = between(1, invalidations - 1);
+        final AtomicInteger sourceVersion = new AtomicInteger();
+        final AtomicInteger lastCompletedInvalidation = new AtomicInteger();
+        final CompositeRolesStore store = setupRolesStoreForRequestedNames(
+            SECURITY_ENABLED_SETTINGS,
+            new ThreadContext(SECURITY_ENABLED_SETTINGS),
+            (requestedNames, listener) -> {
+                final int version = sourceVersion.get();
+                final Set<RoleDescriptor> found = new HashSet<>();
+                if (requestedNames.contains("shared-role")) {
+                    found.add(roleDescriptorForVersion(version));
+                }
+                if (requestedNames.contains("late-role") && version >= lateRoleFromVersion) {
+                    found.add(lateRoleDescriptor());
+                }
+                // A real search answers asynchronously, which leaves room for invalidations between reading the source and caching.
+                LockSupport.parkNanos(between(0, 100_000));
+                listener.onResponse(RoleRetrievalResult.success(found));
+            },
+            listener -> listener.onResponse(List.of()),
+            mock(ApiKeyService.class)
+        );
+
+        final int lookupThreads = between(2, 4);
+        final AtomicBoolean stop = new AtomicBoolean();
+        final AtomicLong lookupsCompleted = new AtomicLong();
+        startInParallel(lookupThreads + 1, threadIndex -> {
+            if (threadIndex == 0) {
+                try {
+                    for (int version = 1; version <= invalidations; version++) {
+                        final long lookupsBefore = lookupsCompleted.get();
+                        sourceVersion.set(version);
+                        if (randomBoolean()) {
+                            store.invalidateAll();
+                        } else {
+                            // Invalidate the roles that changed in this version, as the role store does on a write.
+                            store.invalidate("shared-role");
+                            if (version == lateRoleFromVersion) {
+                                store.invalidate("late-role");
+                            }
+                        }
+                        lastCompletedInvalidation.set(version);
+                        // Keep lookups running between invalidations, so the two sides overlap throughout.
+                        assertTrue(waitUntil(() -> stop.get() || lookupsCompleted.get() >= lookupsBefore + lookupThreads));
+                    }
+                } finally {
+                    stop.set(true);
+                }
+            } else {
+                try {
+                    while (stop.get() == false) {
+                        final int minimumVersion = lastCompletedInvalidation.get();
+                        final PlainActionFuture<Role> future = new PlainActionFuture<>();
+                        getRoleForRoleNames(store, Set.of("shared-role", "late-role"), ActionListener.assertOnce(future));
+                        final Role role = safeGet(future);
+                        assertThat(
+                            "lookup started after invalidation [" + minimumVersion + "]",
+                            versionOf(role),
+                            greaterThanOrEqualTo(minimumVersion)
+                        );
+                        if (minimumVersion >= lateRoleFromVersion) {
+                            assertTrue("late role must be visible after invalidation [" + minimumVersion + "]", hasLateRole(role));
+                        }
+                        lookupsCompleted.incrementAndGet();
+                    }
+                } catch (Throwable t) {
+                    stop.set(true);
+                    throw t;
+                }
+            }
+        });
+
+        assertThat(lookupsCompleted.get(), greaterThanOrEqualTo((long) invalidations));
+        final Role finalRole = getRoleForRoleNames(store, "shared-role", "late-role");
+        assertEquals("the cache must reflect the source as of the last invalidation", invalidations, versionOf(finalRole));
+        assertTrue(hasLateRole(finalRole));
+    }
+
+    private static RoleDescriptor roleDescriptorForVersion(int version) {
+        return new RoleDescriptor(
+            "shared-role",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("index-v" + version).privileges("read").build() },
+            null
+        );
+    }
+
+    private static RoleDescriptor lateRoleDescriptor() {
+        return new RoleDescriptor(
+            "late-role",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("late-index").privileges("read").build() },
+            null
+        );
+    }
+
+    private static int versionOf(Role role) {
+        for (IndicesPermission.Group group : role.indices().groups()) {
+            if (group.indices()[0].startsWith("index-v")) {
+                return Integer.parseInt(group.indices()[0].substring("index-v".length()));
+            }
+        }
+        throw new AssertionError("role has no versioned index group");
+    }
+
+    private static boolean hasLateRole(Role role) {
+        return Arrays.stream(role.indices().groups()).anyMatch(group -> Arrays.asList(group.indices()).contains("late-index"));
+    }
+
+    /** Failure callbacks can retry before the remaining subscribers are notified. */
+    public void testFailedSharedRoleLookupCanBeRetried() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+        final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+        final PlainActionFuture<Role> first = new PlainActionFuture<>();
+        final PlainActionFuture<Role> second = new PlainActionFuture<>();
+        final PlainActionFuture<Role> retry = new PlainActionFuture<>();
+        getRoleForRoleNames(store, Set.of("shared-role"), first.delegateResponse((listener, failure) -> {
+            getRoleForRoleNames(store, Set.of("shared-role"), retry);
+            listener.onFailure(failure);
+        }));
+        getRoleForRoleNames(store, Set.of("shared-role"), second);
+        assertThat(retrievals, hasSize(1));
+
+        final IllegalStateException failure = new IllegalStateException("role retrieval failed");
+        retrievals.getFirst().onFailure(failure);
+        assertSame(failure, expectThrows(IllegalStateException.class, first::actionGet));
+        assertSame(failure, expectThrows(IllegalStateException.class, second::actionGet));
+
+        assertThat(retrievals, hasSize(2));
+        retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertSame(retry.actionGet(), getRoleForRoleNames(store, "shared-role"));
+    }
+
+    /** A failure thrown while handling a retrieved result must complete the shared lookup, and not leave its entry hanging callers. */
+    public void testFailureHandlingRetrievedRolesCompletesSharedLookupAndCanBeRetried() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+        // A spy is the only way to make the result handling itself throw, as there is no real input that does.
+        final CompositeRolesStore store = spy(setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges")));
+        final IllegalStateException failure = new IllegalStateException("result handling failed");
+        doThrow(failure).doCallRealMethod().when(store).shouldForkRoleBuilding(anySet());
+
+        final PlainActionFuture<Role> first = new PlainActionFuture<>();
+        final PlainActionFuture<Role> joined = new PlainActionFuture<>();
+        getRoleForRoleNames(store, Set.of("shared-role"), first);
+        getRoleForRoleNames(store, Set.of("shared-role"), joined);
+        assertThat(retrievals, hasSize(1));
+
+        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertSame(failure, expectThrows(IllegalStateException.class, first::actionGet));
+        assertSame(failure, expectThrows(IllegalStateException.class, joined::actionGet));
+
+        final PlainActionFuture<Role> retry = new PlainActionFuture<>();
+        getRoleForRoleNames(store, Set.of("shared-role"), retry);
+        assertThat(retrievals, hasSize(2));
+        retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertNotNull(retry.actionGet());
+    }
+
+    /** A lookup that never completes stops being joined after the timeout, but those already waiting on it are not completed. */
+    public void testStuckLookupIsNotJoinedAfterTimeout() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new CopyOnWriteArrayList<>();
+        final CompositeRolesStore store = setupRolesStoreForRequestedNames(
+            Settings.EMPTY,
+            new ThreadContext(Settings.EMPTY),
+            (requestedNames, listener) -> retrievals.add(listener),
+            listener -> fail("unexpected application privileges"),
+            mock(ApiKeyService.class),
+            threadPoolWithInlineGenericExecutor(),
+            TimeValue.timeValueMillis(50)
+        );
+        final PlainActionFuture<Role> stuck = startRoleLookup(store, Set.of("shared-role"));
+        assertThat(retrievals, hasSize(1));
+
+        // Expiry is lazy, so keep asking until a request no longer joins the stuck lookup.
+        final AtomicReference<PlainActionFuture<Role>> fresh = new AtomicReference<>();
+        assertTrue(waitUntil(() -> {
+            final PlainActionFuture<Role> attempt = startRoleLookup(store, Set.of("shared-role"));
+            if (retrievals.size() == 2) {
+                fresh.set(attempt);
+                return true;
+            }
+            return false;
+        }));
+        assertFalse(stuck.isDone());
+
+        retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertNotNull(fresh.get().actionGet());
+
+        // The stuck lookup still completes its own subscribers if the provider eventually answers.
+        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertNotNull(stuck.actionGet());
+    }
+
+    /** Synchronous failures clear the shared entry so later requests can retry. */
+    public void testSynchronousRoleLookupFailureCanBeRetried() {
+        final AtomicInteger retrievals = new AtomicInteger();
+        final IllegalStateException failure = new IllegalStateException("synchronous retrieval failure");
+        final CompositeRolesStore store = setupRolesStore(listener -> {
+            if (retrievals.getAndIncrement() == 0) {
+                throw failure;
+            }
+            listener.onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        }, listener -> fail("unexpected application privileges"));
+        assertSame(failure, expectThrows(IllegalStateException.class, () -> getRoleForRoleNames(store, "shared-role")));
+        final Role role = getRoleForRoleNames(store, "shared-role");
+        assertSame(role, getRoleForRoleNames(store, "shared-role"));
+        assertEquals(2, retrievals.get());
+    }
+
+    /** Partial retrieval results are returned without populating either cache. */
+    public void testPartialSharedRoleLookupIsNotCached() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+        final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+        final PlainActionFuture<Role> first = startRoleLookup(store, Set.of("shared-role"));
+        final PlainActionFuture<Role> second = startRoleLookup(store, Set.of("shared-role"));
+        assertThat(retrievals, hasSize(1));
+        retrievals.getFirst().onResponse(RoleRetrievalResult.failure(new IllegalStateException("provider unavailable")));
+        assertSame(Role.EMPTY, first.actionGet());
+        assertSame(Role.EMPTY, second.actionGet());
+        assertFalse(store.isValueInNegativeLookupCache("shared-role", ProjectId.DEFAULT));
+
+        final PlainActionFuture<Role> retry = startRoleLookup(store, Set.of("shared-role"));
+        assertThat(retrievals, hasSize(2));
+        retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertSame(retry.actionGet(), getRoleForRoleNames(store, "shared-role"));
+    }
+
+    /** Invalidated lookups cannot remove newer entries or restore stale negative markers. */
+    public void testInvalidationDetachesPendingRoleLookups() {
+        for (Consumer<CompositeRolesStore> invalidate : List.<Consumer<CompositeRolesStore>>of(
+            store -> store.invalidate("shared-role"),
+            store -> store.invalidate("missing-role"),
+            CompositeRolesStore::invalidateProject,
+            store -> store.removeProject(ProjectId.DEFAULT),
+            store -> store.invalidateClusterScopedRoles(Set.of("shared-role")),
+            CompositeRolesStore::invalidateAll
+        )) {
+            final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+            final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+            final Set<String> names = Set.of("shared-role", "missing-role");
+            final PlainActionFuture<Role> old = startRoleLookup(store, names);
+            invalidate.accept(store);
+            final PlainActionFuture<Role> fresh = startRoleLookup(store, names);
+            assertThat(retrievals, hasSize(2));
+
+            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            assertThat(old.actionGet().names(), arrayContaining("shared-role"));
+            assertFalse(fresh.isDone());
+            assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+            final PlainActionFuture<Role> joined = startRoleLookup(store, names);
+            assertThat(retrievals, hasSize(2));
+            retrievals.get(1)
+                .onResponse(
+                    RoleRetrievalResult.success(
+                        Set.of(SHARED_ROLE, new RoleDescriptor("missing-role", new String[] { "monitor" }, null, null))
+                    )
+                );
+            assertSame(fresh.actionGet(), joined.actionGet());
+            assertSame(fresh.actionGet(), getRoleForRoleNames(store, names.toArray(String[]::new)));
+            assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+        }
+    }
+
+    /** Pending lookups live outside the bounded role cache, so a full cache never evicts one or causes a duplicate lookup. */
+    public void testPendingRoleLookupsAreNotEvictedByCacheCapacity() {
+        final Settings settings = Settings.builder()
+            .put(SECURITY_ENABLED_SETTINGS)
+            .put("xpack.security.authz.store.roles.cache.max_size", 1)
+            .build();
+        final ThreadContext threadContext = new ThreadContext(settings);
+        try (ThreadContext.StoredContext ignoredContext = threadContext.stashContext()) {
+            final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+            final CompositeRolesStore store = setupRolesStore(
+                settings,
+                threadContext,
+                retrievals::add,
+                listener -> fail("unexpected application privileges")
+            );
+            final PlainActionFuture<Role> first = startRoleLookup(store, Set.of("shared-role"));
+            final PlainActionFuture<Role> other = startRoleLookup(store, Set.of("other-role"));
+            final PlainActionFuture<Role> joined = startRoleLookup(store, Set.of("shared-role"));
+            assertThat(retrievals, hasSize(2));
+
+            retrievals.get(1)
+                .onResponse(RoleRetrievalResult.success(Set.of(new RoleDescriptor("other-role", new String[] { "monitor" }, null, null))));
+            assertThat(other.actionGet().names(), arrayContaining("other-role"));
+            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            assertSame(first.actionGet(), joined.actionGet());
+            assertThat(retrievals, hasSize(2));
+        }
+    }
+
+    /** A lookup is only shared by callers that saw the same invalidations, and one started before an invalidation does not write caches. */
+    public void testInvalidationStartsFreshLookupAndSuppressesStaleCacheWrites() {
+        for (Consumer<CompositeRolesStore> invalidate : List.<Consumer<CompositeRolesStore>>of(
+            store -> store.invalidate("another-role"),
+            store -> store.invalidateClusterScopedRoles(Set.of("another-role")),
+            store -> store.removeProject(randomUniqueProjectId())
+        )) {
+            final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+            final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+            final Set<String> names = Set.of("shared-role", "missing-role");
+            final PlainActionFuture<Role> first = startRoleLookup(store, names);
+            invalidate.accept(store);
+
+            // The caller after the invalidation must not join the lookup that started before it.
+            final PlainActionFuture<Role> second = startRoleLookup(store, names);
+            assertThat(retrievals, hasSize(2));
+
+            retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            final Role firstRole = first.actionGet();
+            assertFalse(second.isDone());
+            assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+            retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+            final Role secondRole = second.actionGet();
+            assertNotSame(firstRole, secondRole);
+            assertTrue(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+            final PlainActionFuture<Role> cached = startRoleLookup(store, names);
+            assertTrue("the lookup that started after the invalidation must be cached", cached.isDone());
+            assertSame(secondRole, cached.actionGet());
+            assertThat(retrievals, hasSize(2));
+        }
+    }
+
+    /**
+     * Only the request that starts a lookup logs role deprecations, with its own attribution; requests that join the lookup or hit
+     * the cache do not, and the thread completing the lookup neither contributes nor receives headers.
+     */
+    public void testOnlyRequestStartingLookupLogsRoleDeprecations() {
+        final String warning = "The role [deprecated-role] is deprecated and will be removed in a future version of Elasticsearch."
+            + " Use another role instead.";
+        final AtomicReference<RoleDescriptor> descriptor = new AtomicReference<>(
+            new RoleDescriptor(
+                "deprecated-role",
+                new String[] { "monitor" },
+                null,
+                null,
+                null,
+                null,
+                MetadataUtils.getDeprecatedReservedMetadata("Use another role instead."),
+                null
+            )
+        );
+        final ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
+        final AtomicInteger retrievals = new AtomicInteger();
+        final AtomicReference<ActionListener<RoleRetrievalResult>> retrieval = new AtomicReference<>();
+        final CompositeRolesStore store = setupRolesStore(SECURITY_ENABLED_SETTINGS, threadContext, listener -> {
+            retrievals.incrementAndGet();
+            assertTrue(retrieval.compareAndSet(null, listener));
+        }, listener -> fail("unexpected application privileges"));
+        final List<String> loggedFor = new ArrayList<>();
+        HeaderWarning.setThreadContext(threadContext);
+        try (var mockLog = MockLog.capture("org.elasticsearch.deprecation.xpack.security.authz.store.RoleDescriptorStore")) {
+            mockLog.addExpectation(new MockLog.LoggingExpectation() {
+                @Override
+                public void match(LogEvent event) {
+                    if (event.getMessage() instanceof ESLogMessage message
+                        && "deprecated_role-deprecated-role".equals(message.get(DeprecatedMessage.KEY_FIELD_NAME))) {
+                        loggedFor.add(
+                            message.get(DeprecatedMessage.X_OPAQUE_ID_FIELD_NAME)
+                                + "/"
+                                + message.get(DeprecatedMessage.ELASTIC_ORIGIN_FIELD_NAME)
+                        );
+                    }
+                }
+
+                @Override
+                public void assertMatched() {
+                    assertEquals(List.of("first/first-client"), loggedFor);
+                }
+            });
+            final PlainActionFuture<Role> first = getRoleExpectingWarnings(
+                store,
+                threadContext,
+                "first",
+                List.of(HeaderWarning.formatWarning(warning))
+            );
+            final PlainActionFuture<Role> joined = getRoleExpectingWarnings(store, threadContext, "joined", List.of());
+            assertFalse(first.isDone());
+            assertFalse(joined.isDone());
+            try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                threadContext.putHeader(Task.X_OPAQUE_ID_HTTP_HEADER, "completion");
+                threadContext.addResponseHeader("Warning", "unrelated completion warning");
+                retrieval.getAndSet(null).onResponse(RoleRetrievalResult.success(Set.of(descriptor.get())));
+                assertEquals(Map.of("Warning", List.of("unrelated completion warning")), threadContext.getResponseHeaders());
+            }
+            final Role role = first.actionGet();
+            assertSame(role, joined.actionGet());
+            assertSame(role, getRoleExpectingWarnings(store, threadContext, "cached", List.of()).actionGet());
+            assertEquals(1, retrievals.get());
+            assertEquals(List.of("first/first-client"), loggedFor);
+
+            // Invalidation starts a new lookup; a role that is no longer deprecated must not generate a warning.
+            descriptor.set(new RoleDescriptor("deprecated-role", new String[] { "all" }, null, null));
+            store.invalidate("deprecated-role");
+            final PlainActionFuture<Role> updated = getRoleExpectingWarnings(store, threadContext, "updated", List.of());
+            retrieval.getAndSet(null).onResponse(RoleRetrievalResult.success(Set.of(descriptor.get())));
+            assertNotSame(role, updated.actionGet());
+            assertEquals(2, retrievals.get());
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            HeaderWarning.removeThreadContext(threadContext);
+        }
+        assertWarnings(warning);
+    }
+
+    /** Requests the deprecated role from a fresh, attributed context and asserts the Warning headers the caller receives. */
+    private PlainActionFuture<Role> getRoleExpectingWarnings(
+        CompositeRolesStore store,
+        ThreadContext threadContext,
+        String request,
+        List<String> expectedWarnings
+    ) {
+        final PlainActionFuture<Role> future = new PlainActionFuture<>();
+        try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+            threadContext.putHeader(Task.X_OPAQUE_ID_HTTP_HEADER, request);
+            threadContext.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, request + "-client");
+            getRoleForRoleNames(store, Set.of("deprecated-role"), ActionListener.runBefore(future, () -> {
+                assertEquals(expectedWarnings, threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            }));
+        }
+        return future;
+    }
+
+    /** Deprecations also reach callers when role building fails or descriptors are retrieved directly. */
+    public void testDeprecatedRoleWarningsOnBuildFailureAndDescriptorRetrieval() {
+        final String warning = "The role [deprecated-role] is deprecated and will be removed in a future version of Elasticsearch."
+            + " Use another role instead.";
+        final RoleDescriptor descriptor = new RoleDescriptor(
+            "deprecated-role",
+            null,
+            null,
+            roleWithApplicationPrivilege("deprecated-role", "app", "read").getApplicationPrivileges(),
+            null,
+            null,
+            MetadataUtils.getDeprecatedReservedMetadata("Use another role instead."),
+            null
+        );
+        final ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
+        final IllegalStateException failure = new IllegalStateException("application privileges unavailable");
+        final CompositeRolesStore store = setupRolesStore(
+            SECURITY_ENABLED_SETTINGS,
+            threadContext,
+            listener -> listener.onResponse(RoleRetrievalResult.success(Set.of(descriptor))),
+            listener -> listener.onFailure(failure)
+        );
+        HeaderWarning.setThreadContext(threadContext);
+        try {
+            final PlainActionFuture<Role> future = new PlainActionFuture<>();
+            getRoleForRoleNames(store, Set.of("deprecated-role"), ActionListener.runBefore(future, () -> {
+                assertEquals(Map.of("Warning", List.of(HeaderWarning.formatWarning(warning))), threadContext.getResponseHeaders());
+            }));
+            assertSame(failure, expectThrows(IllegalStateException.class, future::actionGet));
+
+            final PlainActionFuture<Set<RoleDescriptor>> descriptors = new PlainActionFuture<>();
+            store.getRoleDescriptors(
+                buildSubjectWithRoles(new String[] { "deprecated-role" }),
+                descriptors.delegateFailureAndWrap((listener, roleDescriptors) -> {
+                    assertEquals(Map.of("Warning", List.of(HeaderWarning.formatWarning(warning))), threadContext.getResponseHeaders());
+                    listener.onResponse(roleDescriptors);
+                })
+            );
+            assertEquals(Set.of(descriptor), descriptors.actionGet());
+        } finally {
+            HeaderWarning.removeThreadContext(threadContext);
+        }
+        assertWarnings(warning);
+    }
+
+    /**
+     * The shared load runs without caller authentication but keeps the project. Subscribers are completed inline under another
+     * request's context, yet each runs in its own context, and its changes to that context are visible neither to the next
+     * subscriber nor to the completing thread.
+     */
+    public void testSharedRoleLookupPreservesSubscriberContexts() throws IOException {
+        final ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
+        for (boolean failLoad : new boolean[] { false, true }) {
+            try (ThreadContext.StoredContext ignoredContext = threadContext.newEmptyContext()) {
+                final String projectId = randomUniqueProjectId().id();
+                final AtomicReference<ActionListener<RoleRetrievalResult>> retrieval = new AtomicReference<>();
+                final CompositeRolesStore store = setupRolesStore(SECURITY_ENABLED_SETTINGS, threadContext, listener -> {
+                    assertNull(threadContext.getHeader("request"));
+                    assertNull(threadContext.getTransient("request-transient"));
+                    assertNull(threadContext.getHeader(AuthenticationField.AUTHENTICATION_KEY));
+                    assertNull(threadContext.getTransient(AuthenticationField.AUTHENTICATION_KEY));
+                    assertEquals(projectId, threadContext.getHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER));
+                    assertEquals(Map.of(), threadContext.getResponseHeaders());
+                    assertTrue(retrieval.compareAndSet(null, listener));
+                }, listener -> fail("unexpected application privileges"));
+                final List<PlainActionFuture<Role>> futures = new ArrayList<>();
+                for (String request : List.of("first", "second")) {
+                    final PlainActionFuture<Role> future = new PlainActionFuture<>();
+                    futures.add(future);
+                    final Authentication authentication = AuthenticationTestHelper.builder().build();
+                    try (ThreadContext.StoredContext ignored = threadContext.newEmptyContext()) {
+                        authentication.writeToContext(threadContext);
+                        threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, projectId);
+                        threadContext.putHeader("request", request);
+                        threadContext.putTransient("request-transient", request);
+                        threadContext.addResponseHeader("request-response", request);
+                        getRoleForRoleNames(store, Set.of("shared-role"), ActionListener.runBefore(future, () -> {
+                            assertEquals(request, threadContext.getHeader("request"));
+                            assertEquals(request, threadContext.getTransient("request-transient"));
+                            assertSame(authentication, threadContext.getTransient(AuthenticationField.AUTHENTICATION_KEY));
+                            assertEquals(projectId, threadContext.getHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER));
+                            assertEquals(Map.of("request-response", List.of(request)), threadContext.getResponseHeaders());
+                            assertNull("another subscriber's mutation leaked", threadContext.getTransient("leaked-transient"));
+                            // Deliberately mutate without restoring; the next subscriber and the completer must not observe this.
+                            threadContext.putHeader("leaked", request);
+                            threadContext.putTransient("leaked-transient", request);
+                            threadContext.addResponseHeader("leaked-response", request);
+                        }));
+                        assertEquals(request, threadContext.getHeader("request"));
+                        assertSame(authentication, threadContext.getTransient(AuthenticationField.AUTHENTICATION_KEY));
+                        assertEquals(Map.of("request-response", List.of(request)), threadContext.getResponseHeaders());
+                    }
+                }
+                final Authentication completingAuthentication = AuthenticationTestHelper.builder().build();
+                completingAuthentication.writeToContext(threadContext);
+                threadContext.putHeader("request", "completion");
+                threadContext.addResponseHeader("completion-response", "completion");
+                final IllegalStateException failure = new IllegalStateException("role retrieval failed");
+                // Complete under another request's context without restoring the provider's context.
+                if (failLoad) {
+                    retrieval.get().onFailure(failure);
+                    futures.forEach(future -> assertSame(failure, expectThrows(IllegalStateException.class, future::actionGet)));
+                } else {
+                    retrieval.get().onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+                    final Role role = futures.getFirst().actionGet();
+                    futures.forEach(future -> assertSame(role, future.actionGet()));
+                    final PlainActionFuture<Role> cached = new PlainActionFuture<>();
+                    getRoleForRoleNames(store, Set.of("shared-role"), cached.delegateFailureAndWrap((listener, cachedRole) -> {
+                        assertEquals("completion", threadContext.getHeader("request"));
+                        assertSame(completingAuthentication, threadContext.getTransient(AuthenticationField.AUTHENTICATION_KEY));
+                        assertEquals(Map.of("completion-response", List.of("completion")), threadContext.getResponseHeaders());
+                        listener.onResponse(cachedRole);
+                    }));
+                    assertSame(role, cached.actionGet());
+                }
+                assertEquals("completion", threadContext.getHeader("request"));
+                assertSame(completingAuthentication, threadContext.getTransient(AuthenticationField.AUTHENTICATION_KEY));
+                assertEquals(Map.of("completion-response", List.of("completion")), threadContext.getResponseHeaders());
+                assertNull(threadContext.getHeader("leaked"));
+                assertNull(threadContext.getTransient("leaked-transient"));
+            }
+        }
     }
 
     public void testNegativeLookupsAreCached() {
@@ -737,8 +1556,67 @@ public class CompositeRolesStoreTests extends ESTestCase {
         verifyNoMoreInteractions(fileRolesStore, reservedRolesStore, nativeRolesStore);
     }
 
+    /** Negative caching works independently of role caching. */
+    public void testNegativeLookupsWithDisabledRoleCache() {
+        final Settings settings = Settings.builder()
+            .put(SECURITY_ENABLED_SETTINGS)
+            .put("xpack.security.authz.store.roles.cache.max_size", 0)
+            .build();
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+        final CompositeRolesStore store = setupRolesStore(
+            settings,
+            new ThreadContext(settings),
+            retrievals::add,
+            listener -> fail("unexpected application privileges")
+        );
+        final PlainActionFuture<Role> first = startRoleLookup(store, Set.of("missing-role"));
+        assertThat(retrievals, hasSize(1));
+        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of()));
+        assertSame(Role.EMPTY, first.actionGet());
+        assertFalse(store.cachedRoles().iterator().hasNext());
+        assertTrue(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+        final PlainActionFuture<Role> second = startRoleLookup(store, Set.of("missing-role"));
+        assertTrue(second.isDone());
+        assertSame(Role.EMPTY, second.actionGet());
+        assertThat(retrievals, hasSize(1));
+    }
+
+    /** Creating a role clears its negative marker and every cached combination using its name. */
+    public void testCreatingMissingRoleInvalidatesCachedRoleCombinations() {
+        final List<ActionListener<RoleRetrievalResult>> retrievals = new ArrayList<>();
+        final CompositeRolesStore store = setupRolesStore(retrievals::add, listener -> fail("unexpected application privileges"));
+        final PlainActionFuture<Role> missing = startRoleLookup(store, Set.of("missing-role"));
+        retrievals.getFirst().onResponse(RoleRetrievalResult.success(Set.of()));
+        assertSame(Role.EMPTY, missing.actionGet());
+        assertTrue(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+
+        final Set<String> names = Set.of("shared-role", "missing-role");
+        final PlainActionFuture<Role> combination = startRoleLookup(store, names);
+        assertThat(retrievals, hasSize(2));
+        retrievals.get(1).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE)));
+        assertThat(combination.actionGet().names(), arrayContaining("shared-role"));
+
+        store.invalidate("missing-role");
+        assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+        assertFalse(store.cachedRoles().iterator().hasNext());
+
+        final RoleDescriptor createdDescriptor = new RoleDescriptor("missing-role", new String[] { "all" }, null, null);
+        final PlainActionFuture<Role> created = startRoleLookup(store, Set.of("missing-role"));
+        assertThat(retrievals, hasSize(3));
+        retrievals.get(2).onResponse(RoleRetrievalResult.success(Set.of(createdDescriptor)));
+        assertThat(created.actionGet().names(), arrayContaining("missing-role"));
+
+        final PlainActionFuture<Role> refreshedCombination = startRoleLookup(store, names);
+        assertThat(retrievals, hasSize(4));
+        retrievals.get(3).onResponse(RoleRetrievalResult.success(Set.of(SHARED_ROLE, createdDescriptor)));
+        assertThat(refreshedCombination.actionGet().names(), arrayContainingInAnyOrder("shared-role", "missing-role"));
+        assertSame(refreshedCombination.actionGet(), getRoleForRoleNames(store, names.toArray(String[]::new)));
+        assertFalse(store.isValueInNegativeLookupCache("missing-role", ProjectId.DEFAULT));
+    }
+
     public void testShouldForkRoleBuilding() {
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         final CompositeRolesStore compositeRolesStore = new CompositeRolesStore(
             SECURITY_ENABLED_SETTINGS,
             clusterService,
@@ -818,7 +1696,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final DocumentSubsetBitsetCache documentSubsetBitsetCache = buildBitsetCache();
         final CompositeRolesStore compositeRolesStore = new CompositeRolesStore(
             SECURITY_ENABLED_SETTINGS,
-            mock(ClusterService.class),
+            mockClusterService(),
             roleProviders,
             mock(NativePrivilegeStore.class),
             new ThreadContext(SECURITY_ENABLED_SETTINGS),
@@ -1583,7 +2461,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final ProjectResolver projectResolver = TestProjectResolvers.singleProject(randomProjectIdOrDefault());
         return new CompositeRolesStore(
             settings,
-            mock(ClusterService.class),
+            mockClusterService(),
             buildRolesProvider(null, null, null, null, licenseState),
             privilegeStore,
             new ThreadContext(settings),
@@ -2947,7 +3825,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
     }
 
     public void testCacheCleanupOnProjectDeletion() throws Exception {
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
 
         final AtomicReference<ClusterStateListener> listener = new AtomicReference<>();
         doAnswer(inv -> {
@@ -3398,7 +4276,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         }).when(nativeRolesStore).getRoleDescriptors(isASet(), anyActionListener());
         final ReservedRolesStore reservedRolesStore = spy(new ReservedRolesStore());
         ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(SECURITY_ENABLED_SETTINGS, Set.of(ApiKeyService.DELETE_RETENTION_PERIOD, ApiKeyService.DELETE_INTERVAL))
         );
@@ -3480,7 +4358,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final ReservedRolesStore reservedRolesStore = spy(new ReservedRolesStore());
         ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
 
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(SECURITY_ENABLED_SETTINGS, Set.of(ApiKeyService.DELETE_RETENTION_PERIOD, ApiKeyService.DELETE_INTERVAL))
         );
@@ -3540,25 +4418,25 @@ public class CompositeRolesStoreTests extends ESTestCase {
         assertThat(effectiveRoleDescriptors.get(), is(nullValue()));
         if (version == TransportVersion.current()) {
             verify(apiKeyService).parseRoleDescriptorsBytes(
-                apiKeyId,
-                (BytesReference) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_ROLE_DESCRIPTORS_KEY),
-                RoleReference.ApiKeyRoleType.ASSIGNED
+                eq(apiKeyId),
+                eq((BytesReference) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_ROLE_DESCRIPTORS_KEY)),
+                eq(RoleReference.ApiKeyRoleType.ASSIGNED)
             );
             verify(apiKeyService).parseRoleDescriptorsBytes(
-                apiKeyId,
-                (BytesReference) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_LIMITED_ROLE_DESCRIPTORS_KEY),
-                RoleReference.ApiKeyRoleType.LIMITED_BY
+                eq(apiKeyId),
+                eq((BytesReference) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_LIMITED_ROLE_DESCRIPTORS_KEY)),
+                eq(RoleReference.ApiKeyRoleType.LIMITED_BY)
             );
         } else {
             verify(apiKeyService).parseRoleDescriptors(
-                apiKeyId,
-                (Map<String, Object>) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_ROLE_DESCRIPTORS_KEY),
-                RoleReference.ApiKeyRoleType.ASSIGNED
+                eq(apiKeyId),
+                eq((Map<String, Object>) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_ROLE_DESCRIPTORS_KEY)),
+                eq(RoleReference.ApiKeyRoleType.ASSIGNED)
             );
             verify(apiKeyService).parseRoleDescriptors(
-                apiKeyId,
-                (Map<String, Object>) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_LIMITED_ROLE_DESCRIPTORS_KEY),
-                RoleReference.ApiKeyRoleType.LIMITED_BY
+                eq(apiKeyId),
+                eq((Map<String, Object>) authentication.getAuthenticatingSubject().getMetadata().get(API_KEY_LIMITED_ROLE_DESCRIPTORS_KEY)),
+                eq(RoleReference.ApiKeyRoleType.LIMITED_BY)
             );
         }
         assertThat(role.names().length, is(1));
@@ -3579,7 +4457,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         }).when(nativeRolesStore).getRoleDescriptors(isASet(), anyActionListener());
         final ReservedRolesStore reservedRolesStore = spy(new ReservedRolesStore());
         ThreadContext threadContext = new ThreadContext(SECURITY_ENABLED_SETTINGS);
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(SECURITY_ENABLED_SETTINGS, Set.of(ApiKeyService.DELETE_RETENTION_PERIOD, ApiKeyService.DELETE_INTERVAL))
         );
@@ -3838,12 +4716,16 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final PlainActionFuture<Role> future1 = new PlainActionFuture<>();
         compositeRolesStore.getRole(authentication1.getAuthenticatingSubject(), future1);
         future1.actionGet();
-        verify(apiKeyService).parseRoleDescriptorsBytes(apiKeyId, limitedByRoleDescriptorBytes, RoleReference.ApiKeyRoleType.LIMITED_BY);
+        verify(apiKeyService).parseRoleDescriptorsBytes(
+            eq(apiKeyId),
+            eq(limitedByRoleDescriptorBytes),
+            eq(RoleReference.ApiKeyRoleType.LIMITED_BY)
+        );
     }
 
     public void testGetRoleForWorkflowWithRestriction() {
         final Settings settings = Settings.EMPTY;
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(settings, Set.of(ApiKeyService.DELETE_RETENTION_PERIOD, ApiKeyService.DELETE_INTERVAL))
         );
@@ -3870,7 +4752,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final XPackLicenseState licenseState = new XPackLicenseState(() -> 0);
         final CompositeRolesStore compositeRolesStore = new CompositeRolesStore(
             settings,
-            mock(ClusterService.class),
+            mockClusterService(),
             buildRolesProvider(null, null, null, null, licenseState),
             privilegeStore,
             threadContext,
@@ -3961,7 +4843,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
 
     public void testGetRoleForWorkflowWithoutRestriction() {
         final Settings settings = Settings.EMPTY;
-        final ClusterService clusterService = mock(ClusterService.class);
+        final ClusterService clusterService = mockClusterService();
         when(clusterService.getClusterSettings()).thenReturn(
             new ClusterSettings(settings, Set.of(ApiKeyService.DELETE_RETENTION_PERIOD, ApiKeyService.DELETE_INTERVAL))
         );
@@ -3988,7 +4870,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         final XPackLicenseState licenseState = new XPackLicenseState(() -> 0);
         final CompositeRolesStore compositeRolesStore = new CompositeRolesStore(
             settings,
-            mock(ClusterService.class),
+            mockClusterService(),
             buildRolesProvider(null, null, null, null, licenseState),
             privilegeStore,
             threadContext,
@@ -4143,21 +5025,17 @@ public class CompositeRolesStoreTests extends ESTestCase {
         }
         Collections.shuffle(descriptors, random());
 
-        final CompositeRolesStore compositeRolesStore = buildCompositeRolesStore(
-            SECURITY_ENABLED_SETTINGS,
-            null,
-            null,
-            null,
-            null,
-            null,
-            null,
-            mock(ServiceAccountService.class),
-            null,
-            null
+        final Set<RoleDescriptor> expectedDescriptors = new LinkedHashSet<>(descriptors);
+        final CompositeRolesStore compositeRolesStore = setupRolesStore(
+            listener -> listener.onResponse(RoleRetrievalResult.success(expectedDescriptors)),
+            listener -> fail("unexpected application privileges")
         );
-
-        // Use a LHS so that the random-shufle-order of the list is preserved
-        compositeRolesStore.getRoleReferenceResolver().logDeprecatedRoles(new LinkedHashSet<>(descriptors));
+        final PlainActionFuture<Set<RoleDescriptor>> future = new PlainActionFuture<>();
+        compositeRolesStore.getRoleDescriptors(
+            buildSubjectWithRoles(descriptors.stream().map(RoleDescriptor::getName).toArray(String[]::new)),
+            future
+        );
+        assertEquals(expectedDescriptors, future.actionGet());
 
         assertWarnings(
             "The role ["
@@ -4346,8 +5224,12 @@ public class CompositeRolesStoreTests extends ESTestCase {
         compositeRolesStore.getRole(authentication.getEffectiveSubject(), roleFuture);
         roleFuture.actionGet();
         assertThat(effectiveRoleDescriptors.get(), is(nullValue()));
-        verify(apiKeyService).parseRoleDescriptorsBytes("key-id-1", roleBytes, RoleReference.ApiKeyRoleType.ASSIGNED);
-        verify(apiKeyService).parseRoleDescriptorsBytes("key-id-1", limitedByRoleBytes, RoleReference.ApiKeyRoleType.LIMITED_BY);
+        verify(apiKeyService).parseRoleDescriptorsBytes(eq("key-id-1"), eq(roleBytes), eq(RoleReference.ApiKeyRoleType.ASSIGNED));
+        verify(apiKeyService).parseRoleDescriptorsBytes(
+            eq("key-id-1"),
+            eq(limitedByRoleBytes),
+            eq(RoleReference.ApiKeyRoleType.LIMITED_BY)
+        );
 
         // Different API key with the same roles should read from cache
         final Map<String, Object> metadata2 = new HashMap<>();
@@ -4374,7 +5256,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         compositeRolesStore.getRole(authentication.getEffectiveSubject(), roleFuture);
         roleFuture.actionGet();
         assertThat(effectiveRoleDescriptors.get(), is(nullValue()));
-        verify(apiKeyService).parseRoleDescriptorsBytes("key-id-3", anotherRoleBytes, RoleReference.ApiKeyRoleType.ASSIGNED);
+        verify(apiKeyService).parseRoleDescriptorsBytes(eq("key-id-3"), eq(anotherRoleBytes), eq(RoleReference.ApiKeyRoleType.ASSIGNED));
     }
 
     public void testXPackSecurityUserCanAccessAnyIndex() {
@@ -4644,6 +5526,13 @@ public class CompositeRolesStoreTests extends ESTestCase {
         return future.actionGet();
     }
 
+    /** Starts a role lookup without waiting for it, so tests can control when and how it completes. */
+    private PlainActionFuture<Role> startRoleLookup(CompositeRolesStore store, Set<String> roleNames) {
+        final PlainActionFuture<Role> future = new PlainActionFuture<>();
+        getRoleForRoleNames(store, roleNames, future);
+        return future;
+    }
+
     private void getRoleForRoleNames(CompositeRolesStore rolesStore, Collection<String> roleNames, ActionListener<Role> listener) {
         final Subject subject = buildSubjectWithRoles(roleNames.toArray(String[]::new));
         rolesStore.getRole(subject, listener);
@@ -4741,7 +5630,7 @@ public class CompositeRolesStoreTests extends ESTestCase {
         @Nullable ProjectResolver projectResolver
     ) {
         if (clusterService == null) {
-            clusterService = mock(ClusterService.class);
+            clusterService = mockClusterService();
         }
 
         if (licenseState == null) {

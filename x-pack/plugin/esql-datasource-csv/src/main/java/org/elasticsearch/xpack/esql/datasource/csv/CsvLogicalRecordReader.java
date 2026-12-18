@@ -67,8 +67,8 @@ final class CsvLogicalRecordReader {
      * Bulk input buffer, used only in {@link #bulkBuffered} mode. The record state machine pulls
      * characters via {@link #readChar()}; when bulk buffering is on it refills with a single
      * {@link Reader#read(char[], int, int)} per chunk instead of one (synchronized) {@link Reader#read()}
-     * per character, and {@link #pending} holds the single-character lookahead for doubled-quote and
-     * CR/LF detection.
+     * per character, and lookahead pushback for doubled-quote and CR/LF detection simply steps
+     * {@link #inPos} back by one inside {@link #inBuf}.
      *
      * <p>Bulk buffering reads ahead, so it may only be enabled when this reader owns the stream for the
      * remainder of the read (the direct-to-block path, or the house per-record path). The Jackson path
@@ -77,15 +77,14 @@ final class CsvLogicalRecordReader {
      * per character, with lookahead un-read via {@code mark}/{@code reset} so no byte is swallowed
      * before Jackson resumes.
      */
-    private static final int INPUT_BUFFER_SIZE = 8192;
-    private static final int NO_PENDING = Integer.MIN_VALUE;
+    static final int INPUT_BUFFER_SIZE = 8192;
+    static final int INITIAL_RECORD_BUFFER_SIZE = 256;
     private static final int NO_BRACKETS = -1;
     private boolean bulkBuffered;
     private char[] inBuf;
     private int inPos;
     private int inLimit;
     private boolean eof;
-    private int pending = NO_PENDING;
 
     /**
      * Reusable record buffer for the bulk-mode {@link #nextRecord()}. Each logical record is copied here
@@ -121,6 +120,7 @@ final class CsvLogicalRecordReader {
         if (maxRecordBytes <= 0) {
             throw new IllegalArgumentException("maxRecordBytes must be positive, got: " + maxRecordBytes);
         }
+        assert quoteAware == false || (quoteChar != '\n' && quoteChar != '\r') : "quoteChar must not be a line terminator";
         this.reader = reader;
         this.quoteChar = quoteChar;
         this.delimiter = delimiter;
@@ -354,7 +354,7 @@ final class CsvLogicalRecordReader {
     CsvLogicalRecordReader enableBulkBuffering() {
         bulkBuffered = true;
         inBuf = new char[INPUT_BUFFER_SIZE];
-        recBuf = new char[256];
+        recBuf = new char[INITIAL_RECORD_BUFFER_SIZE];
         return this;
     }
 
@@ -369,7 +369,7 @@ final class CsvLogicalRecordReader {
      *
      * <p>Like {@link #readRecord(boolean)}, the success path commits {@link #bytesRead} and
      * {@link #lastRecordBytes} on every returned record, using the identical per-record {@code recordBytes}
-     * ({@link #addBytes} / UTF-8 inference) as {@code readRecord}. This makes
+     * ({@link #encodedWidth} / {@link #overCapBulk}) as {@code readRecord}. This makes
      * {@code splitStartByte + bytesRead() - lastRecordBytes()} the SAME byte-exact per-record offset axis on
      * the direct-to-block path as on the {@code readRecord}-backed path, so the direct path can harvest
      * canonical-stripe statistics with byte-exact per-record attribution (the emit-time byte-exactness
@@ -382,6 +382,7 @@ final class CsvLogicalRecordReader {
     boolean nextRecord() throws IOException {
         assert bulkBuffered : "nextRecord() requires bulk buffering";
         recLen = 0;
+
         boolean inQuotes = false;
         boolean fieldHasNonWhitespace = false;
         int recordBytes = 0;
@@ -398,7 +399,10 @@ final class CsvLogicalRecordReader {
                 }
                 return recLen != 0;
             }
-            recordBytes = addBytes(recordBytes, ch, inQuotes, NO_BRACKETS, fieldHasNonWhitespace, false);
+            if (inQuotes) {
+                failIfLineBreak(ch);
+            }
+            recordBytes = addBulkBytes(recordBytes, ch, inQuotes, fieldHasNonWhitespace, false);
 
             if (inQuotes) {
                 if (escapeAware && ch == escapeChar) {
@@ -406,7 +410,7 @@ final class CsvLogicalRecordReader {
                     int next = nextBulkChar();
                     if (next != -1) {
                         failIfLineBreak(next);
-                        recordBytes = addBytes(recordBytes, next, true, NO_BRACKETS, fieldHasNonWhitespace, true);
+                        recordBytes = addBulkBytes(recordBytes, next, true, fieldHasNonWhitespace, true);
                         appendRecord((char) next);
                     }
                     continue;
@@ -414,19 +418,18 @@ final class CsvLogicalRecordReader {
                 if (ch == quoteChar) {
                     int next = nextBulkChar();
                     if (next == quoteChar) {
-                        recordBytes = addBytes(recordBytes, next, true, NO_BRACKETS, fieldHasNonWhitespace, true);
+                        recordBytes = addBulkBytes(recordBytes, next, true, fieldHasNonWhitespace, true);
                         appendRecord((char) ch);
                         appendRecord((char) next);
                         continue;
                     }
                     if (next != -1) {
-                        pushBack(next);
+                        inPos--;
                     }
                     inQuotes = false;
                     appendRecord((char) ch);
                     continue;
                 }
-                failIfLineBreak(ch);
                 appendRecord((char) ch);
                 continue;
             }
@@ -436,7 +439,7 @@ final class CsvLogicalRecordReader {
                 int next = nextBulkChar();
                 if (next != -1) {
                     failIfLineBreak(next);
-                    recordBytes = addBytes(recordBytes, next, false, NO_BRACKETS, true, true);
+                    recordBytes = addBulkBytes(recordBytes, next, false, true, true);
                     appendRecord((char) next);
                 }
                 fieldHasNonWhitespace = true;
@@ -450,9 +453,9 @@ final class CsvLogicalRecordReader {
             if (ch == '\r') {
                 int next = nextBulkChar();
                 if (next == '\n') {
-                    recordBytes = addBytes(recordBytes, next);
+                    recordBytes = addBulkBytes(recordBytes, next);
                 } else if (next != -1) {
-                    pushBack(next);
+                    inPos--;
                 }
                 this.lastRecordBytes = recordBytes;
                 this.bytesRead += recordBytes;
@@ -486,30 +489,34 @@ final class CsvLogicalRecordReader {
     }
 
     private void appendRecord(char c) {
-        if (recLen == recBuf.length) {
-            recBuf = Arrays.copyOf(recBuf, recBuf.length * 2);
+        int len = recLen;
+        char[] buf = recBuf;
+        if (len == buf.length) {
+            buf = growRecordBuffer();
         }
-        recBuf[recLen++] = c;
+        buf[len] = c;
+        recLen = len + 1;
+    }
+
+    private char[] growRecordBuffer() {
+        return recBuf = Arrays.copyOf(recBuf, recBuf.length * 2);
     }
 
     /**
      * Bulk-mode next character with the common in-buffer load as the first, inlinable branch. The
-     * pushed-back lookahead and the (rare) chunk refill are handled out of line so the hot per-character
-     * path is just a pending check and an array load. Used only by {@link #nextRecord()}.
+     * (rare) chunk refill is handled out of line so the hot per-character path is just a bounds check
+     * and an array load. Used by {@link #nextRecord()} and {@link #readChar()} in bulk mode.
      */
     private int nextBulkChar() throws IOException {
-        if (pending == NO_PENDING && inPos < inLimit) {
-            return inBuf[inPos++];
+        int pos = inPos;
+        if (pos < inLimit) {
+            inPos = pos + 1;
+            return inBuf[pos];
         }
         return nextBulkCharSlow();
     }
 
     private int nextBulkCharSlow() throws IOException {
-        if (pending != NO_PENDING) {
-            int c = pending;
-            pending = NO_PENDING;
-            return c;
-        }
         if (eof) {
             return -1;
         }
@@ -523,11 +530,11 @@ final class CsvLogicalRecordReader {
     }
 
     /**
-     * Returns the next character, or {@code -1} at end of stream. In bulk mode it serves a pushed-back
-     * lookahead first, then pulls from {@link #inBuf}, refilling once per chunk rather than once per
-     * character. In non-bulk mode it reads exactly one character from the underlying reader, first
-     * setting a one-character {@code mark} so {@link #pushBack(int)} can un-read the lookahead and leave
-     * the underlying reader positioned for whoever resumes (e.g. the Jackson tokenizer).
+     * Returns the next character, or {@code -1} at end of stream. In bulk mode it pulls from
+     * {@link #inBuf}, refilling once per chunk rather than once per character. In non-bulk mode it
+     * reads exactly one character from the underlying reader, first setting a one-character {@code mark}
+     * so {@link #pushBack(int)} can un-read the lookahead and leave the underlying reader positioned for
+     * whoever resumes (e.g. the Jackson tokenizer).
      */
     private int readChar() throws IOException {
         if (bulkBuffered) {
@@ -539,13 +546,14 @@ final class CsvLogicalRecordReader {
 
     /**
      * Pushes a single look-ahead character back so the next {@link #readChar()} re-returns it. In bulk
-     * mode the character is held in {@link #pending}; in non-bulk mode the underlying reader is
-     * {@code reset} to the mark taken before the look-ahead read, so the character is returned to the
-     * shared stream rather than consumed.
+     * mode this simply steps {@link #inPos} back by one inside {@link #inBuf}; in non-bulk mode the
+     * underlying reader is {@code reset} to the mark taken before the look-ahead read, so the character
+     * is returned to the shared stream rather than consumed.
      */
     private void pushBack(int c) throws IOException {
         if (bulkBuffered) {
-            pending = c;
+            assert inPos > 0 && inBuf[inPos - 1] == c : "pushBack mismatch";
+            inPos--;
         } else {
             reader.reset();
         }
@@ -576,7 +584,6 @@ final class CsvLogicalRecordReader {
      */
     Reader source() {
         assert bulkBuffered == false : "a bulk-buffered reader has read ahead of its source";
-        assert pending == NO_PENDING : "a pushed-back character is not on the source";
         return reader;
     }
 
@@ -603,6 +610,28 @@ final class CsvLogicalRecordReader {
         bytesRead = offset;
     }
 
+    private int addBulkBytes(int recordBytes, int ch) throws CsvRecordTooLargeException, IOException {
+        int next = recordBytes + encodedWidth(ch);
+        if (next > maxRecordBytes) {
+            throw overCapBulk(next, ch, false, false, false);
+        }
+        return next;
+    }
+
+    private int addBulkBytes(int recordBytes, int ch, boolean inQuotes, boolean fieldHasNonWhitespace, boolean consumed)
+        throws CsvRecordTooLargeException, IOException {
+        int next = recordBytes + encodedWidth(ch);
+        if (next > maxRecordBytes) {
+            throw overCapBulk(next, ch, inQuotes, fieldHasNonWhitespace, consumed);
+        }
+        return next;
+    }
+
+    private CsvRecordTooLargeException overCapBulk(int next, int ch, boolean inQuotes, boolean fieldHasNonWhitespace, boolean consumed)
+        throws IOException {
+        return overCap(next, ch, inQuotes, NO_BRACKETS, fieldHasNonWhitespace, consumed);
+    }
+
     private int addBytes(int recordBytes, int ch) throws CsvRecordTooLargeException, IOException {
         return addBytes(recordBytes, ch, false, NO_BRACKETS, false, false);
     }
@@ -626,22 +655,34 @@ final class CsvLogicalRecordReader {
         // overwhelming majority of CSV content, so skip the encodedLength/charset call chain for it.
         int next = recordBytes + encodedWidth(ch);
         if (next > maxRecordBytes) {
-            // Oversized record. Drain to the end of the physical line so the reader is left at the
-            // next record's first byte and bytesRead counts the whole line. The lenient error policy
-            // skips this record and resumes from the next read; without draining it would resume
-            // mid-line and every later _rowPosition offset would be short by the undrained tail
-            // (and could collide with an earlier record's offset). lastRecordBytes is left untouched:
-            // the caller's exception handler treats this as "no record produced". The drain reads
-            // through readChar()/pushBack(), not the underlying reader directly, so in bulk mode it
-            // consumes any chars already pulled into inBuf/pending rather than skipping past them and
-            // desyncing the stream (which would leave the next nextRecord() resuming mid-line).
-            // While the line-span guard is armed, a newline that is still inside the quoted field (or a
-            // backslash-escaped newline) fails the contract instead, so the tail is not read as further rows.
-            next = drainOverCap(next, ch, inQuotes, bracketDepth, fieldHasNonWhitespace, consumed);
-            this.bytesRead += next;
-            throw new CsvRecordTooLargeException(maxRecordBytes);
+            throw overCap(next, ch, inQuotes, bracketDepth, fieldHasNonWhitespace, consumed);
         }
         return next;
+    }
+
+    private CsvRecordTooLargeException overCap(
+        int next,
+        int ch,
+        boolean inQuotes,
+        int bracketDepth,
+        boolean fieldHasNonWhitespace,
+        boolean consumed
+    ) throws IOException {
+        // Oversized record. Drain to the end of the physical line (when the line-span guard is armed)
+        // or the logical record (when multiline fields are allowed) so the reader is left at the next
+        // record's first byte and bytesRead counts the whole record. The lenient error policy
+        // skips this record and resumes from the next read; without draining it would resume
+        // mid-line and every later _rowPosition offset would be short by the undrained tail
+        // (and could collide with an earlier record's offset). lastRecordBytes is left untouched:
+        // the caller's exception handler treats this as "no record produced". The drain reads
+        // through readChar()/pushBack(), not the underlying reader directly, so in bulk mode it
+        // consumes any chars already pulled into inBuf rather than skipping past them and
+        // desyncing the stream (which would leave the next nextRecord() resuming mid-line).
+        // While the line-span guard is armed, a newline that is still inside the quoted field (or a
+        // backslash-escaped newline) fails the contract instead, so the tail is not read as further rows.
+        int total = drainOverCap(next, ch, inQuotes, bracketDepth, fieldHasNonWhitespace, consumed);
+        this.bytesRead += total;
+        return new CsvRecordTooLargeException(maxRecordBytes);
     }
 
     private int encodedWidth(int ch) {

@@ -609,6 +609,54 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * The same for a dataset written in the query: its data source is refused while the source function is bound,
+     * before the dataset rewrite runs, and the refusal is still counted under {@code closed}.
+     */
+    public void testInlineReadRefusedForAClosedDataSourceIsCountedAsClosed() throws Exception {
+        assumeTrue("requires the DATASET source function", EsqlCapabilities.Cap.DATASET_SOURCE_FUNCTION.isEnabled());
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("e.csv"), "emp_no:integer\n1\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_closed_inline", "test", null, new HashMap<>())
+            )
+        );
+        assertAcked(
+            client().execute(
+                CloseDataSourceAction.INSTANCE,
+                new CloseDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { "ds_closed_inline" })
+            )
+        );
+        int closed = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.indexOf("closed");
+        long closedBefore = clusterTotal(a -> a.queryFailures(closed));
+        resetAllMeters();
+
+        String query = "FROM DATASET(\"ds_closed_inline\", \"" + dir.resolve("e.csv").toUri() + "\") | LIMIT 1";
+        Exception e = expectThrows(Exception.class, () -> {
+            try (var ignored = run(syncEsqlQueryRequest(query), TIMEOUT)) {
+                // the data source is refused before anything is read
+            }
+        });
+        collectAllMeters();
+
+        assertThat(e.getMessage(), containsString("data source [ds_closed_inline] is closed"));
+        List<Measurement> failed = counters(ExternalSourceMetrics.QUERIES_TOTAL).stream()
+            .filter(m -> ExternalSourceMetrics.OUTCOME_FAILURE.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))
+            .toList();
+        assertThat(failed, hasSize(1));
+        assertThat(failed.get(0).attributes().get(ExternalSourceMetrics.ERROR_TYPE_ATTRIBUTE), equalTo("closed"));
+        assertThat(clusterTotal(a -> a.queryFailures(closed)) - closedBefore, equalTo(1L));
+
+        assertAcked(
+            client().execute(
+                OpenDataSourceAction.INSTANCE,
+                new OpenDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { "ds_closed_inline" })
+            )
+        );
+    }
+
+    /**
      * The same as for a closed data source, for a dataset closed on its own: the data source stays open, only the dataset is
      * refused, and the refusal is still counted under {@code closed}.
      */

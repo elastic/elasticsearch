@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator.BoundDataset;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
@@ -646,11 +647,12 @@ public final class DatasetRewriter {
         if (dataset == null) {
             return false;
         }
-        if (dataset.enabled() == false) {
-            return true;
-        }
-        DataSource parent = dataSources.get(dataset.dataSource().getName());
-        return parent != null && parent.enabled() == false;
+        return isClosed(dataset, dataSources.get(dataset.dataSource().getName()));
+    }
+
+    /** The same answer for a dataset already bound to its data source, as one written in the query is. */
+    public static boolean isClosed(Dataset dataset, @Nullable DataSource parent) {
+        return dataset.enabled() == false || (parent != null && parent.enabled() == false);
     }
 
     private static LogicalPlan buildDatasetBranch(
@@ -669,18 +671,55 @@ public final class DatasetRewriter {
                 "dataset [" + name + "] references unknown data source [" + dataset.dataSource().getName() + "]"
             );
         }
+        return datasetRelation(source, parent, dataset, name, metadataFields);
+    }
+
+    /**
+     * The relation a definition that was never registered is read through. It names no dataset: the definition was
+     * validated as a registration, which requires a name, so its {@code Dataset} carries a placeholder that this
+     * keeps out of the relation and its config.
+     */
+    public static UnresolvedExternalRelation inlineRelation(Source source, BoundDataset bound, List<NamedExpression> metadataFields) {
+        return datasetRelation(source, bound.dataSource(), bound.dataset(), null, metadataFields);
+    }
+
+    /**
+     * The relation a dataset is read through, whether it was registered or written in the query: its resource as the
+     * path, the config {@link #datasetConfig(DataSource, Dataset, String)} builds, and its declared mapping.
+     *
+     * @param datasetName the registered dataset's name, or {@code null} for a read with no dataset name
+     */
+    private static UnresolvedExternalRelation datasetRelation(
+        Source source,
+        DataSource parent,
+        Dataset dataset,
+        @Nullable String datasetName,
+        List<NamedExpression> metadataFields
+    ) {
         Literal path = Literal.keyword(source, dataset.resource());
-        return new UnresolvedExternalRelation(source, path, datasetConfig(parent, dataset), metadataFields, name, dataset.mapping());
+        Map<String, Object> config = datasetConfig(parent, dataset, datasetName);
+        return new UnresolvedExternalRelation(source, path, config, metadataFields, datasetName, dataset.mapping());
     }
 
     /**
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
      * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
-     * the executing node reads it as carried.
+     * the executing node reads it as carried. For a registered dataset only: it names the read by
+     * {@code dataset.name()}, which for a definition read inline is a placeholder.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
-        Map<String, Object> merged = mergeSettings(parent, dataset);
+        return datasetConfig(parent, dataset, dataset.name());
+    }
+
+    /**
+     * The same config, told what to call the read.
+     *
+     * @param datasetName the name a diagnostic and a telemetry label report, or {@code null} when there is no
+     *                    registered dataset to name
+     */
+    static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset, @Nullable String datasetName) {
+        Map<String, Object> merged = mergeSettings(parent, dataset, datasetName);
         // Everything cached about this dataset's files is derived from these two definitions, so it is
         // addressed by a version of them. An edit to either takes the derived entries out of reach
         // without anything having to notice the edit and invalidate them.
@@ -750,7 +789,7 @@ public final class DatasetRewriter {
      * the only such key today, and retiring it from the data-source vocabulary entirely is not
      * planned, so the hardcoded strip is intentional.
      */
-    private static Map<String, Object> mergeSettings(DataSource parent, Dataset dataset) {
+    private static Map<String, Object> mergeSettings(DataSource parent, Dataset dataset, @Nullable String datasetName) {
         Map<String, Object> merged = new HashMap<>();
         merged.putAll(dataset.settings());
         merged.keySet().removeAll(RemovedParquetDatasetSettings.KEYS);
@@ -770,10 +809,13 @@ public final class DatasetRewriter {
         }
         // Attach dataset context so operators can annotate classified failures without the full path.
         // Stripped from storageConfig() before reaching any provider; never sent to the object store.
-        merged.put(
-            ExternalSourceResolver.DATASET_CONTEXT_KEY,
-            Map.of("dataset", dataset.name(), "datasource", parent.name(), "type", parent.type())
-        );
+        Map<String, Object> context = new HashMap<>();
+        if (datasetName != null) {
+            context.put("dataset", datasetName);
+        }
+        context.put("datasource", parent.name());
+        context.put("type", parent.type());
+        merged.put(ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.copyOf(context));
         return merged;
     }
 

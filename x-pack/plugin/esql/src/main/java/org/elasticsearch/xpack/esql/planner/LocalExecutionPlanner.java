@@ -2729,15 +2729,17 @@ public class LocalExecutionPlanner {
         if (operatorFactoryRegistry == null) {
             throw new IllegalStateException("OperatorFactoryRegistry is required for external sources");
         }
-        // The plan carries the source type, but registered dataset settings are only valid with the file source factory.
-        if (externalSource.datasetName() != null && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
-            throw new IllegalArgumentException(
-                "external dataset ["
-                    + externalSource.datasetName()
-                    + "] cannot be read through non-file source type ["
-                    + externalSource.sourceType()
-                    + "]"
-            );
+        // The plan carries the source type, but dataset settings are only valid with the file source factory. A dataset written
+        // in the query has no name, so a dataset read is recognised by the data source behind it.
+        boolean datasetRead = externalSource.datasetName() != null
+            || externalSource.config().containsKey(ExternalSourceResolver.DATASET_CONTEXT_KEY);
+        if (datasetRead && operatorFactoryRegistry.isFileSourceFactory(externalSource.sourceType()) == false) {
+            String read = externalSource.datasetName() != null
+                ? "external dataset [" + externalSource.datasetName() + "]"
+                : "a dataset on data source ["
+                    + ((Map<?, ?>) externalSource.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY)).get("datasource")
+                    + "]";
+            throw new IllegalArgumentException(read + " cannot be read through non-file source type [" + externalSource.sourceType() + "]");
         }
 
         StoragePath path = StoragePath.of(externalSource.sourcePath());

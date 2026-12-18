@@ -36,6 +36,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
@@ -174,6 +175,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
     private final transient List<LongSupplier> runningPhasesCpuNanos = new ArrayList<>();
     // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
     private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
+    // The data sources of reads written in the query, which have no dataset name. Coordinator-only, not serialized.
+    private final transient Set<String> inlineDataSources = ConcurrentHashMap.newKeySet();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
@@ -342,14 +345,21 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         dataSourceByDataset.put(dataset, dataSource);
     }
 
+    /** Records the data source of a dataset written in the query, which has no name to record. */
+    public void addInlineDataSource(String dataSource) {
+        inlineDataSources.add(dataSource);
+    }
+
     /** @return the datasets the query resolved */
     public Set<String> datasets() {
         return Set.copyOf(dataSourceByDataset.keySet());
     }
 
-    /** @return the data sources of the datasets the query resolved */
+    /** @return the data sources the query read through, registered datasets' and those written in the query */
     public Set<String> dataSources() {
-        return Set.copyOf(dataSourceByDataset.values());
+        Set<String> all = new HashSet<>(dataSourceByDataset.values());
+        all.addAll(inlineDataSources);
+        return Set.copyOf(all);
     }
 
     /**

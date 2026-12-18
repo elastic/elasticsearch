@@ -26,9 +26,10 @@ import java.util.Objects;
 import static java.util.Collections.singletonList;
 
 /**
- * Unresolved external data source reference (Iceberg table or Parquet file). Produced by the parser
- * for inline {@code EXTERNAL} commands and by the dataset rewriter for {@code FROM <dataset>}; both
- * paths converge here so the downstream resolver/analyzer treat them uniformly.
+ * Unresolved external data source reference (Iceberg table or Parquet file). Produced by the dataset
+ * rewriter for {@code FROM <dataset>} and for a dataset read without a registered name, and by the
+ * parser for a path written in the query, so the downstream resolver and analyzer treat them uniformly.
+ * Only the dataset rewriter's carry a dataset context in their config.
  *
  * <p>The {@code config} map holds plain configuration values (no {@link
  * org.elasticsearch.xpack.esql.core.expression.Literal} wrappers); secret values arrive as
@@ -51,17 +52,16 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     private final String unresolvedMsg;
 
     /**
-     * Creates an unresolved external relation with no METADATA fields. Convenience overload for
-     * callers that don't carry standard metadata names (the inline {@code EXTERNAL} command path,
-     * tests).
+     * Creates an unresolved external relation with no METADATA fields, for callers that carry no
+     * metadata names, such as tests.
      */
     public UnresolvedExternalRelation(Source source, Expression tablePath, Map<String, Object> config) {
         this(source, tablePath, config, List.of(), null);
     }
 
     /**
-     * Creates an unresolved external relation without a backing dataset name (the inline
-     * {@code EXTERNAL} command path or tests that exercise the analyzer with a bare path).
+     * Creates an unresolved external relation without a backing dataset name, as tests that exercise the analyzer
+     * with a bare path do.
      */
     public UnresolvedExternalRelation(
         Source source,
@@ -83,10 +83,9 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
      * <p>
      * {@code datasetName} is the registered dataset identifier when the relation was created by
      * {@link org.elasticsearch.xpack.esql.datasources.DatasetRewriter} from a {@code FROM <dataset>}
-     * pattern; it is {@code null} for the inline {@code EXTERNAL} command path where no dataset
-     * mapping exists. It flows through to the operator factory so the per-file {@code _index}
-     * synthesizer can populate the column with the user-facing dataset identifier rather than the
-     * raw resource path.
+     * pattern, and {@code null} when no registered dataset stands behind the read. It flows through to
+     * the operator factory so the per-file {@code _index} synthesizer can populate the column with the
+     * user-facing dataset identifier rather than the raw resource path.
      *
      * @param source the source location in the query
      * @param tablePath the resource path or external table identifier (a {@code Literal} or parameter reference)
@@ -105,10 +104,10 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     }
 
     /**
-     * Full constructor carrying the dataset's user-declared mapping ({@link DatasetMapping}), if any. Only the
-     * {@code FROM <dataset>} path (via {@code DatasetRewriter}) supplies a non-null mapping; the inline
-     * {@code EXTERNAL} path and tests pass {@code null} (inference only). The mapping is consumed in pre-analysis
-     * by the external-source resolver to drive the strict-skip / non-strict-overlay decision.
+     * Full constructor carrying the dataset's user-declared mapping ({@link DatasetMapping}), if any. Only a
+     * dataset read built by {@code DatasetRewriter}, named or not, supplies a non-null mapping; the parser's
+     * relation for a path written in the query and tests carry none (inference only). The mapping is consumed in
+     * pre-analysis by the external-source resolver to drive the strict-skip / non-strict-overlay decision.
      */
     public UnresolvedExternalRelation(
         Source source,
@@ -166,9 +165,9 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
-     * {@code EXTERNAL} command path (no dataset mapping). Threaded to the operator factory so the
-     * {@code _index} per-file synthesizer can emit the user-facing dataset name.
+     * Registered dataset identifier, or {@code null} when no registered dataset stands behind this relation, which is
+     * also the case for a dataset written in the query. Threaded to the operator factory so the {@code _index}
+     * per-file synthesizer can emit the user-facing dataset name.
      */
     @Nullable
     public String datasetName() {
@@ -177,7 +176,7 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
 
     /**
      * The dataset's user-declared mapping (the `mappings` block), or {@code null} when the dataset has none
-     * (inference only) or for the inline {@code EXTERNAL} path. Consumed by the external-source resolver.
+     * (inference only). Consumed by the external-source resolver.
      */
     @Nullable
     public DatasetMapping mapping() {

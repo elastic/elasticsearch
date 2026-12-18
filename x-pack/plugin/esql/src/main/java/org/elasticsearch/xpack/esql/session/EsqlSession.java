@@ -1616,10 +1616,13 @@ public class EsqlSession {
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
             String name = relation.datasetName();
-            // null for a relation that was not resolved from a dataset
             if (name != null) {
                 recordDatasetName(name, projectMetadata, executionInfo);
-            }
+            } else if (relation.config().get(ExternalSourceResolver.DATASET_CONTEXT_KEY) instanceof Map<?, ?> context
+                && context.get("datasource") instanceof String dataSource) {
+                    // A dataset written in the query: no name, but a data source stands behind it, as for a registered one.
+                    executionInfo.addInlineDataSource(dataSource);
+                }
         });
     }
 
@@ -2367,33 +2370,34 @@ public class EsqlSession {
             parsed,
             projectMetadata,
             QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
-            planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, withFunctionRelations) -> {
-                // The early INTO check read the plan before any call was bound, so a remote pattern a function
-                // returned was invisible to it. Repeated on the bound plan, and only when a call was bound.
-                if (withFunctionRelations != parsed && withFunctionRelations.anyMatch(Into.class::isInstance)) {
-                    VerificationException remoteSource = remoteSourceOfInto(withFunctionRelations);
-                    if (remoteSource != null) {
-                        throw remoteSource;
-                    }
-                }
-                // Declared here rather than above the binds, so the span measures the rewrite alone.
-                TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
-                datasetResolutionProfile.start();
-                // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution
-                // binds during analysis. The resolver first read-authorizes the names through the security filter
-                // — they are stripped from the plan here and would otherwise never reach authorization.
-                // Completes synchronously when no FROM pattern can match a registered dataset.
-                datasetResolver.replaceDatasets(
-                    withFunctionRelations,
-                    projectMetadata,
-                    QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
-                    viewSettings,
-                    indexViewOrigins,
-                    configuration.pragmas(),
-                    flags,
-                    planningCpu.meteredCpu(
-                        recordClosedRefusal(delegate, projectMetadata, executionInfo).delegateFailureAndWrap(
-                            (datasetDelegate, rewritten) -> {
+            // A source function can refuse a closed data source too, so the refusal is recorded across both phases.
+            planningCpu.meteredCpu(
+                recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap(
+                    (delegate, withFunctionRelations) -> {
+                        // The early INTO check read the plan before any call was bound, so a remote pattern a function
+                        // returned was invisible to it. Repeated on the bound plan, and only when a call was bound.
+                        if (withFunctionRelations != parsed && withFunctionRelations.anyMatch(Into.class::isInstance)) {
+                            VerificationException remoteSource = remoteSourceOfInto(withFunctionRelations);
+                            if (remoteSource != null) {
+                                throw remoteSource;
+                            }
+                        }
+                        // Declared here rather than above the binds, so the span measures the rewrite alone.
+                        TimeSpanMarker datasetResolutionProfile = executionInfo.queryProfile().datasetResolution();
+                        datasetResolutionProfile.start();
+                        // Then rewrite FROM <dataset> targets into UnresolvedExternalRelation, which external resolution
+                        // binds during analysis. The resolver first read-authorizes the names through the security filter
+                        // — they are stripped from the plan here and would otherwise never reach authorization.
+                        // Completes synchronously when no FROM pattern can match a registered dataset.
+                        datasetResolver.replaceDatasets(
+                            withFunctionRelations,
+                            projectMetadata,
+                            QuerySettings.WILDCARDS_MATCH_DATASETS.get(configuration.resolvedSettings()),
+                            viewSettings,
+                            indexViewOrigins,
+                            configuration.pragmas(),
+                            flags,
+                            planningCpu.meteredCpu(delegate.delegateFailureAndWrap((datasetDelegate, rewritten) -> {
                                 datasetResolutionProfile.stop();
                                 recordDatasetNames(rewritten, projectMetadata, executionInfo);
                                 // Once per query: index resolution may be retried without the filter, but the destination does not
@@ -2421,18 +2425,18 @@ public class EsqlSession {
                                         )
                                     )
                                 );
-                            }
-                        )
-                    )
-                );
-            }))
+                            }))
+                        );
+                    }
+                )
+            )
         );
     }
 
     /**
-     * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
-     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category,
-     * and record the dataset for the query log.
+     * A query refused because the dataset it names, or the data source a dataset written in the query reads through, is closed
+     * fails before the analyzed plan could flag it as an external-source query. Flag it here, or its failure would be recorded
+     * nowhere, not even under the {@code closed} category, and record the dataset, or the data source, for the query log.
      */
     static <T> ActionListener<T> recordClosedRefusal(
         ActionListener<T> listener,
@@ -2446,7 +2450,11 @@ public class EsqlSession {
                 executionInfo.markExternalSource();
             }
             if (e instanceof DatasetClosedException closed) {
-                recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                if (closed.dataset() != null) {
+                    recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
+                } else {
+                    executionInfo.addInlineDataSource(closed.dataSource());
+                }
             }
             l.onFailure(e);
         });

@@ -14,6 +14,7 @@ import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
+import org.elasticsearch.xpack.esql.datasources.DatasetSourceFunction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
@@ -5129,6 +5130,12 @@ public class EsqlCapabilities {
          * each function that needs one has a capability of its own.
          */
         FROM_SOURCE_FUNCTION,
+
+        /**
+         * The {@code DATASET} source function, which reads a dataset defined in the query. Registered only while its
+         * feature flag is enabled.
+         */
+        DATASET_SOURCE_FUNCTION(DatasetSourceFunction.FEATURE_FLAG),
 
         /**
          * {@code COUNT}, {@code PRESENT}, {@code ABSENT} and their {@code *_OVER_TIME} variants accept counter fields, since they only

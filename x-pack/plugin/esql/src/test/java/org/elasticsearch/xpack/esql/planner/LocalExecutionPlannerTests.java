@@ -128,6 +128,7 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.DeferredExtractionCapable;
 import org.elasticsearch.xpack.esql.datasources.ExternalFieldExtractOperator;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -3194,6 +3195,33 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             )
         );
         assertThat(e.getMessage(), equalTo("external dataset [logs] cannot be read through non-file source type [" + sourceType + "]"));
+
+        // A dataset written in the query has no name, and is held to the same rule by the data source behind it.
+        ExternalSourceExec unnamed = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://bucket/data/*.parquet",
+            sourceType,
+            attrs,
+            Map.of(ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("datasource", "s3_main", "type", "s3")),
+            Map.of(),
+            null,
+            10
+        );
+        IllegalArgumentException inline = expectThrows(
+            IllegalArgumentException.class,
+            () -> planner(operatorFactoryRegistry, true, null).plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                unnamed,
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            )
+        );
+        assertThat(
+            inline.getMessage(),
+            equalTo("a dataset on data source [s3_main] cannot be read through non-file source type [" + sourceType + "]")
+        );
     }
 
     /**

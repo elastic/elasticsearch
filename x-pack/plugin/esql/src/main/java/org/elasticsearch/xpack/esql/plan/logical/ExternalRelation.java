@@ -89,7 +89,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private final FileList fileList;
     // Coordinator-only — not serialized. Drives FileSplit.readSchema + UBN SchemaAdaptingIterator.
     private final Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap;
-    // Registered dataset identifier (from FROM <dataset>), or null for inline EXTERNAL. Threaded
+    // Registered dataset identifier (from FROM <dataset>), or null with no registered dataset. Threaded
     // to the operator factory so the per-file _index synthesizer can emit the user-facing name.
     @Nullable
     private final String datasetName;
@@ -394,8 +394,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
-     * {@code EXTERNAL} command path. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
+     * Registered dataset identifier, or {@code null} when no registered dataset stands behind this relation, as for
+     * a dataset written in the query. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
      */
     @Nullable
     public String datasetName() {

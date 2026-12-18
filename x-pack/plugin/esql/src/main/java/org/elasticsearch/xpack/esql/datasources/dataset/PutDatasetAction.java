@@ -110,9 +110,12 @@ public class PutDatasetAction extends ActionType<AcknowledgedResponse> {
 
         public record ParseContext(String name, TimeValue masterNodeTimeout, TimeValue ackTimeout) {}
 
+        /** The registration body parser's name, which its parse errors carry. */
+        static final String PARSER_NAME = "esql_put_dataset";
+
         @SuppressWarnings("unchecked")
         private static final ConstructingObjectParser<Request, ParseContext> PARSER = new ConstructingObjectParser<>(
-            "esql_put_dataset",
+            PARSER_NAME,
             false,
             (args, ctx) -> new Request(
                 ctx.masterNodeTimeout(),

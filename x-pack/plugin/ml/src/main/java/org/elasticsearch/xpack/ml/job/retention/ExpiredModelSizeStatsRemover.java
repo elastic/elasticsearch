@@ -24,7 +24,9 @@ import org.elasticsearch.index.reindex.DeleteByQueryAction;
 import org.elasticsearch.index.reindex.DeleteByQueryRequest;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
-import org.elasticsearch.search.SearchHit;
+import org.elasticsearch.search.aggregations.AggregationBuilders;
+import org.elasticsearch.search.aggregations.bucket.SingleBucketAggregation;
+import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -35,9 +37,9 @@ import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
 import org.elasticsearch.xpack.core.ml.job.persistence.ElasticsearchMappings;
 import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.ModelSizeStats;
+import org.elasticsearch.xpack.core.ml.job.results.Bucket;
 import org.elasticsearch.xpack.core.ml.job.results.Result;
 import org.elasticsearch.xpack.ml.MachineLearning;
-import org.elasticsearch.xpack.ml.job.persistence.BucketsQueryBuilder;
 import org.elasticsearch.xpack.ml.utils.MlIndicesUtils;
 
 import java.util.Iterator;
@@ -55,7 +57,13 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
     private static final String TIMESTAMP = Result.TIMESTAMP.getPreferredName();
     private static final String LOG_TIME = ModelSizeStats.LOG_TIME_FIELD.getPreferredName();
 
+    private static final String LATEST_BUCKET_FILTER = "latest_bucket";
+    private static final String LATEST_STATS_FILTER = "latest_stats";
+    private static final String MAX_TIME = "max_time";
+
     private final Executor executor;
+    // Set by calcCutoffEpochMs and consumed by removeDataBefore of the same job, as CutoffDetails has no field for it.
+    private volatile Long latestLogTime;
 
     public ExpiredModelSizeStatsRemover(OriginSettingClient client, Iterator<Job> jobIterator, TaskId parentTaskId, ThreadPool threadPool) {
         super(client, jobIterator, parentTaskId);
@@ -70,56 +78,70 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
 
     @Override
     void calcCutoffEpochMs(String jobId, long retentionDays, ActionListener<CutoffDetails> listener) {
-        var buckets = new BucketsQueryBuilder().size(BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE)
-            .includeInterim(false)
-            .sortDescending(true)
-            .build()
+        // One search returns the latest bucket time, the latest stats log time and the oldest bucket of the estimation window.
+        var nonInterimBuckets = QueryBuilders.boolQuery()
+            .filter(QueryBuilders.termQuery(Result.RESULT_TYPE.getPreferredName(), Bucket.RESULT_TYPE_VALUE))
+            .filter(QueryBuilders.termQuery(Result.IS_INTERIM.getPreferredName(), false));
+        var stats = QueryBuilders.termQuery(Result.RESULT_TYPE.getPreferredName(), ModelSizeStats.RESULT_TYPE_VALUE);
+        var source = new SearchSourceBuilder().query(
+            QueryBuilders.boolQuery().should(nonInterimBuckets).should(stats).minimumShouldMatch(1)
+        )
+            .aggregation(
+                AggregationBuilders.filter(LATEST_BUCKET_FILTER, nonInterimBuckets)
+                    .subAggregation(AggregationBuilders.max(MAX_TIME).field(TIMESTAMP))
+            )
+            .aggregation(
+                AggregationBuilders.filter(LATEST_STATS_FILTER, stats).subAggregation(AggregationBuilders.max(MAX_TIME).field(LOG_TIME))
+            )
+            // The hit is the oldest bucket of the estimation window. No hit means the visible history is too short.
+            .postFilter(nonInterimBuckets)
+            .sort(TIMESTAMP, SortOrder.DESC)
+            .from(BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE - 1)
+            .size(1)
             .trackTotalHits(false)
             .fetchSource(false)
             .docValueField(TIMESTAMP, "epoch_millis");
-        search(jobId, buckets, listener.delegateFailureAndWrap((delegate, response) -> {
+        search(jobId, source, listener.delegateFailureAndWrap((delegate, response) -> {
             // A short visible history may be the result of earlier cleanup. It cannot establish the full memory estimation window.
-            if (response == null || response.getHits().getHits().length < BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE) {
+            if (response == null || response.getHits().getHits().length == 0 || response.getAggregations() == null) {
                 delegate.onResponse(null);
                 return;
             }
 
-            SearchHit[] hits = response.getHits().getHits();
-            String latestTimestamp = stringFieldValueOrNull(hits[0], TIMESTAMP);
-            String earliestTimestamp = stringFieldValueOrNull(hits[hits.length - 1], TIMESTAMP);
-            if (latestTimestamp == null || earliestTimestamp == null) {
+            String earliestTimestamp = stringFieldValueOrNull(response.getHits().getHits()[0], TIMESTAMP);
+            Long latestBucket = maxTime(response, LATEST_BUCKET_FILTER);
+            Long latestStatsTime = maxTime(response, LATEST_STATS_FILTER);
+            if (earliestTimestamp == null || latestBucket == null || latestStatsTime == null) {
                 delegate.onResponse(null);
                 return;
             }
 
-            long latestBucket = TimeUtils.parseToEpochMs(latestTimestamp);
             long retentionCutoff = Math.subtractExact(latestBucket, TimeValue.timeValueDays(retentionDays).millis());
             // Use the time of the oldest bucket in the memory estimation window. Missing buckets can make that
             // window wider than the bucket span multiplied by the number of buckets.
             long cutoff = Math.min(retentionCutoff, TimeUtils.parseToEpochMs(earliestTimestamp));
+            // Jobs are processed one at a time: removeDataBefore for this job runs before calcCutoffEpochMs for the next job.
+            this.latestLogTime = latestStatsTime;
             delegate.onResponse(new CutoffDetails(latestBucket, cutoff));
         }));
     }
 
+    private static Long maxTime(SearchResponse response, String filterName) {
+        SingleBucketAggregation filter = response.getAggregations().get(filterName);
+        Max max = filter == null ? null : filter.getAggregations().get(MAX_TIME);
+        // The max aggregation returns infinity when there are no documents.
+        return max == null || Double.isFinite(max.value()) == false ? null : (long) max.value();
+    }
+
     @Override
     void removeDataBefore(Job job, float requestsPerSecond, long latestTimeMs, long cutoffEpochMs, ActionListener<Boolean> listener) {
-        var latestStats = new SearchSourceBuilder().query(
-            QueryBuilders.termQuery(Result.RESULT_TYPE.getPreferredName(), ModelSizeStats.RESULT_TYPE_VALUE)
-        ).size(1).trackTotalHits(false).fetchSource(false).sort(LOG_TIME, SortOrder.DESC).docValueField(LOG_TIME, "epoch_millis");
-        search(job.getId(), latestStats, listener.delegateFailureAndWrap((delegate, response) -> {
-            if (response == null) {
-                delegate.onResponse(true);
-                return;
-            }
-
-            SearchHit[] hits = response.getHits().getHits();
-            String latestLogTime = hits.length == 0 ? null : stringFieldValueOrNull(hits[0], LOG_TIME);
-            if (latestLogTime == null) {
-                delegate.onResponse(true);
-                return;
-            }
-            deleteExpiredStats(job, requestsPerSecond, cutoffEpochMs, latestLogTime, delegate);
-        }));
+        Long logTime = latestLogTime;
+        latestLogTime = null;
+        if (logTime == null) {
+            listener.onResponse(true);
+            return;
+        }
+        deleteExpiredStats(job, requestsPerSecond, cutoffEpochMs, logTime, listener);
     }
 
     private void search(String jobId, SearchSourceBuilder source, ActionListener<SearchResponse> listener) {
@@ -193,7 +215,7 @@ public class ExpiredModelSizeStatsRemover extends AbstractExpiredJobDataRemover 
         Job job,
         float requestsPerSecond,
         long cutoffEpochMs,
-        String latestLogTime,
+        long latestLogTime,
         ActionListener<Boolean> listener
     ) {
         var indices = WritableIndexExpander.getInstance().getWritableIndices(AnomalyDetectorsIndex.jobResultsAliasedName(job.getId()));

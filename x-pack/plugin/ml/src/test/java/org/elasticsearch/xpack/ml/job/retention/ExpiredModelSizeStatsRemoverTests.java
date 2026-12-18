@@ -23,9 +23,14 @@ import org.elasticsearch.index.reindex.BulkByPaginatedSearchResponse;
 import org.elasticsearch.index.reindex.DeleteByQueryAction;
 import org.elasticsearch.index.reindex.DeleteByQueryRequest;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.SearchResponseUtils;
+import org.elasticsearch.search.aggregations.InternalAggregation;
+import org.elasticsearch.search.aggregations.InternalAggregations;
+import org.elasticsearch.search.aggregations.bucket.filter.InternalFilter;
+import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -33,7 +38,6 @@ import org.elasticsearch.xpack.core.ClientHelper;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.config.JobTests;
 import org.elasticsearch.xpack.core.ml.job.persistence.AnomalyDetectorsIndex;
-import org.elasticsearch.xpack.core.ml.job.process.autodetect.state.ModelSizeStats;
 import org.elasticsearch.xpack.core.ml.job.results.Result;
 import org.elasticsearch.xpack.ml.MachineLearning;
 import org.elasticsearch.xpack.ml.test.MockOriginSettingClient;
@@ -41,6 +45,7 @@ import org.elasticsearch.xpack.ml.test.MockOriginSettingClient;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.ml.job.persistence.JobResultsProvider.BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE;
@@ -55,35 +60,48 @@ import static org.mockito.Mockito.when;
 public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
     private final Client client = mock(Client.class);
     private static final String LATEST_LOG_TIME = "5000000";
+    private static final long LATEST_BUCKET_TIME = 1_000_000L;
 
     private final List<String> searchedAliases = new ArrayList<>();
     private final List<DeleteByQueryRequest> deleteRequests = new ArrayList<>();
 
-    public void testUnavailableBucketAndStatsShardsShouldSkipAffectedJobs() {
+    public void testUnavailableShardsShouldSkipAffectedJobs() {
         var unavailableShard = new ShardSearchFailure(new NoShardAvailableActionException(new ShardId("results", "_na_", 0)));
         givenSearches(
             List.of(
                 listener -> ActionListener.respondAndRelease(
                     listener,
-                    bucketHistory(SearchResponseUtils.response().shards(2, 1, 0).shardFailures(unavailableShard))
+                    mergedResponse(SearchResponseUtils.response().shards(2, 1, 0).shardFailures(unavailableShard))
                 ),
-                listener -> ActionListener.respondAndRelease(listener, bucketHistory(SearchResponseUtils.response().shards(1, 1, 0))),
                 listener -> listener.onFailure(new SearchPhaseExecutionException("query", "all shards failed", List.of(unavailableShard))),
                 listener -> ActionListener.respondAndRelease(listener, SearchResponseUtils.response().build())
             )
         );
         var listener = new PlainActionFuture<Boolean>();
 
-        remover("unavailable-buckets", "unavailable-stats", "available").remove(1.0f, listener, () -> false);
+        remover("unavailable-partial", "unavailable-all", "no-buckets").remove(1.0f, listener, () -> false);
 
         assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
         assertEquals(
-            List.of("unavailable-buckets", "unavailable-stats", "unavailable-stats", "available")
+            List.of("unavailable-partial", "unavailable-all", "no-buckets")
                 .stream()
                 .map(AnomalyDetectorsIndex::jobResultsAliasedName)
                 .toList(),
             searchedAliases
         );
+        verify(client, never()).execute(same(DeleteByQueryAction.INSTANCE), any(), any());
+    }
+
+    public void testBucketHistoryShorterThanEstablishedWindowShouldSkipJob() {
+        givenSearches(
+            List.of(listener -> ActionListener.respondAndRelease(listener, SearchResponseUtils.response().shards(1, 1, 0).build()))
+        );
+        var listener = new PlainActionFuture<Boolean>();
+
+        remover("short-history").remove(1.0f, listener, () -> false);
+
+        assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
+        assertEquals(1, searchedAliases.size());
         verify(client, never()).execute(same(DeleteByQueryAction.INSTANCE), any(), any());
     }
 
@@ -99,8 +117,7 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
                         .shardFailures(unavailableShard, new ShardSearchFailure(queryFailure))
                         .build()
                 ),
-                listener -> ActionListener.respondAndRelease(listener, bucketHistory(SearchResponseUtils.response().shards(1, 1, 0))),
-                listener -> ActionListener.respondAndRelease(listener, latestStats(LATEST_LOG_TIME))
+                listener -> ActionListener.respondAndRelease(listener, mergedResponse(SearchResponseUtils.response().shards(1, 1, 0)))
             )
         );
         givenDeleteByQuery(listener -> listener.onResponse(deleteResponse()));
@@ -109,10 +126,7 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
         remover("mixed-failure", "next").remove(1.0f, listener, () -> false);
 
         assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
-        assertEquals(
-            List.of("mixed-failure", "next", "next").stream().map(AnomalyDetectorsIndex::jobResultsAliasedName).toList(),
-            searchedAliases
-        );
+        assertEquals(List.of("mixed-failure", "next").stream().map(AnomalyDetectorsIndex::jobResultsAliasedName).toList(), searchedAliases);
         assertEquals(1, deleteRequests.size());
         assertArrayEquals(new String[] { AnomalyDetectorsIndex.jobResultsAliasedName("next") }, deleteRequests.get(0).indices());
     }
@@ -167,14 +181,14 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
         assertTrue(listener.actionGet(TEST_REQUEST_TIMEOUT));
         assertEquals(1, deleteRequests.size());
         var request = deleteRequests.get(0);
-        long latestBucket = 1_000_000L;
+        long latestBucket = LATEST_BUCKET_TIME;
         long retentionCutoff = latestBucket - TimeValue.timeValueDays(10).millis();
         long cutoff = Math.min(retentionCutoff, latestBucket - (BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE - 1));
         var expectedQuery = QueryBuilders.boolQuery()
             .filter(QueryBuilders.termQuery("job_id", "job"))
             .filter(QueryBuilders.termQuery("result_type", "model_size_stats"))
             .filter(QueryBuilders.rangeQuery("timestamp").lt(cutoff).format("epoch_millis"))
-            .filter(QueryBuilders.rangeQuery("log_time").lt(LATEST_LOG_TIME).format("epoch_millis"));
+            .filter(QueryBuilders.rangeQuery("log_time").lt(Long.parseLong(LATEST_LOG_TIME)).format("epoch_millis"));
         assertEquals(expectedQuery, request.getSearchRequest().source().query());
         assertArrayEquals(new String[] { AnomalyDetectorsIndex.jobResultsAliasedName("job") }, request.indices());
         assertEquals(1, request.getSlices());
@@ -183,8 +197,7 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
     private void givenSuccessfulSearchesForJobs(int jobCount) {
         var searches = new ArrayList<Consumer<ActionListener<SearchResponse>>>();
         for (int i = 0; i < jobCount; i++) {
-            searches.add(l -> ActionListener.respondAndRelease(l, bucketHistory(SearchResponseUtils.response().shards(1, 1, 0))));
-            searches.add(l -> ActionListener.respondAndRelease(l, latestStats(LATEST_LOG_TIME)));
+            searches.add(l -> ActionListener.respondAndRelease(l, mergedResponse(SearchResponseUtils.response().shards(1, 1, 0))));
         }
         givenSearches(searches);
     }
@@ -201,17 +214,6 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
         var response = mock(BulkByPaginatedSearchResponse.class);
         when(response.getDeleted()).thenReturn(1L);
         return response;
-    }
-
-    private static SearchResponse latestStats(String logTime) {
-        var hit = SearchHit.unpooled(0);
-        hit.setDocumentField(new DocumentField(ModelSizeStats.LOG_TIME_FIELD.getPreferredName(), List.of(logTime)));
-        var hits = new SearchHits(new SearchHit[] { hit }, null, Float.NaN);
-        try {
-            return SearchResponseUtils.response().shards(1, 1, 0).searchHits(hits).build();
-        } finally {
-            hits.decRef();
-        }
     }
 
     private void givenSearches(List<Consumer<ActionListener<SearchResponse>>> responses) {
@@ -241,19 +243,34 @@ public class ExpiredModelSizeStatsRemoverTests extends ESTestCase {
         );
     }
 
-    private static SearchResponse bucketHistory(SearchResponseUtils.SearchResponseBuilder response) {
-        var buckets = new SearchHit[BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE];
-        var timestampField = Result.TIMESTAMP.getPreferredName();
-        for (int i = 0; i < buckets.length; i++) {
-            var hit = SearchHit.unpooled(i);
-            hit.setDocumentField(new DocumentField(timestampField, List.of(Long.toString(1_000_000L - i))));
-            buckets[i] = hit;
-        }
-        var hits = new SearchHits(buckets, null, Float.NaN);
+    /** The oldest bucket of the window is the only hit; the aggregations hold the latest bucket and stats times. */
+    private static SearchResponse mergedResponse(SearchResponseUtils.SearchResponseBuilder response) {
+        var hit = SearchHit.unpooled(0);
+        long oldestBucket = LATEST_BUCKET_TIME - (BUCKETS_FOR_ESTABLISHED_MEMORY_SIZE - 1);
+        hit.setDocumentField(new DocumentField(Result.TIMESTAMP.getPreferredName(), List.of(Long.toString(oldestBucket))));
+        var hits = new SearchHits(new SearchHit[] { hit }, null, Float.NaN);
         try {
-            return response.searchHits(hits).build();
+            return response.searchHits(hits)
+                .aggregations(
+                    InternalAggregations.from(
+                        List.of(
+                            filterWithMax("latest_bucket", LATEST_BUCKET_TIME),
+                            filterWithMax("latest_stats", Long.parseLong(LATEST_LOG_TIME))
+                        )
+                    )
+                )
+                .build();
         } finally {
             hits.decRef();
         }
+    }
+
+    private static InternalAggregation filterWithMax(String name, long max) {
+        var filter = mock(InternalFilter.class);
+        when(filter.getName()).thenReturn(name);
+        when(filter.getAggregations()).thenReturn(
+            InternalAggregations.from(List.of(new Max("max_time", max, DocValueFormat.RAW, Map.of())))
+        );
+        return filter;
     }
 }

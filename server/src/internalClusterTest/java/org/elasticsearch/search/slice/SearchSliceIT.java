@@ -38,6 +38,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
@@ -65,6 +66,10 @@ public class SearchSliceIT extends ESIntegTestCase {
                 .startObject("invalid_random_int")
                 .field("type", "integer")
                 .field("doc_values", "false")
+                .endObject()
+                .startObject("random_int_alias")
+                .field("type", "alias")
+                .field("path", "random_int")
                 .endObject()
                 .endObject()
                 .endObject()
@@ -267,6 +272,43 @@ public class SearchSliceIT extends ESIntegTestCase {
         assertThat(new HashSet<>(keys).size(), equalTo(numDocs));
     }
 
+    /** A slice on a field alias reads the concrete field's doc values, so each slice holds the same documents as on the concrete field. */
+    public void testFieldAlias() throws Exception {
+        int numShards = randomIntBetween(1, 7);
+        int numDocs = randomIntBetween(100, 1000);
+        setupIndex(numDocs, numShards);
+        // With max <= numShards, no shard gets more than one slice and the doc values are never read.
+        int max = randomIntBetween(numShards + 1, numShards * 3);
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("test").keepAlive(TimeValue.timeValueSeconds(10));
+        BytesReference pointInTimeId = client().execute(TransportOpenPointInTimeAction.TYPE, request).actionGet().getPointInTimeId();
+        try {
+            for (int id = 0; id < max; id++) {
+                assertThat(
+                    sliceIds("random_int_alias", id, max, pointInTimeId, numDocs),
+                    equalTo(sliceIds("random_int", id, max, pointInTimeId, numDocs))
+                );
+            }
+        } finally {
+            client().execute(TransportClosePointInTimeAction.TYPE, new ClosePointInTimeRequest(pointInTimeId)).actionGet();
+        }
+    }
+
+    private Set<String> sliceIds(String field, int id, int max, BytesReference pointInTimeId, int numDocs) {
+        Set<String> ids = new HashSet<>();
+        assertResponse(
+            prepareSearch().slice(new SliceBuilder(field, id, max))
+                .setPointInTime(new PointInTimeBuilder(pointInTimeId))
+                .addSort(SortBuilders.fieldSort(ShardDocSortField.NAME))
+                .setSize(numDocs),
+            response -> {
+                for (SearchHit hit : response.getHits().getHits()) {
+                    ids.add(hit.getId());
+                }
+            }
+        );
+        return ids;
+    }
+
     /** A {@code long} the ColumNAR codec stores as binary doc values slices over scroll and a PIT as it does as {@code SORTED_NUMERIC}. */
     public void testBinaryNumericDocValues() throws Exception {
         assumeTrue("binary numeric doc values are behind a feature flag", IndexSettings.BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled());
@@ -286,10 +328,13 @@ public class SearchSliceIT extends ESIntegTestCase {
         ensureGreen();
         List<IndexRequestBuilder> requests = new ArrayList<>();
         for (int i = 0; i < numDocs; i++) {
-            requests.add(prepareIndex("columnar").setSource("long_field", randomLong()));
+            long value = randomLong();
+            // [v, v] makes the column multi-valued, yet still puts the document in a single slice.
+            requests.add(prepareIndex("columnar").setSource("long_field", randomBoolean() ? value : List.of(value, value)));
         }
         indexRandom(true, requests);
-        int max = randomIntBetween(2, numShards * 3);
+        // With max <= numShards, no shard gets more than one slice and the doc values are never read.
+        int max = randomIntBetween(numShards + 1, numShards * 3);
 
         SearchRequestBuilder scroll = prepareSearch("columnar").setQuery(matchAllQuery())
             .setScroll(TimeValue.timeValueSeconds(10))

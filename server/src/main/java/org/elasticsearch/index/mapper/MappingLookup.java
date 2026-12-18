@@ -732,14 +732,14 @@ public final class MappingLookup {
             // columnar_stored leaves vectors out of its blob, so they are patched back in from the vector index or doc values.
             // A synthetic _source has no patch loader: the loader above already rebuilds them.
             var patchLoader = syntheticVectorsLoader(filter);
-            return patchLoader == null ? loader : new SourceLoader.SyntheticVectors(loader, patchLoader, storesFilteredSource());
+            return patchLoader == null ? loader : new SourceLoader.SyntheticVectors(loader, patchLoader, storesSourceWithoutKeyOrder());
         }
         var syntheticVectorsLoader = syntheticVectorsLoader(filter);
         if (syntheticVectorsLoader != null) {
             return new SourceLoader.SyntheticVectors(
                 removeExcludedSyntheticVectorFields(filter),
                 syntheticVectorsLoader,
-                storesFilteredSource()
+                storesSourceWithoutKeyOrder()
             );
         }
         if (nestedDocuments != null && nestedLookup != NestedLookup.EMPTY) {
@@ -775,6 +775,14 @@ public final class MappingLookup {
     public boolean storesFilteredSource() {
         SourceFieldMapper source = mapping.getMetadataMapperByClass(SourceFieldMapper.class);
         return isSourceEnabled && isSourceSynthetic == false && source != null && source.isComplete() == false;
+    }
+
+    /**
+     * Whether the stored {@code _source} lost the order of its keys as it was filtered, as the order of the nested documents of an
+     * object is that of its keys.
+     */
+    public boolean storesSourceWithoutKeyOrder() {
+        return storesFilteredSource() && mapping.getMetadataMapperByClass(SourceFieldMapper.class).filterLosesKeyOrder();
     }
 
     private SourceFilter removeExcludedSyntheticVectorFields(@Nullable SourceFilter filter) {

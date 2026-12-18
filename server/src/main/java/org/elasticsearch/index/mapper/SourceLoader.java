@@ -535,21 +535,21 @@ public interface SourceLoader {
     class SyntheticVectors implements SourceLoader {
         final SourceLoader sourceLoader;
         final SyntheticVectorsLoader patchLoader;
-        /** Whether the stored {@code _source} was filtered as it was indexed, see {@link MappingLookup#storesFilteredSource}. */
-        final boolean storesFilteredSource;
+        /** Whether the stored {@code _source} lost the order of its keys, see {@link MappingLookup#storesSourceWithoutKeyOrder}. */
+        final boolean sourceKeysReordered;
 
-        SyntheticVectors(@Nullable SourceFilter sourceFilter, SyntheticVectorsLoader patchLoader, boolean storesFilteredSource) {
-            this(sourceFilter == null ? FROM_STORED_SOURCE : new Stored(sourceFilter), patchLoader, storesFilteredSource);
+        SyntheticVectors(@Nullable SourceFilter sourceFilter, SyntheticVectorsLoader patchLoader, boolean sourceKeysReordered) {
+            this(sourceFilter == null ? FROM_STORED_SOURCE : new Stored(sourceFilter), patchLoader, sourceKeysReordered);
         }
 
         /**
          * Patches vectors into the {@code _source} produced by {@code sourceLoader}. Used by {@code columnar_stored}, whose
          * blob is read back by a {@link Synthetic} loader rather than from a stored field.
          */
-        SyntheticVectors(SourceLoader sourceLoader, SyntheticVectorsLoader patchLoader, boolean storesFilteredSource) {
+        SyntheticVectors(SourceLoader sourceLoader, SyntheticVectorsLoader patchLoader, boolean sourceKeysReordered) {
             this.sourceLoader = sourceLoader;
             this.patchLoader = patchLoader;
-            this.storesFilteredSource = storesFilteredSource;
+            this.sourceKeysReordered = sourceKeysReordered;
         }
 
         @Override
@@ -584,7 +584,7 @@ public interface SourceLoader {
                     if (patches.size() == 0) {
                         return source;
                     }
-                    return applySyntheticVectors(source, patches, storesFilteredSource);
+                    return applySyntheticVectors(source, patches, sourceKeysReordered);
                 }
 
                 @Override
@@ -600,12 +600,12 @@ public interface SourceLoader {
      *
      * @param originalSource the original source object
      * @param patches        the list of patches to apply
-     * @param storesFilteredSource whether the stored {@code _source} was filtered by {@code includes} or {@code excludes} as it was
-     *                       indexed, in which case the order of its keys is not the order they were indexed in
+     * @param sourceKeysReordered whether the stored {@code _source} lost the order of its keys as it was filtered by {@code includes}
+     *                       or {@code excludes} when indexed, so it is not the order its nested documents were made in
      * @return a new {@link Source} with the patches applied
      */
-    static Source applySyntheticVectors(Source originalSource, List<SyntheticVectorPatch> patches, boolean storesFilteredSource) {
-        return originalSource.withMutations(map -> applyPatches("", map, patches, storesFilteredSource));
+    static Source applySyntheticVectors(Source originalSource, List<SyntheticVectorPatch> patches, boolean sourceKeysReordered) {
+        return originalSource.withMutations(map -> applyPatches("", map, patches, sourceKeysReordered));
     }
 
     /**
@@ -619,7 +619,7 @@ public interface SourceLoader {
         String rootPath,
         Map<String, Object> map,
         List<SyntheticVectorPatch> patches,
-        boolean storesFilteredSource
+        boolean sourceKeysReordered
     ) {
         for (SyntheticVectorPatch patch : patches) {
             if (patch instanceof LeafSyntheticVectorPath leaf) {
@@ -631,13 +631,13 @@ public interface SourceLoader {
                 if (nestedMaps == null || nestedMaps.size() < nested.children().size()) {
                     // There are nested documents that are not an object under the key of the nested field, so their offsets cannot
                     // be looked up there. That used to fail.
-                    applyNestedPatchesInParserOrder(nestedPath, map, nested, storesFilteredSource);
+                    applyNestedPatchesInParserOrder(nestedPath, map, nested, sourceKeysReordered);
                     continue;
                 }
                 for (SyntheticVectorPatch childPatch : nested.children()) {
                     if (childPatch instanceof NestedOffsetSyntheticVectorPath offsetPatch) {
                         Map<String, Object> nestedMap = XContentMapValues.nodeMapValue(nestedMaps.get(offsetPatch.offset()), nestedPath);
-                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), storesFilteredSource);
+                        applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), sourceKeysReordered);
                     } else {
                         throw new IllegalStateException(
                             "Unexpected child patch type of " + patch.getClass().getSimpleName() + " in nested structure."
@@ -664,11 +664,11 @@ public interface SourceLoader {
         String nestedPath,
         Map<String, Object> map,
         NestedSyntheticVectorPath nested,
-        boolean storesFilteredSource
+        boolean sourceKeysReordered
     ) {
         // the maps of the nested documents in order, null for the ones made from a dotted key as they are not a map of _source
         List<Map<String, Object>> objects = new ArrayList<>();
-        collectNestedObjects(nestedPath.split("\\."), 0, map, objects, storesFilteredSource);
+        collectNestedObjects(nestedPath.split("\\."), 0, map, objects, sourceKeysReordered);
         if (objects.isEmpty() == false && objects.size() < nested.children().size()) {
             throw new IllegalStateException(
                 "Cannot add the vectors back to the nested field ["
@@ -701,7 +701,7 @@ public interface SourceLoader {
                 } else {
                     nestedMap = objects.get(offsetPatch.offset());
                 }
-                applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), storesFilteredSource);
+                applyPatches(nested.fullPath(), nestedMap, offsetPatch.children(), sourceKeysReordered);
             } else {
                 throw new IllegalStateException(
                     "Unexpected child patch type of " + nested.getClass().getSimpleName() + " in nested structure."
@@ -723,11 +723,11 @@ public interface SourceLoader {
         int index,
         Object current,
         List<Map<String, Object>> objects,
-        boolean storesFilteredSource
+        boolean sourceKeysReordered
     ) {
         if (current instanceof List<?> list) {
             for (Object element : list) {
-                collectNestedObjects(pathElements, index, element, objects, storesFilteredSource);
+                collectNestedObjects(pathElements, index, element, objects, sourceKeysReordered);
             }
         } else if (current instanceof Map<?, ?> rawMap) {
             // prefixes[i - index] is the key that spells out pathElements[index..i]; the last one is the whole remaining path
@@ -751,7 +751,7 @@ public interface SourceLoader {
                         if (i + 1 == pathElements.length) {
                             addNestedObjects(entry.getValue(), objects);
                         } else {
-                            collectNestedObjects(pathElements, i + 1, entry.getValue(), objects, storesFilteredSource);
+                            collectNestedObjects(pathElements, i + 1, entry.getValue(), objects, sourceKeysReordered);
                         }
                         if (objects.size() > before) {
                             keysWithObjects++;
@@ -760,7 +760,7 @@ public interface SourceLoader {
                     }
                 }
             }
-            if (keysWithObjects > 1 && storesFilteredSource) {
+            if (keysWithObjects > 1 && sourceKeysReordered) {
                 // which object is which depends on the order of the keys, and a filtered _source has lost it
                 throw new IllegalStateException(
                     "Cannot add the vectors back to the nested field ["

@@ -179,6 +179,13 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("order"));
     }
 
+    /** An exclude without a wildcard filters the bytes of the source, which keeps the order of its keys. */
+    public void testFilteredSourceWithPlainExcludeKeepsOrderOfKeys() throws IOException {
+        String source = """
+            {"nst.obj":{"label":"a"},"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""";
+        assertVectorsRestored(MAPPING_WITH_EXCLUDES, source, source, 2);
+    }
+
     public void testFilteredSourceWhenOrderDoesNotMatter() throws IOException {
         String source = """
             {"nst":[{"name":"a","vector7":[1.5,2.5,3.5]},{"name":"b"}]}""";

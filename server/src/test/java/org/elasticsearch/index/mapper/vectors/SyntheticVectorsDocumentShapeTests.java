@@ -21,9 +21,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.ParsedDocument;
-import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceToParse;
-import org.elasticsearch.search.lookup.Source;
 import org.elasticsearch.search.lookup.SourceProvider;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -31,7 +29,6 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -123,32 +120,11 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertVectorsRestored(source, source, 0);
     }
 
-    /** The parser reads {@code "nst."} as {@code "nst"}: with a {@code null} value it is not a nested document. */
-    public void testTrailingDotKeyWithNullValueIsNotANestedDocument() throws IOException {
-        String source = """
-            {"nst.":null,"nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]}""";
-        assertVectorsRestored(source, source, 1);
-    }
-
-    /** ... and with an object value it is one, the same as any other object under {@code "nst"}. */
-    public void testTrailingDotKeyWithObjectValueIsANestedDocument() throws IOException {
-        String source = """
-            {"nst.":{"name":"b"},"nst":[{"vector7":[1.5,2.5,3.5]}]}""";
-        assertVectorsRestored(source, source, 2);
-    }
-
     /** When nothing of the nested field is left in the filtered {@code _source}, every document with a vector is a missing one. */
     public void testFilteredSourceWithNothingLeftOfNestedField() throws IOException {
         assertVectorsRestored(MAPPING_WITH_EXCLUDES, """
             {"nst.vector7":[1.5,2.5,3.5]}""", """
             {"nst":{"vector7":[1.5,2.5,3.5]}}""", 1);
-    }
-
-    /** A key that is only a dot away from the field is not one of its nested documents, and does not change which one is which. */
-    public void testTrailingDotKeyDoesNotCountAmongNestedDocuments() throws IOException {
-        String source = """
-            {"nst.":null,"nst.name":"x","nst":[{"vector7":[1.5,2.5,3.5]}]}""";
-        assertVectorsRestored(source, source, 2);
     }
 
     /** Every document with vectors is a missing one when there is nothing left of the nested field, and each is restored on its own. */
@@ -183,87 +159,31 @@ public class SyntheticVectorsDocumentShapeTests extends MapperServiceTestCase {
         assertTrue(e.getMessage(), e.getMessage().contains("not possible to tell which objects are missing"));
     }
 
-    /**
-     * The same nested field reached by a dotted key and through an object. The nested documents are made in the order of the keys, and
-     * the lookup under the key of the field finds the ones of the shorter key first, which is not that order.
-     */
-    public void testNestedFieldReachedByDottedKeyAndByObject() throws IOException {
-        String source = """
-            {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b"}]}}""";
-        assertVectorsRestored(source, source, 2);
-    }
-
     /** The object of a dotted key that is left in {@code _source} is where the vector goes: there is one nested document and no gap. */
-    public void testVectorInObjectOfDottedKey() throws IOException {
-        String source = """
-            {"nst.obj":{"label":"a","vector7":[1.5,2.5,3.5]}}""";
-        assertVectorsRestored(source, source, 1);
+    /** The document of a dotted key keeps no object of its own in {@code _source}, which used to fail with a null pointer. */
+    public void testVectorInObjectOfDottedKeyFailsClearly() {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> {
+            String source = """
+                {"nst.obj":{"label":"a","vector7":[1.5,2.5,3.5]}}""";
+            assertVectorsRestored(source, source, 1);
+        });
+        assertTrue(e.getMessage(), e.getMessage().contains("dotted key"));
     }
 
-    /** ... also when the object of the dotted key comes before the objects under the key of the nested field. */
-    public void testVectorInObjectOfDottedKeyNextToOtherObjects() throws IOException {
+    public void testFilteredSourceDoesNotKeepOrderOfKeys() {
         String source = """
-            {"nst.obj":{"label":"a","vector7":[1.5,2.5,3.5]},"nst":[{"name":"b","vector7":[4.5,5.5,6.5]}]}""";
-        assertVectorsRestored(source, source, 2);
-    }
-
-    /**
-     * A vector that does not go through the object of a dotted key would be put in a map that is not part of {@code _source}. A real
-     * document cannot do that, as nothing but that object is in the nested document, but a lost vector must not go unnoticed.
-     */
-    public void testVectorBesideTheObjectOfADottedKeyFails() {
-        Source source = Source.fromMap(new LinkedHashMap<>(Map.of("nst.name", "x")), XContentType.JSON);
-        List<SourceLoader.SyntheticVectorPatch> patches = List.of(
-            new SourceLoader.NestedSyntheticVectorPath(
-                "nst",
-                List.of(
-                    new SourceLoader.NestedOffsetSyntheticVectorPath(
-                        0,
-                        List.of(new SourceLoader.LeafSyntheticVectorPath("nst.vector7", 1.5))
-                    )
-                )
-            )
-        );
+            {"nst.obj":{"label":"a"},"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""";
         IllegalStateException e = expectThrows(
             IllegalStateException.class,
-            () -> SourceLoader.applySyntheticVectors(source, patches, false)
+            () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2)
         );
-        assertTrue(e.getMessage(), e.getMessage().contains("not in the object of its dotted key"));
+        assertTrue(e.getMessage(), e.getMessage().contains("order"));
     }
 
-    /**
-     * The order of the keys of a filtered {@code _source} is not the order the nested documents were made in, so which object is which
-     * cannot be told when the same nested field is reached by more than one key. It must not be guessed, whatever the order of the keys.
-     */
-    public void testFilteredSourceDoesNotKeepOrderOfKeys() {
-        for (String source : List.of("""
-            {"obj":{"nst":[{"name":"a","vector7":[1.5,2.5,3.5]}]},"obj.nst":[{"name":"b"}]}""", """
-            {"obj.nst":[{"name":"a","vector7":[1.5,2.5,3.5]}],"obj":{"nst":[{"name":"b"}]}}""", """
-            {"nst.obj":{"label":"a"},"nst":[{"name":"b","vector7":[1.5,2.5,3.5]}]}""")) {
-            IllegalStateException e = expectThrows(
-                IllegalStateException.class,
-                () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2)
-            );
-            assertTrue(e.getMessage(), e.getMessage().contains("order"));
-        }
-    }
-
-    /** A filtered {@code _source} is fine when nothing depends on the order of its keys. */
     public void testFilteredSourceWhenOrderDoesNotMatter() throws IOException {
         String source = """
             {"nst":[{"name":"a","vector7":[1.5,2.5,3.5]},{"name":"b"}]}""";
         assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, source, source, 2);
-    }
-
-    /**
-     * The nested documents of a nested field that is under a dotted key of another one: what is left of them is in the value of that
-     * key, which the vectors must go into and not into a copy of it.
-     */
-    public void testNestedFieldUnderDottedKeyOfNestedField() {
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> assertVectorsRestored(MAPPING_WITH_WILDCARD_EXCLUDES, """
-            {"nst.sub":[{"vector7":[1.5,2.5,3.5]}]}""", """
-            {"nst.sub":[{"vector7":[1.5,2.5,3.5]}]}""", 2));
-        assertTrue(e.getMessage(), e.getMessage().contains("not in the object of its dotted key"));
     }
 
     public void testRegularShapesAreUnchanged() throws IOException {

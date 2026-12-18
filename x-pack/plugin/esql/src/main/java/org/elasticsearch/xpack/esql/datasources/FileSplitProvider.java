@@ -1270,9 +1270,9 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. Safe globs, globstar-with-literal-prefix, pure {@code _file.*} hints, and non-reducing
-     * range-aware formats page (unless Phase-1 is complete or cached); rewrites, pruning/range/walks,
-     * fan-out, and range-aware reducing scans stay eager.
+     * class. Safe globs, globstar-with-literal-prefix, pure {@code _file.*} hints, and range-aware
+     * formats (safe LIMITs and coordinator reducing scans) page (unless Phase-1 is complete or cached);
+     * rewrites, pruning/range/walks, and fan-out stay eager.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1337,10 +1337,6 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         if (isRangeAwareShape(context)) {
-            if (context.reducingScan()) {
-                LOGGER.debug("paged listing declined: range-aware format with reducing scan");
-                return false;
-            }
             if (hasCompleteListing(context, "range-aware")) {
                 return false;
             }
@@ -1686,10 +1682,11 @@ public class FileSplitProvider implements SplitProvider {
         }
 
         ListedPage nextListedPage(SplitDiscoveryContext context, int residentUnclaimed) {
+            throwIfCancelled(context);
             if (this.snapshot == null) {
+                throwIfCancelled(context);
                 throw new IllegalStateException("cached listing pager closed");
             }
-            throwIfCancelled(context);
             int offset = context.resume() == null ? 0 : context.resume().slotIndex();
             if (offset < 0 || (offset > 0 && offset >= totalEntries)) {
                 throw new IllegalStateException("cached listing offset [" + offset + "] out of bounds for [" + totalEntries + "]");
@@ -1723,6 +1720,7 @@ public class FileSplitProvider implements SplitProvider {
                 synchronized (this) {
                     FileList list = this.snapshot;
                     if (list == null) {
+                        throwIfCancelled(context);
                         throw new IllegalStateException("cached listing pager closed");
                     }
                     entries = entriesSlice(list, offset, end);
@@ -3031,6 +3029,10 @@ public class FileSplitProvider implements SplitProvider {
                 }
             }
         }
+    }
+
+    int maxDiscoveredFiles() {
+        return listingService.maxDiscoveredFiles();
     }
 
     /**

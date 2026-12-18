@@ -1,8 +1,3 @@
-```yaml {applies_to}
-serverless: preview
-stack: preview 9.4
-```
-
 The `MMR` command reduces the result set from a set of input rows by applying a diversification strategy to the return rows.
 
 ## Syntax

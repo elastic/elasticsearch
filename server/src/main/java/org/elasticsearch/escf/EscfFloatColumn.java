@@ -44,7 +44,7 @@ final class EscfFloatColumn extends EscfColumn {
     private final BytesReference data;
 
     EscfFloatColumn(int docCount, FixedBitSet validity, BytesReference data) {
-        super(docCount, validity);
+        super(docCount, validity, SourceValueType.FLOAT);
         assert data.length() == (long) docCount * Float.BYTES
             : "float column data length " + data.length() + " != docCount * 4 = " + ((long) docCount * Float.BYTES);
         // We do not handle lifecycle here. Unwrap to reduce indirection.
@@ -80,6 +80,58 @@ final class EscfFloatColumn extends EscfColumn {
     @Override
     public Text getStringValue(int row) {
         return new Text(Double.toString(getDoubleValue(row)));
+    }
+
+    @Override
+    public EscfColumnCursor cursor() {
+        return new FloatCursor(this);
+    }
+
+    /** The cursor of a FLOAT column, which decodes the raw 4-byte slot of the row it is on. */
+    static final class FloatCursor extends EscfColumnCursor {
+
+        FloatCursor(EscfFloatColumn column) {
+            super(column);
+        }
+
+        private FloatCursor(FloatCursor other) {
+            super(other);
+        }
+
+        private EscfFloatColumn column() {
+            return (EscfFloatColumn) column;
+        }
+
+        @Override
+        public FloatCursor copy() {
+            return new FloatCursor(this);
+        }
+
+        /** The raw little-endian 4-byte slot of the current row: the value's {@link Float#floatToRawIntBits} bits. */
+        int rawBits() {
+            return column().data.getIntLE(current() * Float.BYTES);
+        }
+
+        @Override
+        public float floatValue() {
+            return Float.intBitsToFloat(rawBits());
+        }
+
+        @Override
+        public double doubleValue() {
+            return floatValue();
+        }
+
+        /** The canonical rendering of the value widened to a double, as an {@link EscfDoubleColumn} holding it would answer. */
+        @Override
+        public Text stringValue() {
+            return new Text(Double.toString(doubleValue()));
+        }
+
+        @Override
+        int sizeOfPresent() {
+            return Float.BYTES;
+        }
     }
 
     /**

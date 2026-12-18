@@ -88,7 +88,7 @@ public class StoreUsageIT extends SecurityIntegTestCase {
 
     private static ActionResponse.Empty write(Client client) {
         StoreUsageAction.Request request = new StoreUsageAction.Request(
-            List.of(new UsageRecord("workflows", randomUUID(), Instant.now(), 3))
+            List.of(new StoreUsageAction.UsageRecord("workflows", randomUUID(), Instant.now(), 3))
         );
         return client.execute(StoreUsageAction.INSTANCE, request).actionGet();
     }

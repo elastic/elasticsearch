@@ -225,6 +225,7 @@ public class ComputeService {
     public static final String REDUCE_DESCRIPTION = "node_reduce";
     public static final String DATA_ACTION_NAME = EsqlQueryAction.NAME + "/data";
     public static final String CLUSTER_ACTION_NAME = EsqlQueryAction.NAME + "/cluster";
+    public static final String NEXT_EXTERNAL_SPLITS_ACTION_NAME = "internal:data/read/esql/external/next_splits";
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 
     /**
@@ -382,6 +383,7 @@ public class ComputeService {
     private final ClusterService clusterService;
     private final ProjectResolver projectResolver;
     private final AtomicLong childSessionIdGenerator = new AtomicLong();
+    private final ExternalSplitBrokerRegistry externalSplitBrokerRegistry = new ExternalSplitBrokerRegistry();
     private final DataNodeComputeHandler dataNodeComputeHandler;
     private final ClusterComputeHandler clusterComputeHandler;
     private final ExchangeService exchangeService;
@@ -488,6 +490,16 @@ public class ComputeService {
         );
         this.fetchService.registerHandlers();
         this.searchTransportService = searchTransportService;
+        transportService.registerRequestHandler(
+            NEXT_EXTERNAL_SPLITS_ACTION_NAME,
+            searchExecutor,
+            NextExternalSplitsRequest::new,
+            (request, channel, task) -> externalSplitBrokerRegistry.handleRequest(request, channel, task)
+        );
+    }
+
+    ExternalSplitBrokerRegistry externalSplitBrokerRegistry() {
+        return externalSplitBrokerRegistry;
     }
 
     /** The minimum transport version of the nodes that may read the splits planned here. */

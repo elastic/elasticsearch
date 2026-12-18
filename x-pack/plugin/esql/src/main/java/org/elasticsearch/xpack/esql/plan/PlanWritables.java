@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plan;
 
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -130,6 +131,7 @@ public class PlanWritables {
             Lookup.ENTRY,
             MvExpand.ENTRY,
             NestedExpand.ENTRY,
+            DatasetNestedExpand.ENTRY,
             OrderBy.ENTRY,
             ParameterizedQuery.ENTRY,
             Project.ENTRY,

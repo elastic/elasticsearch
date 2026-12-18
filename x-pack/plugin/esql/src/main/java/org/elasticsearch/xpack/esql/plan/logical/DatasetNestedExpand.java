@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.esql.plan.logical;
 
+import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -14,10 +17,16 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DatasetExpansionChain;
+import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerialization;
+import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -31,6 +40,13 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * otherwise.
  */
 public final class DatasetNestedExpand extends AbstractNestedExpand {
+    public static final TransportVersion VERSION = TransportVersion.fromName("esql_dataset_nested_expand");
+    public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+        LogicalPlan.class,
+        "DatasetNestedExpand",
+        DatasetNestedExpand::readFrom
+    );
+
     private final DatasetNestedAttribute column;
 
     public DatasetNestedExpand(
@@ -133,15 +149,73 @@ public final class DatasetNestedExpand extends AbstractNestedExpand {
         );
     }
 
-    /** It is refused on the coordinator, before a plan is sent. */
+    /**
+     * The column is written as the reference it extends, and its field and field path next to it, so that a reference to the
+     * column elsewhere in the plan reads back as the same attribute. The column and the child columns that are themselves
+     * lists or maps are rebuilt with their fields from the column's field, under the ids they were written with.
+     */
+    private static DatasetNestedExpand readFrom(StreamInput in) throws IOException {
+        Source source = Source.readFrom((PlanStreamInput) in);
+        LogicalPlan child = in.readNamedWriteable(LogicalPlan.class);
+        Attribute reference = in.readNamedWriteable(Attribute.class);
+        DatasetField field = DatasetFieldSerialization.readFrom(in);
+        String fieldPath = in.readString();
+        List<Attribute> expanded = in.readNamedWriteableCollectionAsList(Attribute.class);
+        List<String> paths = in.readStringCollectionAsList();
+        DatasetNestedAttribute column = new DatasetNestedAttribute(
+            reference.source(),
+            reference.qualifier(),
+            reference.name(),
+            field,
+            fieldPath,
+            reference.nullable(),
+            reference.id(),
+            reference.synthetic()
+        );
+        if (expanded.size() != paths.size()) {
+            throw new IOException("NESTED_EXPAND has [" + expanded.size() + "] child columns and [" + paths.size() + "] paths");
+        }
+        List<Attribute> rebuilt = new ArrayList<>(expanded.size());
+        for (int i = 0; i < expanded.size(); i++) {
+            rebuilt.add(withField(column, expanded.get(i), paths.get(i)));
+        }
+        return new DatasetNestedExpand(source, child, column, rebuilt, paths);
+    }
+
+    /** The child column at {@code path} as the analyzer made it: a list or a map below the element carries its field. */
+    private static Attribute withField(DatasetNestedAttribute column, Attribute attribute, String path) {
+        DatasetField field = column.childField(path);
+        if (field == null || attribute.getClass() != ReferenceAttribute.class) {
+            return attribute;
+        }
+        return switch (field.kind()) {
+            case VALUE, STRUCT -> attribute;
+            case LIST, MAP -> column.attributeOf(attribute.source(), attribute.name(), path, field).withId(attribute.id());
+        };
+    }
+
+    /** Reject older peers before writing the expansion. */
+    public static void checkVersion(StreamOutput out) throws IOException {
+        if (out.getTransportVersion().supports(VERSION) == false) {
+            throw new IOException("NESTED_EXPAND requires dataset nested expansion transport support");
+        }
+    }
+
     @Override
-    public void writeTo(StreamOutput out) {
-        throw new UnsupportedOperationException("not serialized");
+    public void writeTo(StreamOutput out) throws IOException {
+        checkVersion(out);
+        Source.EMPTY.writeTo(out);
+        out.writeNamedWriteable(child());
+        out.writeNamedWriteable(column);
+        DatasetFieldSerialization.writeTo(out, column.field());
+        out.writeString(column.fieldPath());
+        out.writeNamedWriteableCollection(expanded);
+        out.writeStringCollection(paths);
     }
 
     @Override
     public String getWriteableName() {
-        throw new UnsupportedOperationException("not serialized");
+        return ENTRY.name;
     }
 
     @Override

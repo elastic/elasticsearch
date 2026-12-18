@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -48,7 +49,6 @@ import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
@@ -79,6 +79,7 @@ import java.util.Map;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -287,6 +288,41 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         Alias alias = as(rename.projections().getFirst(), Alias.class);
         assertThat(alias.child(), equalTo(scan.output().getFirst()));
         assertThat(alias.name(), equalTo("i.sku"));
+    }
+
+    /**
+     * A node that reads the dataset gets the fragment over the wire. The expansion it reads back, under a limit and a rename,
+     * still moves into the scan, and an element column that is a list keeps its place in the query's output.
+     */
+    public void testFragmentReadBackFromTheWireMoves() {
+        LogicalPlan analyzed = analyze("FROM ds | RENAME items AS i | NESTED_EXPAND i | LIMIT 5 | KEEP id, i.sku, i.parts");
+        PhysicalPlan mapped = new Mapper().map(new Versioned<>(optimizeUnverified(analyzed), version()));
+        List<DatasetNestedExpand> sent = new ArrayList<>();
+        PhysicalPlan received = mapped.transformUp(FragmentExec.class, fragment -> {
+            LogicalPlan copy = serializeDeserialize(
+                fragment.fragment(),
+                PlanStreamOutput::writeNamedWriteable,
+                in -> in.readNamedWriteable(LogicalPlan.class)
+            );
+            fragment.fragment().forEachDown(DatasetNestedExpand.class, sent::add);
+            // A limit reads back without knowing it was copied below the expansion, so only the expansion itself is compared
+            List<DatasetNestedExpand> readBack = copy.collect(DatasetNestedExpand.class);
+            assertThat(readBack, hasSize(sent.size()));
+            for (int i = 0; i < sent.size(); i++) {
+                assertThat(readBack.get(i).replaceChild(sent.get(i).child()), equalTo(sent.get(i)));
+            }
+            return fragment.withFragment(copy);
+        });
+        assertThat(sent, hasSize(1));
+        PhysicalPlan plan = nodePlan(received);
+
+        assertMoved(plan);
+        ExternalSourceExec scan = scan(plan);
+        assertThat(expanded(scan).name(), equalTo("items"));
+        // A list below the element is not read, so the scan has no column for it
+        assertThat(names(scan.output()), contains("id", "items.sku"));
+        assertThat(scan.pushedLimit(), equalTo(5));
+        assertThat(plan.output(), equalTo(analyzed.output()));
     }
 
     /** A declared rename gives {@code items} the name {@code stuff} in the file. The scan uses the file's name. */
@@ -670,7 +706,7 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
     }
 
     private TransportVersion version() {
-        return minimumVersion.supports(NestedExpand.VERSION) ? minimumVersion : NestedExpand.VERSION;
+        return minimumVersion.supports(DatasetNestedExpand.VERSION) ? minimumVersion : DatasetNestedExpand.VERSION;
     }
 
     private LogicalPlan coordinatorOptimize(LogicalPlan analyzed) {

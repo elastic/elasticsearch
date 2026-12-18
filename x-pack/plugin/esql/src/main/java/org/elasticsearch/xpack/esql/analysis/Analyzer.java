@@ -2019,6 +2019,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             String name = target.name();
             for (Attribute attribute : childrenOutput) {
                 if (attribute instanceof DatasetNestedAttribute column && column.name().equals(name)) {
+                    // A data node that reads the dataset receives the expansion in its plan
+                    if (context.minimumVersion().supports(DatasetNestedExpand.VERSION) == false) {
+                        throw nestedExpandError(target, "NESTED_EXPAND requires all nodes to support nested expansion of a dataset");
+                    }
                     return expandDatasetColumn(expand, column);
                 }
             }

@@ -4048,7 +4048,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      */
     @Nullable
     private String sharedReadPath(MessageType schema, @Nullable List<String> projectedColumns) {
-        if (projectedColumns == null) {
+        // Only an unfiltered read of no column takes the count-only path; a filtered one reads them all (buildProjectedAttributes).
+        boolean filtered = pushedExpressions != null || FilterCompat.isFilteringRequired(pushedFilter);
+        if (projectedColumns == null || (projectedColumns.isEmpty() && filtered)) {
             return ExpansionPlan.sharedPath(schema.getColumns(), path -> true);
         }
         Set<String> used = new HashSet<>(projectedColumns);

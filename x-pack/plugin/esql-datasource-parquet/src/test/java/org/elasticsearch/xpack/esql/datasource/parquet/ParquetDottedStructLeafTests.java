@@ -223,6 +223,9 @@ public class ParquetDottedStructLeafTests extends ESTestCase {
                 // Reading every column would emit both s.x.y; a filtered COUNT(*) would prune on either.
                 assertRefused(() -> readInts(new ParquetFormatReader(blockFactory, true), data, null, 0));
                 assertRefused(() -> countRows(pushed(filter, true), data));
+                // A filtered COUNT(*) reads every column, even when filtering on another one.
+                ReferenceAttribute label = new ReferenceAttribute(Source.EMPTY, "label", DataType.KEYWORD);
+                assertRefused(() -> countRows(pushed(new Equals(Source.EMPTY, label, keyword("a1"), null), true), data));
             }
             assertEquals(fields.toString(), ROWS_PER_GROUP, countRows(new ParquetFormatReader(blockFactory, true), data));
         }

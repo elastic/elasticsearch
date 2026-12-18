@@ -1,4 +1,4 @@
-area: ES|QL
+area: Mapping
 issues: []
 pr: 161898
 summary: Allow version digit groups beyond int range

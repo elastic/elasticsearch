@@ -163,15 +163,11 @@ public class EncryptionPlugin extends Plugin
         ClusterState state = localClusterService == null ? null : localClusterService.state();
         Settings updated = ProjectEncryptionKeyPasswordSettings.cloneSettings(settings);
         if (persistsClusterState && state != null && PasswordPekEncryption.passwordsFromClusterSecrets(state, stateless) == false) {
-            // on stateless only the elected master writes the key, so another node's copy is stale and never read back
-            boolean checkCopy = stateless == false || state.nodes().isLocalNodeElectedMaster();
-            ProjectEncryptionKeyPasswordSettings.validateReload(
-                pekEncryption.canWrapForGateway(),
-                pekSettings,
-                updated,
-                checkCopy ? pekEncryption::canReadGatewayKeysWith : s -> false,
-                pekEncryption.gatewayKeys().passwordId()
-            );
+            ProjectEncryptionKeyPasswordSettings.validateReload(pekEncryption.canWrapForGateway(), updated);
+            // on stateless only the elected master persists the key
+            if (stateless == false || state.nodes().isLocalNodeElectedMaster()) {
+                pekEncryption.validateReloadKeepsCopyReadable(pekSettings, updated);
+            }
         }
         this.pekSettings = updated;
         KeyRotationCoordinator localCoordinator = this.coordinator.get();

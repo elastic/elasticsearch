@@ -206,7 +206,7 @@ A node rewraps its copy the next time it rewrites the global cluster metadata on
    GET /_health_report/cluster_state_encryption
    ```
 
-   Before proceeding, verify that the node reports `active_password_id` and `key_on_disk_password_id` as `v2`. `key_on_disk_password_id` is the password the node's own copy of the key is wrapped with. It changes only once the node rewraps its copy, as described above. `metadata_password_id` is the elected master's active password ID, not this node's.
+   Before proceeding, verify that the node reports `active_password_id` and `key_on_disk_password_id` as `v2`. `key_on_disk_password_id` is the password the node's own copy of the key is wrapped with. It changes only once the node rewraps its copy. `metadata_password_id` is the elected master's active password ID, not this node's.
 
 5. Remove the old password from the node's keystore, then reload the secure settings on that node again. {{es}} rejects this reload while the node's copy of the key is still wrapped with the old password.
 

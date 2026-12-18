@@ -108,6 +108,24 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
         return Boolean.TRUE.equals(canReadGatewayKeys(settings));
     }
 
+    /**
+     * Rejects a reload whose settings could no longer decrypt this node's copy of the key, which it needs after a restart. Checked by
+     * decrypting the copy, so a reload that corrects a wrong password is allowed.
+     */
+    void validateReloadKeepsCopyReadable(Settings current, Settings updated) {
+        if (canReadGatewayKeysWith(current) && canReadGatewayKeysWith(updated) == false) {
+            String setting = ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX + gatewayKeys.passwordId();
+            throw new IllegalArgumentException(
+                "cannot reload cluster state encryption settings: this node's on-disk copy of the cluster state encryption key is wrapped"
+                    + " with ["
+                    + setting
+                    + "], which the reloaded secure settings remove or change; keeping the previous settings. Keep ["
+                    + setting
+                    + "] unchanged until this node has persisted cluster state with the new password"
+            );
+        }
+    }
+
     @Nullable
     private Boolean canReadGatewayKeys(Settings settings) {
         return gatewayKeys.canRead(settings, (wrappedPek, passwordId) -> unwrap(settings, wrappedPek, passwordId));

@@ -275,7 +275,6 @@ class KeyRotationCoordinator implements LocalNodeMasterListener, Closeable {
             return;
         }
         lastRestoreAttempt.set(null);
-        keysToRestore.set(null);
         clearWaitingWarnings();
         stopSchedule();
     }

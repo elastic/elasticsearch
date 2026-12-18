@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 139453
+pr: 171111
+summary: Fix dense MATCH losing rows to unpushed filters
+type: bug

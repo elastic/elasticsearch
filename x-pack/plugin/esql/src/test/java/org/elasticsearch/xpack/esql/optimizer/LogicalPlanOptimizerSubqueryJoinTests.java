@@ -199,7 +199,8 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
         for (var rightKey : join.rightFields()) {
             assertFalse("right join key leaked into HashJoin output: " + join.output(), outputIds.contains(rightKey));
         }
-        assertEquals(join.left().outputSet().size() + join.addedFields().size(), join.output().size());
+        assertEquals(join.left().outputSet().combine(AttributeSet.of(join.addedFields())), outputIds);
+        assertEquals(outputIds.size(), join.output().size());
     }
 
     private LogicalPlan optimizedJoinPlan(String query) {

@@ -285,7 +285,6 @@ import org.elasticsearch.xpack.esql.session.EsqlCCSUtils;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -3969,19 +3968,27 @@ public class LocalExecutionPlanner {
 
         private PhysicalOperation(
             PhysicalOperation physicalOperation,
-            List<OperatorFactory> intermediateOperatorFactories,
+            List<OperatorFactory> newOperators,
             Optional<SinkOperatorFactory> sinkOperatorFactory,
             Layout layout
         ) {
             sourceOperatorFactory = physicalOperation.sourceOperatorFactory;
             this.sourcePlanNodeId = physicalOperation.sourcePlanNodeId;
-            this.intermediateOperatorFactories = new ArrayList<>(
-                physicalOperation.intermediateOperatorFactories.size() + intermediateOperatorFactories.size()
-            );
-            this.intermediateOperatorFactories.addAll(physicalOperation.intermediateOperatorFactories);
-            this.intermediateOperatorFactories.addAll(intermediateOperatorFactories);
-            this.intermediatePlanNodeIds = new ArrayList<>(physicalOperation.intermediatePlanNodeIds);
-            this.intermediatePlanNodeIds.addAll(Collections.nCopies(intermediateOperatorFactories.size(), null));
+            intermediateOperatorFactories = new ArrayList<>(physicalOperation.intermediateOperatorFactories.size() + newOperators.size());
+            intermediateOperatorFactories.addAll(physicalOperation.intermediateOperatorFactories);
+            intermediatePlanNodeIds = new ArrayList<>(physicalOperation.intermediatePlanNodeIds);
+            for (OperatorFactory factory : newOperators) {
+                if (factory instanceof ProjectOperatorFactory project
+                    && intermediateOperatorFactories.isEmpty() == false
+                    && intermediateOperatorFactories.getLast() instanceof ProjectOperatorFactory previous) {
+                    // Project directly from the original page and let the outer plan node own the combined projection.
+                    intermediateOperatorFactories.removeLast();
+                    intermediatePlanNodeIds.removeLast();
+                    factory = new ProjectOperatorFactory(project.projection().stream().map(previous.projection()::get).toList());
+                }
+                intermediateOperatorFactories.add(factory);
+                intermediatePlanNodeIds.add(null);
+            }
             this.sinkOperatorFactory = sinkOperatorFactory.isPresent() ? sinkOperatorFactory.get() : null;
             // with() clears the sink; withSink installs a new one that has not been tagged yet.
             this.sinkPlanNodeId = null;

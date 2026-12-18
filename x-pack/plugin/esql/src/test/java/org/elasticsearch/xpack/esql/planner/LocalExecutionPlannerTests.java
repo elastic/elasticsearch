@@ -196,9 +196,11 @@ import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinType;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
@@ -223,6 +225,7 @@ import org.elasticsearch.xpack.esql.plan.physical.MvExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.NestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 import org.elasticsearch.xpack.esql.plan.physical.SampleExec;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
@@ -2503,6 +2506,35 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 }
             };
         };
+    }
+
+    public void testInlineStatsDropsPositionsAndMovesGroupingKeyInOneProjection() throws IOException {
+        HashJoin template = repeatedKeyHashJoin(JoinTypes.LEFT, longs(1, 2), longs(10, 20), longs(2, 1), longs(200, 100));
+        InlineJoin inline = new InlineJoin(Source.EMPTY, template.left(), template.right(), template.config());
+        PhysicalPlan plan = new Mapper().map(new Versioned<>(inline, TransportVersion.current()));
+        var operation = planHashJoin(plan).driverFactories.getFirst().driverSupplier().physicalOperation();
+
+        assertThat(
+            operation.intermediateOperatorFactories.stream().map(Object::getClass).toList(),
+            contains(RowInTableLookupOperator.Factory.class, ColumnLoadOperator.Factory.class, ProjectOperator.ProjectOperatorFactory.class)
+        );
+        assertThat(operation.intermediatePlanNodeIds.getLast(), equalTo(plan.planId().toString()));
+        assertThat(longRows(runPlanned(operation)), equalTo(List.of(List.of(10L, 100L, 1L), List.of(20L, 200L, 2L))));
+    }
+
+    public void testAdjacentProjectionsWithRepeatedChannels() throws IOException {
+        var a = new ReferenceAttribute(Source.EMPTY, "a", DataType.LONG);
+        var b = new ReferenceAttribute(Source.EMPTY, "b", DataType.LONG);
+        var source = new LocalSourceExec(Source.EMPTY, List.of(a, b), EmptyLocalSupplier.EMPTY);
+        var renamed = new Alias(Source.EMPTY, "renamed", b);
+        var inner = new ProjectExec(Source.EMPTY, source, List.of(renamed, a));
+        var outer = new ProjectExec(
+            Source.EMPTY,
+            inner,
+            List.of(renamed.toAttribute(), new Alias(Source.EMPTY, "copy", renamed.toAttribute()))
+        );
+
+        assertThat(planSingleDriverOperators(planner(), outer), contains(new ProjectOperator.ProjectOperatorFactory(List.of(1, 1))));
     }
 
     public void testPlanHashJoinManyToOne() throws IOException {

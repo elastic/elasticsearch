@@ -1,0 +1,4 @@
+ExchangeSinkExec[[_doc{f}#0, title{f}#1],false]
+\_ProjectExec[[_doc{f}#0, title{f}#1]]
+  \_TopNExec[[Order[title{f}#1,ASC,LAST]],10[INTEGER],70]
+    \_ExchangeSourceExec[[_doc{f}#0, title{f}#1],false]

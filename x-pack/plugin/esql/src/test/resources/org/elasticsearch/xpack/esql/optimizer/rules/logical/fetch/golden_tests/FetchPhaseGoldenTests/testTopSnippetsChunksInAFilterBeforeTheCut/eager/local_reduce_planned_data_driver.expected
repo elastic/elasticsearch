@@ -1,0 +1,6 @@
+ExchangeSinkExec[[_doc{f}#0, $$body$chunks$0{f$}#1, title{f}#2],false]
+\_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[_doc{f}#0, $$body$chunks$0{f$}#1, title{f}#2]]
+\_TopN[[Order[title{f}#2,ASC,LAST]],10[INTEGER],false]
+  \_Filter[MVCOUNT($$body$chunks$0{f$}#1) > 0[INTEGER]]
+    \_EsRelation[semantic_chunks][_doc{f}#0, body{f}#3, body_dense{f}#4, summary{f}#5, title{f}#2, $$body$chunks$0{f$}#1]<>]]

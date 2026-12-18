@@ -1,0 +1,5 @@
+FROM semantic_chunks
+| EVAL n = MV_COUNT(TOP_SNIPPETS(body, "dragons"))
+| SORT title
+| LIMIT 10
+| KEEP title, n

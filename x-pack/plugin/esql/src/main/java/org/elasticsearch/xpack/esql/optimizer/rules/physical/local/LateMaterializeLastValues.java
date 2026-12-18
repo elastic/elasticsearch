@@ -64,7 +64,8 @@ import java.util.Set;
  * <p>
  * It only applies to a keyword field that nothing but these {@code LAST}s and {@code IS NOT NULL} checks reads per row.
  * A field read per row anyway is left alone, as reading it again for the winners would only add work. The checks only
- * ask whether the field has a value, which the field load can answer without the value.
+ * ask whether the field has a value, which the field load can answer without the value. The field must also come from
+ * the documents the aggregation reads, not from another index, as after a {@code LOOKUP JOIN}.
  * </p>
  */
 public class LateMaterializeLastValues extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
@@ -82,7 +83,7 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
         if (doc == null) {
             return aggregate;
         }
-        Set<NameId> lateFields = lateFields(aggregate);
+        Set<NameId> lateFields = lateFields(aggregate, doc);
         if (lateFields.isEmpty() || context.configuration().pragmas().optimizeLastAggregations() == false) {
             return aggregate;
         }
@@ -180,9 +181,10 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
     }
 
     /**
-     * The keyword fields read per row only by qualifying {@code LAST}s and {@code IS NOT NULL} checks.
+     * The keyword fields of the documents of {@code doc} that only qualifying {@code LAST}s and {@code IS NOT NULL}
+     * checks read per row.
      */
-    private static Set<NameId> lateFields(AggregateExec aggregate) {
+    private static Set<NameId> lateFields(AggregateExec aggregate, Attribute doc) {
         Map<NameId, Integer> lastReads = new HashMap<>();
         for (NamedExpression ne : aggregate.aggregates()) {
             if (Alias.unwrap(ne) instanceof Last last && qualifies(last)) {
@@ -199,7 +201,35 @@ public class LateMaterializeLastValues extends PhysicalOptimizerRules.Parameteri
                 late.add(field);
             }
         });
+        late.removeAll(fieldsNotFrom(doc, aggregate.child()));
         return late;
+    }
+
+    /**
+     * The fields some node of {@code plan} adds from anywhere but the documents of {@code doc}, such as the fields of
+     * another index that a {@code LOOKUP JOIN} adds. Those can't be read from {@code doc} after the aggregation.
+     */
+    private static Set<NameId> fieldsNotFrom(Attribute doc, PhysicalPlan plan) {
+        Set<NameId> fields = new HashSet<>();
+        plan.forEachDown(node -> {
+            if (node instanceof FieldExtractExec extract
+                && extract.sourceAttribute() != null
+                && extract.sourceAttribute().id().equals(doc.id())) {
+                return;
+            }
+            Set<NameId> fromChildren = new HashSet<>();
+            for (PhysicalPlan child : node.children()) {
+                for (Attribute attribute : child.output()) {
+                    fromChildren.add(attribute.id());
+                }
+            }
+            for (Attribute attribute : node.output()) {
+                if (attribute instanceof FieldAttribute && fromChildren.contains(attribute.id()) == false) {
+                    fields.add(attribute.id());
+                }
+            }
+        });
+        return fields;
     }
 
     /** The field of a {@code LAST} that may be read late, or {@code null}. */

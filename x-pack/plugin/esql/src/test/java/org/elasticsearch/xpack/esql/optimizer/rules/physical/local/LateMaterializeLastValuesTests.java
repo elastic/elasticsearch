@@ -103,6 +103,32 @@ public class LateMaterializeLastValuesTests extends AbstractLocalPhysicalPlanOpt
         }
     }
 
+    /**
+     * The fields are read from the documents of the index the aggregation reads. A field a {@code LOOKUP JOIN} adds comes
+     * from another index, even under the name of a field of the main index, so it can't be read from those documents.
+     */
+    public void testNotAppliedToFieldsFromALookupJoin() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL language_code = languages
+            | LOOKUP JOIN languages_lookup ON language_code
+            | STATS a = LAST(first_name, hire_date), b = LAST(language_name, hire_date) BY languages
+            """);
+        AggregateExec initial = initialAggregate(plan);
+        assertThat(lastDocIds(initial), hasSize(1));
+        assertThat(lasts(initial).stream().map(last -> ((Attribute) last.field()).name()).toList(), contains("language_name"));
+        assertThat(extractedAbove(plan, initial), contains(List.of("first_name")));
+
+        String shadowed = """
+            FROM test
+            | LOOKUP JOIN test_lookup ON emp_no
+            | STATS a = LAST(last_name, hire_date) BY languages
+            """;
+        initial = initialAggregate(plannerOptimizer.plan(shadowed));
+        assertThat(shadowed, lastDocIds(initial), empty());
+        assertThat(shadowed, lasts(initial), hasSize(1));
+    }
+
     private static AggregateExec initialAggregate(PhysicalPlan plan) {
         List<AggregateExec> initial = new ArrayList<>();
         plan.forEachDown(AggregateExec.class, agg -> {

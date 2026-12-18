@@ -60,7 +60,7 @@ final class ListExpander implements Releasable {
 
         Leaf(String name, ColumnDescriptor descriptor, PageReader pages, CircuitBreaker breaker, MissingElements missing) {
             this.name = name;
-            this.pages = new ChildPageReader(pages, descriptor, name, breaker, missing);
+            this.pages = new ChildPageReader(pages, descriptor, name, fileLocation, breaker, missing);
         }
 
         /** Takes the levels out of the next page; {@code false} after the last. Nothing decodes the values of this leaf. */
@@ -94,6 +94,9 @@ final class ListExpander implements Releasable {
         }
 
         RuntimeException readFailure(RuntimeException e) {
+            if (pages.named(e)) {
+                return e;
+            }
             // A decoder that runs off its buffer was given a page shorter than the page says: the file's fault, like bad levels.
             RuntimeException cause = e instanceof BufferUnderflowException
                 ? new IllegalArgumentException("the page ends before its values", e)

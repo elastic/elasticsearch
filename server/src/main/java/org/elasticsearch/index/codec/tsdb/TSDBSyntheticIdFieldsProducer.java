@@ -49,12 +49,14 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
     private final DocValuesProducer docValuesProducer;
     private final FieldInfos fieldInfos;
     private final int maxDocs;
+    private final TsIdSkipIndex.Lazy tsIdSkipIndex;
 
     public TSDBSyntheticIdFieldsProducer(SegmentReadState state, DocValuesProducer docValuesProducer) {
         assert assertFieldInfosExist(state.fieldInfos, SYNTHETIC_ID, TIMESTAMP, TS_ID);
         this.docValuesProducer = Objects.requireNonNull(docValuesProducer);
         this.fieldInfos = state.fieldInfos;
         this.maxDocs = state.segmentInfo.maxDoc();
+        this.tsIdSkipIndex = new TsIdSkipIndex.Lazy(docValuesProducer, state.fieldInfos, maxDocs);
         maybeLogSegmentDetails(state, docValuesProducer);
     }
 
@@ -89,7 +91,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
             public BytesRef getMin() throws IOException {
                 // Prefer an explicit min over the default Terms#getMin walk so bloom-filter wrappers that
                 // delegate here (and checkIndex / relocation prewarm) never rely on incomplete seekCeil probes.
-                var docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
+                var docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex);
                 for (int doc = 0; doc < maxDocs; doc++) {
                     if (docValues.hasTsIdDocValue(doc)) {
                         return docValues.docSyntheticId(doc);
@@ -104,7 +106,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
                 // with a _tsid holds the lexicographically largest synthetic _id. Override the default
                 // Terms#getMax binary search: its incomplete probe keys are not valid synthetic ids and
                 // trip extractTimestampFromSyntheticId when seekCeil matches a _tsid.
-                var docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
+                var docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex);
                 for (int doc = maxDocs - 1; doc >= 0; doc--) {
                     if (docValues.hasTsIdDocValue(doc)) {
                         return docValues.docSyntheticId(doc);
@@ -185,7 +187,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
         private @Nullable Long docTimestamp;
 
         private SyntheticIdTermsEnum() {
-            this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
+            this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex);
             resetDocID(-1);
         }
 
@@ -482,7 +484,7 @@ public class TSDBSyntheticIdFieldsProducer extends FieldsProducer {
 
         private SyntheticIdPostingsEnum(int docID, int termTsIdOrd, long termTimestamp) {
             assert docID < maxDocs : docID + " >= " + maxDocs;
-            this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs);
+            this.docValues = new TSDBSyntheticIdDocValuesHolder(fieldInfos, docValuesProducer, maxDocs, tsIdSkipIndex);
             this.termTsIdOrd = termTsIdOrd;
             this.termTimestamp = termTimestamp;
             this.startDocId = docID;

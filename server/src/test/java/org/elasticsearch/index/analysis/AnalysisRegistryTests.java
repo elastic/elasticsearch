@@ -135,8 +135,8 @@ public class AnalysisRegistryTests extends ESTestCase {
         assumeAnalyzerSharingEnabled();
         IndexSettings settingsA = indexSettingsOfCurrentVersion(Settings.builder());
         IndexSettings settingsB = indexSettingsOfCurrentVersion(Settings.builder());
-        IndexAnalyzers a = emptyRegistry.build(IndexCreationContext.CREATE_INDEX, settingsA);
-        IndexAnalyzers b = emptyRegistry.build(IndexCreationContext.CREATE_INDEX, settingsB);
+        IndexAnalyzers a = closeBeforeLeakCheck(emptyRegistry.build(IndexCreationContext.CREATE_INDEX, settingsA));
+        IndexAnalyzers b = closeBeforeLeakCheck(emptyRegistry.build(IndexCreationContext.CREATE_INDEX, settingsB));
         assertSame(a.getDefaultIndexAnalyzer(), b.getDefaultIndexAnalyzer());
     }
 
@@ -156,7 +156,9 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.my_analyzer.tokenizer", "standard")
             .putList("index.analysis.analyzer.my_analyzer.filter", "lowercase")
             .build();
-        return nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings(name, recipe));
+        return closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings(name, recipe))
+        );
     }
 
     private IndexAnalyzers buildSharedNormalizerIndex(String name) throws IOException {
@@ -165,7 +167,9 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.normalizer.my_norm.type", "custom")
             .putList("index.analysis.normalizer.my_norm.filter", "reverse")
             .build();
-        return nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings(name, recipe));
+        return closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings(name, recipe))
+        );
     }
 
     /** Hatch off stops sharing for subsequently built indices; back on resumes it. */
@@ -248,8 +252,12 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.my_name_b.tokenizer", "standard")
             .putList("index.analysis.analyzer.my_name_b.filter", "lowercase")
             .build();
-        IndexAnalyzers a = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA));
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB))
+        );
         // Sharing keys on the recipe, so the underlying analyzer is shared. Each index's wrapper keeps
         // its own local name, so field-mapper serialization emits the name configured in that index.
         assertSame(a.get("my_name_a").analyzer(), b.get("my_name_b").analyzer());
@@ -276,8 +284,12 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a2.tokenizer", "standard")
             .putList("index.analysis.analyzer.a2.filter", "my_other_stop")
             .build();
-        IndexAnalyzers a = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA));
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB))
+        );
         // Underlying analyzer shared by recipe; each index's wrapper keeps its own local name.
         assertSame(a.get("a1").analyzer(), b.get("a2").analyzer());
         assertEquals("a1", a.get("a1").name());
@@ -302,8 +314,12 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a1.tokenizer", "standard")
             .putList("index.analysis.analyzer.a1.filter", "my_stop")
             .build();
-        IndexAnalyzers a = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA));
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB))
+        );
         assertNotSame(a.get("a1"), b.get("a1"));
     }
 
@@ -320,13 +336,16 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a1.tokenizer", "standard")
             .putList("index.analysis.analyzer.a1.filter", "my_stop");
         Settings english = Settings.builder().put(defaults.build()).put("index.analysis.filter.my_stop.stopwords", "_english_").build();
-        IndexAnalyzers a = nonEmptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            IndexSettingsModule.newIndexSettings("a", defaults.build())
-        );
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("b", english));
-        assertAnalyzesTo(a.get("a1"), "The fox", new String[] { "The", "fox" });
-        assertAnalyzesTo(b.get("a1"), "The fox", new String[] { "fox" });
+        try (
+            IndexAnalyzers a = nonEmptyRegistry.build(
+                IndexCreationContext.CREATE_INDEX,
+                IndexSettingsModule.newIndexSettings("a", defaults.build())
+            );
+            IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("b", english))
+        ) {
+            assertAnalyzesTo(a.get("a1"), "The fox", new String[] { "The", "fox" });
+            assertAnalyzesTo(b.get("a1"), "The fox", new String[] { "fox" });
+        }
     }
 
     /**
@@ -343,8 +362,12 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a.tokenizer", "standard")
             .putList("index.analysis.analyzer.a.filter", "lowercase")
             .build();
-        IndexAnalyzers a = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA));
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB))
+        );
         assertNotSame(a.get("a"), b.get("a"));
     }
 
@@ -359,15 +382,13 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a.tokenizer", "standard")
             .putList("index.analysis.analyzer.a.filter", "lowercase")
             .build();
-        IndexAnalyzers analyzers = nonEmptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            IndexSettingsModule.newIndexSettings("index", s)
+        IndexAnalyzers analyzers = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s))
         );
         // Repeated build calls on the same registry must return the SAME cached instance.
         for (int i = 0; i < 5; i++) {
-            IndexAnalyzers again = nonEmptyRegistry.build(
-                IndexCreationContext.CREATE_INDEX,
-                IndexSettingsModule.newIndexSettings("index", s)
+            IndexAnalyzers again = closeBeforeLeakCheck(
+                nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s))
             );
             assertSame("iteration " + i, analyzers.get("a"), again.get("a"));
         }
@@ -384,8 +405,12 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put("index.analysis.analyzer.a.tokenizer", "standard")
             .putList("index.analysis.analyzer.a.filter", "lowercase")
             .build();
-        IndexAnalyzers a = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s));
-        IndexAnalyzers b = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", s))
+        );
         NamedAnalyzer shared = a.get("a");
         assertSame(shared, b.get("a"));
         a.close();
@@ -412,8 +437,12 @@ public class AnalysisRegistryTests extends ESTestCase {
         Settings sB = Settings.builder()
             .put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersionUtils.getPreviousVersion(IndexVersion.current()))
             .build();
-        IndexAnalyzers a = emptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA));
-        IndexAnalyzers b = emptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB));
+        IndexAnalyzers a = closeBeforeLeakCheck(
+            emptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sA))
+        );
+        IndexAnalyzers b = closeBeforeLeakCheck(
+            emptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", sB))
+        );
         assertSame(a.getDefaultIndexAnalyzer(), b.getDefaultIndexAnalyzer());
     }
 
@@ -457,7 +486,7 @@ public class AnalysisRegistryTests extends ESTestCase {
             .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toString())
             .build();
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("index", settings);
-        IndexAnalyzers indexAnalyzers = emptyRegistry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(emptyRegistry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
         assertThat(indexAnalyzers.getDefaultIndexAnalyzer().analyzer(), instanceOf(StandardAnalyzer.class));
         assertThat(indexAnalyzers.getDefaultSearchAnalyzer().analyzer(), instanceOf(StandardAnalyzer.class));
         assertThat(indexAnalyzers.getDefaultSearchQuoteAnalyzer().analyzer(), instanceOf(StandardAnalyzer.class));
@@ -467,14 +496,16 @@ public class AnalysisRegistryTests extends ESTestCase {
     public void testOverrideDefaultAnalyzer() throws IOException {
         IndexVersion version = IndexVersionUtils.randomVersion();
         Settings settings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, version).build();
-        IndexAnalyzers indexAnalyzers = emptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            IndexSettingsModule.newIndexSettings("index", settings),
-            singletonMap("default", analyzerProvider("default")),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap()
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            emptyRegistry.build(
+                IndexCreationContext.CREATE_INDEX,
+                IndexSettingsModule.newIndexSettings("index", settings),
+                singletonMap("default", analyzerProvider("default")),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap()
+            )
         );
         assertThat(indexAnalyzers.getDefaultIndexAnalyzer().analyzer(), instanceOf(EnglishAnalyzer.class));
         assertThat(indexAnalyzers.getDefaultSearchAnalyzer().analyzer(), instanceOf(EnglishAnalyzer.class));
@@ -515,14 +546,16 @@ public class AnalysisRegistryTests extends ESTestCase {
         Analyzer analyzer = new CustomAnalyzer(tokenizer, new CharFilterFactory[0], new TokenFilterFactory[] { tokenFilter });
         MapperException ex = expectThrows(
             MapperException.class,
-            () -> emptyRegistry.build(
-                IndexCreationContext.CREATE_INDEX,
-                IndexSettingsModule.newIndexSettings("index", settings),
-                singletonMap("default", new PreBuiltAnalyzerProvider("default", AnalyzerScope.INDEX, analyzer)),
-                emptyMap(),
-                emptyMap(),
-                emptyMap(),
-                emptyMap()
+            () -> closeBeforeLeakCheck(
+                emptyRegistry.build(
+                    IndexCreationContext.CREATE_INDEX,
+                    IndexSettingsModule.newIndexSettings("index", settings),
+                    singletonMap("default", new PreBuiltAnalyzerProvider("default", AnalyzerScope.INDEX, analyzer)),
+                    emptyMap(),
+                    emptyMap(),
+                    emptyMap(),
+                    emptyMap()
+                )
             )
         );
         assertEquals("analyzer [default] contains filters [my_filter] that are not allowed to run in all mode.", ex.getMessage());
@@ -531,9 +564,8 @@ public class AnalysisRegistryTests extends ESTestCase {
     public void testNameClashNormalizer() throws IOException {
 
         // Test out-of-the-box normalizer works OK.
-        IndexAnalyzers indexAnalyzers = nonEmptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            IndexSettingsModule.newIndexSettings("index", Settings.EMPTY)
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", Settings.EMPTY))
         );
         assertNotNull(indexAnalyzers.getNormalizer("lowercase"));
         assertThat(indexAnalyzers.getNormalizer("lowercase").normalize("field", "AbC").utf8ToString(), equalTo("abc"));
@@ -546,7 +578,9 @@ public class AnalysisRegistryTests extends ESTestCase {
             .putList("index.analysis.normalizer.lowercase.filter", "reverse")
             .build();
 
-        indexAnalyzers = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", settings));
+        indexAnalyzers = closeBeforeLeakCheck(
+            nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, IndexSettingsModule.newIndexSettings("index", settings))
+        );
         assertNotNull(indexAnalyzers.getNormalizer("lowercase"));
         assertThat(indexAnalyzers.getNormalizer("lowercase").normalize("field", "AbC").utf8ToString(), equalTo("CbA"));
     }
@@ -557,14 +591,16 @@ public class AnalysisRegistryTests extends ESTestCase {
         AnalyzerProvider<?> defaultIndex = new PreBuiltAnalyzerProvider("default_index", AnalyzerScope.INDEX, new EnglishAnalyzer());
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> emptyRegistry.build(
-                IndexCreationContext.CREATE_INDEX,
-                IndexSettingsModule.newIndexSettings("index", settings),
-                singletonMap("default_index", defaultIndex),
-                emptyMap(),
-                emptyMap(),
-                emptyMap(),
-                emptyMap()
+            () -> closeBeforeLeakCheck(
+                emptyRegistry.build(
+                    IndexCreationContext.CREATE_INDEX,
+                    IndexSettingsModule.newIndexSettings("index", settings),
+                    singletonMap("default_index", defaultIndex),
+                    emptyMap(),
+                    emptyMap(),
+                    emptyMap(),
+                    emptyMap()
+                )
             )
         );
         assertTrue(e.getMessage().contains("[index.analysis.analyzer.default_index] is not supported"));
@@ -573,14 +609,16 @@ public class AnalysisRegistryTests extends ESTestCase {
     public void testOverrideDefaultSearchAnalyzer() {
         IndexVersion version = IndexVersionUtils.randomVersion();
         Settings settings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, version).build();
-        IndexAnalyzers indexAnalyzers = emptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            IndexSettingsModule.newIndexSettings("index", settings),
-            singletonMap("default_search", analyzerProvider("default_search")),
-            emptyMap(),
-            emptyMap(),
-            emptyMap(),
-            emptyMap()
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            emptyRegistry.build(
+                IndexCreationContext.CREATE_INDEX,
+                IndexSettingsModule.newIndexSettings("index", settings),
+                singletonMap("default_search", analyzerProvider("default_search")),
+                emptyMap(),
+                emptyMap(),
+                emptyMap(),
+                emptyMap()
+            )
         );
         assertThat(indexAnalyzers.getDefaultIndexAnalyzer().analyzer(), instanceOf(StandardAnalyzer.class));
         assertThat(indexAnalyzers.getDefaultSearchAnalyzer().analyzer(), instanceOf(EnglishAnalyzer.class));
@@ -631,11 +669,11 @@ public class AnalysisRegistryTests extends ESTestCase {
                 return singletonMap("mock", MockFactory::new);
             }
         };
-        IndexAnalyzers indexAnalyzers = new AnalysisModule(
-            TestEnvironment.newEnvironment(settings),
-            singletonList(plugin),
-            new StablePluginsRegistry()
-        ).getAnalysisRegistry().build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            new AnalysisModule(TestEnvironment.newEnvironment(settings), singletonList(plugin), new StablePluginsRegistry())
+                .getAnalysisRegistry()
+                .build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
 
         // This shouldn't contain English stopwords
         try (NamedAnalyzer custom_analyser = indexAnalyzers.get("custom_analyzer_with_camel_case")) {
@@ -670,8 +708,12 @@ public class AnalysisRegistryTests extends ESTestCase {
         Settings settings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toString()).build();
         Settings indexSettings = Settings.builder().put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build();
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("index", indexSettings);
-        IndexAnalyzers indexAnalyzers = emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings);
-        IndexAnalyzers otherIndexAnalyzers = emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
+        IndexAnalyzers otherIndexAnalyzers = closeBeforeLeakCheck(
+            emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings)
+        );
         final int numIters = randomIntBetween(5, 20);
         for (int i = 0; i < numIters; i++) {
             PreBuiltAnalyzers preBuiltAnalyzers = RandomPicks.randomFrom(random(), PreBuiltAnalyzers.values());
@@ -693,8 +735,8 @@ public class AnalysisRegistryTests extends ESTestCase {
         // A single node-level registry serves all indices; build two index-level IndexAnalyzers from it
         // to simulate two indices created on the same node.
         AnalysisRegistry registry = emptyAnalysisRegistry(settings);
-        IndexAnalyzers firstIndex = registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
-        IndexAnalyzers secondIndex = registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        IndexAnalyzers firstIndex = closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
+        IndexAnalyzers secondIndex = closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
 
         for (PreBuiltAnalyzers preBuiltAnalyzers : PreBuiltAnalyzers.values()) {
             String name = preBuiltAnalyzers.name().toLowerCase(Locale.ROOT);
@@ -716,15 +758,14 @@ public class AnalysisRegistryTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings)
+            () -> closeBeforeLeakCheck(emptyAnalysisRegistry(settings).build(IndexCreationContext.CREATE_INDEX, idxSettings))
         );
         assertThat(e.getMessage(), equalTo("analyzer [test_analyzer] must specify either an analyzer type, or a tokenizer"));
     }
 
     public void testCloseIndexAnalyzersMultipleTimes() throws IOException {
-        IndexAnalyzers indexAnalyzers = emptyRegistry.build(
-            IndexCreationContext.CREATE_INDEX,
-            indexSettingsOfCurrentVersion(Settings.builder())
+        IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+            emptyRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettingsOfCurrentVersion(Settings.builder()))
         );
         indexAnalyzers.close();
         indexAnalyzers.close();
@@ -771,14 +812,16 @@ public class AnalysisRegistryTests extends ESTestCase {
         Settings settings = Settings.builder().put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toString()).build();
         AnalysisRegistry registry = emptyAnalysisRegistry(settings);
         try (
-            IndexAnalyzers indexAnalyzers = registry.build(
-                IndexCreationContext.CREATE_INDEX,
-                indexSettingsOfCurrentVersion(Settings.builder()),
-                providers,
-                Map.of(),
-                Map.of(),
-                Map.of(),
-                Map.of()
+            IndexAnalyzers indexAnalyzers = closeBeforeLeakCheck(
+                registry.build(
+                    IndexCreationContext.CREATE_INDEX,
+                    indexSettingsOfCurrentVersion(Settings.builder()),
+                    providers,
+                    Map.of(),
+                    Map.of(),
+                    Map.of(),
+                    Map.of()
+                )
             )
         ) {
             FutureTask<Void> closeRegistry = new FutureTask<>(() -> {
@@ -827,7 +870,9 @@ public class AnalysisRegistryTests extends ESTestCase {
     /** {@code split_queries_on_whitespace} uses the whitespace variant of the built-in {@code lowercase} normalizer. */
     public void testLowercaseNormalizerWhitespaceVariantSplits() throws IOException {
         try (
-            IndexAnalyzers ia = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettingsOfCurrentVersion(Settings.builder()))
+            IndexAnalyzers ia = closeBeforeLeakCheck(
+                nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettingsOfCurrentVersion(Settings.builder()))
+            )
         ) {
             assertTokenStreamContents(ia.getNormalizer("lowercase").tokenStream("f", "FoO BaR"), new String[] { "foo bar" });
             assertTokenStreamContents(ia.getWhitespaceNormalizer("lowercase").tokenStream("f", "FoO BaR"), new String[] { "foo", "bar" });
@@ -840,7 +885,9 @@ public class AnalysisRegistryTests extends ESTestCase {
      */
     public void testLowercaseNormalizerVariantsAreDistinctInstances() throws IOException {
         try (
-            IndexAnalyzers ia = nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettingsOfCurrentVersion(Settings.builder()))
+            IndexAnalyzers ia = closeBeforeLeakCheck(
+                nonEmptyRegistry.build(IndexCreationContext.CREATE_INDEX, indexSettingsOfCurrentVersion(Settings.builder()))
+            )
         ) {
             assertNotSame(ia.getNormalizer("lowercase").analyzer(), ia.getWhitespaceNormalizer("lowercase").analyzer());
         }

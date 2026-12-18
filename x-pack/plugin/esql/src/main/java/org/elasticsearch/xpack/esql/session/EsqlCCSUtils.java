@@ -109,11 +109,8 @@ public class EsqlCCSUtils {
         Exception exceptionForResponse;
         if (e instanceof ConnectTransportException
             || (e instanceof SendRequestTransportException && e.getCause() instanceof ConnectTransportException)) {
-            // Field-caps throws the first failure when no index responded. A remote that is already gone throws
-            // ConnectTransportException directly. A remote whose connection is still listed but closing throws
-            // NodeNotConnectedException, which TransportService wraps in SendRequestTransportException. Either way,
-            // record one generic failure on every remote instead of that first exception, which names one node.
-            // A connect failure reported by the remote itself arrives in a RemoteTransportException and keeps its own reason.
+            // The failure goes on every remote, so our own failure to connect, which names one cluster or node, is replaced
+            // by a common reason. A failure that a remote reported is in a RemoteTransportException and is kept.
             exceptionForResponse = new RemoteTransportException("connect_transport_exception - unable to connect to remote cluster", null);
         } else {
             exceptionForResponse = e;

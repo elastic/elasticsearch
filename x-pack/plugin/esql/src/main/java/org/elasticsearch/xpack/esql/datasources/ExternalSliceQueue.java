@@ -1164,6 +1164,7 @@ public final class ExternalSliceQueue {
         final Releasable leftover;
         final boolean drop;
         final Exception storedFailure;
+        final boolean dropPrefetchOnDone;
         final boolean fanOutDone;
         boolean owned = false;
         try {
@@ -1180,6 +1181,7 @@ public final class ExternalSliceQueue {
                     leftover = result.planningReservation();
                     owned = true;
                     drop = true;
+                    dropPrefetchOnDone = false;
                     fanOutDone = false;
                     storedFailure = failure;
                     started = null;
@@ -1189,7 +1191,8 @@ public final class ExternalSliceQueue {
                     leftover = appendPage(result, sortedPage, order, preCoalesce);
                     owned = true;
                     drop = false;
-                    fanOutDone = continuation == null || (fanOut != null && continuation.resume().fanOut() != fanOut);
+                    dropPrefetchOnDone = continuation == null;
+                    fanOutDone = dropPrefetchOnDone == false && fanOut != null && continuation.resume().fanOut() != fanOut;
                     storedFailure = null;
                     if (canStartPrefetchLocked()) {
                         started = new SubscribableListener<>();
@@ -1210,7 +1213,9 @@ public final class ExternalSliceQueue {
             throw e;
         }
         Releasables.close(leftover);
-        if (fanOutDone) {
+        if (dropPrefetchOnDone) {
+            dropPrefetch();
+        } else if (fanOutDone) {
             closeFanOut();
         }
         if (drop) {

@@ -194,26 +194,10 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
             request,
             getTask(),
             newShardResponseReservation(getName(), ShardResponseReservation.BREAKER_LABEL),
-            listener.delegateResponse((l, e) -> {
-                takeFailedLoad();
-                l.onFailure(e);
-            }),
+            listener,
             this::trackPhaseResultBytesRead,
             this::trackPhaseRequestBytesWritten
         );
-    }
-
-    /**
-     * Adds the load of the shards that failed on a data node, see {@link FailedSearchLoadHeader}. Taken on the thread of the response,
-     * so that the header does not reach the client.
-     */
-    private void takeFailedLoad() {
-        SearchLoadMetrics load = FailedSearchLoadHeader.take(getSearchTransport().transportService().getThreadPool().getThreadContext());
-        if (load.equals(SearchLoadMetrics.EMPTY) == false) {
-            DirectoryMetrics.Builder builder = new DirectoryMetrics.Builder();
-            builder.add(SearchLoadMetrics.NAME, load);
-            accumulateDirectoryMetrics(builder.build());
-        }
     }
 
     @Override
@@ -661,7 +645,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleResponse(NodeQueryResponse response) {
-                        takeFailedLoad();
+                        getSearchTransport().takeFailedLoad(getTask());
                         if (results instanceof QueryPhaseResultConsumer queryPhaseResultConsumer) {
                             Exception reductionFailure = response.getReductionFailure();
                             if (reductionFailure != null) {
@@ -703,7 +687,7 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
                     @Override
                     public void handleException(TransportException e) {
-                        takeFailedLoad();
+                        getSearchTransport().takeFailedLoad(getTask());
                         if (reservation != null && reservation.reportTrip()) {
                             // The search has failed. On an older node, bwcHandleException would fail it a second time.
                             return;

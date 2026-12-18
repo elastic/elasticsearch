@@ -65,6 +65,7 @@ import org.elasticsearch.search.query.ScrollQuerySearchResult;
 import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
+import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -268,6 +269,7 @@ public class SearchTransportService {
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
             new ConnectionCountingHandler<>(
+                task,
                 listener,
                 countingReader(DfsSearchResult::new, resultBytesConsumer),
                 connection,
@@ -304,6 +306,7 @@ public class SearchTransportService {
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
             new ConnectionCountingHandler<>(
+                task,
                 handler,
                 countingReader(reader, resultBytesConsumer),
                 connection,
@@ -347,7 +350,13 @@ public class SearchTransportService {
             QUERY_ID_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
-            new ConnectionCountingHandler<>(handler, countingReader(QuerySearchResult::new, resultBytesConsumer), connection, reservation)
+            new ConnectionCountingHandler<>(
+                task,
+                handler,
+                countingReader(QuerySearchResult::new, resultBytesConsumer),
+                connection,
+                reservation
+            )
         );
     }
 
@@ -362,7 +371,7 @@ public class SearchTransportService {
             QUERY_SCROLL_ACTION_NAME,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, ScrollQuerySearchResult::new, connection)
+            new ConnectionCountingHandler<>(task, listener, ScrollQuerySearchResult::new, connection)
         );
     }
 
@@ -380,7 +389,13 @@ public class SearchTransportService {
             RANK_FEATURE_SHARD_ACTION_NAME,
             countingRequestForConnection(request, connection, requestBytesConsumer),
             task,
-            new ConnectionCountingHandler<>(listener, countingReader(RankFeatureResult::new, resultBytesConsumer), connection, reservation)
+            new ConnectionCountingHandler<>(
+                task,
+                listener,
+                countingReader(RankFeatureResult::new, resultBytesConsumer),
+                connection,
+                reservation
+            )
         );
     }
 
@@ -395,7 +410,7 @@ public class SearchTransportService {
             QUERY_FETCH_SCROLL_ACTION_NAME,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, ScrollQueryFetchSearchResult::new, connection)
+            new ConnectionCountingHandler<>(task, listener, ScrollQueryFetchSearchResult::new, connection)
         );
     }
 
@@ -487,7 +502,11 @@ public class SearchTransportService {
                 task,
                 TransportRequestOptions.EMPTY,
                 new ActionListenerResponseHandler<>(
-                    listener.map(TransportFetchPhaseCoordinationAction.Response::getResult),
+                    listener.<TransportFetchPhaseCoordinationAction.Response>map(TransportFetchPhaseCoordinationAction.Response::getResult)
+                        .delegateResponse((l, e) -> {
+                            takeFailedLoad(task);
+                            l.onFailure(e);
+                        }),
                     TransportFetchPhaseCoordinationAction.Response::new,
                     EsExecutors.DIRECT_EXECUTOR_SERVICE
                 )
@@ -529,7 +548,7 @@ public class SearchTransportService {
             action,
             request,
             task,
-            new ConnectionCountingHandler<>(listener, reader, connection, reservation)
+            new ConnectionCountingHandler<>(task, listener, reader, connection, reservation)
         );
     }
 
@@ -544,7 +563,7 @@ public class SearchTransportService {
             TransportMultiSearchAction.TYPE.name(),
             request,
             task,
-            new ConnectionCountingHandler<>(listener, MultiSearchResponse::new, connection)
+            new ConnectionCountingHandler<>(null, listener, MultiSearchResponse::new, connection)
         );
     }
 
@@ -792,9 +811,7 @@ public class SearchTransportService {
             (request, channel, task) -> searchService.executeQueryPhase(
                 request,
                 (SearchShardTask) task,
-                channelListener(transportService, channel, searchService.getCircuitBreaker()),
-                // on the thread that sends the failure
-                load -> FailedSearchLoadHeader.write(transportService.getThreadPool().getThreadContext(), load)
+                channelListener(transportService, channel, searchService.getCircuitBreaker())
             )
         );
         TransportActionProxy.registerProxyActionWithDynamicResponseType(
@@ -1185,20 +1202,35 @@ public class SearchTransportService {
         };
     }
 
+    /**
+     * Takes the load of the shards that failed, see {@link FailedSearchLoadHeader}, and gives it to {@code task}. Done on the thread
+     * of the failure so that the header does not reach the client.
+     */
+    void takeFailedLoad(@Nullable SearchTask task) {
+        SearchLoadMetrics load = FailedSearchLoadHeader.take(transportService.getThreadPool().getThreadContext());
+        if (task != null) {
+            task.addFailedShardLoad(load);
+        }
+    }
+
     private final class ConnectionCountingHandler<Response extends TransportResponse> extends ActionListenerResponseHandler<Response> {
         private final String nodeId;
+        @Nullable
+        private final SearchTask task;
         @Nullable
         private final ShardResponseReservation reservation;
 
         ConnectionCountingHandler(
+            @Nullable final SearchTask task,
             final ActionListener<? super Response> listener,
             final Writeable.Reader<Response> responseReader,
             final Transport.Connection connection
         ) {
-            this(listener, responseReader, connection, null);
+            this(task, listener, responseReader, connection, null);
         }
 
         ConnectionCountingHandler(
+            @Nullable final SearchTask task,
             final ActionListener<? super Response> listener,
             final Writeable.Reader<Response> responseReader,
             final Transport.Connection connection,
@@ -1206,6 +1238,7 @@ public class SearchTransportService {
         ) {
             super(listener, responseReader, TransportResponseHandler.TRANSPORT_WORKER);
             this.nodeId = connection.getNode().getId();
+            this.task = task;
             this.reservation = reservation;
             // Increment the number of connections for this node by one
             clientConnections.compute(nodeId, (id, conns) -> conns == null ? 1 : conns + 1);
@@ -1224,6 +1257,7 @@ public class SearchTransportService {
 
         @Override
         public void handleException(TransportException e) {
+            takeFailedLoad(task);
             if (reservation != null) {
                 // The listener then gets the trip too, and must not count it as a shard failure.
                 reservation.reportTrip();

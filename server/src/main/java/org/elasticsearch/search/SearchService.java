@@ -140,6 +140,7 @@ import org.elasticsearch.search.rank.feature.RankFeatureResult;
 import org.elasticsearch.search.rank.feature.RankFeatureShardPhase;
 import org.elasticsearch.search.rank.feature.RankFeatureShardRequest;
 import org.elasticsearch.search.rescore.RescorerBuilder;
+import org.elasticsearch.search.scheduling.FailedSearchLoadHeader;
 import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
@@ -1072,7 +1073,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
     }
 
     public void executeQueryPhase(ShardSearchRequest request, CancellableTask task, ActionListener<SearchPhaseResult> listener) {
-        executeQueryPhase(request, task, listener, null);
+        executeQueryPhase(request, task, listener, this::writeFailedLoad);
     }
 
     /**
@@ -1083,7 +1084,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         ShardSearchRequest request,
         CancellableTask task,
         ActionListener<SearchPhaseResult> listener,
-        @Nullable Consumer<SearchLoadMetrics> failedLoad
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         assert request.canReturnNullResponseIfMatchNoDocs() == false || request.numberOfShards() > 1
             : "empty responses require more than one shard";
@@ -1130,7 +1131,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         ShardSearchRequest request,
         CancellableTask task,
         ActionListener<SearchPhaseResult> listener,
-        @Nullable Consumer<SearchLoadMetrics> failedLoad
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         // wrapFailureListener requires readerContext and markAsUsed, but those are created inside the supplier
         // lambda below. The ActionListener.wrap callbacks are constructed (before the supplier runs) and must
@@ -1156,7 +1157,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
-        ensureAfterSeqNoRefreshed(shard, request, task, executable, listener, null);
+        ensureAfterSeqNoRefreshed(shard, request, task, executable, listener, this::writeFailedLoad);
     }
 
     private <T extends RefCounted> void ensureAfterSeqNoRefreshed(
@@ -1165,7 +1166,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Task task,
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener,
-        @Nullable Consumer<SearchLoadMetrics> failedLoad
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         final long waitForCheckpoint = request.waitForCheckpoint();
         final Executor executor = getExecutor(shard);
@@ -1325,7 +1326,7 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener
     ) {
-        runAsync(shard, task, executable, listener, null);
+        runAsync(shard, task, executable, listener, this::writeFailedLoad);
     }
 
     /**
@@ -1337,16 +1338,14 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         Task task,
         CheckedSupplier<T, Exception> executable,
         ActionListener<T> listener,
-        @Nullable Consumer<SearchLoadMetrics> failedLoad
+        Consumer<SearchLoadMetrics> failedLoad
     ) {
         QueryLoad load = new QueryLoad();
         QueryLoad.Charging searchLoad = load.charging(shard.shardSearchStats().searchLoadTarget());
-        if (failedLoad != null) {
-            listener = listener.delegateResponse((l, e) -> {
-                reportFailedLoad(load, searchLoad, failedLoad);
-                l.onFailure(e);
-            });
-        }
+        listener = listener.delegateResponse((l, e) -> {
+            reportFailedLoad(load, searchLoad, failedLoad);
+            l.onFailure(e);
+        });
         shardExecutor(shard, task, load).execute(ActionRunnable.supplyAndDecRef(listener, () -> {
             TaskLoadAttribution.attribute(searchLoad);
             return executable.get();
@@ -1357,6 +1356,13 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
      * Gives the load of a phase that failed to {@code failedLoad}, after charging the running task so far. The pool charges the
      * rest of the task when it completes, after the failure is sent.
      */
+    /**
+     * Sends the load of a phase that failed back with the failure, see {@link FailedSearchLoadHeader}.
+     */
+    private void writeFailedLoad(SearchLoadMetrics load) {
+        FailedSearchLoadHeader.write(threadPool.getThreadContext(), load);
+    }
+
     private static void reportFailedLoad(QueryLoad load, QueryLoad.Charging searchLoad, Consumer<SearchLoadMetrics> failedLoad) {
         try {
             TaskLoadAttribution.chargeSoFar(searchLoad, System.nanoTime());

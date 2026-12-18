@@ -51,6 +51,14 @@ import java.util.function.Predicate;
  * to driver count: {@link #nextSplit()} starts that plan when pending drops to the
  * watermark, without a waiter. Prefetch still LISTs so the watermark does not wait on
  * the round-trip. LIMIT keeps {@code lowWater = 0} and the same prefetch overlap.
+ * <p>
+ * On the single-prefix paged path, for FIFO queues when {@code lowWater <= splitsPerPage}
+ * (such as {@code LIMIT} with {@code lowWater = 0} or standard 1,000-file pages), the queue holds
+ * {@code <= 3} pages (at most 2 planned pages plus 1 unplanned prefetch), bounding reservation to
+ * {@code <= 2 * (pageFiles * 700 + Phase2Reservation(pageFiles)) + 1 * (pageFiles * 700)}. When
+ * {@code lowWater > splitsPerPage}, or when ranked/best-first polling retains partially-drained
+ * pages across refills, additional planned pages can overlap until pending splits exceed
+ * {@code lowWater} or retained pages drain.
  */
 public final class ExternalSliceQueue {
 
@@ -533,6 +541,32 @@ public final class ExternalSliceQueue {
         }
         synchronized (lock) {
             return prefetchInFlight != null && prefetchInFlight.isDone() == false;
+        }
+    }
+
+    /** Test accessor: number of planned pages currently holding reservations in this queue. */
+    int pageLeaseCountForTest() {
+        if (lock == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return pageLeases.size();
+        }
+    }
+
+    record QueuePageSnapshot(int plannedPages, int prefetchedPages) {
+        int totalPages() {
+            return plannedPages + prefetchedPages;
+        }
+    }
+
+    /** Test accessor: atomic snapshot of planned and published prefetched pages under {@code lock}. */
+    QueuePageSnapshot pageSnapshotForTest() {
+        if (lock == null) {
+            return new QueuePageSnapshot(0, 0);
+        }
+        synchronized (lock) {
+            return new QueuePageSnapshot(pageLeases.size(), prefetched != null ? 1 : 0);
         }
     }
 

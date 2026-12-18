@@ -58,10 +58,10 @@ public interface SupportedVersion {
      *     Mixed/multi cluster tests with older nodes should be skipped based on SNAPSHOT-only
      *     capabilites, as always.
      */
-    // We used to have a feature-flag based override, so that in-development types could be
-    // turned on for testing in release builds. If needed, it's fine to bring this back, but we
-    // need to make sure that other checks for types being under construction are also overridden.
-    // Check usage of this method to be sure.
+    // To turn an in-development type on in release builds, use underFeatureFlag. It only decides
+    // where the type is usable on the wire and in a plan; such a type is still under construction,
+    // so the other checks on DataType.UNDER_CONSTRUCTION (such as the types listed in function
+    // docs and the types tests randomize over) keep leaving it out.
     static SupportedVersion underConstruction(TransportVersion createdVersion) {
         return new SupportedVersion() {
             @Override

@@ -75,13 +75,19 @@ final class ChunkRangeWriter implements PlainSkipKind.Writer {
         if (repeat && entryHasValue) {
             return;
         }
-        if (repeat == false) {
-            order.accept(value);
-        }
+        final boolean inOrder = repeat == false && order.accept(value);
         if (entryHasValue == false) {
             minimum.copyBytes(value);
             maximum.copyBytes(value);
             entryHasValue = true;
+        } else if (inOrder) {
+            // The column has kept one order up to this value, so it is the largest value of the chunk if the order rises and
+            // the smallest if it falls, and the value was already compared with the one before it.
+            if (order.descending()) {
+                minimum.copyBytes(value);
+            } else {
+                maximum.copyBytes(value);
+            }
         } else if (value.compareTo(minimum.get()) < 0) {
             minimum.copyBytes(value);
         } else if (value.compareTo(maximum.get()) > 0) {

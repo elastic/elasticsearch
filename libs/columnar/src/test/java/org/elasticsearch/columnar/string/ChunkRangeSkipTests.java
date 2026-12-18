@@ -212,6 +212,53 @@ public class ChunkRangeSkipTests extends ESTestCase {
         }
     }
 
+    public void testAnEntryHoldsTheBoundsOfItsTrueExtremesWhateverTheOrderOfTheColumn() throws IOException {
+        for (int round = 0; round < 100; round++) {
+            final Column column = columnInRandomOrder();
+            try (Directory directory = newDirectory()) {
+                final StringColumnMetadata.Plain.Skipper skipper = write(directory, column, false);
+                try (IndexInput in = directory.openInput(SKIP_FILE, IOContext.DEFAULT)) {
+                    final List<List<BytesRef>> chunks = valuesByChunk(column);
+                    assertEquals(chunks.size(), skipper.entryCount());
+                    for (int entry = 0; entry < chunks.size(); entry++) {
+                        assertStoredBounds(in, skipper, entry, chunks.get(entry));
+                    }
+                }
+            }
+        }
+    }
+
+    /** Values from a small alphabet, so that neighbours repeat, rising, falling, or out of order, with some nulls. */
+    private Column columnInRandomOrder() {
+        final int perChunk = between(1, 25);
+        final int total = between(2, 12) * perChunk;
+        final BytesRef[] values = new BytesRef[total];
+        for (int i = 0; i < total; i++) {
+            values[i] = new BytesRef(String.valueOf((char) ('a' + between(0, 5))).repeat(between(0, 3)));
+        }
+        Arrays.sort(values);
+        switch (between(0, 3)) {
+            case 0 -> {
+            }
+            case 1 -> Collections.reverse(Arrays.asList(values));
+            case 2 -> {
+                for (int swap = 0; swap < Math.max(1, total / 10); swap++) {
+                    Collections.swap(Arrays.asList(values), between(0, total - 1), between(0, total - 1));
+                }
+            }
+            case 3 -> Collections.shuffle(Arrays.asList(values), random());
+            default -> throw new AssertionError();
+        }
+        final int[] chunkOfSlot = new int[total];
+        for (int i = 0; i < total; i++) {
+            chunkOfSlot[i] = i / perChunk;
+            if (rarely()) {
+                values[i] = null;
+            }
+        }
+        return new Column(values, chunkOfSlot);
+    }
+
     public void testAnAscendingColumnThatASearchCannotBisectKeepsItsBounds() throws IOException {
         final Column column = descendingChunks(12, (chunk, i) -> new BytesRef(format(11 - chunk) + "-" + i));
         try (Directory directory = newDirectory()) {

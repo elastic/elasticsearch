@@ -1566,6 +1566,11 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             for (int j = 0; j < blockSize; j++) {
                 float[] floatCode = floatEncoder.code(j);
                 float[] int8Code = int8Encoder.code(j);
+                float center = ((1 << bitsPerDim) - 1) / 2f;
+                for (int d = 0; d < floatCode.length; d++) {
+                    assertEquals(Math.round(floatCode[d] + center), floatEncoder.levels(j)[d]);
+                    assertEquals(Math.round(int8Code[d] + center), int8Encoder.levels(j)[d]);
+                }
                 double cosine = ESVectorUtil.dotProduct(floatCode, int8Code) / Math.sqrt(
                     (double) ESVectorUtil.dotProduct(floatCode, floatCode) * ESVectorUtil.dotProduct(int8Code, int8Code)
                 );

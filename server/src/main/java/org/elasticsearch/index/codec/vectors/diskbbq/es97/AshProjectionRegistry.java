@@ -10,9 +10,9 @@
 package org.elasticsearch.index.codec.vectors.diskbbq.es97;
 
 import org.apache.lucene.store.Directory;
-import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
+import org.elasticsearch.index.store.ShardCodecState;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
 import java.util.Optional;
@@ -22,7 +22,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * The W the segments of one shard share, per field, see {@link AshProjectionMatrix}. State of the shard's
  * {@link ShardCodecStateDirectory}; a writer whose directory isn't wrapped gets a registry of its own.
  */
-final class AshProjectionRegistry implements Accountable {
+final class AshProjectionRegistry implements ShardCodecState {
 
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(AshProjectionRegistry.class) + RamUsageEstimator
         .shallowSizeOfInstance(ConcurrentHashMap.class);

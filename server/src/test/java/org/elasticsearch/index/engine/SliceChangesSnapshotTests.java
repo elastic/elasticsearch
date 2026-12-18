@@ -19,6 +19,7 @@ import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SliceIdFieldMapper;
 import org.elasticsearch.index.seqno.SequenceNumbers;
 import org.elasticsearch.index.translog.Translog;
+import org.elasticsearch.indices.recovery.RecoverySettings;
 
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
@@ -67,7 +68,8 @@ public class SliceChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                ByteSizeValue.ofMb(32).getBytes()
+                ByteSizeValue.ofMb(32).getBytes(),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             Translog.Operation op = snapshot.next();
@@ -128,7 +130,8 @@ public class SliceChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                ByteSizeValue.ofMb(32).getBytes()
+                ByteSizeValue.ofMb(32).getBytes(),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             Translog.Delete delete = null;
@@ -167,7 +170,8 @@ public class SliceChangesSnapshotTests extends EngineTestCase {
                 false,
                 randomBoolean(),
                 randomBoolean(),
-                ByteSizeValue.ofMb(32).getBytes()
+                ByteSizeValue.ofMb(32).getBytes(),
+                RecoverySettings.DEFAULT_MAX_PRELOADED_SOURCE_SIZE.getBytes()
             )
         ) {
             Translog.Operation op = snapshot.next();

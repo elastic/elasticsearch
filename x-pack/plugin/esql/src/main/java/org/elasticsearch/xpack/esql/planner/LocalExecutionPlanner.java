@@ -767,7 +767,7 @@ public class LocalExecutionPlanner {
         } else if (node instanceof ShowExec show) {
             return planShow(show);
         } else if (node instanceof EqlSourceExec eqlSource) {
-            return planEqlSource(eqlSource);
+            return planEqlSource(eqlSource, context);
         } else if (node instanceof ExchangeSourceExec exchangeSource) {
             return planExchangeSource(exchangeSource, exchangeSourceSupplier);
         } else if (node instanceof ExternalSourceExec externalSource) {
@@ -2903,7 +2903,7 @@ public class LocalExecutionPlanner {
         return PhysicalOperation.fromSource(new ShowOperator.ShowOperatorFactory(showExec.values()), layout.build());
     }
 
-    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource) {
+    private PhysicalOperation planEqlSource(EqlSourceExec eqlSource, LocalExecutionPlannerContext context) {
         Layout.Builder layout = new Layout.Builder();
         layout.append(eqlSource.output());
         assert executionInfo != null : "an EQL source is planned on the coordinator, which has the execution info";
@@ -2911,6 +2911,12 @@ public class LocalExecutionPlanner {
         String[] indices = EqlRequests.searchableIndices(pattern, executionInfo, crossProjectEnabled);
         Set<String> searchedClusters = EqlRequests.searchedClusters(indices, executionInfo.clusterAliases(), crossProjectEnabled);
         EqlSearchRequest request = indices.length == 0 ? null : eqlRequest(eqlSource, indices);
+        int rowSize = 0;
+        for (Attribute attribute : eqlSource.output()) {
+            if (attribute.dataType() != DataType.UNSUPPORTED) {
+                rowSize += attribute.dataType().estimatedSize();
+            }
+        }
         return PhysicalOperation.fromSource(
             new EqlSourceOperator.Factory(
                 client,
@@ -2918,6 +2924,8 @@ public class LocalExecutionPlanner {
                 searchedClusters,
                 eqlSource.mode(),
                 eqlSource.output(),
+                context.pageSize(eqlSource, Math.max(1, rowSize)),
+                context.plannerSettings().valuesLoadingJumboSize().getBytes(),
                 eqlSource.source(),
                 request != null && EqlRequests.usesDefaultSize(eqlSource.options(), eqlSource.pushedLimit()),
                 exchangeSinkSupplier != null,

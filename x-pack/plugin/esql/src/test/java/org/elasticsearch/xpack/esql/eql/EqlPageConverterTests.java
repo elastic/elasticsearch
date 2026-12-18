@@ -51,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -486,7 +487,7 @@ public class EqlPageConverterTests extends ESTestCase {
         try {
             EsqlIllegalArgumentException e = expectThrows(
                 EsqlIllegalArgumentException.class,
-                () -> EqlPageConverter.toPage(response, EqlRelation.Mode.EVENT, schema, TestBlockFactory.getNonBreakingInstance())
+                () -> wholePage(response, EqlRelation.Mode.EVENT, schema, TestBlockFactory.getNonBreakingInstance())
             );
             assertThat(e.getMessage(), containsString("unexpected EQL metadata column"));
         } finally {
@@ -638,7 +639,7 @@ public class EqlPageConverterTests extends ESTestCase {
         try {
             EsqlIllegalArgumentException e = expectThrows(
                 EsqlIllegalArgumentException.class,
-                () -> EqlPageConverter.toPage(response, EqlRelation.Mode.SEQUENCE, schema, TestBlockFactory.getNonBreakingInstance())
+                () -> wholePage(response, EqlRelation.Mode.SEQUENCE, schema, TestBlockFactory.getNonBreakingInstance())
             );
             assertThat(e.getMessage(), containsString("unexpected EQL synthetic column [_bogus_synthetic]"));
         } finally {
@@ -703,12 +704,111 @@ public class EqlPageConverterTests extends ESTestCase {
         try {
             EsqlIllegalArgumentException e = expectThrows(
                 EsqlIllegalArgumentException.class,
-                () -> EqlPageConverter.toPage(response, EqlRelation.Mode.EVENT, schema, TestBlockFactory.getNonBreakingInstance())
+                () -> wholePage(response, EqlRelation.Mode.EVENT, schema, TestBlockFactory.getNonBreakingInstance())
             );
             assertThat(e.getMessage(), containsString("EQL command cannot convert"));
         } finally {
             response.decRef();
         }
+    }
+
+    public void testEventPagesHoldAtMostMaxRows() {
+        List<Attribute> schema = List.of(fieldAttribute("process.name", KEYWORD));
+        EqlSearchResponse response = eventResponse(
+            List.of(fieldEvent("a"), fieldEvent("b"), fieldEvent("c"), fieldEvent("d"), fieldEvent("e"))
+        );
+        try {
+            EqlPageConverter converter = new EqlPageConverter(response, EqlRelation.Mode.EVENT, schema);
+            assertEquals(5, converter.remainingRows());
+            assertNextPage(converter, 2, Long.MAX_VALUE, page -> assertBytesRefColumn(page, 0, "a", "b"));
+            assertEquals(3, converter.remainingRows());
+            assertNextPage(converter, 2, Long.MAX_VALUE, page -> assertBytesRefColumn(page, 0, "c", "d"));
+            assertNextPage(converter, 2, Long.MAX_VALUE, page -> assertBytesRefColumn(page, 0, "e"));
+            assertEquals(0, converter.remainingRows());
+        } finally {
+            response.decRef();
+        }
+    }
+
+    public void testSequencePagesSplitASequenceAndKeepItsSynthetics() {
+        List<Attribute> schema = concat(SEQUENCE_SYNTHETICS, fieldAttribute("process.name", KEYWORD));
+        Sequence s0 = new Sequence(List.of("host-a"), List.of(fieldEvent("p0"), fieldEvent("p1"), fieldEvent("p2")));
+        Sequence s1 = new Sequence(List.of("host-b"), List.of(fieldEvent("q0"), fieldEvent("q1"), fieldEvent("q2")));
+        EqlSearchResponse response = sequenceResponse(List.of(s0, s1));
+        try {
+            EqlPageConverter converter = new EqlPageConverter(response, EqlRelation.Mode.SEQUENCE, schema);
+            assertEquals(6, converter.remainingRows());
+            assertNextPage(converter, 4, Long.MAX_VALUE, page -> {
+                assertSynthetics(page, new long[] { 0, 0, 0, 1 }, new int[] { 0, 1, 2, 0 });
+                assertBytesRefColumn(page, 2, "host-a", "host-a", "host-a", "host-b");
+                assertBytesRefColumn(page, 3, "p0", "p1", "p2", "q0");
+            });
+            assertNextPage(converter, 4, Long.MAX_VALUE, page -> {
+                assertSynthetics(page, new long[] { 1, 1 }, new int[] { 1, 2 });
+                assertBytesRefColumn(page, 2, "host-b", "host-b");
+                assertBytesRefColumn(page, 3, "q1", "q2");
+            });
+            assertEquals(0, converter.remainingRows());
+        } finally {
+            response.decRef();
+        }
+    }
+
+    public void testPageIsCutOnceItReachesMaxBytes() {
+        List<Attribute> schema = List.of(fieldAttribute("process.name", KEYWORD));
+        EqlSearchResponse response = eventResponse(List.of(fieldEvent("a"), fieldEvent("b"), fieldEvent("c")));
+        try {
+            EqlPageConverter converter = new EqlPageConverter(response, EqlRelation.Mode.EVENT, schema);
+            assertNextPage(converter, 100, 1, page -> assertBytesRefColumn(page, 0, "a"));
+            assertNextPage(converter, 100, 1, page -> assertBytesRefColumn(page, 0, "b"));
+            assertNextPage(converter, 100, 1, page -> assertBytesRefColumn(page, 0, "c"));
+            assertEquals(0, converter.remainingRows());
+        } finally {
+            response.decRef();
+        }
+    }
+
+    public void testColumnIsConstantNullOnlyOnThePagesWithoutValues() {
+        List<Attribute> schema = List.of(fieldAttribute("process.name", KEYWORD), fieldAttribute("process.pid", LONG));
+        Event e0 = event(Map.of("process.name", List.of("a")));
+        Event e1 = event(Map.of("process.name", List.of("b")));
+        Event e2 = event(Map.of("process.name", List.of("c")));
+        Event e3 = event(Map.of("process.name", List.of("d"), "process.pid", List.of(400)));
+        EqlSearchResponse response = eventResponse(List.of(e0, e1, e2, e3));
+        try {
+            EqlPageConverter converter = new EqlPageConverter(response, EqlRelation.Mode.EVENT, schema);
+            assertNextPage(converter, 2, Long.MAX_VALUE, page -> assertThat(page.getBlock(1), instanceOf(ConstantNullBlock.class)));
+            assertNextPage(converter, 2, Long.MAX_VALUE, page -> {
+                LongBlock pid = page.getBlock(1);
+                assertTrue(pid.isNull(0));
+                assertEquals(400L, pid.getLong(pid.getFirstValueIndex(1)));
+            });
+        } finally {
+            response.decRef();
+        }
+    }
+
+    private static void assertNextPage(EqlPageConverter converter, int maxRows, long maxBytes, Consumer<Page> assertions) {
+        Page page = converter.nextPage(TestBlockFactory.getNonBreakingInstance(), maxRows, maxBytes);
+        try {
+            assertions.accept(page);
+        } finally {
+            page.releaseBlocks();
+        }
+    }
+
+    private static void assertSynthetics(Page page, long[] sequences, int[] stages) {
+        assertEquals(sequences.length, page.getPositionCount());
+        LongBlock seq = page.getBlock(0);
+        IntBlock stage = page.getBlock(1);
+        for (int row = 0; row < sequences.length; row++) {
+            assertEquals("row " + row, sequences[row], seq.getLong(row));
+            assertEquals("row " + row, stages[row], stage.getInt(row));
+        }
+    }
+
+    private static Page wholePage(EqlSearchResponse response, EqlRelation.Mode mode, List<Attribute> schema, BlockFactory blockFactory) {
+        return new EqlPageConverter(response, mode, schema).nextPage(blockFactory, Integer.MAX_VALUE, Long.MAX_VALUE);
     }
 
     private static MetadataAttribute metadata(String name) {
@@ -735,7 +835,7 @@ public class EqlPageConverterTests extends ESTestCase {
 
     private static Page convert(EqlSearchResponse response, EqlRelation.Mode mode, List<Attribute> schema, BlockFactory blockFactory) {
         try {
-            return EqlPageConverter.toPage(response, mode, schema, blockFactory);
+            return wholePage(response, mode, schema, blockFactory);
         } finally {
             response.decRef();
         }

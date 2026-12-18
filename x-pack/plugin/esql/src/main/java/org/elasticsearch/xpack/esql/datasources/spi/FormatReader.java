@@ -290,6 +290,8 @@ public interface FormatReader extends Closeable {
      * <p>
      * Batch sizes, row limits and the error mode apply to the rows after expanding. A value that cannot be converted
      * follows the error mode for its element's row. A bad value in another column is handled as without an expansion.
+     * The error budget counts rows of the file, with or without an expansion: a row that is dropped or loses an element
+     * is one error.
      * Damage in the part of the list that is read fails the read in every error mode. A pushed filter reads the other
      * columns only.
      * <p>

@@ -454,6 +454,21 @@ public class PushNestedExpandToExternalSourceTests extends AbstractLogicalPlanOp
         });
     }
 
+    /** A filter given to the reader without its expressions could read {@code items}, so the expansion stays out of the scan. */
+    public void testPushedFilterWithoutItsExpressionsIsLeftAlone() {
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "file:///ds.parquet",
+            "parquet",
+            List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.KEYWORD), DatasetExpansionFixtures.itemsColumn()),
+            Map.of(),
+            Map.of(),
+            null
+        ).withPushedFilter("f");
+        PhysicalPlan plan = new LimitExec(Source.EMPTY, DatasetExpansionFixtures.expandItems(scan), literal(5), null);
+        assertSame(plan, applyRule(plan));
+    }
+
     /**
      * Several moves in one plan. The filter on a file column reaches the scan, and so does the copy of the limit. The scan
      * reads only the element field the query uses. The count runs over the element rows.

@@ -163,8 +163,11 @@ public class ExternalSourceExecTests extends ESTestCase {
         copies.put("withSchemaMap", e -> e.withSchemaMap(Map.of()));
         copies.put("withPagedListing", e -> e.withPagedListing(true));
         copies.put("withListingContinuation", e -> e.withListingContinuation(null));
-        copies.put("withPushedFilter", e -> e.withPushedFilter("filter"));
-        copies.put("withPushedFilterAndExpressions", e -> e.withPushedFilterAndExpressions("filter", List.of()));
+        copies.put("withPushedFilter", e -> e.withPushedFilter(null));
+        copies.put(
+            "withPushedFilterAndExpressions",
+            e -> e.withPushedFilterAndExpressions("filter", List.of(new IsNotNull(Source.EMPTY, field("id", DataType.LONG))))
+        );
         copies.put("withPushedLimit", e -> e.withPushedLimit(5));
         copies.put("withAttributes", e -> e.withAttributes(List.of()));
         copies.put("withPushedTopN", e -> e.withPushedTopN(null));
@@ -450,7 +453,8 @@ public class ExternalSourceExecTests extends ESTestCase {
 
     /**
      * A scan refuses a planner mistake that moves an expansion where it cannot apply. One is a filter on an element field,
-     * such as {@code items.qty}, given to the reader. The other is a page that answers splits from file statistics.
+     * such as {@code items.qty}, given to the reader. Another is a filter given without its expressions, whose columns
+     * cannot be checked. The last is a page that answers splits from file statistics.
      */
     public void testExpandedColumnsRefuseWhatWasPushedBefore() {
         Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));
@@ -462,6 +466,12 @@ public class ExternalSourceExecTests extends ESTestCase {
         expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onQty)));
         // A filter on a file column, such as id, still goes to the reader
         assertEquals(List.of(ITEMS), expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedColumns());
+        // A filter without its expressions cannot be checked, so it is refused in either order
+        e = expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of()));
+        assertEquals("a scan that expands [items] cannot give the reader a filter without its expressions", e.getMessage());
+        expectThrows(IllegalStateException.class, () -> expanding.withPushedFilter("filter"));
+        ExternalSourceExec untracked = plainScan().withPushedFilter("filter");
+        expectThrows(IllegalStateException.class, () -> untracked.withExpandedColumns(List.of(ITEMS)));
 
         ExternalSourceExec folded = plainScan().withMatchInitialPage(LocalSupplier.of(new Page(0)));
         e = expectThrows(IllegalStateException.class, () -> folded.withExpandedColumns(List.of(ITEMS)));

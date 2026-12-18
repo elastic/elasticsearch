@@ -56,6 +56,7 @@ import java.util.Set;
  * <ul>
  *     <li>a filter given to the reader reads the column to expand or a column below it. The coordinator refuses every query
  *     that leads to one, but the node that reads the dataset optimizes the plan again first;</li>
+ *     <li>a filter was given to the reader without its expressions, so its columns cannot be checked;</li>
  *     <li>the scan already expands a column.</li>
  * </ul>
  * The two walks also see different schemas: the coordinator's has the partition columns and the scan's does not. So a name
@@ -152,6 +153,10 @@ public class PushNestedExpandToExternalSource extends PhysicalOptimizerRules.Par
         Map<String, String> renames = scan.declaredReadSpec().renames();
         DatasetField field = expand.column().field();
         DatasetField inFile = field.withName(PhysicalNames.translate(field.name(), renames));
+        // A filter given without its expressions might read the column to expand, and there is no way to tell
+        if (scan.pushedFilter() != null && scan.pushedExpressions().isEmpty()) {
+            return null;
+        }
         // The reader applies pushed filters to file rows, so they cannot read the column to expand or its element fields
         for (Expression pushed : scan.pushedExpressions()) {
             if (pushed.references().contains(column) || ExpandedColumns.referencesBelow(List.of(inFile), pushed, renames)) {

@@ -39,8 +39,23 @@ final class ParquetReadFailures {
 
     private ParquetReadFailures() {}
 
-    /** A failure whose message already says where in the file it is, which {@link #wrap} gives back as it is. */
-    interface Placed {}
+    /** A failure of a list whose message already says where in the file it is, which {@link #wrap} gives back as it is. */
+    sealed interface Placed permits ListExpansionException, ListDecodingException {
+        RuntimeException failure();
+    }
+
+    /**
+     * {@code failure} as a failure of a list with {@code context} in front: damage in the file, or a page that cannot be
+     * decoded. Any other failure, such as a breaker's, comes back as {@link #wrap} gives it.
+     */
+    static RuntimeException placed(Throwable failure, String context) {
+        Throwable e = unwrapJoin(failure);
+        return switch (e) {
+            case IllegalArgumentException damaged -> new ListExpansionException(context + ": " + detailOf(damaged), damaged);
+            case ParquetDecodingException undecodable -> new ListDecodingException(context + ": " + detailOf(undecodable), undecodable);
+            default -> wrap(e, context);
+        };
+    }
 
     /**
      * Closes {@code releasable} via {@link Releasables#close}, adding any thrown
@@ -132,8 +147,8 @@ final class ParquetReadFailures {
         if (cause instanceof IOException || cause instanceof UncheckedIOException) {
             return ExternalFailures.surface(cause, context);
         }
-        if (cause instanceof Placed && cause instanceof RuntimeException complete) {
-            return complete;
+        if (cause instanceof Placed placed) {
+            return placed.failure();
         }
         if (cause instanceof IllegalArgumentException iae) {
             return new IllegalArgumentException(context + ": " + detailOf(iae), iae);

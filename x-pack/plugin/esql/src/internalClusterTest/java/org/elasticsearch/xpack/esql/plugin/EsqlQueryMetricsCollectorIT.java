@@ -730,6 +730,7 @@ public class EsqlQueryMetricsCollectorIT extends AbstractExternalDataSourceIT {
             }
             assertTrue("the query ran a driver that reads the index", indexDriver);
             assertThat("the quantity is the CPU of every driver", lastMetrics.get(QueryMetricsListener.CPU_NANOS), equalTo(driverCpu));
+            assertThat("the drivers that read the index spent CPU", indexDriverCpu, greaterThan(0L));
             assertThat(
                 "the index side is in the quantity",
                 lastMetrics.get(QueryMetricsListener.CPU_NANOS),

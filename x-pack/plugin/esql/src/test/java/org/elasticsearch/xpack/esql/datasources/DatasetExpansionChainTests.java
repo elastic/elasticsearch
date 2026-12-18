@@ -240,8 +240,16 @@ public class DatasetExpansionChainTests extends AbstractLogicalPlanOptimizerTest
             new ReferenceAttribute(Source.EMPTY, "_score", DataType.DOUBLE)
         );
         assertEquals(List.of("[RERANK \"q\" ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(rerank));
-        LogicalPlan denseVector = new DenseVector(new Source(1, 52, "DENSE_VECTOR ON id"), expanded, Literal.integer(Source.EMPTY, 10), List.of(id));
-        assertEquals(List.of("[DENSE_VECTOR ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"), refusals(denseVector));
+        LogicalPlan denseVector = new DenseVector(
+            new Source(1, 52, "DENSE_VECTOR ON id"),
+            expanded,
+            Literal.integer(Source.EMPTY, 10),
+            List.of(id)
+        );
+        assertEquals(
+            List.of("[DENSE_VECTOR ON id] after [NESTED_EXPAND items] over a dataset is not supported yet"),
+            refusals(denseVector)
+        );
         // Without the expansion below, none is refused here
         LogicalPlan plain = analyze("FROM ds | KEEP id | LIMIT 5");
         assertEquals(List.of(), refusals(completion.replaceChildrenSameSize(List.of(plain))));

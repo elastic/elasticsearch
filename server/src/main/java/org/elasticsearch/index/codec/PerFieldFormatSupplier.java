@@ -75,9 +75,6 @@ public class PerFieldFormatSupplier {
     /** Gates the Bloom filters of columnar string columns while they are under development. */
     public static final FeatureFlag COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG = new FeatureFlag("columnar_membership_filter");
 
-    /** Gates the bounds of the chunks of columnar string columns while they are under development. */
-    public static final FeatureFlag COLUMNAR_CHUNK_RANGE_FEATURE_FLAG = new FeatureFlag("columnar_chunk_range_skip");
-
     private static final Set<String> INCLUDE_META_FIELDS;
     private static final Set<String> EXCLUDE_MAPPER_TYPES;
 
@@ -514,8 +511,7 @@ public class PerFieldFormatSupplier {
          */
         private boolean writesChunkRanges(final String field) {
             final IndexSettings indexSettings = mapperService.getIndexSettings();
-            return COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled()
-                && indexSettings.getMode().isStrictColumnar()
+            return indexSettings.getMode().isStrictColumnar()
                 && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
                 && mapperService.mappingLookup().getMapper(field) instanceof KeywordFieldMapper keyword
                 && keyword.fieldType().indexType().hasDenseIndex() == false

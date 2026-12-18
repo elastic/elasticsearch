@@ -578,7 +578,6 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
      */
     public void testASecondarySortFieldWithoutAnIndexWritesBoundsAndKeepsQueriesExact() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
-        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled());
         final List<String> values = new ArrayList<>();
         for (int doc = 0; doc < 40_000; doc++) {
             values.add("k-" + Long.toHexString(randomLong()) + "-" + doc);

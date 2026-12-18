@@ -1325,11 +1325,10 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     /**
      * A field gets the separators when it is the primary sort field. Otherwise it gets the Bloom filters when it has no
      * index, and the bounds of its chunks when it also takes part in the index sort, which is what makes its values local.
-     * Each is behind a feature flag and needs an index created at or after its version.
+     * Each needs an index created at or after its version, and the filters are behind a feature flag.
      */
     public void testTheSkipRegionsOfAStringColumnFollowTheFieldTheSortAndTheVersion() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
-        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled());
         final IndexMode mode = IndexMode.COLUMNAR;
         final IndexVersion both = IndexVersionUtils.randomVersionBetween(
             IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
@@ -1363,7 +1362,6 @@ public class PerFieldMapperCodecTests extends ESTestCase {
 
     public void testASortFieldWithAnIndexKeepsNeitherFiltersNorBounds() throws IOException {
         assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
-        assumeTrue("behind a feature flag", PerFieldFormatSupplier.COLUMNAR_CHUNK_RANGE_FEATURE_FLAG.isEnabled());
         final IndexVersion version = IndexVersionUtils.randomVersionBetween(
             IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP,
             IndexVersion.current()

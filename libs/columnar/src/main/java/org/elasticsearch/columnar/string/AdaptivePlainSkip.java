@@ -15,7 +15,8 @@ package org.elasticsearch.columnar.string;
  * <p>The bounds are off in {@link StringColumnOptions#DEFAULT}, and whoever writes the column opts in. The codec does not
  * judge whether they will help: collecting them costs time at flush and at merge, and only a column whose values are
  * clustered in document order gets that time back from queries, so the caller enables them for the columns where that
- * holds. A writer that is opted in collects, for every compressed chunk, the smallest and the largest value, cut to
+ * holds. The mapping layer does so for a keyword field without an index that sorts after the primary field of the index
+ * sort. A writer that is opted in collects, for every compressed chunk, the smallest and the largest value, cut to
  * {@code boundBytes} beyond what the two share, and writes them as a region. A reader uses the region of a column for
  * range and prefix queries.
  *

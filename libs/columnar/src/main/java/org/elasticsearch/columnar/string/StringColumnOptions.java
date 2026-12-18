@@ -226,8 +226,8 @@ public record StringColumnOptions(
     public static final boolean DEFAULT_ENABLE_PLAIN_SKIP_INDEX = false;
 
     /**
-     * Off, because collecting the bounds of every chunk costs time at flush and at merge whether or not the column
-     * keeps them. See {@link AdaptivePlainSkip}.
+     * Off for a column that does not ask, because collecting the bounds of every chunk costs time at flush and at merge
+     * whether or not the column helps. The mapping layer asks for the columns that do. See {@link AdaptivePlainSkip}.
      */
     public static final boolean DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX = false;
 

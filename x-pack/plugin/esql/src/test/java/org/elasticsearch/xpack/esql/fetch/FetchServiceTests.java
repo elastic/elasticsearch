@@ -100,6 +100,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -363,6 +364,44 @@ public class FetchServiceTests extends FetchContextsTestCase {
                 equalTo(gone.contains(shard.contextId()) == false)
             );
         }
+        closeAndAssertAllFreed(snapshot);
+    }
+
+    /**
+     * A reader of the snapshot that another node opened, like the one of a shard that relocated here, is reopened under
+     * its own id when point in time relocation is on. Later reads of the snapshot find it there, so a request leaves it
+     * open, whether it reopened the reader or found it.
+     */
+    public void testLeavesARelocatedReaderOfTheQuerySnapshotOpen() throws Exception {
+        String readOnly = "read-only";
+        createReadOnlyIndex(readOnly);
+        PointInTime snapshot = openPointInTime(readOnly);
+        int relocatedPosition = between(0, SHARDS - 1);
+        OpenShard local = snapshot.shards().get(relocatedPosition);
+        assertTrue(searchService().freeReaderContext(local.contextId()));
+        // the id of the same reader opened by another node
+        ShardSearchContextId relocatedId = new ShardSearchContextId(
+            randomValueOtherThan(local.contextId().getSessionId(), () -> randomAlphaOfLength(10)),
+            local.contextId().getId(),
+            local.contextId().getSearcherId()
+        );
+        List<OpenShard> shards = new ArrayList<>(snapshot.shards());
+        shards.set(relocatedPosition, new OpenShard(local.shardId(), relocatedId, local.segmentAndDocByN()));
+        List<ShardSearchContextId> reopened = new CopyOnWriteArrayList<>();
+        ((MockSearchService) searchService()).setOnPutContext(context -> reopened.add(context.id()));
+
+        for (int read = 0; read < 2; read++) {
+            FetchRequest request = withIndices(request(shards, allNs()), readOnly);
+            try (Fetched fetched = fetch(request)) {
+                assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            }
+            awaitTheRelease();
+            assertThat(reopened, equalTo(List.of(relocatedId)));
+            assertTrue("the relocated reader stays for the next reads", isOpen(relocatedId));
+            assertThat(searchService().getActiveContexts(), equalTo(SHARDS));
+        }
+
+        assertTrue(searchService().freeReaderContext(relocatedId));
         closeAndAssertAllFreed(snapshot);
     }
 

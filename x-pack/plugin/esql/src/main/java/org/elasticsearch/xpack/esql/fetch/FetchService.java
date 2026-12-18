@@ -102,7 +102,8 @@ import java.util.stream.IntStream;
  * For each shard of a request it finds the reader context the query phase kept open and builds a search context on it,
  * on the thread that received the request, so the searcher applies the document and field level security of that request.
  * A query that reads a snapshot keeps no contexts of its own: the documents name the snapshot's readers. A node that no
- * longer holds such a reader reopens it, as the query phase does, and frees what it reopened after the request.
+ * longer holds such a reader reopens it, as the query phase does. It frees a reader it reopened under a new id after the
+ * request, and keeps one that relocated here under the snapshot's id for the next reads.
  * Then it cuts the documents into slices of a {@link FetchSliceQueue}, and at most {@code task_concurrency} drivers take
  * the slices as they go, like the drivers of the query phase take theirs. So the node loads its shards, and the segments
  * of one shard, in parallel. Without the pragma, the processors of this node set that number. A request starts no more
@@ -441,7 +442,6 @@ public final class FetchService {
         private DefaultShardContext openShard(int position, FetchRequest.ShardDocs shard, Set<String> unmappedFieldNames)
             throws IOException {
             ReaderContext readerContext;
-            boolean reopened = false;
             try {
                 readerContext = searchService.findReaderContext(shard.contextId(), request, shard.shardId());
             } catch (SearchContextMissingException e) {
@@ -452,7 +452,6 @@ public final class FetchService {
                     throw e;
                 }
                 readerContext = searchService.createOrGetReaderContext(reopenRequest(shard), task);
-                reopened = true;
             }
             ShardSearchRequest shardRequest = new ShardSearchRequest(
                 shard.shardId(),
@@ -461,9 +460,11 @@ public final class FetchService {
                 request.clusterAlias(),
                 SplitShardCountSummary.UNSET
             );
-            // the snapshot frees the readers it holds, so only the one this request reopened is freed here
-            ShardSearchContextId reopenedId = readerContext.id();
-            Releasable freeReopened = reopened ? () -> searchService.freeReaderContext(reopenedId) : () -> {};
+            // A context under the id the documents name stays: it is the one the query phase read, or a copy that relocated
+            // here, which another request may have opened and the next reads find again. A context under a new id is one this
+            // request opened and no one else knows, so it is freed here.
+            ShardSearchContextId openedId = readerContext.id();
+            Releasable freeOpened = openedId.equals(shard.contextId()) ? () -> {} : () -> searchService.freeReaderContext(openedId);
             SearchContext searchContext;
             try {
                 searchContext = searchService.createSearchContext(
@@ -473,11 +474,11 @@ public final class FetchService {
                     searchService.queryPart(task)
                 );
             } catch (Exception e) {
-                freeReopened.close();
+                freeOpened.close();
                 throw e;
             }
             // once the request and the pages dropped their references, after the response
-            searchContext.addReleasable(freeReopened);
+            searchContext.addReleasable(freeOpened);
             boolean success = false;
             try {
                 // reads the fields as the query phase did, a name under a flattened field included

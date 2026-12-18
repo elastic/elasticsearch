@@ -353,7 +353,7 @@ public class QueryFetchClientTests extends ComputeTestCase {
                 (target, request, parentTask, listener) -> listener.onResponse(response),
                 threadContext,
                 () -> DiscoveryNodes.builder().add(NODE).build(),
-                new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, null),
+                new QueryFetchScope(rootTask, "query-session", EsqlTestUtils.TEST_CFG, drivers, QueryFetchContexts.QUERY_SNAPSHOT),
                 new OriginalIndices(new String[] { "logs-*" }, SearchRequest.DEFAULT_INDICES_OPTIONS)
             );
             assertFalse(client.freeAfterFetch());

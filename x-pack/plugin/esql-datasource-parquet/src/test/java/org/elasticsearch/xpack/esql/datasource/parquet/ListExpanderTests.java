@@ -334,6 +334,32 @@ public class ListExpanderTests extends ListReadTestCase {
         assertMalformed("different numbers of elements in row [" + (101 + agreed) + "]", pages, agreed + 2);
     }
 
+    /** After a read that failed, the children no longer stand at the same entry, so nothing more is read. */
+    public void testNothingIsReadAfterAFailedRead() {
+        Map<String, PageReader> pages = Map.of(
+            "x",
+            pages(page(reps(0, 0, 1), defs(VALUE, VALUE, VALUE), 1)),
+            "y",
+            pages(page(reps(0, 1, 0), defs(VALUE, VALUE, VALUE), 1))
+        );
+        try (
+            ListExpander expander = expander(
+                plan(),
+                leaf -> pages.get(leaf.getPath()[leaf.getPath().length - 1]),
+                true,
+                2,
+                100,
+                blockFactory
+            )
+        ) {
+            assertTrue(expander.nextBatch(64));
+            expectThrows(IllegalArgumentException.class, () -> expander.read(null, 2, blockFactory));
+            IllegalStateException e = expectThrows(IllegalStateException.class, () -> expander.nextBatch(64));
+            assertEquals("a read of [items] failed, so no more of it can be read", e.getMessage());
+            expectThrows(IllegalStateException.class, () -> expander.read(null, 2, blockFactory));
+        }
+    }
+
     public void testChildrenDisagreeingOnEntryCountsFail() {
         Map<String, PageReader> pages = Map.of(
             "x",

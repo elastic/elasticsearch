@@ -302,7 +302,8 @@ public class ChangePointOperator implements Operator {
         int nextChangeType = 0;
         int cumulativeRows = 0;
         while (currentGroupPages.isEmpty() == false) {
-            Page page = currentGroupPages.removeFirst();
+            // The page stays in currentGroupPages (and is released by close()) until it has been handled successfully.
+            Page page = currentGroupPages.peekFirst();
             int pageStart = cumulativeRows;
             cumulativeRows += page.getPositionCount();
 
@@ -310,13 +311,8 @@ public class ChangePointOperator implements Operator {
             // generated. Rows past the limit were not analysed, so they are not emitted.
             int keep = Math.min(page.getPositionCount(), INPUT_VALUE_COUNT_LIMIT - pageStart);
             if (keep <= 0) {
-                page.releaseBlocks();
+                currentGroupPages.removeFirst().releaseBlocks();
                 continue;
-            }
-            if (keep < page.getPositionCount()) {
-                Page truncated = page.slice(0, keep);
-                page.releaseBlocks();
-                page = truncated;
             }
             int pageEnd = pageStart + keep;
 
@@ -326,7 +322,19 @@ public class ChangePointOperator implements Operator {
                 nextChangeType++;
             }
 
-            outputPages.add(annotatePageWithChangePoints(page, pageChangePoints, pageStart));
+            if (keep == page.getPositionCount()) {
+                outputPages.add(annotatePageWithChangePoints(page, pageChangePoints, pageStart));
+                currentGroupPages.removeFirst();
+            } else {
+                Page truncated = page.slice(0, keep);
+                try {
+                    outputPages.add(annotatePageWithChangePoints(truncated, pageChangePoints, pageStart));
+                } catch (Exception e) {
+                    truncated.releaseBlocks();
+                    throw e;
+                }
+                currentGroupPages.removeFirst().releaseBlocks();
+            }
         }
     }
 

@@ -9753,7 +9753,7 @@ public class LogicalPlanOptimizerTests extends AbstractLogicalPlanOptimizerTests
 
         var limit = as(optimized, Limit.class);
         var changePoint = as(limit.child(), ChangePoint.class);
-        var outputTail = changePoint.output().subList(0, 2);
+        var outputTail = changePoint.output().subList(changePoint.output().size() - 2, changePoint.output().size());
         assertThat(outputTail.stream().map(Attribute::name).toList(), equalTo(List.of("first_name", "salary")));
         var grouping = as(changePoint.groupings().get(0), FieldAttribute.class);
         assertThat(grouping.name(), equalTo("first_name"));

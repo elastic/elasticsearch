@@ -1,6 +1,13 @@
 final String buildCacheUrl = System.getProperty('org.elasticsearch.build.cache.url')
 final boolean buildCachePush = Boolean.valueOf(System.getProperty('org.elasticsearch.build.cache.push', 'false'))
 
+// Pull request builds must never write to the shared remote build cache, which is also read by release builds.
+// BUILDKITE_PULL_REQUEST is "false" for non-PR builds and the PR number otherwise.
+final String buildkitePullRequest = System.getenv('BUILDKITE_PULL_REQUEST')
+if (buildCachePush && buildkitePullRequest && buildkitePullRequest != 'false') {
+  throw new GradleException('Pull request builds must not push to the remote build cache (-Dorg.elasticsearch.build.cache.push=true)')
+}
+
 gradle.settingsEvaluated { settings ->
   settings.pluginManager.withPlugin("com.gradle.develocity") {
     settings.develocity {

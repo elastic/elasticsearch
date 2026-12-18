@@ -3505,7 +3505,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 String fileLocation = safeObjectName(object.path());
                 // Only the children that are projected are decoded: one that is asked for and not read cannot fail the read.
                 resolvedExpansion = ExpansionPlan.resolve(parquetSchema, expansion.reading(projectedColumns), fileLocation);
-                resolvedExpansion.nullReasons().forEach(reason -> logger.warn("In [{}], {}", fileLocation, reason));
+                // Once for each split of the file, and the query is told through its warnings: not for the node's log.
+                resolvedExpansion.nullReasons().forEach(reason -> logger.debug("In [{}], {}", fileLocation, reason));
             }
             ParquetPushedExpressions.TranslatedFilter translatedFilter = resolveFilterPredicate(object, parquetSchema);
             FilterPredicate filterPredicate = translatedFilter.predicate();
@@ -3562,10 +3563,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && filterPredicate == null
                 && pushedExpressions == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
-                // The count depends on the list even though no column of it is read.
-                warnReadsNull(safeObjectName(object.path()), resolvedExpansion.nullReasons(), warningSink);
                 List<BlockMetaData> blocks = reader.getRowGroups();
                 boolean[] pruningSurvivors = computePruningSurvivors(reader, blocks, pruningPredicate);
+                // The count depends on the list even though no column of it is read. A file that gives no row has none to warn of.
+                if (rowCount(blocks, pruningSurvivors) > 0) {
+                    warnReadsNull(safeObjectName(object.path()), resolvedExpansion.nullReasons(), warningSink);
+                }
                 if (counters != null && pruningSurvivors != null) {
                     for (boolean kept : pruningSurvivors) {
                         counters.addRowGroupFiltered(kept);

@@ -175,6 +175,12 @@ public class ParquetListExpandTests extends ESTestCase {
         assertEquals(Collections.nCopies(20, ""), read(reader(), storage(file), context(List.of(), 7)));
         assertEquals(2, warnings.size());
         assertEquals(reason, warnings.get(1));
+
+        // Where a condition rules out every row group, no row reads null, so nothing warns.
+        warnings.clear();
+        FormatReader pruned = reader().withPruningConditions(List.of(equalsId(1000)));
+        assertEquals(List.of(), read(pruned, storage(file), context(List.of(), 7)));
+        assertEquals(List.of(), warnings);
     }
 
     /** A null element is a row with null children, in every row group, and nothing warns. */

@@ -68,6 +68,10 @@ docker_login_with_retry() {
 
 export GCP_PREEMPTION_EXIT_CODE=47
 
+# GCP zones for spot (preemptible) agents. Pipelines reference this as ${GCP_SPOT_ZONES?} in their
+# agents blocks; `buildkite-agent pipeline upload` interpolates it from this job's environment.
+export GCP_SPOT_ZONES="asia-south2-a,asia-south2-b,asia-south2-c,us-east1-c,us-west1-b,us-west1-c"
+
 vault_with_retry() {
   local attempt delays=(1 5 10)
   for attempt in 0 1 2 3; do

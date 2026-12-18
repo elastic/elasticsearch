@@ -97,9 +97,15 @@ public class HashJoinExec extends BinaryExec implements EstimatesRowSize {
     @Override
     public List<Attribute> output() {
         if (lazyOutput == null) {
-            List<Attribute> leftOutputWithoutKeys = left().output().stream().filter(attr -> leftFields.contains(attr) == false).toList();
-            List<Attribute> rightWithAppendedKeys = new ArrayList<>(right().output());
-            rightWithAppendedKeys.removeAll(rightFields);
+            AttributeSet leftKeys = AttributeSet.of(leftFields);
+            AttributeSet rightKeys = AttributeSet.of(rightFields);
+            List<Attribute> leftOutputWithoutKeys = left().output().stream().filter(attr -> leftKeys.contains(attr) == false).toList();
+            List<Attribute> rightWithAppendedKeys = new ArrayList<>(right().output().size() + leftFields.size());
+            for (Attribute attr : right().output()) {
+                if (rightKeys.contains(attr) == false) {
+                    rightWithAppendedKeys.add(attr);
+                }
+            }
             rightWithAppendedKeys.addAll(leftFields);
 
             for (Attribute f : addedFields) {

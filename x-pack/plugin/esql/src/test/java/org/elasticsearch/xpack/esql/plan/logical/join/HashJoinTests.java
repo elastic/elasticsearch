@@ -11,12 +11,16 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
+import org.elasticsearch.xpack.esql.plan.physical.LocalSourceExec;
 import org.elasticsearch.xpack.esql.session.SubPlans;
 
 import java.util.List;
@@ -186,6 +190,53 @@ public class HashJoinTests extends ESTestCase {
         assertThat(rebuilt.rightFields(), equalTo(hashJoin.rightFields()));
         assertThat(rebuilt.addedFields(), equalTo(hashJoin.addedFields()));
         assertThat(rebuilt.kind(), is(hashJoin.kind()));
+    }
+
+    public void testOutputMatchesKeysByIdAcrossNullabilityChange() {
+        ReferenceAttribute leftKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER, Nullability.FALSE, null, false);
+        ReferenceAttribute leftKeyNullable = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "k",
+            DataType.INTEGER,
+            Nullability.TRUE,
+            leftKey.id(),
+            false
+        );
+        ReferenceAttribute leftVal = new ReferenceAttribute(Source.EMPTY, null, "lv", DataType.KEYWORD);
+        ReferenceAttribute rightKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.INTEGER, Nullability.FALSE, null, false);
+        ReferenceAttribute rightKeyNullable = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "k",
+            DataType.INTEGER,
+            Nullability.TRUE,
+            rightKey.id(),
+            false
+        );
+        ReferenceAttribute rightVal = new ReferenceAttribute(Source.EMPTY, null, "rv", DataType.KEYWORD);
+
+        HashJoin hashJoin = new HashJoin(
+            Source.EMPTY,
+            localRelation(List.of(leftKeyNullable, leftVal)),
+            localRelation(List.of(rightKeyNullable, rightVal)),
+            List.of(leftKey),
+            List.of(rightKey),
+            List.of(rightVal),
+            HashJoin.Kind.ESQL_LEFT_OUTER_JOIN
+        );
+        assertThat(hashJoin.output(), equalTo(List.of(leftVal, rightVal, leftKey)));
+
+        HashJoinExec hashJoinExec = new HashJoinExec(
+            Source.EMPTY,
+            new LocalSourceExec(Source.EMPTY, List.of(leftKeyNullable, leftVal), LocalSupplier.of(new Page(0))),
+            new LocalSourceExec(Source.EMPTY, List.of(rightKeyNullable, rightVal), LocalSupplier.of(new Page(0))),
+            List.of(leftKey),
+            List.of(rightKey),
+            List.of(rightVal),
+            true
+        );
+        assertThat(hashJoinExec.output(), equalTo(List.of(leftVal, rightVal, leftKey)));
     }
 
     private static HashJoin hashJoin(FieldAttribute leftKey, FieldAttribute rightKey, FieldAttribute addedValue, HashJoin.Kind kind) {

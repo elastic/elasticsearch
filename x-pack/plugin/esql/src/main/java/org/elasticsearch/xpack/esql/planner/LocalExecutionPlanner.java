@@ -2108,8 +2108,8 @@ public class LocalExecutionPlanner {
         if (marker != null) {
             layoutBuilder.append(marker);
         }
-        for (Attribute f : join.output()) {
-            if (join.left().outputSet().contains(f) || f.equals(marker)) {
+        for (Attribute f : join.addedFields()) {
+            if (f.equals(marker)) {
                 continue;
             }
             layoutBuilder.append(f);

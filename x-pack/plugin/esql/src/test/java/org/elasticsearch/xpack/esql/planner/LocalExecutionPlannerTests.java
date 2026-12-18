@@ -113,6 +113,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -2599,6 +2600,60 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             longRows(runHashJoin(mapHashJoin(join))),
             equalTo(List.of(List.of(10L, 100L, 1L), List.of(10L, 101L, 1L), Arrays.asList(15L, null, null), Arrays.asList(20L, null, 2L)))
         );
+    }
+
+    public void testRepeatedKeyHashJoinWithKeyNullabilityMismatch() throws IOException {
+        for (JoinType type : List.of(JoinTypes.LEFT, JoinTypes.INNER)) {
+            ReferenceAttribute probeKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.LONG, Nullability.FALSE, null, false);
+            ReferenceAttribute probeKeyNullable = new ReferenceAttribute(
+                Source.EMPTY,
+                null,
+                "k",
+                DataType.LONG,
+                Nullability.TRUE,
+                probeKey.id(),
+                false
+            );
+            ReferenceAttribute probeValue = new ReferenceAttribute(Source.EMPTY, "lv", DataType.LONG);
+            LocalRelation probe = new LocalRelation(
+                Source.EMPTY,
+                List.of(probeKeyNullable, probeValue),
+                LocalSupplier.of(new Page(longs(1, 2), longs(10, 20)))
+            );
+
+            ReferenceAttribute buildKey = new ReferenceAttribute(Source.EMPTY, null, "k", DataType.LONG, Nullability.FALSE, null, false);
+            ReferenceAttribute buildKeyNullable = new ReferenceAttribute(
+                Source.EMPTY,
+                null,
+                "k",
+                DataType.LONG,
+                Nullability.TRUE,
+                buildKey.id(),
+                false
+            );
+            ReferenceAttribute buildValue = new ReferenceAttribute(Source.EMPTY, "rv", DataType.LONG);
+            LocalRelation build = new LocalRelation(
+                Source.EMPTY,
+                List.of(buildKeyNullable, buildValue),
+                LocalSupplier.of(new Page(longColumn((Object) null), longs(100)))
+            );
+
+            HashJoin.Kind kind = type == JoinTypes.LEFT ? HashJoin.Kind.ESQL_LEFT_OUTER_JOIN : HashJoin.Kind.ESQL_INNER_JOIN;
+            HashJoin join = new HashJoin(
+                new Source(1, 0, "join"),
+                probe,
+                build,
+                List.of(probeKey),
+                List.of(buildKey),
+                List.of(buildValue),
+                kind
+            );
+
+            List<List<Long>> expected = type == JoinTypes.LEFT
+                ? List.of(Arrays.asList(10L, null, 1L), Arrays.asList(20L, null, 2L))
+                : List.of();
+            assertThat(longRows(runHashJoin(mapHashJoin(join))), equalTo(expected));
+        }
     }
 
     /**

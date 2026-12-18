@@ -10,8 +10,10 @@ package org.elasticsearch.xpack.esql.optimizer;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.junit.Before;
@@ -21,6 +23,7 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Logical optimization of {@code LEFT OUTER JOIN} on a subquery that is rejected. The plans of queries that optimize are captured in
@@ -162,6 +165,41 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
                 assertThat(e.getMessage(), containsString("line 4:3: " + commandAndError.getValue()));
             }
         }
+    }
+
+    public void testRightKeyConstantFoldsToNullWithoutLeakingIntoHashJoinOutput() {
+        assertHashJoinDoesNotLeakRightKey(optimizedJoinPlan("""
+            ROW lv = 10, k = 1
+            | LEFT OUTER JOIN (
+                FROM test
+                | EVAL k = MV_MEDIAN(MV_DIFFERENCE(1, 1)), rv = "W"
+                | KEEP k, rv
+                | LIMIT 10
+              ) ON k
+            | KEEP lv, k, rv
+            """));
+
+        assertHashJoinDoesNotLeakRightKey(optimizedJoinPlan("""
+            ROW lv = 10, k = TO_LONG(1)
+            | LEFT OUTER JOIN (
+                FROM test
+                | EVAL k = MV_MEDIAN(MV_DIFFERENCE(1, 1)), rv = "W"
+                | KEEP k, rv
+                | LIMIT 10
+              ) ON k
+            | KEEP lv, k, rv
+            """));
+    }
+
+    private static void assertHashJoinDoesNotLeakRightKey(LogicalPlan plan) {
+        List<HashJoin> joins = plan.collect(HashJoin.class);
+        assertThat(joins.size(), equalTo(1));
+        HashJoin join = joins.getFirst();
+        AttributeSet outputIds = join.outputSet();
+        for (var rightKey : join.rightFields()) {
+            assertFalse("right join key leaked into HashJoin output: " + join.output(), outputIds.contains(rightKey));
+        }
+        assertEquals(join.left().outputSet().size() + join.addedFields().size(), join.output().size());
     }
 
     private LogicalPlan optimizedJoinPlan(String query) {

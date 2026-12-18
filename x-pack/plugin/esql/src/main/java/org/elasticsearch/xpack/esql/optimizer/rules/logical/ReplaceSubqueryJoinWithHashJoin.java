@@ -131,9 +131,10 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
         if (rightCasts.isEmpty() == false) {
             // Drop the subquery's own keys, as LOOKUP JOIN does: only its other columns replace left columns of the same name.
             // The hash join's right keys are now the casts, so it would keep the original keys among the subquery's columns.
+            AttributeSet rightFieldSet = AttributeSet.of(rightFields);
             List<NamedExpression> projections = new ArrayList<>();
             for (Attribute output : subquery.output()) {
-                if (rightFields.contains(output) == false) {
+                if (rightFieldSet.contains(output) == false) {
                     projections.add(output);
                 }
             }
@@ -246,8 +247,9 @@ public final class ReplaceSubqueryJoinWithHashJoin extends ParameterizedRule<Log
             // A page of no columns can't count its rows. Keep one column, a left key if it is in the output, since the join reads
             // it anyway.
             NamedExpression column = project.projections().getFirst();
+            AttributeSet leftKeySet = AttributeSet.of(lowered.leftKeys());
             for (NamedExpression projection : project.projections()) {
-                if (lowered.leftKeys().contains(projection.toAttribute())) {
+                if (leftKeySet.contains(projection.toAttribute())) {
                     column = projection;
                     break;
                 }

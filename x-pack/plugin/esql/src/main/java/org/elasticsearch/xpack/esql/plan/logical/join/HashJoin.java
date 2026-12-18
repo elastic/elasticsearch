@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -267,9 +268,11 @@ public class HashJoin extends Join implements SubPlanJoin, SortPreserving {
     @Override
     public List<Attribute> output() {
         if (lazyOutput == null) {
+            AttributeSet leftKeys = AttributeSet.of(leftFields());
+            AttributeSet rightKeys = AttributeSet.of(rightFields());
             lazyOutput = mergeOutputAttributes(
-                concat(right().output().stream().filter(not(rightFields()::contains)), leftFields().stream()).toList(),
-                left().output().stream().filter(not(leftFields()::contains)).toList()
+                concat(right().output().stream().filter(not(rightKeys::contains)), leftFields().stream()).toList(),
+                left().output().stream().filter(not(leftKeys::contains)).toList()
             );
         }
         return lazyOutput;

@@ -170,7 +170,7 @@ public class ParquetNestedAnyIT extends AbstractFromDatasetSubqueryRestTestCase 
             """));
 
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] "));
+        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] source"));
     }
 
     /** A function over an element field is no part of the translation either, so the predicate is refused whole. */
@@ -180,7 +180,7 @@ public class ParquetNestedAnyIT extends AbstractFromDatasetSubqueryRestTestCase 
             """));
 
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] "));
+        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] source"));
     }
 
     /** Joined to a condition on the row by an OR, the predicate is no conjunct of its own and the source takes none of it. */
@@ -190,7 +190,7 @@ public class ParquetNestedAnyIT extends AbstractFromDatasetSubqueryRestTestCase 
             """));
 
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] "));
+        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] source"));
     }
 
     /** The same refusal for a negated predicate: the reader cannot tell a row with no match from one with an unknown. */
@@ -200,7 +200,7 @@ public class ParquetNestedAnyIT extends AbstractFromDatasetSubqueryRestTestCase 
             """));
 
         assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
-        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] "));
+        assertThat(e.getMessage(), containsString("cannot be pushed to the [parquet] source"));
     }
 
     /** A command between the dataset and the {@code WHERE} leaves the predicate where no reader runs it. */

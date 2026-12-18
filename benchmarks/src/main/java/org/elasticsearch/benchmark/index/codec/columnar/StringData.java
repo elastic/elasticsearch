@@ -482,10 +482,12 @@ public enum StringData {
         }
     };
 
-    private static BytesRef[] secondarySort(int count, Random random, int groupSize) {
+    private static BytesRef[] secondarySort(int count, Random random, int requestedGroupSize) {
         final String[] vocabulary = podVocabulary();
         final int hostsPerGroup = 64;
         final BytesRef[] values = new BytesRef[count];
+        // NOTE: two groups at least, as these shapes are not in order and a single group would be.
+        final int groupSize = Math.min(requestedGroupSize, Math.max(1, count / 2));
         for (int from = 0; from < count; from += groupSize) {
             final int to = Math.min(count, from + groupSize);
             final String[] hosts = new String[hostsPerGroup];

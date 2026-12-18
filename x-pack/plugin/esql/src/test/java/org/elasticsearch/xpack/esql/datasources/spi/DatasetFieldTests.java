@@ -10,16 +10,22 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.DatasetFieldSerialization;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -373,5 +379,49 @@ public class DatasetFieldTests extends ESTestCase {
         DatasetField attrs = DatasetField.map("attrs", true, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
         DatasetField items = DatasetField.list("items", true, DatasetField.struct("e", true, Map.of("attrs", attrs)));
         assertThat(items.childFields(), equalTo(Map.of("attrs", List.of(attrs))));
+    }
+
+    /** Every kind reads back equal, with the names a list and a map give their children and the types they derive. */
+    public void testWireRoundTrip() {
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("p", true, Map.of("n", LONG_VALUE.withName("n"))));
+        DatasetField attrs = DatasetField.map("attrs", false, DatasetField.value("k", DataType.KEYWORD, false), LONG_VALUE);
+        DatasetField dims = DatasetField.struct("dims", true, Map.of("w", DatasetField.value("w", DataType.DOUBLE, false)));
+        DatasetField odd = DatasetField.value("odd", DataType.UNSUPPORTED, true);
+        DatasetField element = DatasetField.struct("e", true, Map.of("parts", parts, "attrs", attrs, "dims", dims, "odd", odd));
+        DatasetField items = DatasetField.list("items", randomBoolean(), element);
+        DatasetField copy = roundTrip(items);
+        assertThat(copy, equalTo(items));
+        assertThat(copy.element().name(), equalTo(DatasetField.ELEMENT_NAME));
+        assertThat(copy.childFields(), equalTo(items.childFields()));
+    }
+
+    /** A field nested deeper than any source describes one is refused when it is read. */
+    public void testWireRefusesTooDeepAField() {
+        DatasetField field = LONG_VALUE;
+        for (int i = 0; i <= DatasetField.MAX_DEPTH; i++) {
+            field = DatasetField.list("l", true, field);
+        }
+        DatasetField tooDeep = field;
+        UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> roundTrip(tooDeep));
+        assertThat(e.getCause(), instanceOf(IOException.class));
+        assertThat(e.getCause().getMessage(), containsString("nested more than [64] levels deep"));
+        // One level less reads back
+        DatasetField deepest = tooDeep.element();
+        assertThat(roundTrip(deepest), equalTo(deepest));
+    }
+
+    /** A tag that names no kind is refused, rather than read as some kind. */
+    public void testWireRefusesAnUnknownKind() {
+        UncheckedIOException e = expectThrows(UncheckedIOException.class, () -> serializeDeserialize(LONG_VALUE, (out, field) -> {
+            out.writeByte((byte) 4);
+            out.writeString(field.name());
+            out.writeBoolean(field.nullable());
+        }, DatasetFieldSerialization::readFrom));
+        assertThat(e.getCause(), instanceOf(IOException.class));
+        assertThat(e.getCause().getMessage(), equalTo("unknown dataset field kind [4]"));
+    }
+
+    private static DatasetField roundTrip(DatasetField field) {
+        return serializeDeserialize(field, DatasetFieldSerialization::writeTo, DatasetFieldSerialization::readFrom);
     }
 }

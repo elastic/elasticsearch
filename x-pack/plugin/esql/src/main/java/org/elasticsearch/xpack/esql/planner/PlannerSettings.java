@@ -344,6 +344,17 @@ public class PlannerSettings {
         Setting.Property.Dynamic
     );
 
+    /**
+     * Count {@code STATS COUNT(*) BY keyword | SORT count DESC | LIMIT n} by hash when a single shard supplies every row, see
+     * {@code HashCountTopNOperator}. The {@code hash_count_pushdown} pragma turns it on for one query.
+     */
+    public static final Setting<Boolean> HASH_COUNT_TOP_N_ENABLED = Setting.boolSetting(
+        "esql.hash_count_top_n.enabled",
+        false,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
     public static final Setting<Integer> MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES = Setting.intSetting(
         "esql.min_competitive.global_merge.batch_pages",
         1,
@@ -432,6 +443,7 @@ public class PlannerSettings {
             PARALLEL_OPERATOR_MAX_WORKERS,
             IN_SUBQUERY_HASH_JOIN_THRESHOLD,
             MIN_COMPETITIVE_TIMESTAMP_OPTIMIZATION_ENABLED,
+            HASH_COUNT_TOP_N_ENABLED,
             MIN_COMPETITIVE_GLOBAL_MERGE_BATCH_PAGES,
             MIN_COMPETITIVE_GLOBAL_MERGE_MAX_PENDING_KEYS,
             AGG_PARTITIONING_COUNT_THRESHOLD,

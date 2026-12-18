@@ -175,6 +175,7 @@ import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.FetchOperatorProvider;
+import org.elasticsearch.xpack.esql.planner.HashCountTopNHint;
 import org.elasticsearch.xpack.esql.planner.LocalExecutionPlanner;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
@@ -10650,6 +10651,24 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var reductionPlan = ((PlannerUtils.TopNReduction) PlannerUtils.reductionPlan(plans.v2())).plan();
         var topN = as(reductionPlan, TopNExec.class);
         assertThat(topN.limit(), equalTo(new Literal(Source.EMPTY, limit, DataType.INTEGER)));
+    }
+
+    public void testHashCountTopNHint() {
+        int limit = between(1, 128);
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT c DESC | LIMIT " + limit), equalTo(limit));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT c DESC, first_name | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT c DESC | LIMIT 129"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT c | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT first_name DESC | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name, last_name | SORT c DESC | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*), s = SUM(salary) BY first_name | SORT c DESC | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(emp_no) BY emp_no | SORT c DESC | LIMIT 5"), equalTo(0));
+        assertThat(hashCountTopN("FROM test | STATS c = COUNT(*) BY first_name | SORT c DESC"), equalTo(0));
+    }
+
+    private int hashCountTopN(String query) {
+        var plans = PlannerUtils.breakPlanBetweenCoordinatorAndDataNode(physicalPlan(query), config);
+        return HashCountTopNHint.topN(plans.v1(), FoldContext.small());
     }
 
     /**

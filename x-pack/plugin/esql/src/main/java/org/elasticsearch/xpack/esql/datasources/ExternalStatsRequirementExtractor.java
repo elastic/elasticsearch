@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.tree.Node;
+import org.elasticsearch.xpack.esql.plan.logical.AbstractNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
@@ -61,7 +62,7 @@ public final class ExternalStatsRequirementExtractor {
 
     /**
      * Returns every {@link UnresolvedExternalRelation} that has an <b>ungrouped</b> {@link Aggregate}
-     * ancestor with no {@link Filter}, {@link Limit}, or {@link Sample} on the walk from that aggregate
+     * ancestor with no {@link Filter}, {@link Limit}, {@link Sample} or {@code NESTED_EXPAND} on the walk from that aggregate
      * down to the relation, as the spec it denotes. The derivation is {@link ExternalSourceSpec#ofOrNull},
      * which is also what {@code EsqlSession#extractExternalSourceSpecs} uses, so every spec here is one
      * the session derives too -- a relation the two disagreed about would carry a demand nothing claims.
@@ -90,7 +91,7 @@ public final class ExternalStatsRequirementExtractor {
             ungroupedAggAbove = true;
         }
 
-        // Filter/Limit/Sample between an ungrouped STATS and the relation already prevent
+        // Filter/Limit/Sample/NESTED_EXPAND between an ungrouped STATS and the relation already prevent
         // skip-discovery; do not harvest every footer for a path that will still run discovery.
         if (blocksEagerHarvest(node)) {
             ungroupedAggAbove = false;
@@ -117,7 +118,7 @@ public final class ExternalStatsRequirementExtractor {
      * {@code Project}/{@code Eval} are deliberately not listed.
      */
     private static boolean blocksEagerHarvest(Node<?> node) {
-        return node instanceof Filter || node instanceof Limit || node instanceof Sample;
+        return node instanceof Filter || node instanceof Limit || node instanceof Sample || node instanceof AbstractNestedExpand;
     }
 
 }

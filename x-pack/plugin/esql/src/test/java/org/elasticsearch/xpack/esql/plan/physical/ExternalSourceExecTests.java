@@ -9,8 +9,10 @@ package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.settings.SecureString;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
@@ -21,6 +23,8 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.spi.ColumnExtractor;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -333,6 +337,13 @@ public class ExternalSourceExecTests extends ESTestCase {
         assertEquals(List.of(TAGS, ITEMS.withChildFields(path -> false)), withoutQty.expandedColumns());
         ExternalSourceExec withoutCode = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
         assertEquals(List.of(TAGS.withChildFields(path -> false), ITEMS), withoutCode.expandedColumns());
+
+        Expression onCode = new IsNotNull(Source.EMPTY, field("tags.code", DataType.KEYWORD));
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> expanding.withPushedFilterAndExpressions("filter", List.of(onCode))
+        );
+        assertThat(e.getMessage(), containsString("a scan that expands [tags, items] cannot give the reader the filter"));
     }
 
     /**
@@ -435,6 +446,26 @@ public class ExternalSourceExecTests extends ESTestCase {
         }
         ExternalSourceExec narrowed = expanding.withAttributes(List.of(field("items.qty", DataType.LONG)));
         assertEquals(Set.of("qty"), narrowed.expandedColumns().getFirst().element().children().keySet());
+    }
+
+    /**
+     * A scan refuses a planner mistake that moves an expansion where it cannot apply. One is a filter on an element field,
+     * such as {@code items.qty}, given to the reader. The other is a page that answers splits from file statistics.
+     */
+    public void testExpandedColumnsRefuseWhatWasPushedBefore() {
+        Expression onQty = new IsNotNull(Source.EMPTY, field("items.qty", DataType.LONG));
+        Expression onId = new IsNotNull(Source.EMPTY, field("id", DataType.LONG));
+        ExternalSourceExec filtered = plainScan().withPushedFilterAndExpressions("filter", List.of(onId, onQty));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> filtered.withExpandedColumns(List.of(ITEMS)));
+        assertThat(e.getMessage(), containsString("a scan that expands [items] cannot give the reader the filter"));
+        ExternalSourceExec expanding = plainScan().withExpandedColumns(List.of(ITEMS));
+        expectThrows(IllegalStateException.class, () -> expanding.withPushedFilterAndExpressions("filter", List.of(onQty)));
+        // A filter on a file column, such as id, still goes to the reader
+        assertEquals(List.of(ITEMS), expanding.withPushedFilterAndExpressions("filter", List.of(onId)).expandedColumns());
+
+        ExternalSourceExec folded = plainScan().withMatchInitialPage(LocalSupplier.of(new Page(0)));
+        e = expectThrows(IllegalStateException.class, () -> folded.withExpandedColumns(List.of(ITEMS)));
+        assertEquals("a scan that expands [items] cannot answer from file statistics", e.getMessage());
     }
 
     public void testExpandedColumnsInEqualityAndNodeString() {

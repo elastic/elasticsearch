@@ -14,6 +14,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.DatasetNestedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -41,7 +42,9 @@ import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.DatasetExpansionFixtures;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DatasetNestedExpand;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -429,6 +432,33 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
 
         assertEquals(1, guarded.size());
         assertTrue("no Filter above the relation means no pruning seed", guarded.get(0).filters().isEmpty());
+    }
+
+    /**
+     * A filter or a limit above a dataset's expansion works on element rows. It says nothing about which file rows are needed,
+     * so discovery ignores it. The copy of the limit that the optimizer puts below the expansion works on file rows, and
+     * discovery uses it.
+     */
+    public void testGuardedRelationsStopAtADatasetExpansion() {
+        ExternalRelation plain = externalRelation();
+        DatasetNestedAttribute items = DatasetExpansionFixtures.itemsColumn();
+        List<Attribute> output = new ArrayList<>(plain.output());
+        output.add(items);
+        ExternalRelation relation = plain.withAttributes(output);
+        Expression year = new Equals(SRC, relation.output().get(0), new Literal(SRC, 2025, DataType.INTEGER));
+        Literal five = new Literal(SRC, 5, DataType.INTEGER);
+
+        LogicalPlan above = new Limit(SRC, five, new Filter(SRC, expand(relation, items), year));
+        SplitDiscoveryPhase.GuardedRelation guarded = SplitDiscoveryPhase.guardedRelations(above).getFirst();
+        assertEquals(List.of(), guarded.filters());
+        assertEquals(FormatReader.NO_LIMIT, guarded.rowLimit());
+
+        LogicalPlan copied = new Limit(SRC, five, expand(new Limit(SRC, five, relation, false, true), items));
+        assertEquals(5, SplitDiscoveryPhase.guardedRelations(copied).getFirst().rowLimit());
+    }
+
+    private static DatasetNestedExpand expand(LogicalPlan child, DatasetNestedAttribute items) {
+        return new DatasetNestedExpand(SRC, child, items, List.of(), List.of());
     }
 
     /** An ExternalRelation with `year`/`month` output attributes, standing in for a Hive-partitioned dataset. */

@@ -189,6 +189,7 @@ import org.elasticsearch.xpack.esql.inference.embedding.EmbeddingOperator;
 import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperator;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.DatasetExpansionFixtures;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
@@ -635,6 +636,39 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat("with nothing to expand it reads as before", captured.get(), notNullValue());
     }
 
+    /** Nothing runs a dataset's expansion that the last local rule did not move into the scan, so planning fails. */
+    public void testDatasetExpansionLeftInThePlanIsNotRun() throws IOException {
+        AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
+        LocalExecutionPlanner planner = planner(
+            new OperatorFactoryRegistry(Map.of(), Map.of("file", capturingProvider(captured)), Runnable::run)
+        );
+        List<Attribute> attributes = List.of(
+            new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG),
+            DatasetExpansionFixtures.itemsColumn()
+        );
+        ExternalSourceExec scan = new ExternalSourceExec(
+            Source.EMPTY,
+            "s3://test-bucket/f.parquet",
+            "file",
+            attributes,
+            Map.of(),
+            Map.of(),
+            10
+        );
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> planner.plan(
+                "test",
+                FoldContext.small(),
+                PlannerSettings.DEFAULTS,
+                DatasetExpansionFixtures.expandItems(scan),
+                EmptyIndexedByShardId.instance(),
+                randomBoolean()
+            )
+        );
+        assertThat(e.getMessage(), containsString("was not moved into the dataset's scan"));
+    }
+
     /**
      * Captures the context the planner builds and claims to be the file source, the only one that expands. The real file
      * source factory is not reachable from this package.
@@ -652,6 +686,23 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 return true;
             }
         };
+    }
+
+    /**
+     * A limit pushed into a scan that expands counts file rows, not element rows. So the expansion does not change how the
+     * read is shaped. A limit above the scan still applies to the rows the scan returns.
+     */
+    public void testScanThatExpandsIsShapedByItsFileRows() {
+        ExternalSourceExec scan = scanThatExpandsItems().withPushedLimit(5);
+        for (boolean reducing : List.of(true, false)) {
+            assertEquals(
+                LocalExecutionPlanner.externalScanShape(scan.withExpandedColumns(List.of()), 4, reducing, true, 1000, 8),
+                LocalExecutionPlanner.externalScanShape(scan, 4, reducing, true, 1000, 8)
+            );
+        }
+        LimitExec limit = new LimitExec(Source.EMPTY, scan, new Literal(Source.EMPTY, 5, DataType.INTEGER), null);
+        assertTrue(LocalExecutionPlanner.hasObservedExternalLimit(limit, scan));
+        assertFalse(LocalExecutionPlanner.isReducingExternalScan(limit));
     }
 
     /**

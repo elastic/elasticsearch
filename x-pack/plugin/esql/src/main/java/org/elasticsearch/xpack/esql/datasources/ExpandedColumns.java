@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExpansionRequest;
 
@@ -79,6 +80,30 @@ public final class ExpandedColumns {
     }
 
     /**
+     * Fails when a filter given to the reader reads an element field. This guards against a planner mistake: a rule that
+     * pushes such a filter into a scan that expands, or that moves an expansion into a scan that already has such a filter.
+     * For example, a scan that expands {@code items} cannot give the reader the filter {@code items.qty > 5}. The reader
+     * matches a filter against the file's own columns and statistics, and {@code items.qty} is not among them.
+     *
+     * @throws IllegalStateException when {@code pushed} has such a filter
+     */
+    public static void checkNoneBelow(List<DatasetField> expandedColumns, List<Expression> pushed, Map<String, String> renames) {
+        for (Expression filter : pushed) {
+            if (referencesBelow(expandedColumns, filter, renames)) {
+                throw new IllegalStateException(
+                    "a scan that expands " + names(expandedColumns) + " cannot give the reader the filter [" + filter + "]"
+                );
+            }
+        }
+    }
+
+    /** True when {@code expression} reads a column below one of {@code expandedColumns}. See {@link #isBelow}. */
+    public static boolean referencesBelow(List<DatasetField> expandedColumns, Expression expression, Map<String, String> renames) {
+        return expandedColumns.isEmpty() == false
+            && expression.references().stream().anyMatch(a -> isBelow(expandedColumns, a.name(), renames));
+    }
+
+    /**
      * Fails when the columns to expand do not fit the scan's columns. Each column to expand must be a list of structs that
      * {@link ExpansionRequest#of} accepts, so the reader can be asked for it: each element field it reads is a value, not a
      * list or a map, and no two have one path. Each element field it reads needs a scan column. The scan cannot also read
@@ -147,5 +172,9 @@ public final class ExpandedColumns {
                 );
             }
         }
+    }
+
+    private static List<String> names(List<DatasetField> expandedColumns) {
+        return expandedColumns.stream().map(DatasetField::name).toList();
     }
 }

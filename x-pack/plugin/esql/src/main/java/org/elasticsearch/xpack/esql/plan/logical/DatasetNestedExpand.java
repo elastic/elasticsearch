@@ -74,6 +74,12 @@ public final class DatasetNestedExpand extends AbstractNestedExpand implements P
         return attribute.semanticEquals(column);
     }
 
+    /** Only the dataset's scan reads the elements, so the expansion stays with the scan. */
+    @Override
+    public String mustRunWhere() {
+        return "where the dataset is read";
+    }
+
     /** No operator reads the elements of a list yet. */
     @Override
     public void postOptimizationVerification(Failures failures) {

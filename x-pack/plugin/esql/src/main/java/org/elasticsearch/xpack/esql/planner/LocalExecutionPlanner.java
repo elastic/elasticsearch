@@ -220,6 +220,7 @@ import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.ChangePointExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
+import org.elasticsearch.xpack.esql.plan.physical.DatasetNestedExpandExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
 import org.elasticsearch.xpack.esql.plan.physical.EnrichExec;
@@ -727,6 +728,11 @@ public class LocalExecutionPlanner {
             return planMvExpand(mvExpand, context);
         } else if (node instanceof NestedExpandExec nestedExpand) {
             return planNestedExpand(nestedExpand, context);
+        } else if (node instanceof DatasetNestedExpandExec datasetExpand) {
+            // Only the dataset's scan reads the elements. Reaching here means the expansion never moved into the scan.
+            throw new IllegalStateException(
+                "[" + datasetExpand.sourceText() + "] was not moved into the dataset's scan, and nothing else can expand a column"
+            );
         } else if (node instanceof TimeSeriesCollapseExec tsCollapse) {
             return planTimeSeriesCollapse(tsCollapse, context);
         } else if (node instanceof HighlightExec highlight) {

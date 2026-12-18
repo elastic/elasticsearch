@@ -356,6 +356,42 @@ public class ChildPageReaderTests extends ListReadTestCase {
         }
     }
 
+    /**
+     * A level that goes on in a list inside the element needs that list to have an entry, there and at the level before:
+     * after an empty list, where the list inside is itself null, and when the level before is in another page.
+     */
+    public void testInnerListThatGoesOnWithoutAnEntryIsRefused() {
+        ExpansionPlan plan = ExpansionPlan.resolve(MessageTypeParser.parseMessageType(items(TAGS)), request(), FILE).plan();
+        int value = plan.reference().descriptor().getMaxDefinitionLevel();
+        List<List<DataPage>> damaged = List.of(
+            List.of(v1(reps(0, 2), 2, defs(1, value), 1)),
+            List.of(v1(reps(0, 2), 2, defs(value, value - 3), 1)),
+            List.of(v1(reps(0), 2, defs(1), 1), v1(reps(2), 2, defs(value), 1))
+        );
+        for (List<DataPage> pages : damaged) {
+            try (
+                ChildPageReader tags = childPages(
+                    pages(pages.toArray(DataPage[]::new)),
+                    plan.reference().descriptor(),
+                    "items",
+                    MissingElements.of(plan, breaker)
+                )
+            ) {
+                IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> {
+                    while (tags.readPage() != null) {
+                    }
+                });
+                assertThat(e.getMessage(), containsString("a list inside an element goes on where it has no entry"));
+            }
+        }
+        // Two tags of one element, an element whose tags are null, and an empty list of elements: nothing is refused.
+        DataPage valid = v1(reps(0, 2, 1, 0), 2, defs(value, value, value - 3, 1), 1);
+        try (ChildPageReader tags = childPages(pages(valid), plan.reference().descriptor(), "items", MissingElements.of(plan, breaker))) {
+            assertNotNull(tags.readPage());
+            assertEquals(3, tags.rowStarts().size());
+        }
+    }
+
     /** The same for the levels that say which elements are missing. */
     public void testDefinitionLevelAboveTheMaximumIsRefused() {
         int[] reps = new int[16];

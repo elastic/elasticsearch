@@ -79,7 +79,6 @@ public class ReplaceAggregateAggExpressionWithEval extends OptimizerRules.Optimi
                 aliasesBuilder.put(a.toAttribute(), a.child());
             }
         };
-        // Not only the child's output: a plan below it may have consumed the attribute, as MV_EXPAND does with the column it expands.
         AttributeSet.Builder inputAttributesBuilder = AttributeSet.builder();
         aggregate.child().forEachDown(p -> inputAttributesBuilder.addAll(p.outputSet()));
         AttributeSet inputAttributes = inputAttributesBuilder.build();

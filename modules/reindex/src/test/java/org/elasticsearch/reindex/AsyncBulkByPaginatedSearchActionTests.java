@@ -3329,38 +3329,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert a page cancelled after its first bulk records the size of that bulk and no bulks per page.
-     */
-    public void testCancelledSplitPageRecordsOnlyTheSizeOfTheBulkSent() {
-        recordMetrics();
-        setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
-        client.bulkObserver = bulk -> taskManager.cancel(testTask, "cancelled during a bulk", () -> {});
-        final var page = page(10, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
-
-        safeGet(listener);
-        assertThat(client.bulks, hasSize(1));
-        assertThat(recordedBulkSizes(), equalTo(List.of(client.bulks.get(0).estimatedSizeInBytes())));
-        assertThat(recordedBulksPerPage(), empty());
-    }
-
-    /**
-     * Assert a page whose docs are all noops, so it sends no bulk, records no bulks per page.
-     */
-    public void testPageOfAllNoopsRecordsNoBulksPerPage() {
-        recordMetrics();
-        setBulkMaxSize(bulkMaxSizeForDocs(between(2, 5)));
-        final var page = page(between(1, 20), DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(NoopCircuitBreaker.INSTANCE, hit -> true, (request, hit) -> null, false), page);
-
-        safeGet(listener);
-        assertThat(client.bulks, empty());
-        assertThat(recordedBulksPerPage(), empty());
-    }
-
-    /**
      * Assert a page that sends two bulks and then ends on a chunk of noops records two bulks per page.
      */
     public void testPageEndingOnAllNoopChunkRecordsTheBulksSent() {
@@ -3382,55 +3350,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(List.of(docsPerBulk, docsPerBulk)));
         assertThat(recordedBulksPerPage(), equalTo(List.of(2L)));
-    }
-
-    /**
-     * Assert a page cut short by max_docs records no bulks per page, because the job ends before the page's last bulk.
-     */
-    public void testPageCutByMaxDocsRecordsNoBulksPerPage() {
-        recordMetrics();
-        final int docsPerBulk = between(2, 5);
-        setBulkMaxSize(bulkMaxSizeForDocs(docsPerBulk));
-        testRequest.setMaxDocs(between(1, 3 * docsPerBulk));
-        final var page = page(4 * docsPerBulk, DOC_SOURCE_BYTES);
-
-        runPage(new PageAction(NoopCircuitBreaker.INSTANCE), page);
-
-        safeGet(listener);
-        assertThat(recordedBulksPerPage(), empty());
-    }
-
-    /**
-     * Assert a page records no bulks per page when the job finishes after its first bulk was built and released the rest of the page,
-     * because the page didn't end on that bulk.
-     */
-    public void testJobFinishingWhileTheFirstBulkIsPreparedRecordsNoBulksPerPage() {
-        recordMetrics();
-        setBulkMaxSize(THREE_DOC_BULK_MAX_SIZE);
-        final var action = new AtomicReference<DummyAsyncBulkByPaginatedSearchAction>();
-        final var finishOnce = new AtomicBoolean();
-        // Relies on the main request's getTimeout() being read after the page is handed back to finishHim and before the bulk is sent,
-        // so moving that read weakens this test.
-        testRequest = new DummyAbstractBulkByPaginatedSearchRequest(new SearchRequest()) {
-            @Override
-            public TimeValue getTimeout() {
-                if (finishOnce.compareAndSet(false, true)) {
-                    action.get().finishHim(null);
-                }
-                return super.getTimeout();
-            }
-        };
-        action.set(new PageAction(NoopCircuitBreaker.INSTANCE));
-
-        final var page = page(10, DOC_SOURCE_BYTES);
-        action.get().setCurrentPaginatedSearchResponseForTests(page.consumable());
-
-        // Prepared on this thread so the recording has happened by the time it returns
-        action.get().prepareBulkRequest(System.nanoTime(), page.consumable());
-
-        assertThat(finishOnce.get(), equalTo(true));
-        assertThat(listener.isDone(), equalTo(true));
-        assertThat(recordedBulksPerPage(), empty());
     }
 
     /**

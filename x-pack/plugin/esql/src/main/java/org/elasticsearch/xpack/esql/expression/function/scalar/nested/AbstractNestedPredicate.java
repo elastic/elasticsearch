@@ -28,8 +28,8 @@ import java.util.Objects;
 /**
  * A {@link NestedAny} lowered to one boolean per row, whatever holds the elements the body reads. What the sources share is
  * the path of the collection, the body, the fields of one element the body reads and where each of them sits below the
- * element. Where those fields come from, and so how the predicate is evaluated, is left to the form of each source, which
- * for an index is {@link NestedPredicate}.
+ * element. Where those fields come from, and so how the predicate is evaluated, is left to {@link NestedPredicate} for an
+ * index and to {@link DatasetNestedPredicate} for a dataset.
  */
 public abstract class AbstractNestedPredicate extends EsqlConfigurationFunction {
     private final String path;

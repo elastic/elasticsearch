@@ -49,6 +49,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.math.Pow;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Round;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Tau;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.BitLength;
@@ -165,6 +166,7 @@ public class ScalarFunctionWritables {
         entries.add(FloatToLabelValue.ENTRY);
         entries.add(WindowFilter.ENTRY);
         entries.add(NestedPredicate.ENTRY);
+        entries.add(DatasetNestedPredicate.ENTRY);
         entries.add(TimeSeriesMetadataFilter.ENTRY);
         entries.add(TimeSeriesMetadataPath.ENTRY);
         entries.add(TimeSeriesMetadataSet.ENTRY);

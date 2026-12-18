@@ -13,11 +13,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.SchemaField;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedMap;
 import java.util.TreeMap;
 
@@ -154,6 +156,35 @@ public record DatasetField(String name, Kind kind, DataType dataType, boolean nu
                 childFields.computeIfAbsent(path, p -> new ArrayList<>()).add(child);
             }
         }
+    }
+
+    /**
+     * This list of structs with only the fields of {@link #childFields} that {@code childPaths} names, and the structs on the
+     * way down to them. Everything kept is the field the dataset describes, with its own name, kind, type and nullability; a
+     * path the element does not have keeps nothing. A path that more than one field has keeps all of them, as reading it is
+     * refused where it is read rather than here.
+     */
+    public DatasetField prunedToChildPaths(Collection<String> childPaths) {
+        if (isListOfStructs() == false) {
+            throw new IllegalArgumentException("field [" + name + "] is not a list of structs");
+        }
+        return list(name, nullable, prunedStruct(element(), "", Set.copyOf(childPaths)));
+    }
+
+    private static DatasetField prunedStruct(DatasetField struct, String prefix, Set<String> childPaths) {
+        Map<String, DatasetField> kept = new HashMap<>();
+        for (DatasetField child : struct.children.values()) {
+            String path = prefix + child.name();
+            if (child.kind == Kind.STRUCT) {
+                DatasetField pruned = prunedStruct(child, path + ".", childPaths);
+                if (pruned.children.isEmpty() == false) {
+                    kept.put(pruned.name(), pruned);
+                }
+            } else if (childPaths.contains(path)) {
+                kept.put(child.name(), child);
+            }
+        }
+        return struct(struct.name, struct.nullable, kept);
     }
 
     /**

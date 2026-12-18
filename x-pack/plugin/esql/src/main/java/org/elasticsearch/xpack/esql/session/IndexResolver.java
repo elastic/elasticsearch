@@ -842,25 +842,7 @@ public class IndexResolver {
         }
 
         if (nestedScope) {
-            // A name that an index maps as a nested object and another maps as a field outside any nested object is that field. The
-            // nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
-            // nested object is a child there, which no ordinary column is.
-            var entries = fieldsCaps.entrySet().iterator();
-            while (entries.hasNext()) {
-                var entry = entries.next();
-                List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
-                if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
-                    continue;
-                }
-                if (namesUnderNested.contains(entry.getKey())) {
-                    caps.removeIf(IndexResolver::isNested);
-                    if (caps.isEmpty()) {
-                        entries.remove();
-                    }
-                } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
-                    caps.removeIf(IndexResolver::isNested);
-                }
-            }
+            dropNestedParentsOfNamesMappedOtherwise(fieldsCaps, namesUnderNested);
         }
 
         if (objectsAreNotLeaves) {
@@ -1186,8 +1168,41 @@ public class IndexResolver {
     }
 
     /**
+     * Drops the nested-object mappings of a name that another index maps differently, so that the name is not the parent column
+     * there. A name that an index maps as a nested object and another maps as a field outside any nested object is that field: the
+     * nested object is no value of it, as an index that does not map the name has none. A name that another index maps under a
+     * nested object, one of {@code namesUnderNested}, is a child there, which no ordinary column is, so its nested mappings go and
+     * so does the name when nothing else maps it.
+     */
+    private static void dropNestedParentsOfNamesMappedOtherwise(
+        Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
+        Set<String> namesUnderNested
+    ) {
+        var entries = fieldsCaps.entrySet().iterator();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            List<IndexFieldCapabilities> caps = entry.getValue().fieldCapabilities;
+            if (caps.stream().anyMatch(IndexResolver::isNested) == false) {
+                continue;
+            }
+            if (namesUnderNested.contains(entry.getKey())) {
+                caps.removeIf(IndexResolver::isNested);
+                if (caps.isEmpty()) {
+                    entries.remove();
+                }
+            } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
+                caps.removeIf(IndexResolver::isNested);
+            }
+        }
+    }
+
+    /**
      * Whether the field is a nested object that no other nested object holds, and so the parent column of a collection. A build that
      * does not know the nested type yet has no such column.
+     * <p>
+     * Field caps names a field by its dotted path and does not say what holds it, so the nested object that holds it is found among
+     * its dotted prefixes, as {@link NestedScopeField#pathFor} finds it. That is exact: where an object has subobjects, the dots of a
+     * name are objects, and where it has none, a mapping is rejected if a field beside a nested object has a name under it.
      */
     private static boolean isTopLevelNested(IndexFieldCapabilities fc, Map<String, IndexFieldCapabilities> fields) {
         if (isNested(fc) == false || NESTED.supportedVersion().supportedLocally() == false) {

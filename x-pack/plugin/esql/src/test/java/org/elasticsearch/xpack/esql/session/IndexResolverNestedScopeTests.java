@@ -133,6 +133,23 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping.get("items").getProperties(), not(hasKey("parts")));
     }
 
+    /**
+     * Under {@code subobjects: false} a nested field can have a dotted name, such as {@code metrics.service}, without a
+     * {@code metrics} object, or with one that field caps reports as a plain object. Only a nested field can own what is below it.
+     */
+    public void testANestedFieldWithADottedNameIsAParentColumn() {
+        assumeNestedType();
+        for (FieldCapabilitiesIndexResponse index : List.of(
+            index("a", field("metrics.service", "nested"), field("metrics.service.time", "long")),
+            index("a", field("metrics", "object"), field("metrics.service", "nested"), field("metrics.service.time", "long"))
+        )) {
+            Map<String, EsField> mapping = resolve(true, index);
+            EsField service = mapping.get("metrics").getProperties().get("service");
+            assertThat(service.getDataType(), equalTo(DataType.NESTED));
+            assertThat(((NestedEsField) service).children().keySet(), contains("time"));
+        }
+    }
+
     public void testNestedParentKeepsTheNestedSchemaApart() {
         Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
         assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));

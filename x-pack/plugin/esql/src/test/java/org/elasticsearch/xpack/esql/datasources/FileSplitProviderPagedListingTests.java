@@ -8030,10 +8030,14 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
                     assertEquals(0L, run.held());
                     assertEquals(0L, breaker.getUsed());
 
+                    // The second footer is opened only if its gather slot starts before the first covers the LIMIT, and the
+                    // reader has no footer cache, so each run may plan one or two files independently.
+                    int openedBeforeWarm = opened.get();
                     SplitDiscoveryResult warm = discoverAsync(fsp, limitCtx, io);
                     assertNull(format + " warm covered Page 1 must drop ListingResume", warm.resume());
                     assertEquals(1, harness.listObjectPages());
-                    assertEquals(cold.splits().size(), warm.splits().size());
+                    assertTrue(warm.splits().size() >= 1 && warm.splits().size() <= 2);
+                    assertEquals(warm.splits().size(), opened.get() - openedBeforeWarm);
                     Releasables.close(warm.planningReservation());
                     assertEquals("warm CachedListingPager fanOut must close with zero leaked reservations", 0L, run.held());
                     assertEquals(0L, breaker.getUsed());

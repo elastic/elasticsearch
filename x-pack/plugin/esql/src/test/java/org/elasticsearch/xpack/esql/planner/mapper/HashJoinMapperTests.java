@@ -106,7 +106,10 @@ public class HashJoinMapperTests extends ESTestCase {
 
         ProjectExec project = as(new Mapper().map(new Versioned<>(inline, TransportVersion.current())), ProjectExec.class);
         assertThat(project.output(), equalTo(List.of(value, key)));
-        assertThat(as(project.child(), HashJoinExec.class).output(), equalTo(List.of(key, value)));
+        HashJoinExec hashJoin = as(project.child(), HashJoinExec.class);
+        Attribute marker = hashJoin.addedFields().getFirst();
+        assertTrue(Mapper.isJoinMarker(marker));
+        assertThat(hashJoin.output(), equalTo(List.of(key, marker, value)));
         assertThat(as(LocalMapper.INSTANCE.map(inline), HashJoinExec.class).output(), equalTo(List.of(key, value)));
     }
 

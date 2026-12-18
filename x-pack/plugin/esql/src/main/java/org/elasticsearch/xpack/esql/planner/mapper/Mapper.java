@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.AbstractNestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
@@ -81,7 +82,7 @@ import java.util.List;
  */
 public class Mapper {
 
-    /* Used to add inner join semantics atop of left join operator. */
+    /* Identifies the match position when a downstream operator needs it. */
     public static final String JOIN_MARKER_PREFIX = Attribute.rawTemporaryName("_join_marker");
 
     /** Fresh synthetic INTEGER lookup-ordinal attribute, see {@link #JOIN_MARKER_PREFIX}. */
@@ -322,17 +323,23 @@ public class Mapper {
             PhysicalPlan right = mapInner(bp.right());
             // if the right is data we can use a hash join directly
             if (right instanceof LocalSourceExec localData) {
+                boolean inlineStats = join instanceof InlineJoin;
+                List<Attribute> addedFields = join.rightOutputFields();
+                if (inlineStats) {
+                    // Let the INLINE STATS projection drop the match position and move grouping keys last in one pass.
+                    addedFields = CollectionUtils.prependToCopy(newJoinMarker(join.source()), addedFields);
+                }
                 var hashJoin = new HashJoinExec(
                     join.source(),
                     left,
                     localData,
                     config.leftFields(),
                     config.rightFields(),
-                    join.rightOutputFields(),
+                    addedFields,
                     false
                 );
-                // INLINE STATS puts its grouping keys after the aggregates. On data nodes ProjectAwayColumns sets the fragment order.
-                return join instanceof InlineJoin ? new ProjectExec(join.source(), hashJoin, join.output()) : hashJoin;
+                // On data nodes ProjectAwayColumns sets the fragment order.
+                return inlineStats ? new ProjectExec(join.source(), hashJoin, join.output()) : hashJoin;
             }
             if (right instanceof FragmentExec fragment) {
                 boolean isIndexModeLookup = isIndexModeLookup(fragment);

@@ -181,6 +181,10 @@ public class ParquetListExpandTests extends ESTestCase {
         FormatReader pruned = reader().withPruningConditions(List.of(equalsId(1000)));
         assertEquals(List.of(), read(pruned, storage(file), context(List.of(), 7)));
         assertEquals(List.of(), warnings);
+        // The same when the read has columns to decode.
+        FormatReader prunedChild = reader(X).withPruningConditions(List.of(equalsId(1000)));
+        assertEquals(List.of(), read(prunedChild, storage(file), context(List.of("id", "items.x"), 7)));
+        assertEquals(List.of(), warnings);
     }
 
     /** A null element is a row with null children, in every row group, and nothing warns. */

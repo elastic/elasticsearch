@@ -8,26 +8,17 @@
  */
 package org.elasticsearch.columnar.string;
 
-import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
-import org.apache.lucene.store.RandomAccessInput;
 import org.apache.lucene.util.BytesRef;
 
 import java.io.IOException;
 import java.util.Arrays;
-import java.util.Objects;
 
 /**
  * Reads the region of {@link ChunkRangeSkip}. The entries are not in order, so {@link #nextCandidate} checks them one at
  * a time, and a candidate run is never known to end before the last entry.
  */
-final class ChunkRangeReader implements PlainSkipKind.Reader {
-
-    private final RandomAccessInput region;
-    private final int entryCount;
-    private final long numValues;
-    private final long payloadStart;
-    private final long payloadLength;
+final class ChunkRangeReader extends SlotDirectoryReader {
 
     private final byte[] lower = new byte[ChunkRangeSkip.MAX_BOUND_LENGTH];
     private final byte[] upper = new byte[ChunkRangeSkip.MAX_BOUND_LENGTH];
@@ -35,57 +26,7 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
     private int upperLength;
 
     ChunkRangeReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
-        this.entryCount = skipper.entryCount();
-        this.numValues = numValues;
-        this.payloadLength = skipper.payloadLength();
-        this.payloadStart = (long) entryCount * ChunkRangeSkip.ENTRY_BYTES;
-        final long room = skipIndex.length() - payloadStart;
-        if (skipper.dataOffset() < 0 || payloadLength < 0 || payloadLength > room || skipper.dataOffset() > room - payloadLength) {
-            throw new CorruptIndexException(
-                "plain skip chunk ranges at [" + skipper.dataOffset() + "] with [" + entryCount + "] entries are outside the skip index",
-                skipIndex
-            );
-        }
-        this.region = skipIndex.randomAccessSlice(skipper.dataOffset(), payloadStart + payloadLength);
-    }
-
-    @Override
-    public int entryCount() {
-        return entryCount;
-    }
-
-    @Override
-    public int firstDoc(int entry) throws IOException {
-        return region.readInt(position(entry) + ChunkRangeSkip.DOC_FIELD);
-    }
-
-    @Override
-    public long firstSlot(int entry) throws IOException {
-        final long slot = region.readLong(position(entry));
-        if (slot < 0 || slot >= numValues || (entry == 0 && slot != 0)) {
-            throw corrupt("the first slot of the entry [" + entry + "] is [" + slot + "] of [" + numValues + "]");
-        }
-        return slot;
-    }
-
-    @Override
-    public long endSlot(int entry) throws IOException {
-        return entry + 1 < entryCount ? firstSlot(entry + 1) : numValues;
-    }
-
-    @Override
-    public int entryOf(long slot) throws IOException {
-        int low = 0;
-        int high = entryCount - 1;
-        while (low < high) {
-            final int middle = (low + high + 1) >>> 1;
-            if (firstSlot(middle) <= slot) {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        return low;
+        super(skipper, numValues, skipIndex, 0, ChunkRangeSkip.ENTRY_BYTES, "chunk ranges");
     }
 
     @Override
@@ -98,13 +39,14 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
         if (query.terms() != null) {
             return false;
         }
-        final long at = position(entry);
+        checkEntry(entry);
+        final long at = entryPosition(entry);
         final byte flags = region.readByte(at + ChunkRangeSkip.FLAGS_FIELD);
         if (flags == ChunkRangeSkip.NO_VALUES) {
             return true;
         }
         if (flags != 0 && flags != ChunkRangeSkip.UNBOUNDED_ABOVE) {
-            throw corrupt("the entry [" + entry + "] has unknown flags [" + flags + "]");
+            throw corrupt(entry, "unknown flags [" + flags + "]");
         }
         readBounds(entry, at);
         final boolean upperFinite = flags == 0;
@@ -140,17 +82,17 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
 
     @Override
     public int nextCandidate(int fromEntry, PlainSkipQuery query) throws IOException {
-        for (int entry = Math.max(fromEntry, 0); entry < entryCount; entry++) {
+        for (int entry = Math.max(fromEntry, 0); entry < entryCount(); entry++) {
             if (excludes(entry, query) == false) {
                 return entry;
             }
         }
-        return entryCount;
+        return entryCount();
     }
 
     @Override
     public int candidatesEnd(int fromEntry, PlainSkipQuery query) {
-        return entryCount;
+        return entryCount();
     }
 
     private void readBounds(int entry, long at) throws IOException {
@@ -166,7 +108,7 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
             || shared + upperRest > ChunkRangeSkip.MAX_BOUND_LENGTH
             || offset < 0
             || offset > payloadLength - length) {
-            throw corrupt("the bounds of the entry [" + entry + "] are outside its region");
+            throw corrupt(entry, "the bounds are outside the region");
         }
         final long start = payloadStart + offset;
         region.readBytes(start, lower, 0, shared + lowerRest);
@@ -174,15 +116,6 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
         region.readBytes(start + shared + lowerRest, upper, shared, upperRest);
         lowerLength = shared + lowerRest;
         upperLength = shared + upperRest;
-    }
-
-    private long position(int entry) {
-        Objects.checkIndex(entry, entryCount);
-        return (long) entry * ChunkRangeSkip.ENTRY_BYTES;
-    }
-
-    private CorruptIndexException corrupt(String message) {
-        return new CorruptIndexException(message, region.toString());
     }
 
     private static int compare(byte[] bound, int length, BytesRef other) {

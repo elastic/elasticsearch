@@ -36,9 +36,22 @@ file is that model's estimate for each part.
 
 `.buildkite/scripts/ci-parts.test.ts` checks that every pipeline runs every part of every suite.
 
+## Part counts
+
+`export.ts` picks each suite's part count within the suite's bounds (`partCount` in `export.ts`): the fewest parts
+whose slowest part is within a minute of the best any allowed count reaches, which is the suite's longest task whenever
+some count reaches it. Every part is a job per variant, so parts beyond that only cost agents. The count in the
+checked-in file changes only when the new count's slowest part is at least 2 minutes faster, or when fewer parts are
+as fast, so a week of noise doesn't flip it. `--parts N` sets the count.
+
 ## Refreshing
 
-With a read-only key for the CI stats cluster's `gradle-tasks` index:
+The `elasticsearch-ci-parts-refresh` pipeline (`.buildkite/scripts/ci-parts/refresh.sh`) runs weekly: it regenerates
+all three files from the last 7 days, checks the result and opens or updates one pull request from the
+`ci-parts/auto-rebalance` branch. The pipelines read the part counts from these files, so nothing else changes. Run it
+locally with `DRY_RUN=true` and `CI_STATS_URL`/`CI_STATS_API_KEY` set to see what it would propose.
+
+By hand, with a read-only key for the CI stats cluster's `gradle-tasks` index:
 
 ```bash
 CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check

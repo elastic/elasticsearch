@@ -73,6 +73,7 @@ import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.groupingBy;
 import static org.elasticsearch.common.io.Streams.limitStream;
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.isGenerationalFile;
 
 /**
@@ -346,9 +347,17 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         var internalFilesSize = 0L;
         var copiedGenerationalFilesSize = 0L;
         for (String commitFile : reference.getCommitFiles()) {
+            boolean isGenerationalFile = isGenerationalFile(commitFile);
             boolean isAdditionalFile = reference.getAdditionalFiles().contains(commitFile);
-            boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile(commitFile);
-            if (isAdditionalFile || shouldCopyGenerationalFile) {
+            boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile;
+            final BlobLocation mergeBlobLocation = isAdditionalFile && isGenerationalFile == false
+                ? findMergeBlobLocation(commitFile, segmentsMetadata)
+                : null;
+
+            if (mergeBlobLocation != null) {
+                // the file of a large merged segment is already uploaded in a merge blob: the commit references it, it is not added to it
+                referencedFiles.put(commitFile, mergeBlobLocation);
+            } else if (isAdditionalFile || shouldCopyGenerationalFile) {
                 assert internalLocations.containsKey(commitFile) == false : commitFile;
                 var fileLength = directory.fileLength(commitFile);
                 internalFiles.add(new InternalFile(commitFile, fileLength));
@@ -362,7 +371,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 }
             } else {
                 var blobLocation = internalLocations.get(commitFile);
-                assert blobLocation != null || isGenerationalFile(commitFile) == false : commitFile;
+                assert blobLocation != null || isGenerationalFile == false : commitFile;
                 if (blobLocation == null) {
                     blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
                     assert blobLocation != null : commitFile;
@@ -1055,6 +1064,44 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 + " is already appending a commit to "
                 + getBlobName();
         return true;
+    }
+
+    /**
+     * Finds the location in a merge blob of a new file of a merged segment, which is then referenced by the commit instead of being added
+     * to it. Whether a merged segment is uploaded in a merge blob is decided when it is uploaded: the existence of its location is what
+     * decides here.
+     * <p>
+     * The file must be a new file of the commit that is not a generational file: generational files must not be looked up in a merge
+     * blob, as they can be created after the merged segment was uploaded in a merge blob.
+     *
+     * @param commitFile       a new file of the commit, that is not a generational file
+     * @param segmentsMetadata the metadata of the segments of the commit
+     * @return the location of the file in a merge blob, or {@code null} if the file must be added to the commit
+     */
+    @Nullable
+    private BlobLocation findMergeBlobLocation(String commitFile, LuceneSegmentsMetadata segmentsMetadata) {
+        assert MERGE_BLOBS_ENABLED || segmentsMetadata.mergedSegmentSizesInBytes().isEmpty()
+            : "merged segments sizes are only read when merge blobs are enabled but got " + segmentsMetadata.mergedSegmentSizesInBytes();
+        if (MERGE_BLOBS_ENABLED == false) {
+            return null;
+        }
+
+        // only the files of a merged segment can be in a merge blob
+        if (segmentsMetadata.mergedSegmentSizesInBytes().containsKey(IndexFileNames.parseSegmentName(commitFile)) == false) {
+            return null;
+        }
+
+        final var blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
+        if (blobLocation == null) {
+            // TODO(merge-blobs) The merged segments that are at least as big as a (non-dynamic) setting are uploaded in a merge blob. Once
+            // the VBCC knows it, fail with an error, or at least log, if such a merged segment has no merge blob, instead of silently
+            // adding its files to the commit. It is not dynamic so that the value cannot change between the upload and the commit.
+            return null;
+        }
+
+        assert blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm()
+            : "expected a MergeBlob for [" + commitFile + "] but got " + blobLocation;
+        return blobLocation;
     }
 
     // TODO: make package-private ES-13786

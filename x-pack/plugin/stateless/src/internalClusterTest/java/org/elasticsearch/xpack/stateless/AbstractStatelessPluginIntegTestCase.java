@@ -215,7 +215,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             );
         }
         if (MERGE_BLOBS_ENABLED) {
-            final boolean injectMergeBlobs = randomBoolean();
+            final boolean injectMergeBlobs = injectMergeBlobs();
             MergeBlobInjector.resetWithEnabledAndRandomSeed(injectMergeBlobs, randomLong());
             if (injectMergeBlobs) {
                 mergeBlobLogCapture = MockLog.capture("");
@@ -264,6 +264,13 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
 
     public int getUploadMaxCommits() {
         return uploadMaxCommits;
+    }
+
+    /// Whether the test injects fake merge blobs in the object store, see [MergeBlobInjector]. Tests that upload merge blobs for real
+    /// disable it.
+    // TODO(szybia): remove once merge blobs are uploaded for real
+    protected boolean injectMergeBlobs() {
+        return randomBoolean();
     }
 
     /// Merge blobs are never deleted, so every injected blob must still be readable unchanged, unless its index was deleted or its

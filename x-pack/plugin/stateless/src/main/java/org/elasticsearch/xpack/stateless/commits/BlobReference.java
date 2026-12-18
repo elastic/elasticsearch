@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.stateless.commits;
 
+import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.AbstractRefCounted;
 import org.elasticsearch.core.Nullable;
@@ -26,6 +28,7 @@ import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 
 import static org.elasticsearch.core.Strings.format;
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 
 /**
  * Tracks the local commits, readers, generational files and dependent blobs that keep an object-store blob alive.
@@ -84,6 +87,13 @@ final class BlobReference extends AbstractRefCounted {
     private final AtomicReference<Set<String>> searchNodesRef;
 
     /**
+     * For a merge blob, the BCC blob that was the first to reference it, or {@code null} while no BCC references it yet.
+     * It is set once, when the blob reference of that BCC is created. For a BCC blob it is created already set to {@code null}, so that
+     * trying to set it fails.
+     */
+    private final SetOnce<BccBlob> firstReferencingBcc;
+
+    /**
      * Set to track the generational files that are stored in this blob and are opened locally by Lucene.
      * Generational files are copied to new blobs referencing it, but the index nodes use the first blob where they were stored
      * (this can be the blob where the file was included for the first time or the recovered blob after a recovery)
@@ -131,6 +141,13 @@ final class BlobReference extends AbstractRefCounted {
         this.localCommitsRef = new AtomicReference<>(Set.copyOf(includedCommitGenerations));
         this.trackedGenerationalFiles = Set.copyOf(trackedGenerationalFiles);
         searchNodesRef = new AtomicReference<>(searchNodes);
+        if (blob instanceof MergeBlob) {
+            assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+            this.firstReferencingBcc = new SetOnce<>();
+        } else {
+            // already set, so that it cannot be set for a blob that is not a merge blob
+            this.firstReferencingBcc = new SetOnce<>(null);
+        }
         // we both decRef closedLocalReaders, closedExternalReaders and removeGenerationalFileRef,
         // hence the extra incRefs (in addition to the 1 ref given by AbstractRefCounted constructor)
         this.incRef();
@@ -146,19 +163,88 @@ final class BlobReference extends AbstractRefCounted {
         }
         // incRef dependencies only once since we're only tracking dependencies for Lucene local deletions
         references.forEach(AbstractRefCounted::incRef);
+        assert invariant();
+    }
+
+    private boolean assertMergeBlobsEnabledAndBlobIsMergeBlob() {
+        assert MERGE_BLOBS_ENABLED : "merge blobs are not enabled but got " + blob;
+        assert blob instanceof MergeBlob : "expected a merge blob but got " + blob;
+        return true;
+    }
+
+    /**
+     * Checks the invariants of the blob reference. It only checks properties that hold at all times, even while other threads
+     * concurrently change the state of the blob reference (each check reads a single field), and that do not depend on the
+     * reference count, as it can be called after the blob reference is released.
+     *
+     * @return always {@code true}, so that it can be used in an {@code assert} statement
+     */
+    private boolean invariant() {
+        switch (blob) {
+            case MergeBlob mergeBlob -> {
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+                // a merge blob does not reference any other blob and has no commits nor generational files of its own
+                assert includedCommitGenerations.isEmpty() : this;
+                assert trackedGenerationalFiles.isEmpty() : this;
+                assert generationalFilesRef.get() == null : this;
+                final var referencedBlobs = references; // null once released
+                assert referencedBlobs == null || referencedBlobs.isEmpty() : this;
+                // it stores the files of one merged segment, all in this blob
+                assert ownedFiles.isEmpty() == false : this;
+                assert ownedFiles.stream().map(IndexFileNames::parseSegmentName).distinct().count() == 1 : ownedFiles;
+                // a BCC only references merge blobs of its own primary term or of a previous one
+                final var firstBcc = firstReferencingBcc.get();
+                assert firstBcc == null || firstBcc.primaryTerm() >= mergeBlob.primaryTerm() : this;
+            }
+            case BccBlob ignored -> {
+                assert firstReferencingBcc.get() == null : this;
+                final var localCommits = localCommitsRef.get();
+                assert localCommits == null || includedCommitGenerations.containsAll(localCommits) : this;
+            }
+        }
+        return true;
     }
 
     /**
      * @return the term and generation of the BCC blob.
      * @throws IllegalStateException if the blob is not a BCC blob, as other blobs (e.g. merge blobs) have no generation
      */
+    @Deprecated(forRemoval = true)
     public PrimaryTermAndGeneration getPrimaryTermAndGeneration() {
         return switch (blob) {
             case BccBlob bccBlob -> bccBlob.termAndGeneration();
             case MergeBlob mergeBlob -> {
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
                 final var exception = new IllegalStateException("merge blob [" + mergeBlob + "] has no generation");
                 assert false : exception;
                 throw exception;
+            }
+        };
+    }
+
+    /**
+     * Returns the term and generation of the BCC whose upload makes the files of this blob part of an uploaded commit, from which search
+     * shards can read them:
+     * <ul>
+     *     <li>for a BCC blob, it is the BCC itself, so it is the same as {@link #getPrimaryTermAndGeneration()};</li>
+     *     <li>for a merge blob, which has no generation of its own and is uploaded before any commit includes it, it is the first BCC
+     *     that references it. Search shards only learn about the files of a merge blob through the commit notification of that BCC.</li>
+     * </ul>
+     * A merge blob that no BCC references yet is in no commit: search shards cannot reach it, so a commit notification must neither
+     * retain nor release it, and this method returns {@code null}. Unlike {@link #getPrimaryTermAndGeneration()}, it can be called
+     * for any kind of blob.
+     *
+     * @return the term and generation of the BCC whose upload exposes the blob to search shards, or {@code null} for a merge blob that no
+     * BCC references yet
+     */
+    @Nullable
+    PrimaryTermAndGeneration getPrimaryTermAndGenerationForUpload() {
+        return switch (blob) {
+            case BccBlob bccBlob -> bccBlob.termAndGeneration();
+            case MergeBlob ignored -> {
+                assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+                final var firstBcc = firstReferencingBcc.get();
+                yield firstBcc == null ? null : firstBcc.termAndGeneration();
             }
         };
     }
@@ -181,12 +267,54 @@ final class BlobReference extends AbstractRefCounted {
         return searchNodesRef.get();
     }
 
+    /**
+     * Records the first BCC that references this merge blob. It is called once, when the blob reference of that BCC is created.
+     *
+     * @throws SetOnce.AlreadySetException if a BCC was already recorded, or an assertion if they're enabled and the blob is not a
+     *                                     merge blob
+     */
+    void setFirstReferencingBcc(BccBlob bccBlob) {
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+        firstReferencingBcc.set(bccBlob);
+        assert invariant();
+    }
+
+    /**
+     * Releases the given search nodes of a merge blob once the prefetch request sent to them completed, successfully or not.
+     * <p>
+     * This never closes the external readers reference of the merge blob, even if no search node remains: the set of search nodes is
+     * kept (possibly empty) so that search nodes can be registered again when a new commit notification that includes the merge blob
+     * is sent. The external readers reference is closed when the uncommitted merge blob is released, see
+     * {@link #releaseUncommittedMergeBlob()}.
+     */
+    void releaseSearchNodes(Set<String> searchNodes) {
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+        updateSearchNodes(searchNodes, Sets::difference);
+    }
+
+    /**
+     * Releases every reason to retain a merge blob that is not referenced by any commit, so that its resources are cleared. It must
+     * only be called for a merge blob that no BCC references (anymore), such as the blob of an aborted merge.
+     */
+    void releaseUncommittedMergeBlob() {
+        assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+        assert firstReferencingBcc.get() == null : this;
+        removeAllLocalCommitsRefs();
+        closedLocalReaders();
+        // No commit references an uncommitted merge blob, so search shards cannot read it regardless of which nodes are still registered
+        if (searchNodesRef.getAndSet(null) != null) {
+            decRef();
+        }
+        assert invariant();
+    }
+
     public void closedLocalReaders() {
         // be idempotent.
         if (readersClosed.compareAndSet(false, true)) {
             logger.trace(() -> format("%s closed local reader %s", shardId, blob));
             decRef();
         }
+        assert invariant();
     }
 
     void removeAllGenerationalFilesRefs() {
@@ -260,16 +388,22 @@ final class BlobReference extends AbstractRefCounted {
     private void closedExternalReadersIfNoSearchNodesRemain(
         Set<String> remainingSearchNodes,
         long bccNotificationGeneration,
-        Set<PrimaryTermAndGeneration> notificationGenerationBCCDependencies
+        Set<Blob> notificationGenerationReferencedBlobs
     ) {
+        final var primaryTermAndGenerationForUpload = getPrimaryTermAndGenerationForUpload();
+        if (primaryTermAndGenerationForUpload == null) {
+            // A merge blob that no BCC references yet is in no commit: a commit notification must neither retain nor release it
+            assert assertMergeBlobsEnabledAndBlobIsMergeBlob();
+            return;
+        }
         if (remainingSearchNodes != null && remainingSearchNodes.isEmpty()
         // only mark it closed for readers if it is not the newest commit, since we want a new search shard to be able to use at
         // least that commit (relevant only in case there are no search shards currently).
-            && bccNotificationGeneration > getPrimaryTermAndGeneration().generation()
+            && bccNotificationGeneration > primaryTermAndGenerationForUpload.generation()
             // This prevents closing the external readers reference for a blob when the notificationGeneration
             // commit uses files from a prior BCC reference, and no search nodes are available
             // (e.g., when all replicas are down due to a transient issue)
-            && notificationGenerationBCCDependencies.contains(getPrimaryTermAndGeneration()) == false) {
+            && notificationGenerationReferencedBlobs.contains(blob) == false) {
             final Set<String> previousSearchNodes = searchNodesRef.getAndUpdate(existing -> {
                 if (existing == null) {
                     // a concurrent thread already updated it to null. that's ok. assume the other thread handles it
@@ -312,10 +446,10 @@ final class BlobReference extends AbstractRefCounted {
     public void removeSearchNodes(
         Set<String> searchNodes,
         long bccNotificationGeneration,
-        Set<PrimaryTermAndGeneration> notificationGenerationDependencies
+        Set<Blob> notificationGenerationReferencedBlobs
     ) {
         Set<String> remainingSearchNodes = updateSearchNodes(searchNodes, Sets::difference);
-        closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationDependencies);
+        closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationReferencedBlobs);
     }
 
     /**
@@ -324,10 +458,10 @@ final class BlobReference extends AbstractRefCounted {
     public void retainSearchNodes(
         Set<String> searchNodes,
         long bccNotificationGeneration,
-        Set<PrimaryTermAndGeneration> notificationGenerationBCCDependencies
+        Set<Blob> notificationGenerationReferencedBlobs
     ) {
         Set<String> remainingSearchNodes = updateSearchNodes(searchNodes, Sets::intersection);
-        closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationBCCDependencies);
+        closedExternalReadersIfNoSearchNodesRemain(remainingSearchNodes, bccNotificationGeneration, notificationGenerationReferencedBlobs);
     }
 
     /**
@@ -336,12 +470,14 @@ final class BlobReference extends AbstractRefCounted {
      */
     @Nullable
     private Set<String> updateSearchNodes(Set<String> searchNodes, BinaryOperator<Set<String>> updateFunc) {
-        return searchNodesRef.accumulateAndGet(searchNodes, (existing, update) -> {
+        final var updatedSearchNodes = searchNodesRef.accumulateAndGet(searchNodes, (existing, update) -> {
             if (existing == null) {
                 return null; // null is the final state that can no longer change
             }
             return updateFunc.apply(existing, update);
         });
+        assert invariant();
+        return updatedSearchNodes;
     }
 
     @Override

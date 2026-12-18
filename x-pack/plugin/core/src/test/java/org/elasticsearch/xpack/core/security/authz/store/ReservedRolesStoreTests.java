@@ -191,6 +191,7 @@ import org.elasticsearch.xpack.core.security.authz.permission.RemoteIndicesPermi
 import org.elasticsearch.xpack.core.security.authz.permission.Role;
 import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivilegeDescriptor;
 import org.elasticsearch.xpack.core.security.authz.privilege.ApplicationPrivilegeTests;
+import org.elasticsearch.xpack.core.security.support.StringMatcher;
 import org.elasticsearch.xpack.core.security.test.TestRestrictedIndices;
 import org.elasticsearch.xpack.core.security.user.RemoteMonitoringUser;
 import org.elasticsearch.xpack.core.security.user.SystemUser;
@@ -4240,6 +4241,16 @@ public class ReservedRolesStoreTests extends ESTestCase {
             assertRemoteAllowed(role, index, TransportSearchAction.TYPE.name(), true);
             assertRemoteAllowed(role, index, GetCheckpointAction.NAME, false);
         }
+    }
+
+    private static void assertRemoteAllowed(Role role, String index, String action, boolean expected) {
+        final boolean allowed = role.remoteIndices()
+            .forCluster(randomAlphaOfLengthBetween(3, 10))
+            .remoteIndicesGroups()
+            .stream()
+            .flatMap(g -> g.indicesPermissionGroups().stream())
+            .anyMatch(g -> StringMatcher.of(g.indices()).test(index) && g.privilege().predicate().test(action));
+        assertThat(action + " on remote " + index, allowed, is(expected));
     }
 
     /**

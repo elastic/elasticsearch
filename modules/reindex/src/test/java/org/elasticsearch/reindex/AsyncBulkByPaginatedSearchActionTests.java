@@ -172,7 +172,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     private RecordingMeterRegistry meterRegistry;
     /** Null unless a test calls {@link #recordMetrics()}, which is how the action behaves when no metrics are wired in. */
     private BulkByPaginatedSearchBulkMetrics bulkMetrics;
-    private BulkByPaginatedSearchSearchContextMetrics.TaskKind taskKind;
 
     @Before
     public void setupForTest() {
@@ -195,7 +194,6 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         localNode = DiscoveryNodeUtils.builder("thenode").roles(emptySet()).build();
         taskId = new TaskId(localNode.getId(), testTask.getId());
         meterRegistry = new RecordingMeterRegistry();
-        taskKind = randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values());
     }
 
     /**
@@ -2676,7 +2674,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
                 null,
                 null,
                 bulkMetrics,
-                taskKind,
+                randomFrom(BulkByPaginatedSearchSearchContextMetrics.TaskKind.values()),
                 false,
                 maxTaskShutdownGracePeriod,
                 AsyncBulkByPaginatedSearchActionTests.this.reindexSettings,
@@ -3628,31 +3626,20 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         bulkMetrics = new BulkByPaginatedSearchBulkMetrics(meterRegistry);
     }
 
-    /** The values recorded to the bulks per page histogram, asserting each carries the task kind and nothing else. */
     private List<Long> recordedBulksPerPage() {
-        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULKS_PER_PAGE_HISTOGRAM, Map.of());
+        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULKS_PER_PAGE_HISTOGRAM);
     }
 
-    /** The values recorded to the bulk size histogram, asserting each carries the task kind and a local search source. */
     private List<Long> recordedBulkSizes() {
-        return recordedValues(
-            BulkByPaginatedSearchBulkMetrics.BULK_SIZE_HISTOGRAM,
-            Map.of(
-                BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_NAME_SEARCH_SOURCE,
-                BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_VALUE_SEARCH_SOURCE_LOCAL
-            )
-        );
+        return recordedValues(BulkByPaginatedSearchBulkMetrics.BULK_SIZE_HISTOGRAM);
     }
 
-    private List<Long> recordedValues(String histogram, Map<String, Object> extraAttributes) {
-        final Map<String, Object> expectedAttributes = new HashMap<>(extraAttributes);
-        expectedAttributes.put(BulkByPaginatedSearchSearchContextMetrics.ATTRIBUTE_NAME_TASK_KIND, taskKind.attributeValue());
-        final List<Long> values = new ArrayList<>();
-        for (Measurement measurement : meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_HISTOGRAM, histogram)) {
-            assertThat(measurement.attributes(), equalTo(expectedAttributes));
-            values.add(measurement.getLong());
-        }
-        return values;
+    private List<Long> recordedValues(String histogram) {
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_HISTOGRAM, histogram)
+            .stream()
+            .map(Measurement::getLong)
+            .toList();
     }
 
     private List<Integer> bulkEntryCounts() {

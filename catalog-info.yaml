@@ -222,7 +222,7 @@ spec:
           branch: lucene_snapshot
           cronline: "0 2 * * * America/New_York"
           message: "Builds a new lucene snapshot 1x per day"
-          # Paused while lucene_snapshot is pinned to Lucene 10.6.0.
+          # Paused while lucene_snapshot is pinned to Lucene 10.6.1.
           # Re-enable when retargeting that branch to branch_11x.
           enabled: false
         Daily lucene_snapshot_11 snapshot:

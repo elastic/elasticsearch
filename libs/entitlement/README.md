@@ -177,7 +177,7 @@ Translating Java Security Permissions to Entitlements is usually not too difficu
 Examples of permissions that do not have an Entitlement equivalent:
   - `java.net.NetPermission "getProxySelector"`, `java.util.PropertyPermission "<name>", "read"` or `java.lang.RuntimePermission "getClassLoader"`: we do not care about anything that "reads" or "gets" something. We care about writing or setting (except network and files);
   - `javax.security.auth.*Permission` or `java.security.SecurityPermission`: currently, we do not have any equivalent to authn/authz permissions. This could change in a future release.
-  - `java.lang.reflect.ReflectPermission "suppressAccessChecks";` or  `java.lang.RuntimePermission "accessDeclaredMembers"`: we rely on Java module encapsulation to protect sensitive classes and methods.
+  - `java.lang.reflect.ReflectPermission "suppressAccessChecks";` or  `java.lang.RuntimePermission "accessDeclaredMembers"`: we rely on Java module encapsulation to protect sensitive classes and methods. The exception is private access to JDK classes, for example with `setAccessible`. Some JDK packages are open, so modules do not protect them, and private access to a JDK class needs `private_jdk_access`.
   - `java.net.SocketPermission "*", "resolve"`
 - some permissions have a 1-1 translation. Examples:
   - `java.net.SocketPermission "*", "connect"` translates to `outgoing_network`

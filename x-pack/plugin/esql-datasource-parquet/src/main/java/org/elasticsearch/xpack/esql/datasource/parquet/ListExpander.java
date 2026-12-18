@@ -331,7 +331,12 @@ final class ListExpander implements Releasable {
         this.rowsBeforeGroup = rowsBeforeGroup;
         this.allPages = allPages;
         this.rowGroup = rowGroup;
-        assert plan.steps().size() == 1 : "one mapping, from an entry to its row, cannot expand " + plan.steps();
+        // One mapping, from an entry to its row, cannot expand a list inside the element.
+        if (plan.steps().size() != 1) {
+            throw new IllegalArgumentException(
+                "cannot expand [" + plan.steps().get(1).column() + "]: a list inside an element of [" + plan.column() + "] is not expanded"
+            );
+        }
         boolean success = false;
         this.childOf = new Child[plan.fields().size()];
         try {

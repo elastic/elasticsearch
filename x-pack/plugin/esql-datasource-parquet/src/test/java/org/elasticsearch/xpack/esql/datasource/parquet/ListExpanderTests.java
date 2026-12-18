@@ -383,6 +383,21 @@ public class ListExpanderTests extends ListReadTestCase {
         }
     }
 
+    /** A plan for a list and the list inside its element is refused: this reads the entries of one list. */
+    public void testPlanOfAChainIsRefused() {
+        MessageType schema = MessageTypeParser.parseMessageType(
+            items("optional int64 x; optional group parts (LIST) { repeated group list { optional group element { optional int64 n; } } }")
+        );
+        DatasetField parts = DatasetField.list("parts", true, DatasetField.struct("element", true, Map.of("n", value("n", DataType.LONG))));
+        ExpansionPlan plan = ExpansionPlan.resolve(schema, request(value("x", DataType.LONG), parts), FILE).plan();
+        assertEquals(2, plan.steps().size());
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> expander(plan, leaf -> pages(), true, 1, 0, blockFactory)
+        );
+        assertEquals("cannot expand [items.parts]: a list inside an element of [items] is not expanded", e.getMessage());
+    }
+
     public void testChildrenDisagreeingOnEntryCountsFail() {
         Map<String, PageReader> pages = Map.of(
             "x",

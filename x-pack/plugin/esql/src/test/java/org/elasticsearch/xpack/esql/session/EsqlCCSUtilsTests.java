@@ -918,6 +918,21 @@ public class EsqlCCSUtilsTests extends ESTestCase {
         assertEmptyResultFailure(wrappedOther, "serializer blew up", "unable to connect to remote cluster");
     }
 
+    /**
+     * A connect failure that the remote itself reported arrives inside a {@link RemoteTransportException}.
+     * That is the remote's own reason, so it is kept.
+     */
+    public void testUpdateExecutionInfoToReturnEmptyResultKeepsReasonReportedByRemote() {
+        DiscoveryNode node = DiscoveryNodeUtils.builder("remote-node").name("remote-node").build();
+        Exception reportedByRemote = new RemoteTransportException(
+            "remote-node",
+            node.getAddress(),
+            EsqlResolveFieldsAction.NAME,
+            new ConnectTransportException(node, "reported by the remote")
+        );
+        assertEmptyResultFailure(reportedByRemote, "reported by the remote", "unable to connect to remote cluster");
+    }
+
     private void assertEmptyResultFailure(Exception failure, String expectedInReason, String... absentFromReason) {
         Predicate<String> skipUnPredicate = s -> s.startsWith("remote");
         EsqlExecutionInfo executionInfo = randomExecutionInfo(skipUnPredicate);

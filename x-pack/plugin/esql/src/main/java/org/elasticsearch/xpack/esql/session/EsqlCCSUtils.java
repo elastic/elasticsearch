@@ -28,6 +28,7 @@ import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.transport.RemoteTransportException;
+import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo.Cluster;
@@ -106,11 +107,13 @@ public class EsqlCCSUtils {
         // This applies even for subplans - if we had an error and have to skip a cluster, then it will remain skipped.
         executionInfo.markEndQuery();
         Exception exceptionForResponse;
-        if (ExceptionsHelper.unwrap(e, ConnectTransportException.class) != null) {
+        if (e instanceof ConnectTransportException
+            || (e instanceof SendRequestTransportException && e.getCause() instanceof ConnectTransportException)) {
             // Field-caps throws the first failure when no index responded. A remote that is already gone throws
             // ConnectTransportException directly. A remote whose connection is still listed but closing throws
             // NodeNotConnectedException, which TransportService wraps in SendRequestTransportException. Either way,
             // record one generic failure on every remote instead of that first exception, which names one node.
+            // A connect failure reported by the remote itself arrives in a RemoteTransportException and keeps its own reason.
             exceptionForResponse = new RemoteTransportException("connect_transport_exception - unable to connect to remote cluster", null);
         } else {
             exceptionForResponse = e;

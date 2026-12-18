@@ -49,7 +49,7 @@ import java.util.function.BiConsumer;
 public final class Scope {
 
     private final List<Attribute> columns;
-    /** The names that {@link #answers} looks a name up by: those of {@link #columns}, or for a RENAME those of its input, see {@link #rename}. */
+    /** What {@link #answers} looks a name up by: the names of {@link #columns}, or for a RENAME those of its input, see {@link #rename}. */
     private final Set<String> names = new HashSet<>();
     private final List<Attribute> defined = new ArrayList<>();
     private final Set<String> pending = new HashSet<>();

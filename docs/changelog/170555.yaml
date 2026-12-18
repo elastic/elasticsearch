@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 170555
+summary: Optimize multiline CSV chunk boundary detection
+type: enhancement

@@ -92,7 +92,8 @@ public enum ReferenceDocs {
     MACHINE_LEARNING_SETTINGS,
     SEARCH_TASK_WATCHDOG,
     ESQL_HISTOGRAM_FIELDS_HISTORICAL_DATA,
-    CLUSTER_STATE_ENCRYPTION
+    CLUSTER_STATE_ENCRYPTION,
+    REDACT_PROCESSOR_WATCHDOG
     // this comment keeps the ';' on the next line so every entry above has a trailing ',' which makes the diff for adding new links cleaner
     ;
 

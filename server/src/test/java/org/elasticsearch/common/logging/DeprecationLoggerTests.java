@@ -20,7 +20,7 @@ import org.mockito.Mockito;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.hamcrest.Matchers.is;
-import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -31,24 +31,24 @@ import static org.mockito.Mockito.when;
 
 public class DeprecationLoggerTests extends ESTestCase {
 
+    static class LoggerTest {}
+
     public void testMultipleSlowLoggersUseSingleLog4jLogger() {
-        DeprecationLogger deprecationLogger = DeprecationLogger.getLogger(DeprecationLoggerTests.class);
-        int numberOfLoggersBefore = numberOfLoggers();
+        var firstDeprecationLogger = DeprecationLogger.getLogger(DeprecationLoggerTests.class);
+        var firstLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests");
 
-        class LoggerTest {}
-        DeprecationLogger deprecationLogger2 = DeprecationLogger.getLogger(LoggerTest.class);
+        var secondDeprecationLogger = DeprecationLogger.getLogger(LoggerTest.class);
+        var secondLogger = getLogger("org.elasticsearch.deprecation.common.logging.DeprecationLoggerTests.LoggerTest");
 
-        int numberOfLoggersAfter = numberOfLoggers();
-        assertThat(
-            numberOfLoggersAfter,
-            // number of loggers here might be smaller: log4j logger registry expunges stale entries on every getLoggers() call
-            lessThanOrEqualTo(numberOfLoggersBefore + 1)
-        );
+        assertThat(firstLogger, not(equalTo(secondLogger)));
     }
 
-    private static int numberOfLoggers() {
-        var context = (LoggerContext) LogManager.getContext(false);
-        return context.getLoggers().size();
+    private static Logger getLogger(String name) {
+        return ((LoggerContext) LogManager.getContext(false)).getLoggers()
+            .stream()
+            .filter(l -> l.getName().equals(name))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("logger " + name + " not found"));
     }
 
     public void testLogPermissions() {

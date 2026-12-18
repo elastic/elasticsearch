@@ -9,10 +9,12 @@ package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.shard.ShardId;
@@ -25,6 +27,8 @@ import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -40,6 +44,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Gre
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -223,6 +228,83 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
 
         assertThat(lastNamePushed, hasSize(1));
         assertThat(firstNamePushed, hasSize(1));
+    }
+
+    // ---- IS NOT NULL push tests ----
+
+    public void testIsNotNullInEval() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has
+            """);
+
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat("only presence is loaded", findExtracted(plan, "last_name"), empty());
+    }
+
+    /**
+     * The shape that motivates the push: a timestamp kept only for rows where any of several fields has a value, with the
+     * fields never read otherwise.
+     */
+    public void testIsNotNullInCaseFeedingStats() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | EVAL seen = CASE(first_name IS NOT NULL OR last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen) BY languages
+            """);
+
+        assertThat(findPushedFields(plan, "first_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), hasSize(1));
+        assertThat(findExtracted(plan, "first_name"), empty());
+        assertThat(findExtracted(plan, "last_name"), empty());
+    }
+
+    /**
+     * Not pushed where presence is not enough or buys nothing: a field read for its values anyway, a filter, which Lucene
+     * answers, or a field that is not a keyword.
+     */
+    public void testIsNotNullNotPushed() {
+        for (String query : List.of("""
+            FROM test
+            | EVAL has = last_name IS NOT NULL, l = last_name
+            | SORT emp_no
+            | LIMIT 10
+            | KEEP has, l
+            """, """
+            FROM test
+            | EVAL seen = CASE(last_name IS NOT NULL, emp_no, null)
+            | STATS m = MAX(seen), v = VALUES(last_name) BY languages
+            """, """
+            FROM test
+            | WHERE last_name IS NOT NULL
+            | KEEP emp_no
+            """)) {
+            PhysicalPlan plan = plannerOptimizer.plan(query);
+            assertThat(query, findPushedFields(plan, "last_name", BlockLoaderFunctionConfig.Function.IS_NOT_NULL), empty());
+        }
+    }
+
+    /**
+     * A field read after an aggregation is read once per group, so it does not stop {@code IS NOT NULL} below the
+     * aggregation from loading presence only. The same read below the aggregation does.
+     */
+    public void testReadsAboveAnAggregationAreNotPerRow() {
+        PhysicalPlan plan = plannerOptimizer.plan("""
+            FROM test
+            | STATS c = COUNT(*) BY languages
+            """);
+        AggregateExec aggregate = findFirst(plan, AggregateExec.class, a -> a.getMode() == AggregatorMode.INITIAL);
+        FieldAttribute field = EsqlTestUtils.getFieldAttribute("last_name", DataType.KEYWORD);
+        MappedFieldType.FieldExtractPreference preference = MappedFieldType.FieldExtractPreference.NONE;
+
+        PhysicalPlan above = new FieldExtractExec(Source.EMPTY, aggregate, List.of(field), preference);
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(above).contains(field.id()), is(false));
+
+        PhysicalPlan below = aggregate.replaceChild(new FieldExtractExec(Source.EMPTY, aggregate.child(), List.of(field), preference));
+        assertThat(PushExpressionsToFieldLoad.fieldsReadPerRow(below).contains(field.id()), is(true));
     }
 
     // ---- ROUND_TO push tests ----
@@ -1186,6 +1268,21 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
                     }
                 }
             });
+        });
+        return result;
+    }
+
+    /** The plain loads of {@code fieldName}: extracted for its values, not through a pushed function. */
+    private List<Attribute> findExtracted(PhysicalPlan plan, String fieldName) {
+        List<Attribute> result = new ArrayList<>();
+        plan.forEachDown(FieldExtractExec.class, extract -> {
+            for (Attribute attr : extract.attributesToExtract()) {
+                if (attr instanceof FieldAttribute fa
+                    && fa.field() instanceof FunctionEsField == false
+                    && fa.fieldName().string().equals(fieldName)) {
+                    result.add(attr);
+                }
+            }
         });
         return result;
     }

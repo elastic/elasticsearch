@@ -18,7 +18,8 @@ if [ ${#FIPS_JAVA_OPTS[@]} -gt 0 ]; then
   LAUNCHER_CLASSPATH="$LAUNCHER_CLASSPATH:$ES_HOME/lib/fips/*"
 fi
 
-# the FIPS options come first so that a value the caller sets in CLI_JAVA_OPTS takes precedence
+# the FIPS options come first; the helper has already refused any CLI_JAVA_OPTS
+# value for one of their keys, so what follows never contradicts them
 exec \
   "$JAVA" \
   "${FIPS_JAVA_OPTS[@]}" \

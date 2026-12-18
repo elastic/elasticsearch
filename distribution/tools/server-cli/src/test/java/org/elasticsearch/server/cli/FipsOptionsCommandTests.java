@@ -26,7 +26,7 @@ import static org.hamcrest.Matchers.not;
 
 /**
  * The helper that {@code bin/elasticsearch-cli} runs before a tool. Its output is a list of JVM options, one per line, so the
- * tests pin the exact output: nothing when FIPS mode is off, and only option lines when it is on.
+ * tests pin the exact output: nothing unless the setting is {@code auto}, and only option lines when it is.
  */
 public class FipsOptionsCommandTests extends CommandTestCase {
 
@@ -49,14 +49,25 @@ public class FipsOptionsCommandTests extends CommandTestCase {
         return fips;
     }
 
+    private void setInYml(String value) throws IOException {
+        Files.writeString(configDir.resolve("elasticsearch.yml"), FipsOptions.FIPS_MODE_SETTING + ": " + value + "\n");
+    }
+
     private void enableInYml() throws IOException {
-        Files.writeString(configDir.resolve("elasticsearch.yml"), FipsOptions.FIPS_MODE_SETTING + ": true\n");
+        setInYml(FipsOptions.FIPS_MODE_AUTO);
     }
 
     public void testPrintsNothingWhenNotInFipsMode() throws Exception {
         shipFipsPayload();
         assertOkWithOutput(emptyString(), emptyString());
-        Files.writeString(configDir.resolve("elasticsearch.yml"), FipsOptions.FIPS_MODE_SETTING + ": false\n");
+        setInYml("false");
+        assertOkWithOutput(emptyString(), emptyString());
+    }
+
+    /** {@code true} is the manual setup; the operator's own CLI_JAVA_OPTS carry the provider options and the helper adds none. */
+    public void testPrintsNothingForManualFipsMode() throws Exception {
+        shipFipsPayload();
+        setInYml("true");
         assertOkWithOutput(emptyString(), emptyString());
     }
 
@@ -75,16 +86,27 @@ public class FipsOptionsCommandTests extends CommandTestCase {
 
     public void testPrintsOptionsFromSettingArgument() throws Exception {
         shipFipsPayload();
-        String output = execute("-E", FipsOptions.FIPS_MODE_SETTING + "=true");
+        String output = execute("-E", FipsOptions.FIPS_MODE_SETTING + "=" + FipsOptions.FIPS_MODE_AUTO);
         assertThat(output.lines().count(), equalTo(6L));
     }
 
     public void testPrintsOptionsFromDockerEnvironment() throws Exception {
         shipFipsPayload();
-        envVars.put("ES_SETTING_XPACK_SECURITY_FIPS__MODE_ENABLED", "true");
+        envVars.put("ES_SETTING_XPACK_SECURITY_FIPS__MODE_ENABLED", FipsOptions.FIPS_MODE_AUTO);
         assertOkWithOutput(emptyString(), emptyString());
         buildType = Build.Type.DOCKER;
         assertThat(execute().lines().count(), equalTo(6L));
+    }
+
+    /** The caller's CLI_JAVA_OPTS follow the printed options on the command line, so one that contradicts auto is refused here. */
+    public void testRefusesContradictingCliJavaOpts() throws Exception {
+        shipFipsPayload();
+        enableInYml();
+        envVars.put("CLI_JAVA_OPTS", "-Xmx64m  -Dorg.bouncycastle.fips.approved_only=false");
+        int status = executeMain();
+        assertThat(status, equalTo(ExitCodes.CONFIG));
+        assertThat(terminal.getOutput(), emptyString());
+        assertThat(terminal.getErrorOutput(), containsString("CLI_JAVA_OPTS sets -Dorg.bouncycastle.fips.approved_only=false"));
     }
 
     public void testFailsWhenTheProviderIsNotShipped() throws Exception {

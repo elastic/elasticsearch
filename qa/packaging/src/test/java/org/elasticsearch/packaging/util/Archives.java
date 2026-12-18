@@ -57,7 +57,7 @@ public class Archives {
     /** The settings that activate FIPS mode, appended to {@code elasticsearch.yml} when {@link Distribution#isFipsActivated()}. */
     private static final List<String> FIPS_SETTINGS = List.of(
         "",
-        "xpack.security.fips_mode.enabled: true",
+        "xpack.security.fips_mode.enabled: auto",
         "xpack.security.fips_mode.required_providers: [BCFIPS, BCJSSE]",
         "xpack.license.self_generated.type: trial"
     );
@@ -226,7 +226,7 @@ public class Archives {
                 .forEach(glob -> assertThat(glob, lsGlob(fips, glob), hasSize(1)));
         }
         if (distribution.isFipsActivated()) {
-            assertThat(slurp(es.config("elasticsearch.yml")), containsString("xpack.security.fips_mode.enabled: true"));
+            assertThat(slurp(es.config("elasticsearch.yml")), containsString("xpack.security.fips_mode.enabled: auto"));
         }
     }
 

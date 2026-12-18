@@ -93,14 +93,16 @@ ES_DISTRIBUTION_TYPE=@es.distribution.type@
 
 cd "$ES_HOME"
 
-# FIPS 140 mode is the node setting xpack.security.fips_mode.enabled. A JVM has
-# to be on the FIPS provider before it can read that setting, so a cheap scan of
-# elasticsearch.yml (uncommented lines only), of the caller's own -E arguments
-# and of the Docker settings environment decides whether to ask the fips-options
-# helper, which resolves the settings the way the caller will. The helper prints
-# the JVM options for the provider shipped in lib/fips, one per line, or nothing.
-# A false positive here costs one extra JVM start. Fills the FIPS_JAVA_OPTS array;
-# fails with the helper's status when the setting is on but lib/fips is absent.
+# The provider shipped in lib/fips is activated by the node setting
+# xpack.security.fips_mode.enabled: auto (true is a FIPS JVM the operator set up
+# themselves). A JVM has to be on the FIPS provider before it can read that
+# setting, so a cheap scan of elasticsearch.yml (uncommented lines only), of the
+# caller's own -E arguments and of the Docker settings environment decides whether
+# to ask the fips-options helper, which resolves the settings the way the caller
+# will. The helper prints the JVM options for the shipped provider, one per line,
+# or nothing. A false positive here costs one extra JVM start. Fills the
+# FIPS_JAVA_OPTS array; fails with the helper's status when the setting is auto
+# but lib/fips is absent or the operator's own provider jar is in lib.
 FIPS_JAVA_OPTS=()
 fips_mode_mentioned() {
   grep -Eqs '^[^#]*fips_mode' "$ES_PATH_CONF/elasticsearch.yml" && return 0
@@ -109,7 +111,10 @@ fips_mode_mentioned() {
 }
 es_fips_java_opts() {
   fips_mode_mentioned "$@" || return 0
-  # only the -E settings arguments concern the helper; the caller's own options do not
+  # only the -E settings arguments concern the helper, in both the "-E k=v" and
+  # the "-Ek=v" form; the caller's own options would not parse there. The same
+  # -E arguments reach the caller's JVM unchanged, so both resolve the setting
+  # from the same inputs with the same parser (EnvironmentAwareCommand)
   FIPS_HELPER_ARGS=()
   setting_value_next=false
   for arg in "$@"; do

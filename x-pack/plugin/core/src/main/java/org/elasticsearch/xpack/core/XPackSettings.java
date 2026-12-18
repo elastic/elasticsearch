@@ -15,6 +15,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.settings.SettingsException;
 import org.elasticsearch.common.ssl.SslClientAuthenticationMode;
 import org.elasticsearch.common.ssl.SslVerificationMode;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.plugins.Platforms;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
@@ -193,12 +194,46 @@ public class XPackSettings {
         Setting.Property.NodeScope
     );
 
-    /** Setting for enabling or disabling FIPS mode. Defaults to false */
-    public static final Setting<Boolean> FIPS_MODE_ENABLED = Setting.boolSetting(
-        "xpack.security.fips_mode.enabled",
-        false,
+    private static final String FIPS_MODE_ENABLED_KEY = "xpack.security.fips_mode.enabled";
+
+    /**
+     * The value of {@link #FIPS_MODE_ENABLED} that puts the node in FIPS mode on the Bouncy Castle FIPS provider shipped in
+     * {@code lib/fips} of the Linux distributions. The startup scripts and the server CLI act on this value only; {@code true}
+     * keeps its original meaning, a FIPS 140 JVM the operator configured themselves.
+     */
+    public static final String FIPS_MODE_AUTO = "auto";
+
+    /**
+     * Setting for enabling or disabling FIPS mode. Defaults to false. Besides {@code true} and {@code false} the value
+     * {@link #FIPS_MODE_AUTO} is accepted and reads as {@code true}: the node is in FIPS mode either way, and only the code that
+     * configures the JVM's security providers needs to tell the two apart, which it does from the raw value.
+     */
+    public static final Setting<Boolean> FIPS_MODE_ENABLED = new Setting<>(
+        FIPS_MODE_ENABLED_KEY,
+        Boolean.FALSE.toString(),
+        XPackSettings::parseFipsMode,
         Property.NodeScope
     );
+
+    private static boolean parseFipsMode(String value) {
+        if (FIPS_MODE_AUTO.equals(value)) {
+            return true;
+        }
+        try {
+            return Booleans.parseBoolean(value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException(
+                "Failed to parse value ["
+                    + value
+                    + "] for setting ["
+                    + FIPS_MODE_ENABLED_KEY
+                    + "], only [true], [false] or ["
+                    + FIPS_MODE_AUTO
+                    + "] are allowed",
+                e
+            );
+        }
+    }
 
     /** Optional setting to prevent startup if required providers are not discovered at runtime */
     public static final Setting<List<String>> FIPS_REQUIRED_PROVIDERS = Setting.stringListSetting(

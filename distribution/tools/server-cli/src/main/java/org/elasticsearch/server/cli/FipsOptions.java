@@ -16,28 +16,37 @@ import org.elasticsearch.common.settings.Settings;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Stream;
 
 /**
  * The JVM options that run a JVM on the Bouncy Castle FIPS provider shipped in {@code lib/fips}.
  *
- * <p> FIPS 140 mode is switched on by the node setting {@code xpack.security.fips_mode.enabled}; there is no environment
- * variable. The provider ships dormant in {@code lib/fips}, a directory that is neither on the server module path nor matched
- * by the class path wildcard of the command line tools, so a node that is not in FIPS mode never loads it. When the setting is
- * true, {@link ServerCli} adds the directory to the server module path and these properties to the server JVM options, and
- * {@link FipsOptionsCommand} prints the same properties for {@code bin/elasticsearch-cli} to pass to a command line tool and for
- * {@code bin/elasticsearch} to pass to the server CLI itself, so that secure settings and security auto-configuration run on the
- * provider too.
+ * <p> The node setting {@code xpack.security.fips_mode.enabled} takes three values. {@code false} is a stock node. {@code true} keeps
+ * its original meaning: the node is in FIPS mode on a JVM the operator configured themselves, the documented manual setup with
+ * the provider jars copied into {@code lib} and the JVM options carried in {@code jvm.options} and {@code CLI_JAVA_OPTS}. Such a
+ * node gets nothing from here, so that an upgrade does not put two copies of the provider on the module path and the operator's
+ * own options keep applying. {@code auto} is the one value that activates the shipped provider: {@link ServerCli} adds
+ * {@code lib/fips} to the server module path and these properties to the server JVM options, and {@link FipsOptionsCommand} prints
+ * the same properties for {@code bin/elasticsearch-cli} to pass to a command line tool and for {@code bin/elasticsearch} to pass
+ * to the server CLI itself, so that secure settings and security auto-configuration run on the provider too.
  *
- * <p> An operator who followed the manual FIPS setup has copied their own copy of the provider into {@code lib} and carries the
- * JVM options in {@code jvm.options} and {@code CLI_JAVA_OPTS}. Such a node gets nothing from here, so that an upgrade does not
- * put two copies of the provider on the module path, and so that its own options keep applying.
+ * <p> The provider ships dormant in {@code lib/fips}, a directory that is neither on the server module path nor matched by the
+ * class path wildcard of the command line tools, so a node that does not say {@code auto} never loads it.
+ *
+ * <p> {@code auto} owns the provider configuration. An operator value in {@code jvm.options}, {@code ES_JAVA_OPTS} or
+ * {@code CLI_JAVA_OPTS} for any of the six keys contradicts it and is refused, since the JVM keeps the last value of a repeated
+ * {@code -D} and a leftover from a manual setup would otherwise silently take the node out of approved-only mode. An operator who
+ * needs any of them customised sets {@code true} and manages the provider themselves.
  */
 final class FipsOptions {
 
+    /** The key and the activating value of {@code XPackSettings.FIPS_MODE_ENABLED}, duplicated because server-cli cannot see x-pack. */
     static final String FIPS_MODE_SETTING = "xpack.security.fips_mode.enabled";
+
+    /** The setting value that activates the shipped provider; {@code true} is a manual setup and gets nothing from here. */
+    static final String FIPS_MODE_AUTO = "auto";
 
     /** The {@code java.security} replacement in {@code lib/fips}, loaded with {@code ==} so that the JDK's providers are dropped. */
     static final String JAVA_SECURITY_FILE = "fips_java.security";
@@ -48,10 +57,24 @@ final class FipsOptions {
     /** Protects nothing secret, the store holds public certificates, but the provider wants at least 14 characters. */
     static final String CACERTS_PASSWORD = "passwordcacert";
 
+    /** The option prefixes {@code auto} owns, one per emitted property; the {@code java.security.properties} one matches both spellings. */
+    static final List<String> OWNED_OPTIONS = List.of(
+        "-Djava.security.properties=",
+        "-Dorg.bouncycastle.fips.approved_only=",
+        "-Djavax.net.ssl.keyStoreType=",
+        "-Djavax.net.ssl.trustStoreType=",
+        "-Djavax.net.ssl.trustStore=",
+        "-Djavax.net.ssl.trustStorePassword="
+    );
+
     private FipsOptions() {}
 
-    static boolean isFipsMode(Settings settings) {
-        return settings.getAsBoolean(FIPS_MODE_SETTING, false);
+    /**
+     * @return true when the setting asks for the shipped provider. The server validates the setting's value; here the raw string
+     *         is compared, because {@code true} and {@code auto} both read as enabled to the server and only this code tells them apart.
+     */
+    static boolean isAutoFipsMode(Settings settings) {
+        return FIPS_MODE_AUTO.equals(settings.get(FIPS_MODE_SETTING));
     }
 
     static Path fipsLib(Path esHome) {
@@ -59,19 +82,19 @@ final class FipsOptions {
     }
 
     /**
-     * @return true when the operator installed their own copy of the Bouncy Castle FIPS provider in {@code lib}, the documented
-     *         manual setup, in which case the shipped copy must stay dormant
+     * @return the Bouncy Castle FIPS provider jar the operator installed in {@code lib}, the documented manual setup, if there is one.
+     *         Only consulted to report a conflict: the setting, not the file system, decides which provider a JVM runs on.
      */
-    static boolean hasOperatorProvider(Path esHome) throws IOException {
+    static Optional<Path> operatorProvider(Path esHome) throws IOException {
         Path lib = esHome.resolve("lib");
         if (Files.isDirectory(lib) == false) {
-            return false;
+            return Optional.empty();
         }
         try (Stream<Path> jars = Files.list(lib)) {
-            return jars.anyMatch(p -> {
+            return jars.filter(p -> {
                 String name = p.getFileName().toString();
                 return name.startsWith("bc-fips-") && name.endsWith(".jar");
-            });
+            }).findFirst();
         }
     }
 
@@ -79,33 +102,60 @@ final class FipsOptions {
      * The system properties that put a JVM on the shipped provider, in approved-only mode, with the JDK's own providers replaced
      * and the BCFKS CA bundle as the default trust store.
      *
-     * @return the properties, or an empty list when the node is not in FIPS mode or the operator manages the provider themselves
-     * @throws UserException when FIPS mode is on but this distribution does not ship the provider
+     * @return the properties, or an empty list when the setting is not {@code auto}
+     * @throws UserException when the setting is {@code auto} but the operator also installed their own provider in {@code lib}, or
+     *                       this distribution does not ship the provider
      */
     static List<String> systemProperties(Settings settings, Path esHome) throws UserException, IOException {
-        return systemProperties(settings, esHome, fipsLib(esHome));
+        return systemProperties(settings, esHome, fipsLib(esHome), List.of(), "");
     }
 
     /**
-     * @param printedLib the {@code lib/fips} path to name in the properties. Absolute for the server, whose working directory is its
-     *                   logs directory. Relative for the command line tools and the server CLI, whose working directory is ES_HOME:
-     *                   the server launcher splits {@code CLI_JAVA_OPTS} on whitespace, so the options must never contain a space,
-     *                   and an ES_HOME may. The checks still use {@code esHome}, so a wrong working directory fails closed here.
+     * @param printedLib      the {@code lib/fips} path to name in the properties. Absolute for the server, whose working directory
+     *                        is its logs directory. Relative for the command line tools and the server CLI, whose working directory
+     *                        is ES_HOME: the server launcher splits {@code CLI_JAVA_OPTS} on whitespace, so the options must never
+     *                        contain a space, and an ES_HOME may. The checks still use {@code esHome}, so a wrong working directory
+     *                        fails closed here.
+     * @param operatorOptions the JVM options the operator set for the same JVM, which go on the command line after these
+     * @param operatorSource  where those options came from, for the message
+     * @throws UserException as {@link #systemProperties(Settings, Path)}, and when an operator option contradicts {@code auto}
      */
-    static List<String> systemProperties(Settings settings, Path esHome, Path printedLib) throws UserException, IOException {
-        if (isFipsMode(settings) == false || hasOperatorProvider(esHome)) {
+    static List<String> systemProperties(
+        Settings settings,
+        Path esHome,
+        Path printedLib,
+        List<String> operatorOptions,
+        String operatorSource
+    ) throws UserException, IOException {
+        if (isAutoFipsMode(settings) == false) {
             return List.of();
+        }
+        Optional<Path> operatorJar = operatorProvider(esHome);
+        if (operatorJar.isPresent()) {
+            throw new UserException(
+                ExitCodes.CONFIG,
+                FIPS_MODE_SETTING
+                    + " is "
+                    + FIPS_MODE_AUTO
+                    + " but "
+                    + operatorJar.get()
+                    + " is an operator-installed FIPS provider; remove it to use the shipped provider, or set the setting to true"
+                    + " to manage the provider yourself"
+            );
         }
         Path lib = fipsLib(esHome);
         if (Files.isRegularFile(lib.resolve(JAVA_SECURITY_FILE)) == false) {
             throw new UserException(
                 ExitCodes.CONFIG,
                 FIPS_MODE_SETTING
-                    + " is true but "
+                    + " is "
+                    + FIPS_MODE_AUTO
+                    + " but "
                     + lib
                     + " does not contain the FIPS provider; FIPS 140 mode is available in the Linux distributions"
             );
         }
+        checkOperatorOptions(operatorOptions, operatorSource);
         return List.of(
             "-Djava.security.properties==" + printedLib.resolve(JAVA_SECURITY_FILE),
             "-Dorg.bouncycastle.fips.approved_only=true",
@@ -117,17 +167,31 @@ final class FipsOptions {
     }
 
     /**
-     * Appends the FIPS properties to JVM options, skipping any property the operator already set. The JVM takes the last value of
-     * a repeated {@code -D}, so appending without the check would override the operator's choice.
+     * Refuses operator JVM options that contradict {@code auto}. A leftover {@code -Dorg.bouncycastle.fips.approved_only=false}
+     * or {@code -Djava.security.properties=} from a manual setup would win over the shipped values, since the JVM keeps the last
+     * {@code -D}, and take the node out of FIPS mode without any message; and an operator {@code java.security.properties} in
+     * either spelling replaces the shipped file, because the JVM honours one value and the master file is then the JDK's own.
+     *
+     * @throws UserException for any of the six keys, naming the option and the remedy
      */
-    static List<String> withSystemProperties(List<String> jvmOptions, List<String> fipsProperties) {
-        List<String> result = new ArrayList<>(jvmOptions);
-        for (String property : fipsProperties) {
-            String key = property.substring(0, property.indexOf('=') + 1);
-            if (jvmOptions.stream().noneMatch(option -> option.startsWith(key))) {
-                result.add(property);
+    static void checkOperatorOptions(List<String> operatorOptions, String operatorSource) throws UserException {
+        for (String option : operatorOptions) {
+            for (String owned : OWNED_OPTIONS) {
+                if (option.startsWith(owned)) {
+                    throw new UserException(
+                        ExitCodes.CONFIG,
+                        FIPS_MODE_SETTING
+                            + " is "
+                            + FIPS_MODE_AUTO
+                            + " but "
+                            + operatorSource
+                            + " sets "
+                            + option
+                            + ", which the shipped FIPS configuration owns; remove the option, or set the setting to true to manage"
+                            + " the provider yourself"
+                    );
+                }
             }
         }
-        return result;
     }
 }

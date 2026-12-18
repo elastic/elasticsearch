@@ -36,6 +36,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.Security;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -238,21 +239,28 @@ class ServerCli extends EnvironmentAwareCommand {
     // protected to allow tests to override
     protected void prepareLaunch(Terminal terminal, ProcessInfo processInfo, ServerArgs args, boolean daemonize) throws Exception {
         var tempDir = ServerProcessUtils.setupTempDir(processInfo);
-        // FIPS 140 mode: the provider ships dormant in lib/fips and joins the server JVM only when the node setting asks for it. This
-        // JVM got the same options from bin/elasticsearch through CLI_JAVA_OPTS; the server's are decided here, from the settings.
-        var fipsProperties = FipsOptions.systemProperties(args.nodeSettings(), processInfo.workingDir());
+        var jvmOptions = new ArrayList<>(JvmOptionsParser.determineJvmOptions(args, processInfo, tempDir, new MachineDependentHeap()));
+        // FIPS 140 mode: the provider ships dormant in lib/fips and joins the server JVM only when the node setting says auto. This
+        // JVM got the same options from bin/elasticsearch through CLI_JAVA_OPTS; the server's are decided here, from the settings,
+        // and an operator option that contradicts them is refused rather than left to win as the last -D
+        var fipsProperties = FipsOptions.systemProperties(
+            args.nodeSettings(),
+            processInfo.workingDir(),
+            FipsOptions.fipsLib(processInfo.workingDir()),
+            jvmOptions,
+            "jvm.options, jvm.options.d or ES_JAVA_OPTS"
+        );
         if (fipsProperties.isEmpty() == false && Security.getProvider("BCFIPS") == null) {
             terminal.errorPrintln(
                 "warning: "
                     + FipsOptions.FIPS_MODE_SETTING
-                    + " is true but the server CLI is not running on the FIPS provider; the server will be, but secure settings and"
+                    + " is "
+                    + FipsOptions.FIPS_MODE_AUTO
+                    + " but the server CLI is not running on the FIPS provider; the server will be, but secure settings and"
                     + " security auto-configuration were handled by the JDK's own providers (start with bin/elasticsearch)"
             );
         }
-        var jvmOptions = FipsOptions.withSystemProperties(
-            JvmOptionsParser.determineJvmOptions(args, processInfo, tempDir, new MachineDependentHeap()),
-            fipsProperties
-        );
+        jvmOptions.addAll(fipsProperties);
 
         String command = getJavaCommand(processInfo);
         List<String> jvmArgs = getJvmArgs(processInfo, fipsProperties.isEmpty() == false);

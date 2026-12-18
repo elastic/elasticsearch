@@ -77,6 +77,32 @@ public class XPackSettingsTests extends ESTestCase {
         );
     }
 
+    /** {@code auto} activates the provider shipped with the Linux distributions and reads as enabled, like {@code true}. */
+    public void testFipsModeAcceptsAuto() {
+        assertThat(XPackSettings.FIPS_MODE_ENABLED.get(Settings.EMPTY), is(false));
+        assertThat(
+            XPackSettings.FIPS_MODE_ENABLED.get(Settings.builder().put("xpack.security.fips_mode.enabled", "false").build()),
+            is(false)
+        );
+        assertThat(
+            XPackSettings.FIPS_MODE_ENABLED.get(Settings.builder().put("xpack.security.fips_mode.enabled", "true").build()),
+            is(true)
+        );
+        Settings auto = Settings.builder().put("xpack.security.fips_mode.enabled", XPackSettings.FIPS_MODE_AUTO).build();
+        assertThat(XPackSettings.FIPS_MODE_ENABLED.get(auto), is(true));
+        assertThat(XPackSettings.PASSWORD_HASHING_ALGORITHM.get(auto), equalTo("PBKDF2_STRETCH"));
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> XPackSettings.FIPS_MODE_ENABLED.get(Settings.builder().put("xpack.security.fips_mode.enabled", "yes").build())
+        );
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "Failed to parse value [yes] for setting [xpack.security.fips_mode.enabled], only [true], [false] or [auto] are allowed"
+            )
+        );
+    }
+
     public void testDefaultPasswordHashingAlgorithmInFips() {
         final Settings.Builder builder = Settings.builder();
         if (inFipsJvm()) {

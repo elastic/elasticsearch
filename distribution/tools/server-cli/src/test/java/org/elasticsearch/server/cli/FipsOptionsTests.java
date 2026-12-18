@@ -19,17 +19,18 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.not;
 
 public class FipsOptionsTests extends ESTestCase {
 
-    private static final Settings FIPS = Settings.builder().put(FipsOptions.FIPS_MODE_SETTING, true).build();
+    private static final Settings AUTO = Settings.builder().put(FipsOptions.FIPS_MODE_SETTING, FipsOptions.FIPS_MODE_AUTO).build();
+    private static final Settings MANUAL = Settings.builder().put(FipsOptions.FIPS_MODE_SETTING, true).build();
 
     private Path esHome;
 
@@ -54,10 +55,18 @@ public class FipsOptionsTests extends ESTestCase {
         assertThat(FipsOptions.systemProperties(Settings.builder().put(FipsOptions.FIPS_MODE_SETTING, false).build(), esHome), empty());
     }
 
-    public void testFipsModeWithShippedProvider() throws Exception {
+    /** {@code true} is the manual setup, with or without the operator's jar in lib: the shipped provider stays dormant either way. */
+    public void testManualFipsModeGetsNothing() throws Exception {
+        shipFipsPayload();
+        assertThat(FipsOptions.systemProperties(MANUAL, esHome), empty());
+        Files.write(esHome.resolve("lib").resolve("bc-fips-2.0.0.jar"), new byte[0]);
+        assertThat(FipsOptions.systemProperties(MANUAL, esHome), empty());
+    }
+
+    public void testAutoFipsModeWithShippedProvider() throws Exception {
         shipFipsPayload();
         Path fips = FipsOptions.fipsLib(esHome);
-        List<String> properties = FipsOptions.systemProperties(FIPS, esHome);
+        List<String> properties = FipsOptions.systemProperties(AUTO, esHome);
         assertThat(properties, hasSize(6));
         assertThat(properties, hasItem("-Djava.security.properties==" + fips.resolve(FipsOptions.JAVA_SECURITY_FILE)));
         assertThat(properties, hasItem("-Dorg.bouncycastle.fips.approved_only=true"));
@@ -67,54 +76,64 @@ public class FipsOptionsTests extends ESTestCase {
         assertThat(properties, hasItem("-Djavax.net.ssl.trustStorePassword=" + FipsOptions.CACERTS_PASSWORD));
     }
 
-    /** The manual setup copies the provider into lib; the shipped copy must then stay out of the way. */
-    public void testOperatorProviderInLibWins() throws Exception {
+    /** The manual setup copies the provider into lib; asking for the shipped copy as well is a conflict to report, not to resolve. */
+    public void testAutoWithOperatorProviderInLibIsAnError() throws Exception {
         shipFipsPayload();
-        Files.write(esHome.resolve("lib").resolve("bc-fips-2.0.0.jar"), new byte[0]);
-        assertTrue(FipsOptions.hasOperatorProvider(esHome));
-        assertThat(FipsOptions.systemProperties(FIPS, esHome), empty());
+        Path operatorJar = esHome.resolve("lib").resolve("bc-fips-2.0.0.jar");
+        Files.write(operatorJar, new byte[0]);
+        assertThat(FipsOptions.operatorProvider(esHome), equalTo(Optional.of(operatorJar)));
+        UserException e = expectThrows(UserException.class, () -> FipsOptions.systemProperties(AUTO, esHome));
+        assertThat(e.exitCode, equalTo(ExitCodes.CONFIG));
+        assertThat(e.getMessage(), containsString(FipsOptions.FIPS_MODE_SETTING + " is auto but " + operatorJar));
+        assertThat(e.getMessage(), containsString("set the setting to true"));
     }
 
     public void testOtherJarsInLibAreNotTheProvider() throws Exception {
         shipFipsPayload();
         Files.write(esHome.resolve("lib").resolve("bcpkix-jdk18on-1.78.jar"), new byte[0]);
         Files.write(esHome.resolve("lib").resolve("bc-fips-notes.txt"), new byte[0]);
-        assertFalse(FipsOptions.hasOperatorProvider(esHome));
-        assertThat(FipsOptions.systemProperties(FIPS, esHome), hasSize(6));
+        assertThat(FipsOptions.operatorProvider(esHome), equalTo(Optional.empty()));
+        assertThat(FipsOptions.systemProperties(AUTO, esHome), hasSize(6));
     }
 
     /** Distributions without the payload, and a lib/fips that lost its configuration, fail closed rather than start without FIPS. */
-    public void testFipsModeWithoutShippedProvider() throws Exception {
-        UserException e = expectThrows(UserException.class, () -> FipsOptions.systemProperties(FIPS, esHome));
+    public void testAutoFipsModeWithoutShippedProvider() throws Exception {
+        UserException e = expectThrows(UserException.class, () -> FipsOptions.systemProperties(AUTO, esHome));
         assertThat(e.exitCode, equalTo(ExitCodes.CONFIG));
-        assertThat(e.getMessage(), containsString(FipsOptions.FIPS_MODE_SETTING + " is true but"));
+        assertThat(e.getMessage(), containsString(FipsOptions.FIPS_MODE_SETTING + " is auto but"));
         assertThat(e.getMessage(), containsString("available in the Linux distributions"));
 
         Files.createDirectories(FipsOptions.fipsLib(esHome));
-        expectThrows(UserException.class, () -> FipsOptions.systemProperties(FIPS, esHome));
+        expectThrows(UserException.class, () -> FipsOptions.systemProperties(AUTO, esHome));
     }
 
-    public void testOperatorSetPropertiesAreKept() throws Exception {
+    /** Unrelated operator options are none of this class's business. */
+    public void testUnrelatedOperatorOptionsAreIgnored() throws Exception {
         shipFipsPayload();
-        List<String> fipsProperties = FipsOptions.systemProperties(FIPS, esHome);
-        List<String> jvmOptions = List.of(
-            "-Xmx1g",
-            "-Djava.security.properties==/etc/elasticsearch/my_java.security",
-            "-Djavax.net.ssl.trustStore=/etc/elasticsearch/my_truststore.bcfks"
-        );
-
-        List<String> result = FipsOptions.withSystemProperties(jvmOptions, fipsProperties);
-
-        assertThat(result.subList(0, jvmOptions.size()), equalTo(jvmOptions));
-        assertThat(result, hasSize(jvmOptions.size() + 4));
-        assertThat(result, not(hasItem(containsString(FipsOptions.JAVA_SECURITY_FILE))));
-        assertThat(result, not(hasItem(containsString(FipsOptions.CACERTS_FILE))));
-        assertThat(result, hasItem("-Dorg.bouncycastle.fips.approved_only=true"));
-        assertThat(result, hasItem("-Djavax.net.ssl.trustStorePassword=" + FipsOptions.CACERTS_PASSWORD));
+        List<String> operator = List.of("-Xmx1g", "-Djava.security.debug=provider", "-Dsome.trustStore=x");
+        assertThat(FipsOptions.systemProperties(AUTO, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options"), hasSize(6));
     }
 
-    public void testWithNoFipsPropertiesIsUnchanged() {
-        List<String> jvmOptions = List.of("-Xmx1g", "-Djava.security.properties=/x");
-        assertThat(FipsOptions.withSystemProperties(jvmOptions, List.of()), equalTo(jvmOptions));
+    /** The JVM keeps the last -D, so a leftover from a manual setup would win silently; auto refuses it instead. */
+    public void testOperatorOwnedOptionIsRefused() throws Exception {
+        shipFipsPayload();
+        for (String owned : FipsOptions.OWNED_OPTIONS) {
+            String option = owned + (owned.endsWith("properties=") ? "=/etc/elasticsearch/my_java.security" : "x");
+            List<String> operator = List.of("-Xmx1g", option);
+            UserException e = expectThrows(
+                UserException.class,
+                () -> FipsOptions.systemProperties(AUTO, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options.d")
+            );
+            assertThat(e.exitCode, equalTo(ExitCodes.CONFIG));
+            assertThat(e.getMessage(), containsString("is auto but jvm.options.d sets " + option + ", which"));
+            assertThat(e.getMessage(), containsString("set the setting to true"));
+        }
+    }
+
+    public void testOperatorOptionsDoNotMatterWhenNotAuto() throws Exception {
+        shipFipsPayload();
+        List<String> operator = List.of("-Dorg.bouncycastle.fips.approved_only=false");
+        assertThat(FipsOptions.systemProperties(MANUAL, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options"), empty());
+        assertThat(FipsOptions.systemProperties(Settings.EMPTY, esHome, FipsOptions.fipsLib(esHome), operator, "jvm.options"), empty());
     }
 }

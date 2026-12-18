@@ -17,9 +17,13 @@ import org.elasticsearch.common.cli.EnvironmentAwareCommand;
 import org.elasticsearch.env.Environment;
 
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.List;
+import java.util.function.Predicate;
 
 /**
- * Prints the JVM options that run a command line tool in FIPS 140 mode, one per line, or nothing when the node is not in FIPS mode.
+ * Prints the JVM options that run a command line tool on the FIPS provider shipped in {@code lib/fips}, one per line, or nothing
+ * when the node setting does not say {@code auto}.
  *
  * <p> The command line tools cannot read {@code elasticsearch.yml} before their JVM starts, and the shell scripts should not parse
  * it. So {@code bin/elasticsearch-cli} does a cheap scan of the file, the tool's {@code -E} arguments and the environment for the
@@ -39,7 +43,17 @@ class FipsOptionsCommand extends EnvironmentAwareCommand {
     @Override
     public void execute(Terminal terminal, OptionSet options, Environment env, ProcessInfo processInfo) throws Exception {
         Path relativeLib = FipsOptions.fipsLib(Path.of(""));
-        for (String property : FipsOptions.systemProperties(env.settings(), processInfo.workingDir(), relativeLib)) {
+        // the caller's own options follow the printed ones on the tool's command line, so a contradicting one is refused here
+        String cliJavaOpts = processInfo.envVars().getOrDefault("CLI_JAVA_OPTS", "");
+        List<String> operatorOptions = Arrays.stream(cliJavaOpts.split("\\s+")).filter(Predicate.not(String::isBlank)).toList();
+        var properties = FipsOptions.systemProperties(
+            env.settings(),
+            processInfo.workingDir(),
+            relativeLib,
+            operatorOptions,
+            "CLI_JAVA_OPTS"
+        );
+        for (String property : properties) {
             terminal.println(property);
         }
     }

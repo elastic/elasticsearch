@@ -21,6 +21,7 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -86,6 +87,17 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(CsvDataSourcePlugin.class);
+    }
+
+    @Override
+    protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
+        return Settings.builder()
+            .put(super.nodeSettings(nodeOrdinal, otherSettings))
+            .put(
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(),
+                HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getDefault(Settings.EMPTY)
+            )
+            .build();
     }
 
     @Override
@@ -1011,7 +1023,6 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
     }
 
     private static void settleCancelled(ActionFuture<?> future, CountDownLatch... latches) {
-        future.cancel(true);
         for (CountDownLatch latch : latches) {
             if (latch != null) {
                 latch.countDown();
@@ -1021,6 +1032,8 @@ public class ExternalPagedReducerMultiNodeIT extends AbstractExternalDataSourceI
             future.actionGet(10, TimeUnit.SECONDS);
         } catch (Exception ignored) {
             // Ensure query task and breaker settle before test finishes.
+        } finally {
+            future.cancel(true);
         }
     }
 

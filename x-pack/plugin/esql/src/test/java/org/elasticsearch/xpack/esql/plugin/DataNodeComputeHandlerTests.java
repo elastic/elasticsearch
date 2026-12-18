@@ -70,6 +70,7 @@ import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
+import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
@@ -113,6 +114,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -1269,6 +1271,85 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         }
     }
 
+    /**
+     * When {@link ExchangeService#newRemoteSink} throws after {@link QueryScheduler} registers the
+     * remote sink part in {@code ExternalSplitWalk.onOpened}, both the registered query part and the
+     * retained first-page reservation must be cleaned up before failing the walk.
+     */
+    public void testStartExternalComputeClosesSinkPartWhenNewRemoteSinkThrows() throws Exception {
+        TestThreadPool threadPool = new TestThreadPool(getTestName());
+        MockTransportService coordinator = startExternalTransport("coord", threadPool);
+        MockTransportService worker = startExternalTransport("worker", threadPool);
+        AbstractSimpleTransportTestCase.connectToNode(coordinator, worker.getLocalNode());
+        ClusterService clusterService = createExternalClusterService(threadPool, coordinator.getLocalNode(), worker.getLocalNode());
+        try {
+            BlockFactory blockFactory = BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE)
+                .breaker(new NoopCircuitBreaker(CircuitBreaker.REQUEST))
+                .build();
+            ExchangeService coordinatorExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            ExchangeService workerExchange = new ExchangeService(Settings.EMPTY, threadPool, ThreadPool.Names.SEARCH, blockFactory);
+            workerExchange.registerTransportHandler(worker);
+            CountDownLatch finishUnusedSinkSeen = new CountDownLatch(1);
+            worker.addRequestHandlingBehavior(ExchangeService.EXCHANGE_ACTION_NAME, (handler, request, channel, task) -> {
+                finishUnusedSinkSeen.countDown();
+                handler.messageReceived(request, channel, task);
+            });
+            QueryScheduler scheduler = new QueryScheduler(System::nanoTime);
+            ComputeService computeService = createExternalComputeService(
+                coordinator,
+                clusterService,
+                coordinatorExchange,
+                threadPool,
+                threadPool.executor(ThreadPool.Names.SEARCH),
+                blockFactory,
+                scheduler,
+                true
+            );
+
+            CancellableTask parentTask = registerParentTask(coordinator);
+            ExchangeSourceHandler exchangeSource = new ExchangeSourceHandler(4, threadPool.executor(ThreadPool.Names.SEARCH));
+            var localExchangeSource = exchangeSource.createExchangeSource();
+            parentTask.addListener(localExchangeSource::finish);
+            AtomicInteger reservationCloses = new AtomicInteger();
+            AtomicReference<Exception> computeFailure = new AtomicReference<>();
+            CountDownLatch computeDone = new CountDownLatch(1);
+            try {
+                try (var computeListener = new ComputeListener(() -> {}, ActionListener.wrap(ignored -> computeDone.countDown(), e -> {
+                    computeFailure.set(e);
+                    computeDone.countDown();
+                }), ignored -> {})) {
+                    computeService.dataNodeComputeHandler()
+                        .startExternalComputeOnDataNodes(
+                            "sess-sink-part-err",
+                            parentTask,
+                            EsqlFlags.DEFAULTS,
+                            EsqlTestUtils.TEST_CFG,
+                            externalSinkPlan(),
+                            new ExternalDistributionPlan(Map.of(worker.getLocalNode().getId(), List.of(testExternalSplit())), true),
+                            TransportVersion.current(),
+                            exchangeSource,
+                            () -> {},
+                            computeListener,
+                            new DynamicSplitSourceRef("sess-sink-part-err", coordinator.getLocalNode().getId(), 1),
+                            reservationCloses::incrementAndGet
+                        );
+                }
+                assertTrue("dispatch compute listener must settle after newRemoteSink throws", computeDone.await(10, TimeUnit.SECONDS));
+                assertThat(computeFailure.get(), notNullValue());
+                assertThat(computeFailure.get().getMessage(), containsString("simulated newRemoteSink failure"));
+                assertEquals("registered sink query part must be closed on error", 0, scheduler.queries());
+                assertTrue("unused remote sink must be finished on error", finishUnusedSinkSeen.await(10, TimeUnit.SECONDS));
+                assertEquals("retained first-page reservation must be released on error", 1, reservationCloses.get());
+            } finally {
+                localExchangeSource.finish();
+                coordinator.getTaskManager().unregister(parentTask);
+            }
+        } finally {
+            IOUtils.close(clusterService, coordinator, worker);
+            terminate(threadPool);
+        }
+    }
+
     private static MockTransportService startExternalTransport(String name, ThreadPool threadPool) {
         Settings settings = Settings.builder().put("node.name", name).build();
         List<NamedWriteableRegistry.Entry> writeables = new ArrayList<>();
@@ -1307,6 +1388,28 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         ExecutorService searchExecutor,
         BlockFactory blockFactory
     ) {
+        return createExternalComputeService(
+            transportService,
+            clusterService,
+            exchangeService,
+            threadPool,
+            searchExecutor,
+            blockFactory,
+            new QueryScheduler(System::nanoTime),
+            false
+        );
+    }
+
+    private static ComputeService createExternalComputeService(
+        MockTransportService transportService,
+        ClusterService clusterService,
+        ExchangeService exchangeService,
+        ThreadPool threadPool,
+        ExecutorService searchExecutor,
+        BlockFactory blockFactory,
+        QueryScheduler queryScheduler,
+        boolean failNewRemoteSink
+    ) {
         // ThreadPool is mocked only to return the test's custom SEARCH executor so async Errors can be observed cleanly;
         // SearchService is mocked only to supply a real QueryScheduler for DataNodeComputeHandler.remoteSinkPart.
         ThreadPool wrappedPool = mock(ThreadPool.class);
@@ -1317,7 +1420,7 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         when(wrappedPool.getThreadContext()).thenReturn(threadPool.getThreadContext());
 
         SearchService searchService = mock(SearchService.class);
-        when(searchService.queryScheduler()).thenReturn(new QueryScheduler(System::nanoTime));
+        when(searchService.queryScheduler()).thenReturn(queryScheduler);
 
         TransportActionServices actionServices = new TransportActionServices(
             null,
@@ -1352,7 +1455,15 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
             null,
             null,
             new ReplicaSelectionStats(new ResponseCollectorService(clusterService), EsExecutors.DIRECT_EXECUTOR_SERVICE)
-        );
+        ) {
+            @Override
+            RemoteSink newRemoteSink(Task task, String exchangeId, Transport.Connection connection, QueryScheduler.QueryPart part) {
+                if (failNewRemoteSink) {
+                    throw new RuntimeException("simulated newRemoteSink failure");
+                }
+                return super.newRemoteSink(task, exchangeId, connection, part);
+            }
+        };
     }
 
     private static ExchangeSinkExec externalSinkPlan() {

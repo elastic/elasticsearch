@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.util.concurrent.UncategorizedExecutionException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
@@ -25,6 +26,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.datasources.DynamicSplitSourceRef;
 import org.elasticsearch.xpack.esql.datasources.ExternalSliceQueue;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -36,6 +38,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
+import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -461,6 +465,55 @@ public class ExternalSplitBrokerTests extends ESTestCase {
                 assertThat(decoded.warnings(), contains("warn-1"));
             }
         }
+    }
+
+    public void testSetupSplitBrokerTracksDispatchedFirstPageAgainstResidencyAndReleases() {
+        AtomicInteger page1Releases = new AtomicInteger();
+        ListingContinuation continuation = continuation("tok-2", page1Releases::incrementAndGet);
+        ExternalSourceExec source = new ExternalSourceExec(Source.EMPTY, "s3://bucket/*.csv", "csv", List.of(), Map.of(), Map.of(), null)
+            .withListingContinuation(continuation);
+        ExchangeSinkExec plan = new ExchangeSinkExec(Source.EMPTY, List.of(), false, source);
+        ExternalDistributionPlan distributionPlan = new ExternalDistributionPlan(
+            Map.of("n1", List.of(split("p1-a.csv")), "n2", List.of(split("p1-b.csv"))),
+            true
+        );
+        ExternalSplitBrokerRegistry registry = new ExternalSplitBrokerRegistry();
+        AtomicReference<ExternalSplitBroker> brokerRef = new AtomicReference<>();
+
+        ComputeService.SplitBrokerSetup setup = ComputeService.setupSplitBroker(
+            "sess-setup",
+            "coord-0",
+            plan,
+            distributionPlan,
+            1,
+            2,
+            () -> false,
+            null,
+            registry,
+            brokerRef
+        );
+        ExternalSplitBroker broker = brokerRef.get();
+        assertNotNull(broker);
+        assertNotNull(setup.firstPageReservation());
+        assertEquals("dispatch-held page 1 files must count in coordinator residentFiles", 2, broker.queue().residentFiles());
+        assertEquals(0, page1Releases.get());
+
+        // Initial handoff releases the dispatch-held page-1 slot, residentFiles, and reservation once.
+        Releasables.closeExpectNoException(setup.firstPageReservation());
+        assertEquals(0, broker.queue().residentFiles());
+        assertEquals(1, page1Releases.get());
+
+        // Broker/queue cleanup remains idempotent after handoff.
+        ComputeService.cleanupExternalDistribution(
+            "sess-setup",
+            () -> {},
+            new AtomicReference<>(),
+            registry,
+            broker,
+            new AtomicReference<>(setup.firstPageReservation())
+        );
+        assertEquals(1, page1Releases.get());
+        assertFalse(registry.remove("sess-setup", broker));
     }
 
     private static TransportChannel responseChannel(PlainActionFuture<NextExternalSplitsResponse> future) {

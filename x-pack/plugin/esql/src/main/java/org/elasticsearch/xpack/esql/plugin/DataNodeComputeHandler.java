@@ -1761,14 +1761,31 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                         sent = requestSent;
                     }
                 } catch (Exception e) {
+                    QueryScheduler.QueryPart sinkPartToClose = sinkPartToCloseOnError;
+                    RemoteSink remoteSinkToClose = remoteSinkToCloseOnError;
                     sinkPartToCloseOnError = null;
                     remoteSinkToCloseOnError = null;
-                    // Nothing else finishes the sink just opened, so the cleanup goes before the walk is failed.
-                    exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
                     try {
-                        fail(e);
+                        // Nothing else finishes the sink just opened, so the cleanup goes before the walk is failed.
+                        if (remoteSinkToClose != null) {
+                            remoteSinkToClose.close(ActionListener.noop());
+                        } else {
+                            exchangeService.finishUnusedRemoteSink(transportService, worker.connection(), childSessionId);
+                        }
                     } finally {
-                        sink.onResponse(null);
+                        try {
+                            Releasables.closeWhileHandlingException(sinkPartToClose);
+                        } finally {
+                            try {
+                                Releasables.closeWhileHandlingException(initialSplitsHold);
+                            } finally {
+                                try {
+                                    fail(e);
+                                } finally {
+                                    sink.onResponse(null);
+                                }
+                            }
+                        }
                     }
                     return;
                 }

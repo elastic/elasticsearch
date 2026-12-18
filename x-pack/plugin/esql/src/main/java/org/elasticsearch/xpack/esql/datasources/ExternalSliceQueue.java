@@ -918,6 +918,52 @@ public final class ExternalSliceQueue {
         }
     }
 
+    /**
+     * Tracks an already-distributed initial page (such as page 1 held by multi-node coordinator
+     * dispatch until worker handoff) against strict residency and {@link #residentFiles()}.
+     * Closing the returned handle releases the active page slot, its {@link #residentFiles()}
+     * contribution, and {@code reservation}. Returns {@code null} when {@code dispatchedSplits}
+     * is empty (closing {@code reservation} immediately).
+     */
+    @Nullable
+    public Releasable holdDispatchedPage(List<ExternalSplit> dispatchedSplits, @Nullable Releasable reservation) {
+        if (dispatchedSplits == null) {
+            throw new IllegalArgumentException("dispatchedSplits must not be null");
+        }
+        Releasable releaseOnce = reservation == null ? null : Releasables.releaseOnce(reservation);
+        if (lock == null || dispatchedSplits.isEmpty()) {
+            Releasables.close(releaseOnce);
+            return null;
+        }
+        int files = fileCount(dispatchedSplits);
+        final PageLease lease;
+        boolean closeImmediately = false;
+        synchronized (lock) {
+            if (closed) {
+                lease = null;
+                closeImmediately = true;
+            } else {
+                lease = new PageLease(1, files, releaseOnce);
+                pageLeases.add(lease);
+                residentFiles += files;
+            }
+        }
+        if (closeImmediately) {
+            Releasables.close(releaseOnce);
+            return () -> {};
+        }
+        return Releasables.releaseOnce(() -> {
+            Releasable refund;
+            synchronized (lock) {
+                refund = lease.takeRelease(this);
+                if (pageLeases != null) {
+                    pageLeases.remove(lease);
+                }
+            }
+            Releasables.close(refund);
+        });
+    }
+
     /** Test accessor: number of planned pages with unclaimed splits still in the queue. */
     int activePageCount() {
         if (lock == null) {

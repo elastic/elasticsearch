@@ -2730,9 +2730,15 @@ public class ComputeService {
             throw new IllegalStateException("split broker cannot accept continuation with speculative look-ahead");
         }
         ListingContinuation continuation = listingSource.continuation();
-        Releasable firstPageReservation = continuation.planningReservation();
-        ListingContinuation queueContinuation = firstPageReservation == null ? continuation : continuation.withoutPlanningReservation();
+        Releasable rawFirstPageReservation = continuation.planningReservation();
+        Releasable firstPageReservation = rawFirstPageReservation == null ? null : Releasables.releaseOnce(rawFirstPageReservation);
+        ListingContinuation queueContinuation = rawFirstPageReservation == null ? continuation : continuation.withoutPlanningReservation();
+        List<ExternalSplit> initialSplits = new ArrayList<>();
+        for (List<ExternalSplit> assigned : distributionPlan.nodeAssignments().values()) {
+            initialSplits.addAll(assigned);
+        }
         ExternalSliceQueue coordinatorQueue = null;
+        Releasable dispatchedFirstPage = null;
         try {
             coordinatorQueue = new ExternalSliceQueue(List.of(), queueContinuation, coalesceFloor, coalesceFloor);
             coordinatorQueue.setCancelled(isCancelled);
@@ -2740,6 +2746,8 @@ public class ComputeService {
             if (operatorFactoryRegistry != null) {
                 operatorFactoryRegistry.wirePagedRefill(listingSource.sourceType(), coordinatorQueue);
             }
+            dispatchedFirstPage = coordinatorQueue.holdDispatchedPage(initialSplits, firstPageReservation);
+            firstPageReservation = null;
             ExternalSplitBroker broker = new ExternalSplitBroker(coordinatorQueue, distributionPlan.nodeAssignments().size(), isCancelled);
             splitBrokerRef.set(broker);
             registry.register(sessionId, broker);
@@ -2756,11 +2764,11 @@ public class ComputeService {
                     }
                 }
             } finally {
-                Releasables.closeWhileHandlingException(firstPageReservation);
+                Releasables.closeWhileHandlingException(dispatchedFirstPage, firstPageReservation);
             }
             throw t;
         }
-        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), firstPageReservation);
+        return new SplitBrokerSetup(new DynamicSplitSourceRef(sessionId, coordinatorNodeId, batchSize), dispatchedFirstPage);
     }
 
     static void cleanupExternalDistribution(

@@ -507,11 +507,13 @@ public class PerFieldFormatSupplier {
          * Whether a string column keeps the bounds of its chunks, which serve range and prefix queries: a keyword field
          * without an index that is part of the index sort but is not its primary field, on an index that supports them. Its
          * values are in order only within a run of the fields that sort before it, which is the locality the bounds use. The
-         * primary field is in order and has separators instead. A field outside the sort has no such locality.
+         * primary field is in order and has separators instead. A field outside the sort has no such locality. They are behind
+         * the feature flag of the Bloom filters, so that the two skip regions of a plain column reach a release together.
          */
         private boolean writesChunkRanges(final String field) {
             final IndexSettings indexSettings = mapperService.getIndexSettings();
-            return indexSettings.getMode().isStrictColumnar()
+            return COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+                && indexSettings.getMode().isStrictColumnar()
                 && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_PLAIN_CHUNK_RANGE_SKIP)
                 && mapperService.mappingLookup().getMapper(field) instanceof KeywordFieldMapper keyword
                 && keyword.fieldType().indexType().hasDenseIndex() == false

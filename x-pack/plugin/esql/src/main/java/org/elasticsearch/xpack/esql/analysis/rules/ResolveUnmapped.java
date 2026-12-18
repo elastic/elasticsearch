@@ -32,7 +32,6 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
-import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchIdentity;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
@@ -632,17 +631,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * written in a view body fails resolution exactly as it would without the setting, which does not reach through the view boundary.
      */
     private static LinkedHashMap<String, List<UnresolvedAttribute>> collectUnresolved(LogicalPlan plan) {
-        Set<UnresolvedAttribute> exportedGroupingAliases = exportedGroupingAliases(plan);
-
         LinkedHashMap<String, List<UnresolvedAttribute>> unresolved = new LinkedHashMap<>();
         Consumer<UnresolvedAttribute> sink = ua -> {
-            if (leaveUnresolved(ua) == false
-                // The aggs will "export" the aliases as UnresolvedAttributes part of their .aggregates(); we don't need to consider those
-                // as they'll be resolved as refs once the aliased expression is resolved. Only those exports are skipped, and not every
-                // reference with the name of a grouping alias: a reference inside the definition of a grouping alias, as in
-                // `BY tag = TO_UPPER(tag)`, or a bare grouping, as in `BY tag = TO_UPPER(x), tag`, names an input field, which may be
-                // unmapped, and so does a reference outside the aggregation that has the name of an alias that another one exports.
-                && exportedGroupingAliases.contains(ua) == false) {
+            if (leaveUnresolved(ua) == false) {
                 unresolved.computeIfAbsent(ua.name(), k -> new ArrayList<>()).add(ua);
             }
         };
@@ -658,8 +649,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     /**
      * Per-node walk: which unresolved attributes from this node's local context (its own expressions or join config)
-     * cannot be resolved against its immediate children's outputs, and so are candidates for {@code _source} loading?
-     * UAs whose names match a child's output are skipped — ResolveRefs will wire them up on the next iteration.
+     * does their scope not answer, see {@link Scope}, and so are candidates for {@code _source} loading?
+     * UAs that their scope answers are skipped — ResolveRefs will wire them up on the next iteration.
      */
     private static void collectLoadCandidates(LogicalPlan node, Consumer<UnresolvedAttribute> sink) {
         if (node instanceof LookupJoin lj) {
@@ -716,7 +707,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
                     continue;
                 }
                 expr.forEachUp(UnresolvedAttribute.class, ua -> {
-                    if (childOutputNames.contains(ua.name()) == false
+                    // A name that its scope answers is one that ResolveRefs resolves, or will: a column of the input, or a name that
+                    // the command defines before it, such as a field of an EVAL or the grouping that an aggregate refers to. A name
+                    // in the definition of a grouping, as in `BY tag = TO_UPPER(tag)`, is in the scope of the input.
+                    if (Scope.of(node, ua).stream().noneMatch(scope -> scope.answers(ua, false))
                         && (boundToNestedScope.contains(ua) && childOutputNames.contains(NestedScopeField.PREFIX + ua.name())) == false) {
                         sink.accept(ua);
                     }
@@ -755,42 +749,5 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return attribute instanceof UnresolvedPattern || attribute instanceof UnresolvedTimestamp
         // Exclude metadata fields so they fail with a proper verification error instead of being silently nullified/loaded.
             || MetadataAttribute.isSupported(attribute.name());
-    }
-
-    /**
-     * @return the {@link UnresolvedAttribute}s, by identity, in the aggregates of an Aggregate found in the plan outside view bodies that
-     * name one of its own aliased groupings. {@code STATS ... BY alias = expression} adds a reference to {@code alias} to the
-     * aggregates, which is the output of the grouping and not an input field, and an aggregate may use it too, as in
-     * {@code STATS s = SUM(x) + alias BY alias = expression}. A grouping that is also one of the aggregates is left out, as its references
-     * are input references: that is a bare grouping, which is the same reference in both, and the groupings of an INLINE STATS, which
-     * are in the aggregates themselves. So are the references of other nodes, even when they have the name of an alias that an Aggregate
-     * exports: they are looked for in the output of their own children.
-     */
-    private static Set<UnresolvedAttribute> exportedGroupingAliases(LogicalPlan plan) {
-        Set<UnresolvedAttribute> exported = Collections.newSetFromMap(new IdentityHashMap<>());
-        ViewUtils.forEachOutsideViews(plan, p -> {
-            if (p instanceof Aggregate agg) {
-                Set<String> aliasNames = new HashSet<>();
-                Set<Expression> groupings = Collections.newSetFromMap(new IdentityHashMap<>());
-                for (var grouping : agg.groupings()) {
-                    groupings.add(grouping);
-                    if (grouping instanceof Alias alias) {
-                        aliasNames.add(alias.name());
-                    }
-                }
-                if (aliasNames.isEmpty() == false) {
-                    for (NamedExpression aggregate : agg.aggregates()) {
-                        if (groupings.contains(aggregate) == false) {
-                            aggregate.forEachDown(UnresolvedAttribute.class, ua -> {
-                                if (aliasNames.contains(ua.name())) {
-                                    exported.add(ua);
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        });
-        return exported;
     }
 }

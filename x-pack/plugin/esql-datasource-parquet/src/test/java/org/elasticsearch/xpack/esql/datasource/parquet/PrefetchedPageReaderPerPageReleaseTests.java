@@ -94,6 +94,37 @@ public class PrefetchedPageReaderPerPageReleaseTests extends ESTestCase {
         assertEquals(0L, breaker.getUsed());
     }
 
+    /** A kept page is released once: by itself when its turn comes, or with the rest when the reader is closed first. */
+    public void testKeptPagesAreReleasedOnceAroundClose() throws IOException {
+        PagesFixture fixture = buildGzipV1Pages();
+        LimitedBreaker breaker = new LimitedBreaker("test", ByteSizeValue.ofMb(16));
+        PrefetchedPageReader reader = new PrefetchedPageReader(
+            fixture.codecFactory.getDecompressor(fixture.codec),
+            breaker,
+            fixture.pages,
+            null,
+            (long) PAGE_PAYLOAD_BYTES * PAGES
+        );
+        try {
+            try {
+                assertNotNull(reader.readPage());
+                assertNotNull(reader.readPageKeepingEarlier());
+                assertNotNull(reader.readPageKeepingEarlier());
+                assertEquals(3L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+                reader.releaseEarliest();
+                assertEquals(2L * PAGE_PAYLOAD_BYTES, breaker.getUsed());
+            } finally {
+                reader.close();
+            }
+            // The close released the page still kept, so its own release has nothing left to give back.
+            reader.releaseEarliest();
+            reader.releaseEarliest();
+            assertEquals(0L, breaker.getUsed());
+        } finally {
+            fixture.codecFactory.release();
+        }
+    }
+
     public void testHeapDecompressionNeverAllocatesDirect() throws IOException {
         assertHeapNotDirect(buildZstdV2Pages());
         assertHeapNotDirect(buildGzipV1Pages());

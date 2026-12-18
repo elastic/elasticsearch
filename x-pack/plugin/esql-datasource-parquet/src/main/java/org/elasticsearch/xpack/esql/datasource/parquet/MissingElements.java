@@ -12,52 +12,117 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 
 import java.nio.ByteBuffer;
+import java.util.stream.IntStream;
 
 /**
- * Which entries of a list have no element: those of a null list, an empty list and a null element. Every leaf of the element
- * says the same, so a {@link ChildPageReader} fills this from the definition levels of only one, page by page.
+ * What one leaf below a list says, entry by entry, of the fields the leaves of the list share: the list and its element.
+ * For each definition level up to the one from which an entry is an element, it keeps which entries are below it. So an
+ * entry of a null list, of an empty list and of a null element are told apart, and two leaves can be compared: every leaf
+ * says the same in a file that is not damaged. A {@link ChildPageReader} fills this from the leaf's definition levels, in
+ * one pass over each page, and owns it.
+ * <p>
+ * A leaf in a struct of the element that another leaf read is in too keeps the same for the levels of those structs, so that
+ * the two can be compared there as well. A leaf that shares no such struct keeps nothing more.
  */
-final class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
+final class MissingElements implements Releasable {
 
-    private final int elementDefLevel;
-    private final ChildPageReader.Levels noElement;
-    private final EntryBits missing;
+    private final ChildPageReader.Levels levels;
+    /** For the definition level {@code i + 1}, the entries below it. */
+    private final EntryBits[] below;
+    private final int listLevel;
+    /** For the definition level {@code below.length + i + 1}, of a struct in the element, the entries below it. */
+    private final EntryBits[] belowStructs;
 
-    private MissingElements(int elementDefLevel, CircuitBreaker breaker) {
-        this.elementDefLevel = elementDefLevel;
-        this.noElement = new ChildPageReader.Levels("definition", breaker);
-        this.missing = new EntryBits(breaker);
+    private MissingElements(int elementDefLevel, int listLevel, int structDefLevel, CircuitBreaker breaker) {
+        assert structDefLevel >= elementDefLevel : structDefLevel + " is above the element at " + elementDefLevel;
+        this.levels = new ChildPageReader.Levels("definition", IntStream.rangeClosed(1, structDefLevel).toArray(), breaker);
+        this.below = new EntryBits[elementDefLevel];
+        for (int i = 0; i < below.length; i++) {
+            below[i] = new EntryBits(breaker);
+        }
+        this.listLevel = listLevel;
+        this.belowStructs = new EntryBits[structDefLevel - elementDefLevel];
+        for (int i = 0; i < belowStructs.length; i++) {
+            belowStructs[i] = new EntryBits(breaker);
+        }
     }
 
     static MissingElements of(ExpansionPlan plan, CircuitBreaker breaker) {
-        return new MissingElements(plan.elementDefLevel(), breaker);
+        return of(plan, plan.elementDefLevel(), breaker);
     }
 
-    @Override
-    public void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
-        noElement.init(definitionLevels, maxDefLevel, elementDefLevel, lengthPrefixed);
+    /**
+     * @param structDefLevel the definition level of the innermost struct of the element that the leaf shares with another
+     *                       leaf read, or the element's when it shares none
+     */
+    static MissingElements of(ExpansionPlan plan, int structDefLevel, CircuitBreaker breaker) {
+        // A null element is one level below an element; without null elements an entry without one has no list.
+        int listLevel = plan.elementOptional() ? plan.elementDefLevel() - 1 : plan.elementDefLevel();
+        return new MissingElements(plan.elementDefLevel(), listLevel, structDefLevel, breaker);
     }
 
-    @Override
-    public void readChunk(int levels) {
-        noElement.read(levels);
+    void startPage(ByteBuffer definitionLevels, int maxDefLevel, boolean lengthPrefixed) {
+        levels.init(definitionLevels, maxDefLevel, lengthPrefixed);
     }
 
-    @Override
-    public void append(int word, long entries) {
-        missing.appendSelected(noElement.word(word), entries);
+    void readChunk(int count) {
+        levels.read(count);
     }
 
+    /** Takes the {@code word}th 64 levels of the chunk, of which {@code entries} are entries of the list. */
+    void append(int word, long entries) {
+        for (int i = 0; i < below.length; i++) {
+            below[i].appendSelected(levels.word(i, word), entries);
+        }
+        for (int i = 0; i < belowStructs.length; i++) {
+            belowStructs[i].appendSelected(levels.word(below.length + i, word), entries);
+        }
+    }
+
+    /** Which entries are of a null or empty list. */
+    EntryBits withoutList() {
+        return below[listLevel - 1];
+    }
+
+    /** Whether {@code entry} has no element. */
     boolean isMissing(int entry) {
-        return missing.get(entry);
+        return below[below.length - 1].get(entry);
+    }
+
+    /** The first of {@code count} entries that {@code other} does not say the same of, at any level, or {@code count}. */
+    int firstDifference(MissingElements other, int count) {
+        int first = count;
+        for (int i = 0; i < below.length; i++) {
+            first = Math.min(first, below[i].firstDifference(other.below[i], count));
+        }
+        return first;
+    }
+
+    /**
+     * The first of {@code count} entries that {@code other} does not say the same of at a struct both leaves are in, or
+     * {@code count}.
+     *
+     * @param structDefLevel the definition level of the innermost struct both are in
+     */
+    int firstDifferenceInStructs(MissingElements other, int structDefLevel, int count) {
+        int first = count;
+        for (int i = 0; i < structDefLevel - below.length; i++) {
+            first = Math.min(first, belowStructs[i].firstDifference(other.belowStructs[i], count));
+        }
+        return first;
     }
 
     void drop(int count) {
-        missing.drop(count);
+        for (EntryBits bits : below) {
+            bits.drop(count);
+        }
+        for (EntryBits bits : belowStructs) {
+            bits.drop(count);
+        }
     }
 
     @Override
     public void close() {
-        Releasables.close(missing, noElement);
+        Releasables.close(Releasables.wrap(below), Releasables.wrap(belowStructs), levels);
     }
 }

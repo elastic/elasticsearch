@@ -948,7 +948,7 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         );
     }
 
-    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromTemplateWithWarning() {
+    public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromTemplateSilently() {
         String key = MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.getKey();
         Settings aggregated = aggregateIgnoreDynamicBeyondLimit(
             Settings.builder().put(key, true).put(IndexSettings.MODE.getKey(), randomFrom("columnar", "logsdb_columnar")).build(),
@@ -956,10 +956,6 @@ public class MetadataCreateIndexServiceTests extends ESTestCase {
         );
         assertFalse(aggregated.hasValue(key));
         assertFalse(MapperService.INDEX_MAPPING_IGNORE_DYNAMIC_BEYOND_LIMIT_SETTING.get(aggregated));
-        assertWarnings(
-            "[index.mapping.total_fields.ignore_dynamic_beyond_limit: true] is ignored in columnar index modes, because fields beyond "
-                + "the limit can't be kept in _source. Documents that exceed the limit are rejected instead."
-        );
     }
 
     public void testAggregateSettingsTrimsIgnoreDynamicBeyondLimitFromRequestWithWarning() {

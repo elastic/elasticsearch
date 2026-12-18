@@ -22,11 +22,13 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.NestedFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.HashJoinExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.ProjectExec;
 
@@ -88,12 +90,28 @@ public class PhysicalVerifierNestedAnyTests extends ESTestCase {
         assertFalse(failures.toString(), failures.hasFailures());
     }
 
+    public void testFilterAboveAJoinFails() {
+        PhysicalPlan join = new HashJoinExec(SRC, scan(), scan(), List.of(), List.of(), List.of(), false);
+
+        PhysicalPlan plan = new FilterExec(SRC, join, predicate());
+
+        assertThat(verify(plan).toString(), containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source"));
+    }
+
+    public void testEvalAboveAJoinFails() {
+        PhysicalPlan join = new HashJoinExec(SRC, scan(), scan(), List.of(), List.of(), List.of(), false);
+
+        PhysicalPlan plan = new EvalExec(SRC, join, List.of(new Alias(SRC, "any", predicate())));
+
+        assertThat(verify(plan).toString(), containsString("NESTED_ANY over [answers] cannot be pushed to the [parquet] source"));
+    }
+
     /** An index evaluates its own {@code NESTED_ANY}, in Lucene or from the children it reads. */
-    public void testIndexQueryIsNotChecked() {
+    public void testIndexPredicateOverAnIndexIsNotChecked() {
         PhysicalPlan plan = new FilterExec(
             SRC,
             new EsQueryExec(SRC, "idx", IndexMode.STANDARD, List.of(), null, null, null, List.of()),
-            predicate()
+            indexPredicate()
         );
 
         assertThat(verify(plan).toString(), not(containsString("cannot be pushed")));
@@ -101,6 +119,18 @@ public class PhysicalVerifierNestedAnyTests extends ESTestCase {
 
     private ExternalSourceExec scan() {
         return new ExternalSourceExec(SRC, "file:///test.parquet", "parquet", List.of(salary), Map.of(), Map.of(), null, null);
+    }
+
+    private NestedPredicate indexPredicate() {
+        return new NestedPredicate(
+            SRC,
+            "answers",
+            new Equals(SRC, ttl, new Literal(SRC, 60L, DataType.LONG)),
+            List.of(ttl),
+            List.of("ttl"),
+            null,
+            EsqlTestUtils.TEST_CFG
+        );
     }
 
     private DatasetNestedPredicate predicate() {

@@ -8,11 +8,13 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.physical.local;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -36,6 +38,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrate
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.DatasetNestedPredicates;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
@@ -45,10 +48,14 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
+import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
+import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
@@ -127,6 +134,55 @@ public class PushNestedAnyToExternalSourceTests extends ESTestCase {
         FilterExec kept = as(planned, FilterExec.class);
         assertThat(kept.condition(), equalTo(ordinary));
         assertThat(as(kept.child(), ExternalSourceExec.class).nestedFilters().size(), equalTo(1));
+    }
+
+    public void testLimitIsNotPushedBelowAMovedPredicate() {
+        LimitExec limit = new LimitExec(
+            SRC,
+            new FilterExec(SRC, externalSource(), predicate()),
+            new Literal(SRC, 5, DataType.INTEGER),
+            null
+        );
+
+        PhysicalPlan planned = localOptimize(limit, registry(Pushability.YES));
+
+        ExternalSourceExec scan = as(as(planned, LimitExec.class).child(), ExternalSourceExec.class);
+        assertThat(scan.nestedFilters().size(), equalTo(1));
+        assertThat(scan.pushedLimit(), equalTo(FormatReader.NO_LIMIT));
+    }
+
+    public void testAggregateOverAMovedPredicateKeepsTheScanFilter() {
+        Alias count = new Alias(SRC, "c", new Count(SRC, Literal.keyword(SRC, "*")));
+        AggregateExec aggregate = new AggregateExec(
+            SRC,
+            new FilterExec(SRC, externalSource(), predicate()),
+            List.of(),
+            List.of(count),
+            AggregatorMode.SINGLE,
+            AbstractPhysicalOperationProviders.intermediateAttributes(List.of(count), List.of()),
+            null
+        );
+
+        PhysicalPlan planned = localOptimize(aggregate, registry(Pushability.YES));
+
+        ExternalSourceExec scan = as(as(planned, AggregateExec.class).child(), ExternalSourceExec.class);
+        assertThat(scan.nestedFilters().size(), equalTo(1));
+    }
+
+    public void testOrdinaryConjunctStaysAfterTheFullOptimizer() {
+        Expression ordinary = new Equals(SRC, SALARY, new Literal(SRC, 100, DataType.INTEGER));
+
+        PhysicalPlan planned = localOptimize(
+            new FilterExec(SRC, externalSource(), new And(SRC, predicate(), ordinary)),
+            registry(Pushability.YES)
+        );
+
+        FilterExec kept = as(planned, FilterExec.class);
+        assertThat(as(kept.child(), ExternalSourceExec.class).nestedFilters().size(), equalTo(1));
+    }
+
+    private static PhysicalPlan localOptimize(PhysicalPlan plan, FormatReaderRegistry registry) {
+        return new LocalPhysicalPlanOptimizer(context(registry)).localOptimize(plan);
     }
 
     public void testUnmovedPredicateStaysBesideAMovedOne() {

@@ -14,8 +14,8 @@ import org.elasticsearch.core.Releasable;
 import java.util.Arrays;
 
 /**
- * A queue with one bit per list entry: filled a page at a time, emptied a batch at a time. Indexes count from the
- * first entry still in the queue.
+ * A queue with one bit per list entry: filled a page at a time, emptied a batch at a time, so that the same entries can be
+ * compared across children whose pages end at different places. Indexes count from the first entry still in the queue.
  */
 final class EntryBits implements Releasable {
 
@@ -96,6 +96,70 @@ final class EntryBits implements Releasable {
         assert index >= 0 && index < size : index + " of " + size;
         long at = head + index;
         return (words[(int) (at >>> 6)] & (1L << at)) != 0;
+    }
+
+    /** The 64 bits from {@code index} on, zero past the last entry. */
+    private long word(int index) {
+        long at = head + index;
+        int w = (int) (at >>> 6);
+        long low = words[w] >>> at;
+        return (at & 63) == 0 || w + 1 == words.length ? low : low | words[w + 1] << -at;
+    }
+
+    /** The first of the first {@code count} entries whose bit differs from {@code other}'s, or {@code count}. */
+    int firstDifference(EntryBits other, int count) {
+        for (int i = 0; i < count; i += 64) {
+            long difference = word(i) ^ other.word(i);
+            if (difference != 0) {
+                return Math.min(count, i + Long.numberOfTrailingZeros(difference));
+            }
+        }
+        return count;
+    }
+
+    /** The first set bit in {@code [from, to)}, or {@code to}. */
+    int nextSet(int from, int to) {
+        for (int i = from; i < to; i += 64) {
+            long bits = word(i);
+            if (bits != 0) {
+                return Math.min(to, i + Long.numberOfTrailingZeros(bits));
+            }
+        }
+        return to;
+    }
+
+    /** The last set bit before {@code end}, or {@code -1}. */
+    int lastSetBefore(int end) {
+        for (int to = end; to > 0; to -= 64) {
+            int from = Math.max(0, to - 64);
+            long bits = word(from) & (-1L >>> -(to - from));
+            if (bits != 0) {
+                return from + 63 - Long.numberOfLeadingZeros(bits);
+            }
+        }
+        return -1;
+    }
+
+    /** With bits that mark row starts, the row of each of the first {@code count} entries, counted from the first start. */
+    void rowOfEach(int[] rows, int count) {
+        int row = -1;
+        for (int i = 0; i < count; i += 64) {
+            long bits = word(i);
+            for (int entry = i, end = Math.min(count, i + 64); entry < end; entry++, bits >>>= 1) {
+                row += (int) (bits & 1);
+                rows[entry] = row;
+            }
+        }
+    }
+
+    /** How many of the first {@code count} bits are set. */
+    int cardinality(int count) {
+        int set = 0;
+        for (int i = 0; i < count; i += 64) {
+            long bits = word(i);
+            set += Long.bitCount(count - i < 64 ? bits & (-1L >>> -(count - i)) : bits);
+        }
+        return set;
     }
 
     /** Removes the first {@code count} entries. */

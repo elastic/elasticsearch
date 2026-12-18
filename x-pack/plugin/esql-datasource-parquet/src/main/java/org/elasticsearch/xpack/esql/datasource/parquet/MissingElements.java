@@ -14,8 +14,9 @@ import org.elasticsearch.core.Releasables;
 import java.nio.ByteBuffer;
 
 /**
- * Which entries of a list have no element: those of a null list, an empty list and a null element. Every leaf of the element
- * says the same, so a {@link ChildPageReader} fills this from the definition levels of only one, page by page.
+ * Which entries of a list have no element: those of a null list, an empty list and a null element, as one leaf of the
+ * element says it. A {@link ChildPageReader} fills this from the leaf's definition levels, page by page. Every leaf says the
+ * same in a file that is not damaged.
  */
 final class MissingElements implements ChildPageReader.DefinitionLevels, Releasable {
 
@@ -50,6 +51,11 @@ final class MissingElements implements ChildPageReader.DefinitionLevels, Releasa
 
     boolean isMissing(int entry) {
         return missing.get(entry);
+    }
+
+    /** The first of {@code count} entries that {@code other} does not say the same of, or a number from {@code count} on. */
+    int firstDifference(MissingElements other, int count) {
+        return missing.firstDifference(other.missing, count);
     }
 
     void drop(int count) {

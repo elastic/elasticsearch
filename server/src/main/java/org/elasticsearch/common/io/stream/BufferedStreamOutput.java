@@ -245,7 +245,7 @@ public class BufferedStreamOutput extends StreamOutput {
     @Override
     public void writeVIntArray(int[] values) throws IOException {
         int position = this.position;
-        if ((values.length + 1) * MAX_VINT_BYTES <= endPosition - position) {
+        if ((/* beware overflow */ (long) values.length + 1) * MAX_VINT_BYTES <= endPosition - position) {
             position = putVInt(buffer, values.length, position);
             for (var value : values) {
                 position = putVInt(buffer, value, position);
@@ -363,7 +363,7 @@ public class BufferedStreamOutput extends StreamOutput {
     public void writeString(String str) throws IOException {
         final int charCount = str.length();
         int position = this.position;
-        if (MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+        if (MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
             position = putVInt(buffer, charCount, position);
             for (int i = 0; i < charCount; i++) {
                 position = putCharUtf8(buffer, str.charAt(i), position);
@@ -381,7 +381,7 @@ public class BufferedStreamOutput extends StreamOutput {
         } else {
             final int charCount = str.length();
             int position = this.position;
-            if (1 + MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+            if (1 + MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
                 buffer[position++] = (byte) 1;
                 position = putVInt(buffer, charCount, position);
                 for (int i = 0; i < charCount; i++) {
@@ -399,7 +399,7 @@ public class BufferedStreamOutput extends StreamOutput {
     public void writeGenericString(String str) throws IOException {
         final int charCount = str.length();
         int position = this.position;
-        if (1 + MAX_VINT_BYTES + charCount * MAX_CHAR_BYTES <= endPosition - position) {
+        if (1 + MAX_VINT_BYTES + /* beware overflow */ (long) charCount * MAX_CHAR_BYTES <= endPosition - position) {
             buffer[position++] = (byte) 0;
             position = putVInt(buffer, charCount, position);
             for (int i = 0; i < charCount; i++) {

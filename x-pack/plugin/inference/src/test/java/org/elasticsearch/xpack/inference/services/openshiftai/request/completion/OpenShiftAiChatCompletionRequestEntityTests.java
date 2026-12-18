@@ -35,7 +35,6 @@ public class OpenShiftAiChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "modelId",
-                "n": 1,
                 "stream": true
             }
             """);
@@ -50,7 +49,6 @@ public class OpenShiftAiChatCompletionRequestEntityTests extends ESTestCase {
                     }
                 ],
                 "model": "modelId",
-                "n": 1,
                 "stream": false
             }
             """);
@@ -64,7 +62,6 @@ public class OpenShiftAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": true
             }
             """);
@@ -78,7 +75,6 @@ public class OpenShiftAiChatCompletionRequestEntityTests extends ESTestCase {
                         "role": "user"
                     }
                 ],
-                "n": 1,
                 "stream": false
             }
             """);

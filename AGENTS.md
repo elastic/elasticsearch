@@ -167,3 +167,6 @@ Stay aligned with `CONTRIBUTING.md`, `BUILDING.md`, and `TESTING.asciidoc`; this
 
 ## Documentation
 When building or editing docs, read `docs/AGENTS.md` first.
+
+## CI / Buildkite
+When changing `.buildkite/` or `.ci/`, read `.buildkite/AGENTS.md` first.

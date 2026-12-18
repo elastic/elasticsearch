@@ -1015,7 +1015,9 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
                     commitState.markBccUploadedDeferringNextUpload(uploadedBcc, translogReleaseEndFile);
                 } catch (Exception e) {
-                    // TODO: we should assert false here once we fix ES-8336
+                    //Should never happen: consumer exceptions are swallowed, so this only catches an unexpected failure
+                    // in handleUploadedBcc, either before or after it publishes the commit.
+                    assert false: e;
                     logger.warn(
                         () -> format(
                             "%s failed to mark BCC [%s] as uploaded",
@@ -1024,11 +1026,14 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                         ),
                         e
                     );
-                    // handleUploadedBcc only throws after publishing the commit and moving the VBCC to recentlyUploadedVbccs
-                    // so we should release the next upload
-                    commitState.releaseNextUpload(ccGeneration);
-                    cleanup(true);
-                    return;
+                    if (commitState.getMaxUploadedBccGeneration() < virtualBcc.getPrimaryTermAndGeneration().generation()) {
+                        // Failed before publishing: the commit is still pending, so later uploads must keep waiting for it.
+                        // Releasing the next upload here would make it spin on this still-pending commit.
+                        cleanup(false);
+                        return;
+                    }
+                    // Failed after publishing: continue as if it had succeeded, so that any split-target copy
+                    // is queued and the next upload is released.
                 }
                 // Read the split targets only after publishing. A starting split adds its target and then reads
                 // latestUploadedBcc to choose where its bulk copy ends. Because each side writes before it reads,

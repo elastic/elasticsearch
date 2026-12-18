@@ -271,6 +271,28 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
         );
     }
 
+    /**
+     * A vector that the coordinating node does not know as one, with whole numbers next to an element spelled a hair below or above
+     * the midpoint between two floats. Its array mixes types, so the element is stored with its spelling, and the float is rounded
+     * from that text, as the row path rounds it.
+     */
+    public void testSpelledElementsNearFloatMidpointsOfAnUnknownVector() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesXContent(
+                vectorMapping("float", "l2_norm"),
+                vectordbColumnarSettings(),
+                encoder,
+                false,
+                batch(
+                    "spelled float midpoints, " + encoder,
+                    1L,
+                    doc("d1", 1L, vectorDoc("[1,1.0000001788139343261718749,3,4,5,6,7,8]")),
+                    doc("d2", 2L, vectorDoc("[1,1.0000001788139343261718751,3,4,5,6,7,8]"))
+                )
+            );
+        }
+    }
+
     /** The paths the coordinating node parses as float elements: float and bfloat16 vectors, also under objects and nested. */
     public void testFloatElementPaths() throws IOException {
         Map<String, Object> mapping = XContentHelper.convertToMap(BytesReference.bytes(mapping(b -> {

@@ -1341,6 +1341,23 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(4.5, col.getDoubleValue(2), 0.0);
     }
 
+    /** Spellings that fill several pages of their buffer are read at the right place when the array column becomes a union. */
+    public void testArrayPromotedToUnionKeepsSpellingsAcrossPages() {
+        int rows = PageCacheRecycler.BYTE_PAGE_SIZE / 2;
+        byte[] packed = packedDoubles(1.5, 2.5);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        for (int r = 0; r < rows; r++) {
+            String second = "2.5" + "0".repeat(1 + r % 3);
+            b.addArray(SourceValueType.FIXED_ARRAY, packed, new XContentString.UTF8Bytes[] { utf8("1.50"), utf8(second) });
+        }
+        b.addDouble(7.5);
+        EscfColumn col = EscfColumn.from(b.finish(rows + 1));
+        assertEquals(EscfColumnKind.UNION, col.kind());
+        for (int r = 0; r < rows; r++) {
+            assertEquals("row " + r, List.of("1.50", "2.5" + "0".repeat(1 + r % 3)), arrayTexts(col, r));
+        }
+    }
+
     public void testStringElementAfterSpelledElementKeepsTheSpelling() {
         EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
         b.beginArray(0);

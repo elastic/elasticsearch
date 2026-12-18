@@ -1113,6 +1113,7 @@ public final class EscfColumnBuilder implements Releasable {
         ab.seal();
         UnionBuilder union = new UnionBuilder(recycler);
         BytesReference childBytes = ab.childData.bytes();
+        BytesReference childLexicalFormBytes = ab.childLexicalForms == null ? null : ab.childLexicalForms.data.bytes();
         int width = fixedWidth(ab.childKind);
         // Unresolved kind (only empty arrays/absents) never reaches the typed slot branch below.
         byte elemType = ab.childKind == UNSET_ARRAY_KIND ? 0 : childInlineType(ab.childKind);
@@ -1128,7 +1129,7 @@ public final class EscfColumnBuilder implements Releasable {
                 // This needs to be a UNION_ARRAY
                 union.beginInlineSlot(SourceValueType.UNION_ARRAY);
                 for (int i = from; i < to; i++) {
-                    slotDoubleElement(union, ab, childBytes, i);
+                    slotDoubleElement(union, ab, childBytes, childLexicalFormBytes, i);
                 }
                 union.endInlineSlot();
             } else {
@@ -1155,8 +1156,18 @@ public final class EscfColumnBuilder implements Releasable {
         return union;
     }
 
-    /** Writes element {@code e} of a DOUBLE child into the open {@code UNION_ARRAY} slot, typed by whether it has a spelling. */
-    private static void slotDoubleElement(UnionBuilder union, ArrayBuilder ab, BytesReference childBytes, int row) {
+    /**
+     * Writes element {@code row} of a DOUBLE child into the open {@code UNION_ARRAY} slot, typed by whether it has a spelling.
+     * {@code childLexicalFormBytes} are the bytes of the child's spellings, {@code null} when it has none. The caller takes them once
+     * for all the elements it writes, because building that view of a buffer walks all the pages of the buffer.
+     */
+    private static void slotDoubleElement(
+        UnionBuilder union,
+        ArrayBuilder ab,
+        BytesReference childBytes,
+        @Nullable BytesReference childLexicalFormBytes,
+        int row
+    ) {
         assert ab.childKind == EscfColumnKind.DOUBLE;
         int textLen = ab.lexicalFormLength(row);
         if (textLen == 0) {
@@ -1169,7 +1180,7 @@ public final class EscfColumnBuilder implements Releasable {
             union.slotByte(SourceValueType.DOUBLE_TEXT);
             union.slotIntLE(Long.BYTES + textLen);
             union.slotSlice(childBytes, row * 8, 8);
-            union.slotSlice(ab.childLexicalForms.data.bytes(), ab.childLexicalForms.offsets[row], textLen);
+            union.slotSlice(childLexicalFormBytes, ab.childLexicalForms.offsets[row], textLen);
         }
     }
 
@@ -1178,6 +1189,7 @@ public final class EscfColumnBuilder implements Releasable {
         int width = fixedWidth(ab.childKind);
         byte elemType = childInlineType(ab.childKind);
         BytesReference childBytes = ab.childData.bytes();
+        BytesReference childLexicalFormBytes = ab.childLexicalForms == null ? null : ab.childLexicalForms.data.bytes();
         int from = ab.rowOffsets[r];
         int to = ab.elemCount;
         if (ab.childKind == EscfColumnKind.FLOAT) {
@@ -1188,7 +1200,7 @@ public final class EscfColumnBuilder implements Releasable {
         } else {
             for (int i = from; i < to; i++) {
                 if (ab.childKind == EscfColumnKind.DOUBLE) {
-                    slotDoubleElement(union, ab, childBytes, i);
+                    slotDoubleElement(union, ab, childBytes, childLexicalFormBytes, i);
                     continue;
                 }
                 union.slotByte(elemType);

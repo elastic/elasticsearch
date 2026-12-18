@@ -57,6 +57,7 @@ public class KeyValueReaderTests extends ESTestCase {
         assertEquals(SourceValueType.DOUBLE_TEXT, kv.type());
         assertEquals(3.14, kv.doubleValue(), 0.0);
         assertEquals("3.140", kv.stringValue());
+        assertEquals("3.140", utf8(kv.utf8Value()));
         assertFalse(kv.next());
     }
 

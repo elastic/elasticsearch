@@ -136,6 +136,7 @@ import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.search.vectors.VectorSimilarityQuery;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.sourcebatch.ArrayReader;
+import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.ToXContentObject;
@@ -4766,11 +4767,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
      * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
      * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
-     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's.
+     * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's. An element stored with
+     * the way it was written ({@code DOUBLE_TEXT}) is rounded from that text there instead, as the row path rounds it (see
+     * {@link FloatNarrowing}).
      */
     private float vectorElementValue(ArrayReader array) {
         return switch (array.type()) {
-            case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE -> (float) array.doubleValue();
+            case SourceValueType.DOUBLE_TEXT -> {
+                final double d = array.doubleValue();
+                yield FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(array.textValue().string()) : (float) d;
+            }
             case SourceValueType.FLOAT -> array.floatValue();
             case SourceValueType.LONG -> (float) array.longValue();
             case SourceValueType.INT -> (float) array.intValue();

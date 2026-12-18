@@ -58,8 +58,8 @@ final class NestedBatchShredder {
      * @param batch one row for each element, which the caller releases
      * @param parentOffsets the elements of document {@code d} are the rows {@code [parentOffsets[d], parentOffsets[d + 1])}
      * @param childToRow the document of the chunk that each element belongs to
-     * @param floatingKeys the names of the leaves that got a floating point number from an array element, which a blob stores without
-     *                     the way the number was written, so only a numeric field can take it
+     * @param floatingKeys the names of the leaves that got a floating point number from an array element. Not every such number keeps
+     *                     the way it was written, so only a numeric field can take it
      */
     record Children(EscfBatch batch, int[] parentOffsets, int[] childToRow, Set<String> floatingKeys) {}
 
@@ -218,14 +218,25 @@ final class NestedBatchShredder {
                     floatingKeys.add(key);
                     row.doubleField(key, element.floatValue());
                 }
-                case SourceValueType.DOUBLE, SourceValueType.DOUBLE_TEXT -> {
+                case SourceValueType.DOUBLE -> {
                     floatingKeys.add(key);
                     row.doubleField(key, element.doubleValue());
+                }
+                case SourceValueType.DOUBLE_TEXT -> {
+                    floatingKeys.add(key);
+                    // the way the number was written goes with it, which a float field rounds from
+                    row.doubleField(key, element.doubleValue(), element.utf8Value());
                 }
                 case SourceValueType.STRING -> row.stringField(key, element.utf8Value());
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> {
                     checkArray(element.nestedArray(), key, floatingKeys);
-                    row.arrayField(key, type, element.valueBytes());
+                    // a fixed array has one type for all its elements, so only a union array mixes doubles with and without a spelling
+                    final PackedArray doubles = type == SourceValueType.UNION_ARRAY ? doublesWithSpellings(element.nestedArray()) : null;
+                    if (doubles == null) {
+                        row.arrayField(key, type, element.valueBytes());
+                    } else {
+                        row.arrayField(key, doubles.arrayType(), doubles.packed(), doubles.lexicalForms());
+                    }
                 }
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an element of a nested field has an object");
                 case SourceValueType.BINARY -> throw new Fallback("an element of a nested field has binary data");
@@ -255,6 +266,35 @@ final class NestedBatchShredder {
                 default -> throw new IllegalStateException("unexpected value type [" + type + "]");
             }
         }
+    }
+
+    /**
+     * An array of an element whose numbers are all doubles, some of them stored with the way they were written, packed as the encoder
+     * packs the same array at the root: the doubles, with their spellings beside them. In the row of the element the array is the
+     * value of a field, and packed this way its column is a column of doubles, which a numeric mapper takes, where the array as it
+     * is would make a union. {@code null} for any other array, which is written as it is.
+     */
+    private static PackedArray doublesWithSpellings(ArrayReader array) {
+        byte[] types = new byte[8];
+        long[] numerics = new long[8];
+        Object[] vars = new Object[8];
+        int count = 0;
+        while (array.next()) {
+            final byte type = array.type();
+            if (type != SourceValueType.DOUBLE && type != SourceValueType.DOUBLE_TEXT) {
+                return null;
+            }
+            if (count == types.length) {
+                types = Arrays.copyOf(types, count * 2);
+                numerics = Arrays.copyOf(numerics, count * 2);
+                vars = Arrays.copyOf(vars, count * 2);
+            }
+            types[count] = SourceValueType.DOUBLE;
+            numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
+            vars[count] = type == SourceValueType.DOUBLE_TEXT ? array.textValue().bytes() : null;
+            count++;
+        }
+        return count == 0 ? null : SourceBatchEncodeHelper.packAccumulatedElements(types, numerics, vars, count, false);
     }
 
     /**
@@ -293,7 +333,7 @@ final class NestedBatchShredder {
                 case SourceValueType.STRING -> element.stringField(key, column.getStringValue(row).bytes());
                 case SourceValueType.UNION_ARRAY, SourceValueType.FIXED_ARRAY -> {
                     final PackedArray packed = repack(column.getArrayValue(row), key, floatingKeys);
-                    element.arrayField(key, packed.arrayType(), packed.packed());
+                    element.arrayField(key, packed.arrayType(), packed.packed(), packed.lexicalForms());
                 }
                 case SourceValueType.KEY_VALUE -> throw new Fallback("an object of a nested field has an object");
                 case SourceValueType.BINARY -> throw new Fallback("an object of a nested field has binary data");
@@ -304,7 +344,10 @@ final class NestedBatchShredder {
         builder.commit(0);
     }
 
-    /** Packs an array that a column holds, in the inline format of a blob, which {@link EscfRowBuffer#arrayField} takes. */
+    /**
+     * Packs an array that a column holds as the encoder packs an array at the root, which {@link EscfRowBuffer#arrayField} takes: an
+     * array of doubles has the spellings of its numbers beside it, and any other array has them in its elements.
+     */
     private static PackedArray repack(ArrayReader array, String key, Set<String> floatingKeys) {
         byte[] types = new byte[8];
         long[] numerics = new long[8];
@@ -331,6 +374,8 @@ final class NestedBatchShredder {
                 }
                 case SourceValueType.DOUBLE_TEXT -> {
                     floatingKeys.add(key);
+                    // a double with its spelling in its var slot, which the packing puts beside the array or into the element
+                    types[count] = SourceValueType.DOUBLE;
                     numerics[count] = Double.doubleToRawLongBits(array.doubleValue());
                     vars[count] = array.textValue().bytes();
                 }

@@ -120,9 +120,16 @@ public final class KeyValueReader {
         return new String(data, dataStart + 4, len, StandardCharsets.UTF_8);
     }
 
-    /** The UTF-8 bytes of the current STRING value, as a view of the packed bytes, without decoding or copying them. */
+    /**
+     * The UTF-8 bytes of the current STRING value, or of the stored spelling of a DOUBLE_TEXT value, as a view of the packed bytes,
+     * without decoding or copying them.
+     */
     public XContentString.UTF8Bytes utf8Value() {
-        return new XContentString.UTF8Bytes(data, dataStart + 4, ByteUtils.readIntLE(data, dataStart));
+        int len = ByteUtils.readIntLE(data, dataStart);
+        if (currentType == SourceValueType.DOUBLE_TEXT) {
+            return new XContentString.UTF8Bytes(data, dataStart + 4 + Long.BYTES, len - Long.BYTES);
+        }
+        return new XContentString.UTF8Bytes(data, dataStart + 4, len);
     }
 
     /**

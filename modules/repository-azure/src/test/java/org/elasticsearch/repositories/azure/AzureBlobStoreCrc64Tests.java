@@ -15,7 +15,9 @@ import fixture.azure.MockAzureBlobStore;
 import com.sun.net.httpserver.Filter;
 import com.sun.net.httpserver.HttpExchange;
 
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.blobstore.BlobContainer;
+import org.elasticsearch.common.blobstore.OptionalBytesReference;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.Streams;
@@ -191,6 +193,24 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         assertCrcCheckFailed(() -> write.write(container, randomBlobBytes()));
     }
 
+    public void testCorruptedRegisterUploadIsNotStored() {
+        // a register value is a few bytes in memory, sent with its CRC-64 so that Azure refuses a corrupted body
+        final BlobContainer container = createBlobContainer(between(1, 3));
+        final String key = randomIdentifier();
+        final BytesReference previous = randomBoolean() ? BytesArray.EMPTY : new BytesArray(randomByteArrayOfLength(between(1, 32)));
+        if (previous.length() > 0) {
+            assertThat(compareAndExchangeRegister(container, key, BytesArray.EMPTY, previous), equalTo(BytesArray.EMPTY));
+            attempts.clear(); // so the faults count only the attempts of the write under test
+        }
+        faults = attempt -> Fault.CORRUPT;
+        final BytesReference updated = new BytesArray(randomByteArrayOfLength(between(1, 32)));
+        assertCrcCheckFailed(expectThrows(Exception.class, () -> compareAndExchangeRegister(container, key, previous, updated)));
+        faults = attempt -> Fault.NONE;
+        final PlainActionFuture<OptionalBytesReference> current = new PlainActionFuture<>();
+        container.getRegister(randomPurpose(), key, current);
+        assertThat(current.actionGet().bytesReference(), equalTo(previous));
+    }
+
     /** Every attempt is corrupted, or the first is clean but fails so that the client sends the body again, corrupted. */
     private static IntFunction<Fault> randomCorruption() {
         return randomBoolean() ? attempt -> Fault.CORRUPT : attempt -> attempt == 1 ? Fault.FAIL : Fault.CORRUPT;
@@ -220,8 +240,22 @@ public class AzureBlobStoreCrc64Tests extends AbstractAzureServerTestCase {
         }
     }
 
+    private static BytesReference compareAndExchangeRegister(
+        BlobContainer container,
+        String key,
+        BytesReference expected,
+        BytesReference updated
+    ) {
+        final PlainActionFuture<OptionalBytesReference> witness = new PlainActionFuture<>();
+        container.compareAndExchangeRegister(randomPurpose(), key, expected, updated, witness);
+        return witness.actionGet().bytesReference();
+    }
+
     private static void assertCrcCheckFailed(ThrowingRunnable upload) {
-        final IOException e = expectThrows(IOException.class, upload);
+        assertCrcCheckFailed(expectThrows(IOException.class, upload));
+    }
+
+    private static void assertCrcCheckFailed(Exception e) {
         for (Throwable cause = e; cause != null; cause = cause.getCause()) {
             if (cause.getMessage() != null && cause.getMessage().contains("failed its CRC-64 check")) {
                 return;

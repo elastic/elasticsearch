@@ -24,6 +24,7 @@ import com.azure.core.http.HttpRequest;
 import com.azure.core.http.policy.AddHeadersFromContextPolicy;
 import com.azure.core.http.rest.Response;
 import com.azure.core.util.BinaryData;
+import com.azure.core.util.Context;
 import com.azure.core.util.polling.LongRunningOperationStatus;
 import com.azure.core.util.polling.PollResponse;
 import com.azure.storage.blob.BlobAsyncClient;
@@ -1679,15 +1680,27 @@ public class AzureBlobStore implements BlobStore {
         );
     }
 
-    @SuppressForbidden(reason = "register values are a few bytes uploaded straight from memory, not through our stream adapters")
+    /**
+     * Uploads a register value with its CRC-64 in the request, so Azure refuses to store anything else. A register is far smaller than
+     * the SDK's single-upload threshold, so this is one Put Blob and the header goes on that request alone.
+     */
+    @SuppressForbidden(reason = "register values are a few bytes in memory, sent with their CRC-64 so that Azure checks them")
     private static void uploadRegisterBlob(BytesReference blobContents, BlobClient blobClient, BlobRequestConditions requestConditions)
         throws IOException {
-        blobClient.uploadWithResponse(
-            new BlobParallelUploadOptions(BinaryData.fromStream(blobContents.streamInput(), (long) blobContents.length()))
-                .setRequestConditions(requestConditions),
-            null,
-            null
-        );
+        final String crc = Crc64.toBase64(Crc64.of(blobContents));
+        try {
+            blobClient.uploadWithResponse(
+                new BlobParallelUploadOptions(BinaryData.fromStream(blobContents.streamInput(), (long) blobContents.length()))
+                    .setRequestConditions(requestConditions),
+                null,
+                new Context(AddHeadersFromContextPolicy.AZURE_REQUEST_HTTP_HEADERS_KEY, new HttpHeaders().set(X_MS_CONTENT_CRC64, crc))
+            );
+        } catch (BlobStorageException e) {
+            if (CRC64_MISMATCH.equals(e.getErrorCode())) {
+                throw uploadCheckFailed(blobClient.getBlobName(), "register", "Azure rejected our CRC-64 [" + crc + "]", e);
+            }
+            throw e;
+        }
     }
 
 }

@@ -5124,6 +5124,13 @@ public class EsqlCapabilities {
         TIME_SERIES_SINGLE_PASS,
 
         /**
+         * Source functions in a {@code FROM} source list — {@code FROM foo, bar*, SOMEFUNC("a_name", {...})}. This
+         * is the syntax, on every build; which names a call may use is the source-function registry's to say, and
+         * each function that needs one has a capability of its own.
+         */
+        FROM_SOURCE_FUNCTION,
+
+        /**
          * {@code COUNT}, {@code PRESENT}, {@code ABSENT} and their {@code *_OVER_TIME} variants accept counter fields, since they only
          * look at whether values exist. In {@code PROMQL}, {@code count_over_time}, {@code present_over_time} and
          * {@code absent_over_time} read a counter as is.

@@ -981,8 +981,8 @@ public class TransformIndexerStateTests extends ESTestCase {
         assertTrue(indexer.maybeTriggerAsyncJob(System.currentTimeMillis()));
         startLatch.countDown();
 
-        assertBusy(() -> assertFalse(context.isMissingCredentials()));
-        verify(contextListener).missingCredentialsCleared();
+        assertBusy(() -> verify(contextListener).missingCredentialsCleared());
+        assertFalse(context.isMissingCredentials());
         indexer.stop();
         assertBusy(() -> assertThat(indexer.getState(), equalTo(IndexerState.STOPPED)));
     }
